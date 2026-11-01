@@ -18,7 +18,7 @@ The recovered package (`research_imports/source_recovery_20261101/`) states in `
 | host | Windows 10.0.22631 x64, Python 3.11.16 |
 | source_version_sha256 | `704aad7bec30e1e6dc28c25d325b52ea03cfc32d7d9e871532b284624f31fbb4` |
 | binary_sha256 | `6d4730b4553dc7912b5e2988222c6605991b72b4046ff6214355d4386097a488` (ntdll.dll; the prototype itself has no compiled binary) |
-| original_code_revision | `e7cbadb6ca791318ed06d9c8b995a82565e44a3e` (baseline commit) |
+| original_code_revision | `13eddca07793f29e294c1e1860fbf1010540d450` (HEAD at run time, evidence-record commit) |
 | patched_code_revision | `PROTOTYPE_UNTRACKED:704aad7bec30e1e6` (content-derived; not committed, no upstream patch) |
 | evidence | `docs/CORE_F01_F03_WINDOWS_EVIDENCE.json` |
 

@@ -6,8 +6,8 @@
 |---|---|---|
 | 1 (source baseline) | `e7cbadb` | 9 files: skeleton, capability gate, tests, verifier, docs |
 | 2 (evidence record) | `13eddca` | adds this file, the CORE F01–F03 result and its evidence JSON |
-| 3 (revision 2) | see `git log --oneline` | corrects the independent-review findings B-1, M-1…M-6, m-1…m-3 |
-| 4 (record update) | see `git log --oneline` | records commit 3's ID and the revision-2 hashes here |
+| 3 (revision 2) | `6c05247` | corrects the independent-review findings B-1, M-1…M-6, m-1…m-3 |
+| 4 (record update) | see `git log --oneline` | records commit 3's ID, corrects `original_code_revision`, refreshes hashes |
 
 Full ID of the source baseline: `e7cbadb6ca791318ed06d9c8b995a82565e44a3e`.
 Full ID of the evidence record: `13eddca07793f29e294c1e1860fbf1010540d450`.
@@ -62,7 +62,7 @@ Trigger: independent review of `13eddca` returned `ACCEPT_WITH_BLOCKERS`
 | `tests/test_baseline_capability_gate.py` | `bb6aa3f969a7a80c3094c720d02dae1e7adb54c0971b731e6197c20cdbb9d274` |
 | `tools/verify_source_recovery.py` | `1b23e069cebf4737cf68bf8fedb3cda191676c5afa15523fed3334f599cd3324` |
 | `docs/SOURCE_VERSION_AND_SECURITY_STATUS.md` | `f5ac011e7846379a3079a9cfb86c74c483ece563aaa22196772262ea71d87af7` |
-| `docs/CORE_F01_F03_ISOLATED_RESULT.md` | `6ee4b84ae9f7fd7ab2f0715d2ba203e4e8cbae56eac43a592f87f1e1e6de70dd` |
+| `docs/CORE_F01_F03_ISOLATED_RESULT.md` | `696b345702d45eb649b044b3706a297c4198696032a3c1641ac57af85fbb3fcc` |
 | `docs/CORE_F01_F03_WINDOWS_EVIDENCE.json` | `2bbf9839bd36b6ba7e429279366f122afef3cb31249beabbfa4024ec194273cb` |
 
 This file's own hash cannot be listed in itself; it is covered by commit 3/4.

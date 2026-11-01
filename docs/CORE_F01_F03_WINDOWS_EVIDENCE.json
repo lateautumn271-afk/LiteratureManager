@@ -1,0 +1,462 @@
+{
+  "schema": "LITMAN-CORE-F01-F03-ISOLATED-1",
+  "run_id": "20261101T044422Z_9fa9b7af",
+  "generated_utc": "2026-11-01T04:44:22Z",
+  "host": {
+    "os": {
+      "major": 10,
+      "minor": 0,
+      "build": 22631,
+      "platform": 2
+    },
+    "python": "3.11.16",
+    "arch": "x64"
+  },
+  "source_version_sha256": "52be814555a0b9caff7ce75291ac72e5e745dfbb6e5e8f28de9c19f5c8b188be",
+  "binary_sha256": "6d4730b4553dc7912b5e2988222c6605991b72b4046ff6214355d4386097a488",
+  "binary_artifact": "ntdll.dll (native dependency; prototype is Python ctypes, no compiled binary)",
+  "identity_note": "identity = GetVolumeInformationW volume serial + FILE_INTERNAL_INFORMATION.IndexNumber; the struct's own VolumeSerialNumber field read back as 0 on this host and is recorded as struct_volume_serial for transparency, not used for comparison",
+  "original_code_revision": "e7cbadb6ca791318ed06d9c8b995a82565e44a3e",
+  "patched_code_revision": "PROTOTYPE_UNTRACKED:c4b534f81a1844e4",
+  "lab_root": "E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af",
+  "precheck_result": {
+    "all_refusals_before_dispatch": true,
+    "directory_unchanged": true
+  },
+  "input_utf16_length_bytes": {
+    "..": 4,
+    "a/b": 6,
+    "a\\b": 6,
+    "\\??\\C:\\Windows": 28,
+    "report.txt:stream": 34,
+    "report.": 14,
+    "report ": 14,
+    "CON": 6,
+    "nul.txt": 14,
+    "LPT9": 8,
+    "bad\u0000name": 16,
+    "<300 chars>": 600,
+    "\\ud800": 0,
+    "": 0,
+    "a\u0001b": 6
+  },
+  "sentinel_sha256_before": "1ad33410aa5d75b9cb188a38b98fd1ec9560146d2cf414e78d5094ba7d613ad1",
+  "sentinel_sha256_after": "1ad33410aa5d75b9cb188a38b98fd1ec9560146d2cf414e78d5094ba7d613ad1",
+  "sentinel_sha256_before_after": {
+    "before": "1ad33410aa5d75b9cb188a38b98fd1ec9560146d2cf414e78d5094ba7d613ad1",
+    "after": "1ad33410aa5d75b9cb188a38b98fd1ec9560146d2cf414e78d5094ba7d613ad1",
+    "unchanged": true
+  },
+  "db_status_before_after": {
+    "before": "NOT_APPLICABLE_NO_DATABASE",
+    "after": "NOT_APPLICABLE_NO_DATABASE",
+    "note": "this prototype opens no database; no DB state exists to compare"
+  },
+  "os_refused": {
+    "f01_type_mismatch": "UNSUPPORTED",
+    "f01_permission_denied": "PERMISSION_DENIED",
+    "f01_unsupported_class": "API_UNAVAILABLE"
+  },
+  "app_refused": {
+    "f02_refusals": 15,
+    "f03_pending_emission_guards": true
+  },
+  "barrier_reached": true,
+  "syscall_dispatched": {
+    "f02_refusals": 0,
+    "f02_positive_control": 1
+  },
+  "tests": {
+    "F01": {
+      "requirement": "F01: classify unavailable / permission / unsupported instead of guessing",
+      "supported_class_probe": {
+        "info_class": 48,
+        "bytes_written": 230,
+        "ntstatus": "0x00000000",
+        "ntstatus_signed": 0,
+        "category": "SUCCESS",
+        "reason": "query class 48",
+        "win32_error": 0,
+        "api_available": true,
+        "io_status_information": 230
+      },
+      "unsupported_class_probe": {
+        "info_class": 255,
+        "bytes_written": 0,
+        "ntstatus": "0xC0000003",
+        "ntstatus_signed": -1073741821,
+        "category": "API_UNAVAILABLE",
+        "reason": "entry point or information class absent",
+        "win32_error": 87,
+        "api_available": false,
+        "io_status_information": 0
+      },
+      "type_mismatch_probe": {
+        "ntstatus": "0xC00000BA",
+        "ntstatus_signed": -1073741638,
+        "category": "UNSUPPORTED",
+        "reason": "the object type does not support this request",
+        "win32_error": 5,
+        "api_available": true
+      },
+      "permission_probe": {
+        "path": "E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt",
+        "acl_set": {
+          "code": 0,
+          "stdout": "processed file: E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
+          "stderr": ""
+        },
+        "acl_restored": {
+          "code": 0,
+          "stdout": "processed file: E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
+          "stderr": ""
+        },
+        "ntstatus_denied": "0xC0000022",
+        "ntstatus": "0xC0000022",
+        "ntstatus_signed": -1073741790,
+        "category": "PERMISSION_DENIED",
+        "reason": "API exists but access is refused",
+        "win32_error": 5,
+        "api_available": true
+      },
+      "access_restored_after_probe": {
+        "ntstatus": "0x00000000",
+        "pass": true
+      },
+      "assertions": {
+        "supported_class_is_success": true,
+        "unknown_class_is_api_unavailable_not_success": true,
+        "type_mismatch_is_unsupported_but_api_available": true,
+        "acl_denied_is_permission_denied": true,
+        "access_restored_after_probe": true
+      },
+      "pass": true
+    },
+    "F02": {
+      "requirement": "F02: single-component validation before the first dispatch",
+      "refusal_cases": [
+        {
+          "input": "..",
+          "expected_rule": "DOT_ENTRY",
+          "precheck_result": {
+            "ok": false,
+            "rule": "DOT_ENTRY",
+            "detail": "relative directory entry",
+            "input_utf16_length_bytes": 4,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "a/b",
+          "expected_rule": "SEPARATOR",
+          "precheck_result": {
+            "ok": false,
+            "rule": "SEPARATOR",
+            "detail": "path separator inside component",
+            "input_utf16_length_bytes": 6,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "a\\b",
+          "expected_rule": "SEPARATOR",
+          "precheck_result": {
+            "ok": false,
+            "rule": "SEPARATOR",
+            "detail": "path separator inside component",
+            "input_utf16_length_bytes": 6,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "\\??\\C:\\Windows",
+          "expected_rule": "NT_PREFIX",
+          "precheck_result": {
+            "ok": false,
+            "rule": "NT_PREFIX",
+            "detail": "NT namespace prefix",
+            "input_utf16_length_bytes": 28,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "report.txt:stream",
+          "expected_rule": "ADS",
+          "precheck_result": {
+            "ok": false,
+            "rule": "ADS",
+            "detail": "alternate data stream syntax",
+            "input_utf16_length_bytes": 34,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "report.",
+          "expected_rule": "TRAILING_DOT_SPACE",
+          "precheck_result": {
+            "ok": false,
+            "rule": "TRAILING_DOT_SPACE",
+            "detail": "trailing dot or space",
+            "input_utf16_length_bytes": 14,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "report ",
+          "expected_rule": "TRAILING_DOT_SPACE",
+          "precheck_result": {
+            "ok": false,
+            "rule": "TRAILING_DOT_SPACE",
+            "detail": "trailing dot or space",
+            "input_utf16_length_bytes": 14,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "CON",
+          "expected_rule": "DEVICE_NAME",
+          "precheck_result": {
+            "ok": false,
+            "rule": "DEVICE_NAME",
+            "detail": "reserved device name CON",
+            "input_utf16_length_bytes": 6,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "nul.txt",
+          "expected_rule": "DEVICE_NAME",
+          "precheck_result": {
+            "ok": false,
+            "rule": "DEVICE_NAME",
+            "detail": "reserved device name NUL",
+            "input_utf16_length_bytes": 14,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "LPT9",
+          "expected_rule": "DEVICE_NAME",
+          "precheck_result": {
+            "ok": false,
+            "rule": "DEVICE_NAME",
+            "detail": "reserved device name LPT9",
+            "input_utf16_length_bytes": 8,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "bad\u0000name",
+          "expected_rule": "NUL_CHAR",
+          "precheck_result": {
+            "ok": false,
+            "rule": "NUL_CHAR",
+            "detail": "NUL inside component",
+            "input_utf16_length_bytes": 16,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "<300 chars>",
+          "expected_rule": "TOO_LONG",
+          "precheck_result": {
+            "ok": false,
+            "rule": "TOO_LONG",
+            "detail": "600 bytes > 510",
+            "input_utf16_length_bytes": 600,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "\\ud800",
+          "expected_rule": "INVALID_UTF16",
+          "precheck_result": {
+            "ok": false,
+            "rule": "INVALID_UTF16",
+            "detail": "unencodable: surrogates not allowed",
+            "input_utf16_length_bytes": 0,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "",
+          "expected_rule": "EMPTY",
+          "precheck_result": {
+            "ok": false,
+            "rule": "EMPTY",
+            "detail": "empty component",
+            "input_utf16_length_bytes": 0,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        },
+        {
+          "input": "a\u0001b",
+          "expected_rule": "CONTROL_CHAR",
+          "precheck_result": {
+            "ok": false,
+            "rule": "CONTROL_CHAR",
+            "detail": "U+0001",
+            "input_utf16_length_bytes": 6,
+            "syscall_dispatched": false
+          },
+          "rule_matches_expectation": true,
+          "syscall_dispatched": false,
+          "dispatch_counter_delta": 0,
+          "app_refused": true,
+          "pass": true
+        }
+      ],
+      "refused_all": true,
+      "positive_control": {
+        "input": "sentinel_f02.txt",
+        "precheck_result": {
+          "ok": true,
+          "rule": "ACCEPTED",
+          "detail": "single safe component",
+          "input_utf16_length_bytes": 32,
+          "syscall_dispatched": false
+        },
+        "ntstatus_ntcreatefile": "0x00000000",
+        "dispatch_counter_delta": 1,
+        "pass": true
+      },
+      "directory_unchanged_by_refusals": true,
+      "pass": true
+    },
+    "F03_PENDING": {
+      "pending_source": "NATIVE_NTREADFILE_NAMED_PIPE",
+      "ntstatus_initial": "0x00000103",
+      "state_after_dispatch": "PENDING",
+      "pending_guards": {
+        "emit_success": "REFUSED: SUCCESS refused: state=PENDING",
+        "emit_repair_staged": "REFUSED: REPAIR_STAGED refused: state=PENDING, identity_confirmed=False",
+        "consumer_call": "REFUSED: consumer call refused: state=PENDING, initial=0x00000103, after_wait=0x00000000"
+      },
+      "consumer_calls_while_pending": 0,
+      "state_after_wait_signal": "PENDING",
+      "state_after_complete": "COMPLETED",
+      "ntstatus_after_wait": "0x00000000",
+      "io_status_information": 18,
+      "barrier_reached": true,
+      "guards_all_refused": true,
+      "operation": {
+        "operation_id": "f03-pipe-read-20261101T044422Z_9fa9b7af",
+        "native_call_id": "ntreadfile-20261101T044422Z_9fa9b7af",
+        "state": "COMPLETED",
+        "ntstatus_initial": "0x00000103",
+        "ntstatus_after_wait": "0x00000000",
+        "io_status_information": 18,
+        "barrier_reached": true,
+        "identity_confirmed": false,
+        "consumer_calls": 0,
+        "identity_before": {},
+        "identity_after": {}
+      },
+      "pass": true
+    },
+    "F03_IDENTITY": {
+      "requirement": "F03: identity re-confirmation after completion",
+      "identity_before": {
+        "status": "STATUS_SUCCESS",
+        "file_id": 281474977167206,
+        "volume_serial": 385765411,
+        "struct_volume_serial": 0,
+        "drive": "E:\\",
+        "ok": true,
+        "win32_error": 0
+      },
+      "identity_after": {
+        "status": "STATUS_SUCCESS",
+        "file_id": 281474977167206,
+        "volume_serial": 385765411,
+        "struct_volume_serial": 0,
+        "drive": "E:\\",
+        "ok": true,
+        "win32_error": 0
+      },
+      "identity_confirmed": true,
+      "mismatch_accepted": false,
+      "repair_staged_on_mismatch": "REFUSED: REPAIR_STAGED refused: state=FAILED, identity_confirmed=False",
+      "pass": true
+    }
+  },
+  "summary": {
+    "F01": true,
+    "F02": true,
+    "F03": true
+  },
+  "status": "ISOLATED_PROTOTYPE_EVIDENCE_ONLY",
+  "production_effect": "NONE",
+  "sec001_g2_t1_effect": "NONE - gates remain RED/BLOCKED",
+  "all_pass": true
+}

@@ -51,7 +51,7 @@ Trigger: independent review of `13eddca` returned `ACCEPT_WITH_BLOCKERS`
 | m-3 host-absolute paths | evidence records repo-relative paths; `drive_letter` only | runner + evidence JSON |
 | (self-found) PDF allow-rule | removed `!docs/fixtures/**`; no PDF can be tracked without a reviewed `.gitignore` change | `.gitignore` |
 
-## Committed blob hashes at HEAD (`be1c87b`)
+## Committed blob hashes (table taken at commit `be1c87b`, still valid at HEAD `f124afe`)
 
 These are SHA-256 values of the **git blobs** stored in the commit, i.e. after the
 repository's own LF normalisation, so they do not depend on the worktree's CRLF

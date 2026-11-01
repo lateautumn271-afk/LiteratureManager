@@ -7,7 +7,9 @@
 | 1 (source baseline) | `e7cbadb` | 9 files: skeleton, capability gate, tests, verifier, docs |
 | 2 (evidence record) | `13eddca` | adds this file, the CORE F01–F03 result and its evidence JSON |
 | 3 (revision 2) | `6c05247` | corrects the independent-review findings B-1, M-1…M-6, m-1…m-3 |
-| 4 (record update) | see `git log --oneline` | records commit 3's ID, corrects `original_code_revision`, refreshes hashes |
+| 4 (record update) | `0d48ce7` | records commit 3's ID, corrects `original_code_revision`, adds the reviewer response |
+| 5 (re-review) | `be1c87b` | README accuracy, F03 `file_id`, N-1…N-7 dispositions |
+| 6 (this record) | see `git log --oneline` | replaces the hash table with committed-blob hashes |
 
 Full ID of the source baseline: `e7cbadb6ca791318ed06d9c8b995a82565e44a3e`.
 Full ID of the evidence record: `13eddca07793f29e294c1e1860fbf1010540d450`.
@@ -49,23 +51,35 @@ Trigger: independent review of `13eddca` returned `ACCEPT_WITH_BLOCKERS`
 | m-3 host-absolute paths | evidence records repo-relative paths; `drive_letter` only | runner + evidence JSON |
 | (self-found) PDF allow-rule | removed `!docs/fixtures/**`; no PDF can be tracked without a reviewed `.gitignore` change | `.gitignore` |
 
-## Current hashes at revision 2 (commit 3)
+## Committed blob hashes at HEAD (`be1c87b`)
 
-| Path | SHA-256 |
+These are SHA-256 values of the **git blobs** stored in the commit, i.e. after the
+repository's own LF normalisation, so they do not depend on the worktree's CRLF
+setting. Reproduce any row with:
+
+```powershell
+git cat-file blob HEAD:<path> | Out-File -Encoding Byte tmp.bin   # or: git show HEAD:<path>
+Get-FileHash tmp.bin -Algorithm SHA256
+```
+
+| Path | SHA-256 (committed blob) |
 |---|---|
 | `.gitignore` | `b7bf781a28a31d223e75bdfe65ad014805d29fff523fdf02ef4c10deb25bb06` |
-| `README.md` | `fb328d7c8964bafc6ad8d2d6c68a0a5d6e93c2b9227e44de148712227bd07df8` |
+| `README.md` | `cd9a12ada45cdf4706ecfda5437e4e6c682d01320b54614a8b982c500798b37f` |
+| `docs/CORE_F01_F03_ISOLATED_RESULT.md` | `f6f09a9484d5ea57d70b6d3ae40429daff3db55804eb8da92dc7ed31dfb96dce` |
+| `docs/CORE_F01_F03_WINDOWS_EVIDENCE.json` | `d83d4821143c94bffc0b47375ea2983e2d6b474da9566b1877f3d98a36c60c65` |
+| `docs/REVIEWER_RESPONSE.md` | `4d5d272695abf8f938042339c4d95d6385750e02ce7db415cacad8f0f73a2b93` |
+| `docs/SOURCE_VERSION_AND_SECURITY_STATUS.md` | `f5ac011e7846379a3079a9cfb86c74c483ece563aaa22196772262ea71d87af7` |
 | `pyproject.toml` | `aa1cd5d901442dd2204934767b6ecfdbf7bb590f5d27f2b3d310a06d4b72aaf9` |
 | `src/literature_manager/__init__.py` | `c65b8da24a5b0ceb5027a150508801c43e7288052e633119429a4ff577b71681` |
 | `src/literature_manager/capabilities.py` | `f473f6276777cbdedebebf975d35b3e2f6399b78ecdbd5d1f1f25c9bb4c3813c` |
 | `tests/__init__.py` | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` (empty) |
 | `tests/test_baseline_capability_gate.py` | `bb6aa3f969a7a80c3094c720d02dae1e7adb54c0971b731e6197c20cdbb9d274` |
 | `tools/verify_source_recovery.py` | `1b23e069cebf4737cf68bf8fedb3cda191676c5afa15523fed3334f599cd3324` |
-| `docs/SOURCE_VERSION_AND_SECURITY_STATUS.md` | `f5ac011e7846379a3079a9cfb86c74c483ece563aaa22196772262ea71d87af7` |
-| `docs/CORE_F01_F03_ISOLATED_RESULT.md` | `696b345702d45eb649b044b3706a297c4198696032a3c1641ac57af85fbb3fcc` |
-| `docs/CORE_F01_F03_WINDOWS_EVIDENCE.json` | `2bbf9839bd36b6ba7e429279366f122afef3cb31249beabbfa4024ec194273cb` |
 
-This file's own hash cannot be listed in itself; it is covered by commit 3/4.
+`docs/BASELINE_RECORD.md` (this file) cannot list its own blob hash; commit 6
+changes only this file, so every row above remains valid at `be1c87b` and at
+commit 6. Query this file with `git cat-file blob HEAD:docs/BASELINE_RECORD.md`.
 
 ## Verification at baseline time
 

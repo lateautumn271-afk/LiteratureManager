@@ -4,18 +4,19 @@ Baseline source version: `0.1.0-baseline` (official tree) — recovered prototyp
 
 ## 1. Provenance of the recovered assets
 
-Package: `research_imports/source_recovery_20261101/` — 171 files, all verified against `SHA256_MANIFEST.csv` (`tools/verify_source_recovery.py`).
-Five source archives are recorded in `SOURCE_PROVENANCE.json`; **two are present locally**, three are referenced but absent.
+Package: `research_imports/source_recovery_20261101/` — `SHA256_MANIFEST.csv` lists 171 rows: 168 files under `isolated_source_candidates/` (five groups) plus 3 package-level files (`README_START_HERE.md`, `PROTECTION_STATUS.json`, `SOURCE_PROVENANCE.json`; the manifest does not list itself). All 171 match on this host (`tools/verify_source_recovery.py`).
 
-| Group | Files | Recovered | Original ZIP (SHA-256 prefix) | Local ZIP |
+Five source archives are recorded in `SOURCE_PROVENANCE.json`. **One is present locally and hash-matching, one is represented only inside the recovery candidate ZIP, and three are absent.** The verifier prints `source zips: 1/5 present-and-matching` plus four `not-present-locally` notes.
+
+| Group | Files | Recovered | Original ZIP (SHA-256 prefix) | Local availability |
 |---|---|---|---|---|
 | P1_PDF_01 | 101 | 101 | `9b72de34…` | absent |
 | P1_TXN_02_REV1 | 16 | 16 | `03509778…` | absent |
 | SEC001_STAGING_RR01_RR04 | 29 | 29 | `c5bb05bb…` | present, hash matches |
-| PORT_SRC_FEASIBILITY | 11 | 11 | `ccc88419…` | bundled in the recovery candidate ZIP `233d6cb2…` |
+| PORT_SRC_FEASIBILITY | 11 | 11 | `ccc88419…` | not a named local ZIP; its members ship inside `LiteratureManager_P1_SOURCE_RECOVERY_CANDIDATE_20261101.zip` (`233d6cb2…`), which `SOURCE_PROVENANCE.json` does not itself list |
 | B3_RC6_FROZEN | 11 | 11 | `ba7c0493…` | absent |
 
-The three absent archives mean provenance for those groups rests on the recorded hash plus the verified extraction, not on a re-hashable local archive.
+The three absent archives mean provenance for those groups rests on the recorded hash plus the verified extraction, not on a re-hashable local archive. A local archive whose hash disagrees with the provenance record now **fails** the verifier (exit 1); only a genuinely absent one is reported as a gap.
 
 ## 2. Security status (unchanged by this baseline)
 
@@ -37,9 +38,9 @@ The three absent archives mean provenance for those groups rests on the recorded
 
 ## 3. What the official baseline contains
 
-- `src/literature_manager/` — version marker and a deny-list gate for delete, overwrite, replace, ancestor rename, archive move, staging, staged repair, full-text download and index writes. `require_capability()` raises `CapabilityDisabled` before any I/O; there is no implementation behind the names.
-- `tests/` — proves every destructive capability is denied.
-- `tools/verify_source_recovery.py` — read-only verifier for the recovery manifest and locally available ZIPs.
+- `src/literature_manager/` — version marker and a **fail-closed allow-list** gate (`CAPABILITY_POLICY = "FAIL_CLOSED_ALLOWLIST_ONLY"`, only `read_metadata` allowed). Every destructive name (delete, overwrite, replace, ancestor rename, archive move, staging, staged repair, full-text download, index write), every unknown name and every non-string value raises `CapabilityDisabled` before any I/O; names are normalised, so `DELETE_FILE`/`Delete File`/`delete_file ` cannot slip past. There is no implementation behind the denied names.
+- `tests/` — 7 stdlib tests proving the allow-list policy, name normalisation and every destructive capability denial.
+- `tools/verify_source_recovery.py` — read-only verifier for the recovery manifest and locally available ZIPs; archive hash mismatches, unsafe/duplicate manifest paths fail (exit 1).
 - Docs.
 
 The baseline therefore cannot delete, overwrite, archive, stage or download anything. That is intentional: enabling any of it needs a signed gate plus an independently reviewed revision.

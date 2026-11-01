@@ -1,16 +1,28 @@
 """Destructive-capability gate for the official baseline.
 
-Every capability that could delete, overwrite, archive, rename or stage a user
-file is listed here as permanently denied in this baseline version. Callers
-must go through :func:`require_capability`, which raises instead of proceeding.
+The policy is a **fail-closed allow-list**: only the small set of read-only
+capabilities in :data:`ALLOWED_CAPABILITIES` is enabled. Everything else --
+including every name in :data:`DENIED_CAPABILITIES`, every unknown name, and
+every non-string value -- is refused by :func:`require_capability`.
 
-The deny-list is intentionally data, not policy code: lifting an entry requires
-a signed gate decision (SEC-001, G2-SAFE-REPLACE, G2-TOCTOU-001, T1) plus a new
-source revision reviewed independently. Nothing in this module opens a file.
+Names are compared after :func:`normalize_capability` (strip, case-fold, `-`
+and spaces to `_`), so ``"DELETE_FILE"``, ``"Delete File"`` and
+``"delete_file "`` are all the same denied capability. An earlier revision used
+a case-sensitive deny-list, which meant an unknown spelling silently passed.
+
+Lifting an entry requires a signed gate decision (SEC-001, G2-SAFE-REPLACE,
+G2-TOCTOU-001, T1) plus a new source revision reviewed independently. Nothing in
+this module opens a file.
 """
 from __future__ import annotations
 
 from typing import Final
+
+#: The only capabilities this baseline enables. Keep this list read-only.
+ALLOWED_CAPABILITIES: Final[frozenset[str]] = frozenset({"read_metadata"})
+
+#: Policy identifier recorded in docs/evidence so a change is visible.
+CAPABILITY_POLICY: Final[str] = "FAIL_CLOSED_ALLOWLIST_ONLY"
 
 DENIED_CAPABILITIES: Final[frozenset[str]] = frozenset(
     {
@@ -43,19 +55,30 @@ CAPABILITY_GATES: Final[dict[str, str]] = {
 
 
 class CapabilityDisabled(RuntimeError):
-    """Raised when a caller requests a capability denied in this baseline."""
+    """Raised when a caller requests a capability this baseline does not allow."""
 
 
-def is_enabled(capability: str) -> bool:
-    """Return True only for capabilities that are safe in this baseline."""
-    return capability not in DENIED_CAPABILITIES
+def normalize_capability(capability: object) -> str | None:
+    """Return the canonical name, or ``None`` when the value is not a string."""
+    if not isinstance(capability, str):
+        return None
+    return capability.strip().casefold().replace("-", "_").replace(" ", "_")
 
 
-def require_capability(capability: str) -> None:
-    """Raise :class:`CapabilityDisabled` for every denied capability."""
-    if capability in DENIED_CAPABILITIES:
-        gate = CAPABILITY_GATES.get(capability, "UNMAPPED")
-        raise CapabilityDisabled(
-            f"capability {capability!r} is disabled in {__name__} (requires gate {gate}); "
-            "this baseline performs no user-file mutation"
-        )
+def is_enabled(capability: object) -> bool:
+    """Return True only for an explicitly allowed capability name."""
+    return normalize_capability(capability) in ALLOWED_CAPABILITIES
+
+
+def require_capability(capability: object) -> None:
+    """Return for allow-listed names; raise :class:`CapabilityDisabled` otherwise."""
+    name = normalize_capability(capability)
+    if name in ALLOWED_CAPABILITIES:
+        return
+    gate = CAPABILITY_GATES.get(name or "", "NOT_REGISTERED")
+    shown = capability if isinstance(capability, str) else repr(capability)
+    raise CapabilityDisabled(
+        f"capability {shown!r} is not allowed in {__name__} "
+        f"(policy {CAPABILITY_POLICY}, gate {gate}); "
+        "this baseline performs no user-file mutation"
+    )

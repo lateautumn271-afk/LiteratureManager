@@ -5,8 +5,9 @@ evidence/
 *.zip
 
 # --- real user assets: never commit ---
+# No exception path: a PDF that must be tracked needs a reviewed .gitignore
+# change and a recorded hash, not an allow-rule that any drop could exploit.
 *.pdf
-!docs/fixtures/**
 real_library/
 library/
 downloads/

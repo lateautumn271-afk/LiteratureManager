@@ -1,7 +1,7 @@
 {
-  "schema": "LITMAN-CORE-F01-F03-ISOLATED-1",
-  "run_id": "20261101T044422Z_9fa9b7af",
-  "generated_utc": "2026-11-01T04:44:22Z",
+  "schema": "LITMAN-CORE-F01-F03-ISOLATED-2",
+  "run_id": "20261101T045414Z_ccbc84ed",
+  "generated_utc": "2026-11-01T04:54:14Z",
   "host": {
     "os": {
       "major": 10,
@@ -12,16 +12,45 @@
     "python": "3.11.16",
     "arch": "x64"
   },
-  "source_version_sha256": "52be814555a0b9caff7ce75291ac72e5e745dfbb6e5e8f28de9c19f5c8b188be",
+  "source_version_sha256": "704aad7bec30e1e6dc28c25d325b52ea03cfc32d7d9e871532b284624f31fbb4",
+  "source_units": [
+    {
+      "path": "run_native_tests.py",
+      "sha256": "22cd2d2e4a34a0110b3df81d9cc9d58d76c1d5398af7ee39f620c1d98dcb565d"
+    },
+    {
+      "path": "corelab/__init__.py",
+      "sha256": "308bff80597da23fe30298a0e395ef991b21a5d16f8b6f83d36d03c003feb18e"
+    },
+    {
+      "path": "corelab/classify.py",
+      "sha256": "50d59c8a7c777b63e2884de9d5d481d8cdda131536c5aeb341d1357b600648e8"
+    },
+    {
+      "path": "corelab/names.py",
+      "sha256": "6257e020513196ca528a2542e73fcbceae7217a880794f602cb04f5ae62ad851"
+    },
+    {
+      "path": "corelab/pending.py",
+      "sha256": "271ea874703604bb704d1c5ded83e3a2400bb9b9295c366199b6d966bd2f3356"
+    },
+    {
+      "path": "corelab/winnt.py",
+      "sha256": "c9f99edc9d49a0423d3c7019762a7cb84c1a6bf42769e08e67fb4379bb7c75f0"
+    }
+  ],
   "binary_sha256": "6d4730b4553dc7912b5e2988222c6605991b72b4046ff6214355d4386097a488",
   "binary_artifact": "ntdll.dll (native dependency; prototype is Python ctypes, no compiled binary)",
   "identity_note": "identity = GetVolumeInformationW volume serial + FILE_INTERNAL_INFORMATION.IndexNumber; the struct's own VolumeSerialNumber field read back as 0 on this host and is recorded as struct_volume_serial for transparency, not used for comparison",
-  "original_code_revision": "e7cbadb6ca791318ed06d9c8b995a82565e44a3e",
-  "patched_code_revision": "PROTOTYPE_UNTRACKED:c4b534f81a1844e4",
-  "lab_root": "E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af",
+  "original_code_revision": "13eddca07793f29e294c1e1860fbf1010540d450",
+  "patched_code_revision": "PROTOTYPE_UNTRACKED:704aad7bec30e1e6",
+  "lab_root": "labs/core_f01_f03_20261101/_runtime/20261101T045414Z_ccbc84ed",
   "precheck_result": {
     "all_refusals_before_dispatch": true,
-    "directory_unchanged": true
+    "directory_unchanged": true,
+    "refusal_cases": 15,
+    "refusals_with_non_ok_precheck": 15,
+    "refusals_with_zero_dispatch": 15
   },
   "input_utf16_length_bytes": {
     "..": 4,
@@ -53,9 +82,9 @@
     "note": "this prototype opens no database; no DB state exists to compare"
   },
   "os_refused": {
-    "f01_type_mismatch": "UNSUPPORTED",
+    "f01_type_mismatch": "REQUEST_UNSUPPORTED",
     "f01_permission_denied": "PERMISSION_DENIED",
-    "f01_unsupported_class": "API_UNAVAILABLE"
+    "f01_unsupported_class": "REQUEST_UNSUPPORTED"
   },
   "app_refused": {
     "f02_refusals": 15,
@@ -77,7 +106,9 @@
         "category": "SUCCESS",
         "reason": "query class 48",
         "win32_error": 0,
-        "api_available": true,
+        "call_executed": true,
+        "entry_point_available": true,
+        "request_supported": true,
         "io_status_information": 230
       },
       "unsupported_class_probe": {
@@ -85,30 +116,34 @@
         "bytes_written": 0,
         "ntstatus": "0xC0000003",
         "ntstatus_signed": -1073741821,
-        "category": "API_UNAVAILABLE",
-        "reason": "entry point or information class absent",
+        "category": "REQUEST_UNSUPPORTED",
+        "reason": "entry point exists but refuses this request",
         "win32_error": 87,
-        "api_available": false,
+        "call_executed": true,
+        "entry_point_available": true,
+        "request_supported": false,
         "io_status_information": 0
       },
       "type_mismatch_probe": {
         "ntstatus": "0xC00000BA",
         "ntstatus_signed": -1073741638,
-        "category": "UNSUPPORTED",
+        "category": "REQUEST_UNSUPPORTED",
         "reason": "the object type does not support this request",
         "win32_error": 5,
-        "api_available": true
+        "call_executed": true,
+        "entry_point_available": true,
+        "request_supported": false
       },
       "permission_probe": {
-        "path": "E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt",
+        "path": "labs/core_f01_f03_20261101/_runtime/20261101T045414Z_ccbc84ed/f01/denied_f01.txt",
         "acl_set": {
           "code": 0,
-          "stdout": "processed file: E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
+          "stdout": "processed file: <repo>\\labs\\core_f01_f03_20261101\\_runtime\\20261101T045414Z_ccbc84ed\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
           "stderr": ""
         },
         "acl_restored": {
           "code": 0,
-          "stdout": "processed file: E:\\__Matters__\\LiteratureManager\\labs\\core_f01_f03_20261101\\_runtime\\20261101T044422Z_9fa9b7af\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
+          "stdout": "processed file: <repo>\\labs\\core_f01_f03_20261101\\_runtime\\20261101T045414Z_ccbc84ed\\f01\\denied_f01.txt\nSuccessfully processed 1 files; Failed processing 0 files",
           "stderr": ""
         },
         "ntstatus_denied": "0xC0000022",
@@ -117,7 +152,9 @@
         "category": "PERMISSION_DENIED",
         "reason": "API exists but access is refused",
         "win32_error": 5,
-        "api_available": true
+        "call_executed": true,
+        "entry_point_available": true,
+        "request_supported": true
       },
       "access_restored_after_probe": {
         "ntstatus": "0x00000000",
@@ -125,8 +162,8 @@
       },
       "assertions": {
         "supported_class_is_success": true,
-        "unknown_class_is_api_unavailable_not_success": true,
-        "type_mismatch_is_unsupported_but_api_available": true,
+        "unknown_class_executed_but_request_unsupported": true,
+        "type_mismatch_is_request_unsupported_with_entry_point_present": true,
         "acl_denied_is_permission_denied": true,
         "access_restored_after_probe": true
       },
@@ -410,8 +447,8 @@
       "barrier_reached": true,
       "guards_all_refused": true,
       "operation": {
-        "operation_id": "f03-pipe-read-20261101T044422Z_9fa9b7af",
-        "native_call_id": "ntreadfile-20261101T044422Z_9fa9b7af",
+        "operation_id": "f03-pipe-read-20261101T045414Z_ccbc84ed",
+        "native_call_id": "ntreadfile-20261101T045414Z_ccbc84ed",
         "state": "COMPLETED",
         "ntstatus_initial": "0x00000103",
         "ntstatus_after_wait": "0x00000000",
@@ -428,19 +465,19 @@
       "requirement": "F03: identity re-confirmation after completion",
       "identity_before": {
         "status": "STATUS_SUCCESS",
-        "file_id": 281474977167206,
+        "file_id": 281474977167258,
         "volume_serial": 385765411,
         "struct_volume_serial": 0,
-        "drive": "E:\\",
+        "drive_letter": "E:",
         "ok": true,
         "win32_error": 0
       },
       "identity_after": {
         "status": "STATUS_SUCCESS",
-        "file_id": 281474977167206,
+        "file_id": 281474977167258,
         "volume_serial": 385765411,
         "struct_volume_serial": 0,
-        "drive": "E:\\",
+        "drive_letter": "E:",
         "ok": true,
         "win32_error": 0
       },

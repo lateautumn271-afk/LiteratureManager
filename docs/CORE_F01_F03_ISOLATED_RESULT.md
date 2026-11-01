@@ -19,7 +19,7 @@ The recovered package (`research_imports/source_recovery_20261101/`) states in `
 | source_version_sha256 | `704aad7bec30e1e6dc28c25d325b52ea03cfc32d7d9e871532b284624f31fbb4` |
 | binary_sha256 | `6d4730b4553dc7912b5e2988222c6605991b72b4046ff6214355d4386097a488` (ntdll.dll; the prototype itself has no compiled binary) |
 | original_code_revision | `13eddca07793f29e294c1e1860fbf1010540d450` (HEAD at run time, evidence-record commit) |
-| patched_code_revision | `PROTOTYPE_UNTRACKED:704aad7bec30e1e6` (content-derived; not committed, no upstream patch) |
+| patched_code_revision | `PROTOTYPE_UNTRACKED:704aad7bec30e1e6` (first 16 hex of the content digest above; not committed, no upstream patch) |
 | evidence | `docs/CORE_F01_F03_WINDOWS_EVIDENCE.json` |
 
 Runner and modules are covered by `source_units` in the evidence JSON, which now
@@ -55,7 +55,7 @@ F03 — `STATUS_PENDING` discipline: **PASS**
 - real pending: `NtReadFile` on an overlapped named pipe with no data returned `0x00000103 STATUS_PENDING` (`pending_source=NATIVE_NTREADFILE_NAMED_PIPE`, `barrier_reached=true`);
 - while pending, `SUCCESS`, `REPAIR_STAGED` and a consumer call were all refused, `consumer_calls=0`;
 - after the event signalled and the IOSB was read, status `STATUS_SUCCESS`, `io_status_information=18`;
-- **identity scope**: the pending pipe operation itself does not confirm identity (`operation.identity_confirmed=false`; pipes have no `FILE_INTERNAL_INFORMATION` index). Identity re-confirmation is proved by a separate F03 test on real file handles: same `file_id=281474977167249` and `volume_serial=385765411` (drive `E:`) before and after, `identity_confirmed=true`; a forged identity was rejected (`mismatch_accepted=false`) and `REPAIR_STAGED` refused. Production use would have to confirm identity on the object actually being repaired, which the pipe case cannot do.
+- **identity scope**: the pending pipe operation itself does not confirm identity (`operation.identity_confirmed=false`; pipes have no `FILE_INTERNAL_INFORMATION` index). Identity re-confirmation is proved by a separate F03 test on real file handles: same `file_id=281474977167258` and `volume_serial=385765411` (drive `E:`) before and after, `identity_confirmed=true`; a forged identity was rejected (`mismatch_accepted=false`) and `REPAIR_STAGED` refused. Production use would have to confirm identity on the object actually being repaired, which the pipe case cannot do.
 
 Sentinel file hash is identical before and after the run; the prototype opens no database (`db_status_before_after=NOT_APPLICABLE_NO_DATABASE`).
 

@@ -1,0 +1,58 @@
+# --- isolated research assets (never part of the official baseline) ---
+research_imports/
+labs/
+evidence/
+*.zip
+
+# --- real user assets: never commit ---
+*.pdf
+!docs/fixtures/**
+real_library/
+library/
+downloads/
+*.sqlite3
+*.sqlite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# --- secrets and local configuration ---
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+secrets/
+config.local.*
+*.local.json
+*.local.toml
+
+# --- runtime output, caches, logs ---
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.part
+*.incoming
+
+# --- OS / editor noise ---
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/

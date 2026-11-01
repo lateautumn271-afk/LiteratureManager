@@ -82,3 +82,19 @@ def require_capability(capability: object) -> None:
         f"(policy {CAPABILITY_POLICY}, gate {gate}); "
         "this baseline performs no user-file mutation"
     )
+
+
+def inspect_core_read_only(kind: object, evidence: object):
+    """Official allow-listed CORE diagnostic entrypoint (NO native or DB I/O).
+
+    Only the existing ``read_metadata`` capability is used. Caller-provided
+    NTSTATUS, event, byte and identity flags are *claims*, never trusted OS
+    receipts. The returned diagnostic never grants a lease, stage promotion,
+    destructive permission or SUCCESS export. Unsupported kinds fail closed.
+
+    This is integration of a NON-AUTHORIZING path, not integration of the
+    Windows native backend or remediation of the historical SEC-001 race.
+    """
+    require_capability("read_metadata")
+    from .core_readonly_facade import inspect_read_only_claim
+    return inspect_read_only_claim(kind, evidence)

@@ -1,0 +1,54 @@
+{
+  "schema": "litman/vendor-manifest/1",
+  "policy": "R01-1/R01-6: vendored files are byte-identical to upstream and carry no inserted comments, headers or coding lines; provenance lives only here.",
+  "upstream": {
+    "project": "scihub-downloader",
+    "version": "1.2.1",
+    "version_source": "scihub_dl/__init__.py:__version__",
+    "source_root": "../LM_PRODUCT_RESUME_001_PLANNING/_input/SciHub/scihub-downloader-main",
+    "license": "MIT",
+    "license_file": "LICENSE",
+    "dependencies": [],
+    "note": "doi.py imports only `re`; __init__.py imports only `sys`/`pathlib`. No third-party runtime dependency is vendored or required."
+  },
+  "import_contract": {
+    "top_level_package": "scihub_dl",
+    "preserved_module_path": "scihub_dl.doi",
+    "vendor_root": "litman/_vendor",
+    "sys_path_injection_point": "litman/intake/doi.py",
+    "sys_path_mode": "append",
+    "identity_assert": "Path(scihub_dl.__file__).resolve().parts must start with litman/_vendor parts, else E_VENDOR_IDENTITY",
+    "upstream_test_command": "cd litman/_vendor && python -m unittest tests.test_doi -v",
+    "upstream_test_expectation": "Ran 14 tests / OK"
+  },
+  "files": [
+    {
+      "path": "scihub_dl/doi.py",
+      "upstream_path": "scihub_dl/doi.py",
+      "bytes": 3349,
+      "sha256": "3e50f39b75b39a53e57cac5e0c472dcf61a734bd7f78024dfa0873f76956450d",
+      "role": "normalisation baseline (normalize_doi / extract_from_line / extract_dois / looks_like_doi)"
+    },
+    {
+      "path": "scihub_dl/__init__.py",
+      "upstream_path": "scihub_dl/__init__.py",
+      "bytes": 962,
+      "sha256": "06ba84ac98b6899f0ee11c82b86e565812178d76b825802952b61e678c444a9c",
+      "role": "package shell that keeps the `scihub_dl.doi` import path alive"
+    },
+    {
+      "path": "tests/test_doi.py",
+      "upstream_path": "tests/test_doi.py",
+      "bytes": 3385,
+      "sha256": "7a178d7a3178286b007278d6906cebbd7d182e5e8837a6fef713a6a5f78e038a",
+      "role": "14 upstream tests, unmodified (R01-7)"
+    },
+    {
+      "path": "tests/__init__.py",
+      "upstream_path": "tests/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "role": "makes `tests` a package so `python -m unittest tests.test_doi` resolves"
+    }
+  ]
+}

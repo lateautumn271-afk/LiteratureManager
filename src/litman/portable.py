@@ -1,0 +1,173 @@
+"""Portable root layout and configuration (R5-31B / R5-33B / R6-42A / R7-45C).
+
+Design rules:
+    * everything lives under an explicit portable root — never under
+      %APPDATA% / %LOCALAPPDATA%;
+    * a root that cannot be written raises, it does not silently fall back;
+    * secrets never reach ``config/settings.json``; they are read from the
+      environment at call time and never printed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SUBDIRS = ("config", "data", "cache", "logs", "reports", "backups", "temp")
+
+# A key is treated as sensitive if any of these appear in its name.
+SENSITIVE_KEY = re.compile(r"(api[_-]?key|apikey|token|secret|password|passwd|credential)", re.I)
+
+MB = 1024 * 1024
+
+
+class PortableError(RuntimeError):
+    """A portable-root failure with a stable code."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__("%s: %s" % (code, detail))
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class PortablePaths:
+    root: Path
+    config: Path
+    data: Path
+    cache: Path
+    logs: Path
+    reports: Path
+    backups: Path
+    temp: Path
+
+    @property
+    def settings(self) -> Path:
+        return self.config / "settings.json"
+
+    def as_dict(self) -> dict:
+        return {name: str(getattr(self, name)) for name in ("root",) + SUBDIRS}
+
+
+def _writable(directory: Path) -> bool:
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".probe-", delete=True):
+            return True
+    except OSError:
+        return False
+
+
+def init_portable_root(root: Path | str) -> PortablePaths:
+    """Create the 7 portable subdirectories. Idempotent; never falls back elsewhere."""
+    target = Path(root).expanduser()
+    try:
+        target = target.resolve()
+    except OSError as exc:
+        raise PortableError("E_PORTABLE_ROOT", "cannot resolve %r" % (root,)) from exc
+    if target.exists() and not target.is_dir():
+        raise PortableError("E_PORTABLE_ROOT", "%s is not a directory" % target)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PortableError("E_PORTABLE_ROOT", "cannot create %s" % target) from exc
+
+    made = {}
+    for name in SUBDIRS:
+        directory = target / name
+        try:
+            directory.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise PortableError("E_PORTABLE_SUBDIR", "cannot create %s" % directory) from exc
+        if not _writable(directory):
+            raise PortableError("E_PORTABLE_NOT_WRITABLE", "%s is not writable" % directory)
+        made[name] = directory
+
+    return PortablePaths(root=target, **made)
+
+
+@dataclass
+class PortableConfig:
+    """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
+
+    temp_max_bytes: int = 100 * MB          # 100 MB == 100 MiB (binary megabytes)
+    temp_max_age_days: int = 7
+    temp_single_file_max_bytes: int | None = None   # deliberate: no hidden book-size assumption
+    legacy_part_max_age_hours: int = 24
+    source_order: list = field(default_factory=lambda: ["scihub", "openalex"])
+    libraries: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "temp_max_bytes": self.temp_max_bytes,
+            "temp_max_bytes_unit": "MiB",
+            "temp_max_age_days": self.temp_max_age_days,
+            "temp_single_file_max_bytes": self.temp_single_file_max_bytes,
+            "legacy_part_max_age_hours": self.legacy_part_max_age_hours,
+            "source_order": list(self.source_order),
+            "libraries": dict(self.libraries),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PortableConfig":
+        if not isinstance(data, dict):
+            raise PortableError("E_CONFIG_SHAPE", "settings must be a JSON object")
+        return cls(
+            temp_max_bytes=int(data.get("temp_max_bytes", 100 * MB)),
+            temp_max_age_days=int(data.get("temp_max_age_days", 7)),
+            temp_single_file_max_bytes=(None if data.get("temp_single_file_max_bytes") is None
+                                        else int(data["temp_single_file_max_bytes"])),
+            legacy_part_max_age_hours=int(data.get("legacy_part_max_age_hours", 24)),
+            source_order=list(data.get("source_order", ["scihub", "openalex"])),
+            libraries=dict(data.get("libraries", {})),
+        )
+
+
+def find_sensitive(data, path="") -> list:
+    """Return dotted paths of any sensitive-looking key that carries a value."""
+    hits = []
+    if isinstance(data, dict):
+        for key, value in data.items():
+            here = "%s.%s" % (path, key) if path else str(key)
+            if isinstance(key, str) and SENSITIVE_KEY.search(key) and value not in (None, "", [], {}):
+                hits.append(here)
+            hits.extend(find_sensitive(value, here))
+    elif isinstance(data, list):
+        for index, value in enumerate(data):
+            hits.extend(find_sensitive(value, "%s[%d]" % (path, index)))
+    return hits
+
+
+def write_settings(paths: PortablePaths, config: PortableConfig | None = None) -> bool:
+    """Write ``config/settings.json`` only when absent. Refuses secret material."""
+    payload = (config or PortableConfig()).to_dict()
+    hits = find_sensitive(payload)
+    if hits:
+        raise PortableError("E_CONFIG_SECRET", "refusing to store secret fields: %s" % ", ".join(hits))
+    target = paths.settings
+    if target.exists():
+        return False
+    with target.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return True
+
+
+def load_config(paths: PortablePaths) -> PortableConfig:
+    if not paths.settings.exists():
+        return PortableConfig()
+    try:
+        data = json.loads(paths.settings.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PortableError("E_CONFIG_INVALID", "settings.json is unreadable") from exc
+    return PortableConfig.from_dict(data)
+
+
+def read_secret(name: str) -> str:
+    """Read a credential from the environment. Never logs or persists the value."""
+    value = os.environ.get(name)
+    if not value:
+        raise PortableError("E_SECRET_MISSING", "environment variable %s is not set" % name)
+    return value

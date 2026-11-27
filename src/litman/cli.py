@@ -1,0 +1,196 @@
+"""Non-interactive CLI skeleton (stdlib argparse only, offline and read-only).
+
+Exit codes are deterministic:
+    0  success
+    1  runtime failure (unexpected)
+    2  usage refusal (missing flag, bad arguments)
+    3  validation / incompleteness (root incomplete, input rejected, scan refused)
+
+No command writes into a scanned library, downloads anything, or contacts the
+network. ``scan`` requires ``--read-only`` explicitly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from litman import __version__
+from litman.portable import (
+    SUBDIRS,
+    PortableError,
+    init_portable_root,
+    load_config,
+    write_settings,
+)
+
+EXIT_OK = 0
+EXIT_RUNTIME = 1
+EXIT_USAGE = 2
+EXIT_INVALID = 3
+
+
+def _emit(payload: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2))
+        return
+    for key, value in payload.items():
+        print("%s: %s" % (key, value))
+
+
+def cmd_init(args) -> int:
+    try:
+        paths = init_portable_root(args.portable_root)
+        created = write_settings(paths)
+    except PortableError as exc:
+        _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+        return EXIT_INVALID
+    _emit({"ok": True, "version": __version__, "settings_created": created,
+           "paths": paths.as_dict()}, args.json)
+    return EXIT_OK
+
+
+def cmd_status(args) -> int:
+    root = Path(args.portable_root).expanduser()
+    if not root.is_dir():
+        _emit({"ok": False, "error": "E_PORTABLE_ROOT", "detail": "root does not exist"}, args.json)
+        return EXIT_INVALID
+    missing = [name for name in SUBDIRS if not (root / name).is_dir()]
+    payload = {
+        "ok": not missing,
+        "root": str(root.resolve()),
+        "missing": missing,
+        "version": __version__,
+    }
+    if not missing:
+        try:
+            paths = init_portable_root(root)  # idempotent existence check only
+            config = load_config(paths)
+        except PortableError as exc:
+            _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+            return EXIT_INVALID
+        payload["config"] = config.to_dict()
+        payload["settings_present"] = paths.settings.exists()
+    _emit(payload, args.json)
+    return EXIT_OK if not missing else EXIT_INVALID
+
+
+def cmd_intake(args) -> int:
+    from litman.intake import batch
+    from litman.intake.history import History
+
+    source_path = Path(args.input).expanduser()
+    if not source_path.is_file():
+        _emit({"ok": False, "error": "E_INPUT_MISSING", "detail": str(source_path)}, args.json)
+        return EXIT_INVALID
+    suffix = source_path.suffix.lower().lstrip(".") or "txt"
+    if suffix not in batch.FORMATS:
+        _emit({"ok": False, "error": "E_SOURCE_FORMAT", "detail": suffix}, args.json)
+        return EXIT_INVALID
+    try:
+        source = batch.Source(source_path.name, suffix, source_path.read_bytes())
+        result = batch.ingest([source], target_library_id=args.library,
+                              histories={args.library: History()})
+    except batch.BatchError as exc:
+        detail = getattr(exc, "detail", str(exc))
+        _emit({"ok": False, "error": str(exc.code) if hasattr(exc, "code") else "E_BATCH",
+               "detail": detail}, args.json)
+        return EXIT_INVALID
+    except OSError as exc:
+        _emit({"ok": False, "error": "E_INPUT_UNREADABLE", "detail": str(exc)}, args.json)
+        return EXIT_INVALID
+
+    stats = result.queue.stats
+    payload = {
+        "ok": True,
+        "library": args.library,
+        "source": source_path.name,
+        "format": suffix,
+        "candidates": len(result.queue.items),
+        "pending": len(result.queue.pending),
+        "invalid_rows": len(result.queue.invalid_rows),
+        "duplicate_rows": len(result.queue.duplicate_rows),
+        "stats": {key: stats[key] for key in sorted(stats)} if isinstance(stats, dict) else stats,
+        "verified_archived": result.verified_archived,
+        "wrote_library": False,
+    }
+    _emit(payload, args.json)
+    return EXIT_OK
+
+
+def cmd_scan(args) -> int:
+    if not args.read_only:
+        _emit({"ok": False, "error": "E_READ_ONLY_REQUIRED",
+               "detail": "scan requires --read-only"}, args.json)
+        return EXIT_USAGE
+    from litman.indexer import Budget, ScanRefused, scan_index
+
+    root = Path(args.library_path).expanduser()
+    if not root.is_dir():
+        _emit({"ok": False, "error": "E_ROOT_MISSING", "detail": str(root)}, args.json)
+        return EXIT_INVALID
+    try:
+        run = scan_index(str(root), budget=Budget(), list_only=True)
+        entries = []
+        for item in run:
+            entries.append(str(getattr(item, "path", item)))
+        stopped = getattr(run, "stopped_reason", None)
+    except ScanRefused as exc:
+        _emit({"ok": False, "error": str(getattr(exc, "code", "E_SCAN_REFUSED")),
+               "detail": str(exc)}, args.json)
+        return EXIT_INVALID
+    _emit({"ok": True, "root": str(root.resolve()), "read_only": True,
+           "files": len(entries), "stopped_reason": stopped,
+           "sample": entries[:20]}, args.json)
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
+    parser.add_argument("--version", action="version", version="litman %s" % __version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="create the portable root layout")
+    p_init.add_argument("--portable-root", required=True)
+    p_init.add_argument("--json", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_status = sub.add_parser("status", help="inspect the portable root (read-only)")
+    p_status.add_argument("--portable-root", required=True)
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_intake = sub.add_parser("intake", help="parse DOIs in memory (no writes)")
+    p_intake.add_argument("--input", required=True)
+    p_intake.add_argument("--library", required=True)
+    p_intake.add_argument("--json", action="store_true")
+    p_intake.set_defaults(func=cmd_intake)
+
+    p_scan = sub.add_parser("scan", help="read-only directory scan")
+    p_scan.add_argument("--library-path", required=True)
+    p_scan.add_argument("--read-only", action="store_true")
+    p_scan.add_argument("--json", action="store_true")
+    p_scan.set_defaults(func=cmd_scan)
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except BrokenPipeError:
+        return EXIT_RUNTIME
+    except Exception as exc:  # noqa: BLE001 - CLI must not traceback on users
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": str(exc)},
+                             ensure_ascii=False, sort_keys=True))
+        else:
+            print("error: %s" % exc, file=sys.stderr)
+        return EXIT_RUNTIME
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,7 +1,7 @@
 """Finite offline OpenAlex fixtures projected through the frozen scheduler."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from pathlib import Path
 from datetime import datetime
 import hashlib
 import json
@@ -17,29 +17,25 @@ TRANSIENT = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"
 
 
 class FixtureUnavailable(RuntimeError):
-    """M1A: the v0.4C workbench shell (backend/acq_input) is not part of litman yet."""
+    """Offline fixture file is missing, oversized, or malformed."""
 
 
-def _fixture_shell():
-    """Lazy bridge to the v0.4C fixture shell; refuses clearly when absent."""
-    try:
-        from backend import ROOT, hold, read_limited
-        from acq_input import FIXTURES
-    except ImportError as exc:
-        raise FixtureUnavailable(
-            "offline fixture provider needs the v0.4C workbench shell; deferred to M1B"
-        ) from exc
-    return ROOT, hold, read_limited, FIXTURES
+MAX_CASES_BYTES = 64 * 1024
 
 
-def load_cases():
-    root, hold, read_limited, fixtures = _fixture_shell()
-    cases_path = fixtures / "openalex_cases.json"
-    with ExitStack() as stack:
-        for folder in (root, root / "fixtures", fixtures):
-            stack.enter_context(hold(folder, directory=True))
-        f = stack.enter_context(hold(cases_path))
-        raw = read_limited(f, 64 * 1024)
+def _default_fixture_dir():
+    return Path(__file__).resolve().parents[3] / "fixtures" / "acquisition"
+
+
+def load_cases(root=None):
+    """Read the offline OpenAlex fixture set from a bounded local file."""
+    base = Path(root) if root is not None else _default_fixture_dir()
+    cases_path = (base if base.is_dir() else base.parent) / "openalex_cases.json"
+    if not cases_path.is_file():
+        raise FixtureUnavailable("fixture not found: %s" % cases_path)
+    raw = cases_path.read_bytes()
+    if len(raw) > MAX_CASES_BYTES:
+        raise FixtureUnavailable("fixture exceeds %d bytes" % MAX_CASES_BYTES)
     doc = json.loads(raw.decode("utf-8"))
     if set(doc) != {"clock", "cases"} or set(doc["cases"]) != EXPECTED:
         raise SimError("E_OA_FIXTURE", "离线元数据夹具清单不符。")
@@ -47,7 +43,6 @@ def load_cases():
     if clock.tzinfo is None:
         raise SimError("E_OA_FIXTURE", "夹具时钟缺少时区。")
     return doc["cases"], clock
-
 
 class FixtureTransport:
     mode = "OFFLINE_FIXTURE"

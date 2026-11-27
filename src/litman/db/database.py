@@ -1,0 +1,371 @@
+"""Authoritative product database (plan §5.2; D-TM-02 boundary).
+
+Honest boundary — read this before trusting the file:
+    * every write in this module goes through one API, one transaction at a time;
+    * the threat model excludes a local attacker who can write the ``.sqlite3``
+      bytes directly or run raw SQL. Such an attacker defeats any SQLite-backed
+      design; we do not claim otherwise, and no log may say "C3 closed at the
+      database level";
+    * what is defended: our own bugs, mid-crash truncation, misclicks,
+      multi-instance interference, and agent calls that skip the API.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from importlib import resources
+from pathlib import Path
+
+DB_FILENAME = "litman.sqlite3"
+LOCK_FILENAME = ".litman.lock"
+STALE_LOCK_SECONDS = 6 * 3600
+ITEM_STATES = ("PENDING", "RUNNING", "DOWNLOADED", "VERIFIED", "SUCCESS", "FAILED", "SKIPPED")
+TERMINAL_STATES = ("SUCCESS", "FAILED", "SKIPPED")
+
+
+class DatabaseError(RuntimeError):
+    """Stable failure code plus a human detail string."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def schema_sql() -> str:
+    return resources.files(__package__).joinpath("schema_v1.sql").read_text(encoding="utf-8")
+
+
+class Database:
+    """Single connection owner; create one per process, close on exit."""
+
+    def __init__(self, portable_root: Path | str, *, lock: bool = True) -> None:
+        self.root = Path(portable_root).expanduser().resolve()
+        self.path = self.root / "data" / DB_FILENAME
+        self._lock_path = self.root / "data" / LOCK_FILENAME
+        self._holds_lock = False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DatabaseError("E_DB_DIR", "cannot create %s" % self.path.parent) from exc
+        if lock:
+            self._acquire_lock()
+        try:
+            self._conn = self._open()
+            self._verify()
+            self._apply_schema()
+        except Exception:
+            self.close()
+            raise
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _acquire_lock(self) -> None:
+        for _ in range(2):
+            try:
+                handle = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if self._lock_is_stale():
+                    try:
+                        self._lock_path.unlink()
+                    except OSError:
+                        raise DatabaseError("E_DB_LOCKED", "stale lock is not removable")
+                    continue
+                raise DatabaseError("E_DB_LOCKED",
+                                    "another litman instance holds %s" % self._lock_path)
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(str(os.getpid()))
+            self._holds_lock = True
+            return
+        raise DatabaseError("E_DB_LOCKED", "could not acquire %s" % self._lock_path)
+
+    def _lock_is_stale(self) -> bool:
+        try:
+            age = datetime.now(timezone.utc).timestamp() - self._lock_path.stat().st_mtime
+        except OSError:
+            return False
+        return age > STALE_LOCK_SECONDS
+
+    def _open(self) -> sqlite3.Connection:
+        try:
+            conn = sqlite3.connect(str(self.path), isolation_level=None, timeout=15.0)
+        except sqlite3.Error as exc:
+            raise DatabaseError("E_DB_OPEN", str(exc)) from exc
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = FULL")
+        except sqlite3.Error as exc:
+            conn.close()
+            raise DatabaseError("E_DB_PRAGMA", str(exc)) from exc
+        return conn
+
+    def _verify(self) -> None:
+        try:
+            row = self._conn.execute("PRAGMA quick_check").fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseError("E_DB_CORRUPT", str(exc)) from exc
+        if row is None or row[0] != "ok":
+            raise DatabaseError("E_DB_CORRUPT", "quick_check reported %r" % (row[0] if row else None,))
+
+    def _apply_schema(self) -> None:
+        try:
+            self._conn.executescript(schema_sql())
+        except sqlite3.Error as exc:
+            raise DatabaseError("E_DB_SCHEMA", str(exc)) from exc
+
+    def close(self) -> None:
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            finally:
+                self._conn = None
+        if self._holds_lock:
+            try:
+                self._lock_path.unlink()
+            except OSError:
+                pass
+            self._holds_lock = False
+
+    def __enter__(self) -> "Database":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    # -- transactions ------------------------------------------------------
+
+    @contextmanager
+    def tx(self):
+        """BEGIN IMMEDIATE ... COMMIT; any exception rolls the whole block back."""
+        if self._conn.in_transaction:
+            raise DatabaseError("E_DB_NESTED_TX", "caller is already inside a transaction")
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
+
+    # -- libraries ---------------------------------------------------------
+
+    def register_library(self, library_id: str, name: str, root_path: str) -> dict:
+        if not library_id or not name:
+            raise DatabaseError("E_LIBRARY_ARG", "library_id and name are required")
+        stamp = _now()
+        with self.tx():
+            try:
+                self._conn.execute(
+                    "INSERT INTO libraries (id, name, root_path, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?)", (library_id, name, str(root_path), stamp, stamp))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("E_LIBRARY_DUPLICATE", str(exc)) from exc
+        return {"id": library_id, "name": name, "root_path": str(root_path)}
+
+    def list_libraries(self) -> list:
+        rows = self._conn.execute(
+            "SELECT id, name, root_path, relocatable FROM libraries ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
+
+    def relocate_library(self, library_id: str, new_root: str) -> dict:
+        """Re-bind the root only; every stored file path is relative (A-28)."""
+        with self.tx():
+            cursor = self._conn.execute(
+                "UPDATE libraries SET root_path = ?, updated_at = ? WHERE id = ?",
+                (str(new_root), _now(), library_id))
+            if cursor.rowcount != 1:
+                raise DatabaseError("E_LIBRARY_MISSING", library_id)
+        return {"id": library_id, "root_path": str(new_root)}
+
+    # -- jobs --------------------------------------------------------------
+
+    def create_job(self, library_id: str, kind: str, stage: str = "QUEUED") -> int:
+        stamp = _now()
+        with self.tx():
+            try:
+                cursor = self._conn.execute(
+                    "INSERT INTO jobs (library_id, kind, stage, state, created_at, updated_at)"
+                    " VALUES (?, ?, ?, 'PENDING', ?, ?)", (library_id, kind, stage, stamp, stamp))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("E_JOB_LIBRARY", str(exc)) from exc
+        return int(cursor.lastrowid)
+
+    def add_job_item(self, job_id: int, doi_key: str, source: str | None = None) -> int:
+        stamp = _now()
+        with self.tx():
+            try:
+                cursor = self._conn.execute(
+                    "INSERT INTO job_items (job_id, doi_key, source, stage, state, updated_at)"
+                    " VALUES (?, ?, ?, 'QUEUED', 'PENDING', ?)", (job_id, doi_key, source, stamp))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("E_JOB_ITEM_DUPLICATE", str(exc)) from exc
+        return int(cursor.lastrowid)
+
+    def update_item_stage(self, item_id: int, stage: str, *, state: str | None = None,
+                          verified: bool = False, error_code: str | None = None) -> dict:
+        if state is not None and state not in ITEM_STATES:
+            raise DatabaseError("E_ITEM_STATE", state)
+        if state == "SUCCESS" and not verified:
+            raise DatabaseError("E_STAGE_SKIP",
+                                "SUCCESS requires verification; DOWNLOADED is not SUCCESS")
+        with self.tx():
+            row = self._conn.execute(
+                "SELECT state, attempts FROM job_items WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise DatabaseError("E_ITEM_MISSING", str(item_id))
+            self._conn.execute(
+                "UPDATE job_items SET stage = ?, state = COALESCE(?, state), error_code = ?,"
+                " updated_at = ? WHERE id = ?",
+                (stage, state, error_code, _now(), item_id))
+        return {"id": item_id, "stage": stage, "state": state or row["state"]}
+
+    def get_job_summary(self, job_id: int) -> dict:
+        rows = self._conn.execute(
+            "SELECT state, COUNT(*) AS n FROM job_items WHERE job_id = ? GROUP BY state",
+            (job_id,)).fetchall()
+        counts = {row["state"]: row["n"] for row in rows}
+        total = sum(counts.values())
+        return {"job_id": job_id, "total": total, "by_state": counts,
+                "verified_archived": "NOT_CHECKED"}
+
+    # -- approvals (R6-40B / R7-48A) ---------------------------------------
+
+    def record_plan_approval(self, plan_sha256: str, library_id: str, action_summary: str,
+                             *, ttl_minutes: int = 30) -> dict:
+        if len(plan_sha256) != 64:
+            raise DatabaseError("E_APPROVAL_PLAN", "plan_sha256 must be 64 hex chars")
+        approval_id = uuid.uuid4().hex
+        created = datetime.now(timezone.utc).replace(microsecond=0)
+        expires = created + timedelta(minutes=ttl_minutes)
+        with self.tx():
+            self._conn.execute(
+                "INSERT INTO approvals (approval_id, plan_sha256, library_id, action_summary,"
+                " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (approval_id, plan_sha256, library_id, action_summary,
+                 created.isoformat().replace("+00:00", "Z"),
+                 expires.isoformat().replace("+00:00", "Z")))
+        return {"approval_id": approval_id, "expires_at": expires.isoformat().replace("+00:00", "Z")}
+
+    def verify_and_consume_approval(self, approval_id: str, plan_sha256: str,
+                                    library_id: str) -> dict:
+        """One-shot: valid plan, valid library, not expired, not already consumed."""
+        if not approval_id:
+            raise DatabaseError("E_APPROVAL_MISSING", "approval id required")
+        with self.tx():
+            row = self._conn.execute(
+                "SELECT plan_sha256, library_id, expires_at, consumed_at FROM approvals"
+                " WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                raise DatabaseError("E_APPROVAL_UNKNOWN", approval_id)
+            if row["plan_sha256"] != plan_sha256:
+                raise DatabaseError("E_APPROVAL_PLAN_MISMATCH", "plan digest does not match")
+            if row["library_id"] != library_id:
+                raise DatabaseError("E_APPROVAL_LIBRARY_MISMATCH", "library does not match")
+            if row["consumed_at"] is not None:
+                raise DatabaseError("E_APPROVAL_CONSUMED", "approval already used")
+            now = datetime.now(timezone.utc)
+            expires = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+            if expires <= now:
+                raise DatabaseError("E_APPROVAL_EXPIRED", row["expires_at"])
+            self._conn.execute("UPDATE approvals SET consumed_at = ? WHERE approval_id = ?",
+                               (_now(), approval_id))
+        return {"approval_id": approval_id, "consumed": True}
+
+    # -- file operations (A-23) --------------------------------------------
+
+    def prepare_file_operation(self, action: str, library_id: str, target_path: str,
+                               *, source_sha256: str | None = None,
+                               expected_sha256: str | None = None) -> str:
+        op_id = uuid.uuid4().hex
+        stamp = _now()
+        with self.tx():
+            self._conn.execute(
+                "INSERT INTO file_operations (op_id, action, library_id, target_path,"
+                " source_sha256, expected_sha256, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?)",
+                (op_id, action, library_id, str(target_path), source_sha256,
+                 expected_sha256, stamp, stamp))
+        return op_id
+
+    def commit_file_operation(self, op_id: str, *, status: str = "COMMITTED") -> dict:
+        if status not in ("COMMITTED", "ABORTED", "NEEDS_RECONCILIATION"):
+            raise DatabaseError("E_OP_STATUS", status)
+        with self.tx():
+            cursor = self._conn.execute(
+                "UPDATE file_operations SET status = ?, updated_at = ? WHERE op_id = ?",
+                (status, _now(), op_id))
+            if cursor.rowcount != 1:
+                raise DatabaseError("E_OP_MISSING", op_id)
+        return {"op_id": op_id, "status": status}
+
+    def find_incomplete_operations(self) -> list:
+        rows = self._conn.execute(
+            "SELECT op_id, action, library_id, target_path, status FROM file_operations"
+            " WHERE status IN ('PLANNED', 'PREPARED', 'NEEDS_RECONCILIATION')"
+            " ORDER BY created_at").fetchall()
+        return [dict(row) for row in rows]
+
+    # -- backups (R6-37B) --------------------------------------------------
+
+    def backup_database(self, *, max_count: int = 5, max_total_bytes: int = 256 * 1024 * 1024) -> dict:
+        """Online backup via sqlite3.backup(); rotates by count and total size."""
+        if self._conn is None:
+            raise DatabaseError("E_DB_CLOSED", "database is closed")
+        target_dir = self.root / "backups"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        target = target_dir / ("litman-%s.sqlite3" % stamp)
+        dest = sqlite3.connect(str(target))
+        try:
+            self._conn.backup(dest)
+            dest.commit()
+        except sqlite3.Error as exc:
+            raise DatabaseError("E_BACKUP_FAILED", str(exc)) from exc
+        finally:
+            dest.close()  # Windows keeps the file locked while open
+        size = target.stat().st_size
+        self._conn.execute(
+            "INSERT INTO backups (path, size_bytes, created_at, note) VALUES (?, ?, ?, ?)",
+            (str(target), size, _now(), "online backup"))
+        removed = self._rotate(target_dir, max_count=max_count, max_total_bytes=max_total_bytes)
+        return {"path": str(target), "size_bytes": size, "rotated_out": removed}
+
+    def _rotate(self, target_dir: Path, *, max_count: int, max_total_bytes: int) -> list:
+        files = sorted(target_dir.glob("litman-*.sqlite3"), key=lambda p: p.stat().st_mtime_ns)
+        removed = []
+        total = sum(p.stat().st_size for p in files)
+        while len(files) > max_count:
+            victim = files.pop(0)
+            total -= victim.stat().st_size
+            victim.unlink(missing_ok=True)
+            removed.append(victim.name)
+        while files and total > max_total_bytes:
+            victim = files.pop(0)
+            total -= victim.stat().st_size
+            victim.unlink(missing_ok=True)
+            removed.append(victim.name)
+        return removed
+
+    # -- integrity ---------------------------------------------------------
+
+    def integrity_report(self) -> dict:
+        row = self._conn.execute("PRAGMA integrity_check").fetchone()
+        tables = [r[0] for r in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
+        return {"integrity": row[0] if row else None, "tables": tables,
+                "tables_count": len([t for t in tables if not t.startswith("sqlite_")])}

@@ -19,7 +19,18 @@ import struct
 import subprocess
 import sys
 import time
-import winreg
+
+try:  # Windows-only, but the module must import everywhere
+    import winreg  # type: ignore
+except ImportError:  # pragma: no cover - non-Windows
+    winreg = None  # type: ignore
+
+WINDOWS = sys.platform == "win32"
+
+
+def _require_windows(where):
+    if not WINDOWS or winreg is None:
+        raise RuntimeError("E_PLATFORM_UNSUPPORTED: %s requires Windows" % where)
 
 from .oa_discovery import MAX_BODY, ORIGIN, SELECT, Request, Response, discover
 
@@ -56,6 +67,7 @@ def remaining(deadline):
 
 
 def check_proxy():
+    _require_windows("proxy inspection")
     if any(name.lower() in ENV_CONFLICT and val.strip() for name, val in os.environ.items()):
         raise Stop("PROXY_OR_TLS_ENV_CONFLICT")
     key_name = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -96,6 +108,7 @@ def check_proxy():
 
 
 def check_alias():
+    _require_windows("interface inspection")
     iphlp = ctypes.WinDLL("iphlpapi", use_last_error=True)
     index_to_luid = iphlp.ConvertInterfaceIndexToLuid
     index_to_luid.argtypes = [wintypes.ULONG, ctypes.POINTER(ctypes.c_uint64)]

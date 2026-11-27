@@ -249,3 +249,15 @@ def tx(conn: sqlite3.Connection, *, immediate: bool = True):
     else:
         if conn.in_transaction:
             conn.execute("COMMIT")
+
+
+def schema_sql() -> str:
+    """Embedded schema (PS003_SCHEMA/2) read through importlib.resources."""
+    from importlib import resources
+    return resources.files(__package__).joinpath("schema.sql").read_text(encoding="utf-8")
+
+
+def create_schema(conn: sqlite3.Connection) -> dict:
+    """Apply the embedded schema to an empty database and return effective pragmas."""
+    conn.executescript(schema_sql())
+    return read_pragmas(conn)

@@ -147,6 +147,85 @@ def cmd_scan(args) -> int:
     return EXIT_OK
 
 
+def _open_db(args):
+    from litman.db import Database
+    return Database(Path(args.portable_root).expanduser().resolve())
+
+
+def cmd_library_add(args) -> int:
+    target = Path(args.path).expanduser()
+    if not target.is_dir():
+        _emit({"ok": False, "error": "E_LIBRARY_PATH", "detail": str(target)}, args.json)
+        return EXIT_INVALID
+    db = None
+    try:
+        db = _open_db(args)
+        row = db.register_library(args.name, args.name, str(target.resolve()))
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **row, "files_touched": 0}, args.json)
+    return EXIT_OK
+
+
+def cmd_library_list(args) -> int:
+    db = None
+    try:
+        db = _open_db(args)
+        rows = db.list_libraries()
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, "count": len(rows), "libraries": rows}, args.json)
+    return EXIT_OK
+
+
+def cmd_db_backup(args) -> int:
+    db = None
+    try:
+        db = _open_db(args)
+        result = db.backup_database()
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **result}, args.json)
+    return EXIT_OK
+
+
+def cmd_db_integrity(args) -> int:
+    db = None
+    try:
+        db = _open_db(args)
+        report = db.integrity_report()
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    ok = report.get("integrity") == "ok"
+    _emit({"ok": ok, **report}, args.json)
+    return EXIT_OK if ok else EXIT_INVALID
+
+
+def cmd_tui(args) -> int:
+    from litman.tui.launcher import run
+    return run(getattr(args, "portable_root", None))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -173,6 +252,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--read-only", action="store_true")
     p_scan.add_argument("--json", action="store_true")
     p_scan.set_defaults(func=cmd_scan)
+
+    p_library = sub.add_parser("library", help="register or list libraries")
+    library_sub = p_library.add_subparsers(dest="library_command", required=True)
+    p_lib_add = library_sub.add_parser("add", help="register library metadata only")
+    p_lib_add.add_argument("--portable-root", required=True)
+    p_lib_add.add_argument("--name", required=True)
+    p_lib_add.add_argument("--path", required=True)
+    p_lib_add.add_argument("--json", action="store_true")
+    p_lib_add.set_defaults(func=cmd_library_add)
+    p_lib_list = library_sub.add_parser("list", help="list registered libraries")
+    p_lib_list.add_argument("--portable-root", required=True)
+    p_lib_list.add_argument("--json", action="store_true")
+    p_lib_list.set_defaults(func=cmd_library_list)
+
+    p_db = sub.add_parser("db", help="database maintenance")
+    db_sub = p_db.add_subparsers(dest="db_command", required=True)
+    p_db_backup = db_sub.add_parser("backup", help="online backup with rotation")
+    p_db_backup.add_argument("--portable-root", required=True)
+    p_db_backup.add_argument("--json", action="store_true")
+    p_db_backup.set_defaults(func=cmd_db_backup)
+    p_db_check = db_sub.add_parser("integrity", help="run PRAGMA integrity_check")
+    p_db_check.add_argument("--portable-root", required=True)
+    p_db_check.add_argument("--json", action="store_true")
+    p_db_check.set_defaults(func=cmd_db_integrity)
+
+    p_tui = sub.add_parser("tui", help="start the Textual workbench")
+    p_tui.add_argument("--portable-root", default=None)
+    p_tui.set_defaults(func=cmd_tui)
     return parser
 
 

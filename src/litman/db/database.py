@@ -12,6 +12,7 @@ Honest boundary — read this before trusting the file:
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import uuid
@@ -369,3 +370,38 @@ class Database:
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
         return {"integrity": row[0] if row else None, "tables": tables,
                 "tables_count": len([t for t in tables if not t.startswith("sqlite_")])}
+
+
+    # -- M2: acquisition telemetry and job state --------------------------
+
+    def record_source_attempt(self, job_item_id: int, source: str, url: str,
+                              http_status: int | None, code: str) -> int:
+        """Persist one attempt with a sanitised URL (no credentials, ever)."""
+        from ..acquisition.sources import sanitize_mapping, sanitize_url
+
+        payload = sanitize_mapping({"url": sanitize_url(url), "code": code})
+        stamp = _now()
+        with self.tx():
+            cursor = self._conn.execute(
+                "INSERT INTO source_attempts (job_item_id, source, candidate_json, http_status,"
+                " error_type, elapsed_ms, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_item_id, source, json.dumps(payload, sort_keys=True), http_status,
+                 None if code in ("CANDIDATES", "DOWNLOADED") else code, None, stamp))
+        return int(cursor.lastrowid)
+
+    def update_job_state(self, job_id: int, state: str, recovery_point: str | None = None) -> dict:
+        if state not in ("PENDING", "RUNNING", "PAUSED", "DONE", "FAILED"):
+            raise DatabaseError("E_JOB_STATE", state)
+        with self.tx():
+            cursor = self._conn.execute(
+                "UPDATE jobs SET state = ?, recovery_point = COALESCE(?, recovery_point),"
+                " updated_at = ? WHERE id = ?", (state, recovery_point, _now(), job_id))
+            if cursor.rowcount != 1:
+                raise DatabaseError("E_JOB_MISSING", str(job_id))
+        return {"job_id": job_id, "state": state, "recovery_point": recovery_point}
+
+    def list_job_items(self, job_id: int) -> list:
+        rows = self._conn.execute(
+            "SELECT id, doi_key, source, stage, state, attempts, error_code FROM job_items"
+            " WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
+        return [dict(row) for row in rows]

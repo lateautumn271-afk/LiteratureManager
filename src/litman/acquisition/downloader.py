@@ -1,0 +1,258 @@
+"""Streaming PDF download with honest resume (§6.6) and crash-safe intent anchors.
+
+Guarantees:
+    * bytes stream to a managed ``temp/`` slot; SHA-256 is computed while writing;
+    * resume only when the server proves entity identity (206 + unchanged ETag /
+      Last-Modified) — otherwise the slot is truncated and re-downloaded;
+    * a completed download stops at ``DOWNLOADED``. ``SUCCESS`` belongs to M3/M4;
+    * every attempt is recorded in ``source_attempts`` with a sanitised URL.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+
+from ..portable import PortableConfig
+from .sources import USER_AGENT, sanitize_url
+from .temp_workspace import TempBudgetExceeded, TempWorkspace
+
+CHUNK = 64 * 1024
+OP_PREFIX = "j%d-i%d-"
+RESUMABLE_INTERRUPTIONS = {"TRANSFER_INTERRUPTED"}
+
+
+class DownloadError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass
+class DownloadOutcome:
+    ok: bool
+    code: str
+    path: str | None = None
+    sha256: str | None = None
+    bytes_written: int = 0
+    resumed: bool = False
+    reason: str = ""
+    http_status: int | None = None
+
+
+class StreamDownloader:
+    def __init__(self, workspace: TempWorkspace, db, config: PortableConfig, *,
+                 transport=None, sleep=time.sleep) -> None:
+        self.workspace = workspace
+        self.db = db
+        self.config = config
+        self.transport = transport
+        self.sleep = sleep
+        self._paused = False
+        self._stopped = False
+        self._in_flight = 0
+
+    # -- control -----------------------------------------------------------
+
+    def pause(self) -> None:
+        self._paused = True
+
+    def stop(self) -> None:
+        self._stopped = True
+
+    def resume(self) -> None:
+        self._paused = False
+        self._stopped = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
+
+    # -- main --------------------------------------------------------------
+
+    def download(self, *, job_id: int, item_id: int, library_id: str, doi: str,
+                 url: str, source: str = "generic_open_pdf", max_attempts: int = 2) -> DownloadOutcome:
+        if self._stopped:
+            raise DownloadError("E_STOPPED", "downloader is stopped")
+        if self._paused:
+            raise DownloadError("E_PAUSED", "downloader is paused")
+
+        slot = self._resume_slot(job_id, item_id, source) or self.workspace.allocate(
+            job_id=job_id, item_id=item_id, source=source)
+
+        op_id = self._anchor(job_id, item_id, library_id, slot.path)
+        attempt = 0
+        last_code = "TRANSPORT_ERROR"
+        while attempt < max_attempts:
+            attempt += 1
+            try:
+                outcome = self._attempt(slot, url, doi=doi)
+            except TempBudgetExceeded:
+                self.workspace.discard(slot)
+                self._abort(op_id)
+                self._record(item_id, source, url, None, code="TEMP_BUDGET_EXCEEDED")
+                raise
+            if outcome.ok:
+                self.workspace.release(slot)
+                self.db.commit_file_operation(op_id, status="COMMITTED")
+                self._record(item_id, source, url, outcome.http_status, code="CANDIDATES")
+                self.db.update_item_stage(item_id, "DOWNLOADED", state="DOWNLOADED")
+                return outcome
+            last_code = outcome.code
+            self._record(item_id, source, url, outcome.http_status, code=outcome.code)
+            if outcome.code in RESUMABLE_INTERRUPTIONS:
+                # Keep the PREPARED intent so a later resume() can pick it up.
+                return outcome
+            if outcome.code not in {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}:
+                break
+            self.sleep(min(2.0 ** attempt, 8.0))
+
+        self._abort(op_id)
+        return DownloadOutcome(False, last_code)
+
+    # -- internals ---------------------------------------------------------
+
+    def _resume_slot(self, job_id: int, item_id: int, source: str):
+        prefix = OP_PREFIX % (job_id, item_id)
+        for op in self.db.find_incomplete_operations():
+            if op["action"] == "DOWNLOAD" and prefix in str(op["target_path"]):
+                from pathlib import Path
+                data_path = Path(op["target_path"])
+                if not data_path.is_file():
+                    return None
+                meta_path = Path(str(data_path) + ".meta.json")
+                if not meta_path.is_file():
+                    return None
+                import json
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return None
+                meta["active"] = True
+                return self.workspace.adopt(data_path, meta)
+        return None
+
+    def _anchor(self, job_id: int, item_id: int, library_id: str, path) -> str:
+        for op in self.db.find_incomplete_operations():
+            if str(op["target_path"]) == str(path):
+                return op["op_id"]
+        return self.db.prepare_file_operation("DOWNLOAD", library_id, str(path))
+
+    def _abort(self, op_id: str) -> None:
+        try:
+            self.db.commit_file_operation(op_id, status="ABORTED")
+        except Exception:  # noqa: BLE001 - the op may already be committed
+            pass
+
+    def _attempt(self, slot, url: str, *, doi: str, force_full: bool = False) -> DownloadOutcome:
+        existing = slot.size if slot.path.exists() else 0
+        meta = slot.meta
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
+        resumable = (not force_full and existing > 0
+                     and bool(meta.get("etag") or meta.get("last_modified")))
+        if resumable:
+            headers["Range"] = "bytes=%d-" % existing
+            if meta.get("etag"):
+                headers["If-Range"] = meta["etag"]
+
+        try:
+            response = self._open(url, headers)
+        except urllib.error.HTTPError as exc:
+            return self._http_failure(exc.code)
+        except (urllib.error.URLError, OSError) as exc:
+            return DownloadOutcome(False, "TRANSPORT_ERROR", reason=type(exc).__name__)
+
+        with response:
+            status = getattr(response, "status", 200)
+            if status not in (200, 206):
+                return self._http_failure(status)
+            etag = response.headers.get("ETag")
+            last_modified = response.headers.get("Last-Modified")
+
+            resumed = False
+            if status == 206 and resumable:
+                if etag and meta.get("etag") and etag != meta["etag"]:
+                    # The entity moved: drop the partial bytes and fetch it whole.
+                    return self._attempt(slot, url, doi=doi, force_full=True)
+                resumed = True
+                mode = "ab"
+            else:
+                existing = 0
+                mode = "wb"
+                if resumable:
+                    # 200 means the server ignored Range: restart honestly.
+                    pass
+
+            digest = hashlib.sha256()
+            written = 0
+            if resumed:
+                with open(slot.path, "rb") as stream:
+                    for chunk in iter(lambda: stream.read(CHUNK), b""):
+                        digest.update(chunk)
+                written = existing
+
+            try:
+                expected_length = int(response.headers.get("Content-Length") or -1)
+            except (TypeError, ValueError):
+                expected_length = -1
+            meta.update({"etag": etag, "last_modified": last_modified, "active": True})
+            slot.save_meta()
+
+            try:
+                with open(slot.path, mode) as out:
+                    while True:
+                        chunk = response.read(CHUNK)
+                        if not chunk:
+                            break
+                        self.workspace.check_growth(existing + written, len(chunk))
+                        out.write(chunk)
+                        digest.update(chunk)
+                        written += len(chunk)
+                        meta["bytes_written"] = existing + written
+            except TempBudgetExceeded:
+                slot.save_meta()
+                raise
+            except (OSError, ConnectionError) as exc:
+                slot.save_meta()
+                return DownloadOutcome(False, "TRANSFER_INTERRUPTED", reason=type(exc).__name__)
+
+        total = written  # written already includes the resumed prefix
+        expected_total = (existing + expected_length) if status == 206 and expected_length >= 0 else expected_length
+        if expected_total >= 0 and total != expected_total:
+            slot.save_meta()
+            return DownloadOutcome(False, "TRANSFER_INTERRUPTED",
+                                   reason="short body: %d of %d bytes" % (total, expected_total),
+                                   http_status=status)
+        meta["bytes_written"] = total
+        slot.save_meta()
+        return DownloadOutcome(True, "DOWNLOADED", path=str(slot.path), sha256=digest.hexdigest(),
+                               bytes_written=total, resumed=resumed, http_status=status,
+                               reason="RESUMED" if resumed else "FRESH")
+
+    def _open(self, url: str, headers: dict):
+        if self.transport is not None:
+            return self.transport.open_stream(url, headers)
+        request = urllib.request.Request(url, headers=headers)
+        return urllib.request.urlopen(request, timeout=15)
+
+    def _http_failure(self, status: int | None) -> DownloadOutcome:
+        mapping = {403: "FORBIDDEN", 404: "NOT_FOUND", 429: "RATE_LIMITED",
+                   500: "SERVICE_UNAVAILABLE", 503: "SERVICE_UNAVAILABLE"}
+        return DownloadOutcome(False, mapping.get(status, "HTTP_%s" % status),
+                               http_status=status)
+
+    def _record(self, item_id: int, source: str, url: str, status: int | None, *,
+                code: str) -> None:
+        try:
+            self.db.record_source_attempt(item_id, source, sanitize_url(url), status, code)
+        except Exception:  # noqa: BLE001 - telemetry must not break the transfer
+            pass

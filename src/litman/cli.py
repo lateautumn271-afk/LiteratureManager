@@ -226,6 +226,56 @@ def cmd_tui(args) -> int:
     return run(getattr(args, "portable_root", None))
 
 
+def _portable(args):
+    from litman.portable import init_portable_root, load_config
+    paths = init_portable_root(Path(args.portable_root).expanduser())
+    return paths, load_config(paths)
+
+
+def cmd_temp_status(args) -> int:
+    try:
+        paths, config = _portable(args)
+        from litman.acquisition.temp_workspace import TempWorkspace
+        report = TempWorkspace(paths, config).status()
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    _emit({"ok": True, **report}, args.json)
+    return EXIT_OK
+
+
+def cmd_temp_clean(args) -> int:
+    try:
+        paths, config = _portable(args)
+        from litman.acquisition.temp_workspace import TempWorkspace
+        report = TempWorkspace(paths, config).clean()
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    _emit({"ok": True, **report}, args.json)
+    return EXIT_OK
+
+
+def cmd_cleanup_parts(args) -> int:
+    db = None
+    try:
+        from litman.acquisition.legacy_part_cleanup import cleanup_registered_parts
+        paths, config = _portable(args)
+        db = _open_db(args)
+        report = cleanup_registered_parts(db, config)
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **report}, args.json)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -276,6 +326,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_db_check.add_argument("--portable-root", required=True)
     p_db_check.add_argument("--json", action="store_true")
     p_db_check.set_defaults(func=cmd_db_integrity)
+
+    for name, func, help_text in (
+            ("temp-status", cmd_temp_status, "inspect the managed temp workspace"),
+            ("temp-clean", cmd_temp_clean, "clean idle/expired temp files"),
+            ("cleanup-parts", cmd_cleanup_parts, "delete stale .part files in registered libraries")):
+        sub_parser = sub.add_parser(name, help=help_text)
+        sub_parser.add_argument("--portable-root", required=True)
+        sub_parser.add_argument("--json", action="store_true")
+        sub_parser.set_defaults(func=func)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

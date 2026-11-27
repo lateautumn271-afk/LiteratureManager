@@ -1,0 +1,213 @@
+"""Source adapters, ordering, rate limiting and URL sanitisation (§6.2 / §6.6).
+
+Default order is a *preference*, not an authorisation. A source that is not
+explicitly enabled is reported as skipped and never contacted.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from ..portable import PortableConfig
+from . import oa_discovery
+
+SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "mailto",
+                    "access_token", "password", "secret")
+REDACTED = "REDACTED"
+RETRYABLE_CODES = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}
+USER_AGENT = "LiteratureManager/1.0 (+offline-first; no credential storage)"
+
+
+def sanitize_url(url: str) -> str:
+    """Strip credential-bearing query params before anything is logged or stored."""
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return REDACTED
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    # Sensitive parameters are dropped entirely: keeping "api_key=REDACTED" would
+    # still leak the parameter name into logs and violate the schema CHECK.
+    cleaned = [(k, v) for k, v in query if k.lower() not in SENSITIVE_PARAMS]
+    safe = parts._replace(query=urllib.parse.urlencode(cleaned), fragment="").geturl()
+    # Defensive: an unparsable userinfo section must never leak.
+    return re.sub(r"//[^/@]+@", "//", safe)
+
+
+def sanitize_mapping(data: dict) -> dict:
+    """Recursively redact sensitive keys before persisting candidate JSON."""
+    def walk(value):
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()
+                    if str(k).lower() not in SENSITIVE_PARAMS}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, str):
+            return sanitize_url(value) if value.startswith(("http://", "https://")) else value
+        return value
+    return walk(data)
+
+
+@dataclass
+class Candidate:
+    source: str
+    url: str
+    doi: str | None = None
+    etag: str | None = None
+    last_modified: str | None = None
+    size_bytes: int | None = None
+    note: str = ""
+
+    def as_safe_dict(self) -> dict:
+        return sanitize_mapping({
+            "source": self.source, "url": self.url, "doi": self.doi,
+            "etag": self.etag, "last_modified": self.last_modified,
+            "size_bytes": self.size_bytes, "note": self.note,
+        })
+
+
+@dataclass
+class SourceResult:
+    source: str
+    code: str
+    candidates: list = field(default_factory=list)
+    detail: str = ""
+    skipped: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.code == "CANDIDATES" and bool(self.candidates)
+
+
+class HttpTransport:
+    """Minimal urllib transport; tests point it at 127.0.0.1 only."""
+
+    mode = "HTTP"
+
+    def __init__(self, *, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    def open_stream(self, url: str, headers: dict | None = None):
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+        return urllib.request.urlopen(request, timeout=self.timeout)
+
+    def get(self, origin, path, request, cancelled):
+        """oa_discovery transport protocol (used by OpenAlexSourceAdapter)."""
+        if cancelled():
+            raise RuntimeError("cancelled")
+        started = time.monotonic()
+        url = origin.rstrip("/") + path
+        try:
+            with self.open_stream(url, {"Accept": "application/json"}) as response:
+                body = response.read(oa_discovery.MAX_BODY + 1)
+                status = getattr(response, "status", 200)
+                headers = dict(response.headers.items())
+        except urllib.error.HTTPError as exc:
+            return oa_discovery.Response(origin, path, exc.code, dict(exc.headers or {}), b"",
+                                         int((time.monotonic() - started) * 1000), "HTTP_ERROR")
+        except (urllib.error.URLError, OSError) as exc:
+            return oa_discovery.Response(origin, path, None, {}, b"",
+                                         int((time.monotonic() - started) * 1000),
+                                         type(exc).__name__)
+        return oa_discovery.Response(origin, path, status, headers, body,
+                                     int((time.monotonic() - started) * 1000))
+
+
+class OpenAlexSourceAdapter:
+    name = "openalex"
+    enabled = True
+
+    def __init__(self, transport: HttpTransport) -> None:
+        self.transport = transport
+
+    def fetch(self, *, doi: str, target: str, batch_id: str, item_id: str) -> SourceResult:
+        request = oa_discovery.Request(doi, target or "A", batch_id if len(batch_id) == 64 else "0" * 64,
+                                       item_id, 1, oa_discovery.Budget())
+        outcome = oa_discovery.discover(request, self.transport,
+                                        clock=lambda: datetime.now(timezone.utc),
+                                        cancelled=lambda: False)
+        if outcome.code == "DOI_MISMATCH":
+            return SourceResult(self.name, "DOI_MISMATCH", [], "response DOI differs; no candidates")
+        if outcome.code != "CANDIDATES":
+            return SourceResult(self.name, outcome.code, [], outcome.code)
+        rows = []
+        for location in getattr(outcome, "locations", ()) or ():
+            url = getattr(location, "pdf_url", None) or getattr(location, "landing_page_url", None)
+            if url:
+                rows.append(Candidate(self.name, sanitize_url(url), doi=doi,
+                                      note="oa_location")) 
+        return SourceResult(self.name, "CANDIDATES" if rows else "NO_OA_CANDIDATE", rows)
+
+
+class GenericOpenPDFAdapter:
+    """Direct public PDF URLs (Europe PMC / BHL / Internet Archive and friends)."""
+
+    name = "generic_open_pdf"
+
+    def __init__(self, urls: list | None = None, *, enabled: bool = True) -> None:
+        self.urls = list(urls or [])
+        self.enabled = enabled
+
+    def fetch(self, *, doi: str, **kwargs) -> SourceResult:
+        rows = [Candidate(self.name, sanitize_url(url), doi=doi, note="direct")
+                for url in self.urls if url]
+        return SourceResult(self.name, "CANDIDATES" if rows else "NO_CANDIDATE", rows)
+
+
+class SciHubPolicyStubAdapter:
+    """Placeholder in the preference order; never enabled without explicit authorisation."""
+
+    name = "scihub"
+    enabled = False
+
+    def fetch(self, **kwargs) -> SourceResult:
+        return SourceResult(self.name, "BLOCKED_PERMISSION", [],
+                            "disabled by policy: preference order is not authorisation", skipped=True)
+
+
+class SourceChain:
+    def __init__(self, adapters, config: PortableConfig, *, sleep=time.sleep,
+                 min_interval_seconds: float = 1.0, max_attempts: int = 2) -> None:
+        by_name = {adapter.name: adapter for adapter in adapters}
+        self.order = [by_name[name] for name in config.source_order if name in by_name]
+        self.order += [a for a in adapters if a.name not in config.source_order]
+        self.sleep = sleep
+        self.min_interval = min_interval_seconds
+        self.max_attempts = max_attempts
+        self._last_call = 0.0
+
+    def run(self, **kwargs) -> tuple:
+        """Return (result, trail). Trail records every source and why it moved on."""
+        trail = []
+        for adapter in self.order:
+            if not getattr(adapter, "enabled", True):
+                trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
+                continue
+            self._throttle()
+            attempt = 0
+            while True:
+                attempt += 1
+                result = adapter.fetch(**kwargs)
+                trail.append({"source": adapter.name, "code": result.code,
+                              "attempt": attempt, "skipped": result.skipped})
+                if result.ok or result.code not in RETRYABLE_CODES or attempt >= self.max_attempts:
+                    break
+                self.sleep(min(2.0 ** attempt, 8.0))
+            if result.ok:
+                return result, trail
+        return SourceResult("chain", "NO_SOURCE_AVAILABLE", [], "all sources skipped or failed"), trail
+
+    def _throttle(self) -> None:
+        now = time.monotonic()
+        wait = self.min_interval - (now - self._last_call)
+        if wait > 0:
+            self.sleep(wait)
+        self._last_call = time.monotonic()

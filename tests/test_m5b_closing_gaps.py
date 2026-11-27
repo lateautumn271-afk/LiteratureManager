@@ -231,3 +231,102 @@ class BenchmarkSmoke(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200):
+        self._body = body
+        self._offset = 0
+        self.status = status
+        self.headers = {"Content-Type": "application/json"}
+
+    def read(self, size=None):
+        chunk = self._body[self._offset:self._offset + (size or len(self._body))]
+        self._offset += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class OpenAlexTicksRegression(unittest.TestCase):
+    """Regression: elapsed_ticks is seconds (1..512), not milliseconds."""
+
+    def _body(self, doi="10.7717/peerj.4375"):
+        return json.dumps({
+            "id": "https://openalex.org/W123",
+            "doi": "https://doi.org/" + doi,
+            "display_name": "A synthetic work",
+            "publication_year": 2015,
+            "best_oa_location": None,
+            "locations": [{
+                "is_oa": True, "landing_page_url": "https://example.org/landing",
+                "pdf_url": "https://example.org/paper.pdf", "id": "L1",
+                "source": {"id": "https://openalex.org/S1", "display_name": "J", "type": "journal"},
+            }],
+        }).encode("utf-8")
+
+    def _transport(self, body):
+        from litman.acquisition import sources as src
+
+        class _Transport(src.HttpTransport):
+            def open_stream(self, url, headers=None):
+                return _FakeResponse(body)
+
+        return _Transport()
+
+    def test_ticks_are_seconds_not_milliseconds(self):
+        from unittest import mock
+        from litman.acquisition import sources as src
+        from litman.acquisition import oa_discovery
+
+        transport = self._transport(self._body())
+        request = oa_discovery.Request("10.7717/peerj.4375", "A", "a" * 64, "i1", 1,
+                                       oa_discovery.Budget())
+        with mock.patch.object(src.time, "monotonic", side_effect=[100.0, 102.5]):
+            response = transport.get(oa_discovery.ORIGIN, "/works/doi:x", request, lambda: False)
+        self.assertEqual(response.elapsed_ticks, 3, "2.5s must become 3 ticks, not 2500")
+
+        class _Stub(src.HttpTransport):
+            mode = "OFFLINE_STUB"
+
+            def get(self, origin, path, req, cancelled):
+                return oa_discovery.Response(origin, path, 200,
+                                             {"Content-Type": "application/json"},
+                                             response.body, response.elapsed_ticks)
+
+        adapter = src.OpenAlexSourceAdapter(_Stub())
+        result = adapter.fetch(doi="10.7717/peerj.4375", target="A",
+                               batch_id="a" * 64, item_id="i1")
+        self.assertEqual(result.code, "CANDIDATES", result.detail)
+        self.assertEqual(result.candidates[0].note, "oa_pdf", "direct PDF links must come first")
+        self.assertEqual(result.year, 2015)
+        self.assertEqual(result.title, "A synthetic work")
+
+    def test_mismatch_still_detected_with_legal_ticks(self):
+        from litman.acquisition import sources as src
+        from litman.acquisition import oa_discovery
+
+        body = self._body("10.9999/other")
+        transport = self._transport(body)
+        from unittest import mock
+        with mock.patch.object(src.time, "monotonic", side_effect=[10.0, 10.4]):
+            response = transport.get("https://api.openalex.org", "/x", None, lambda: False)
+        self.assertEqual(response.elapsed_ticks, 1)
+
+        class _Stub(src.HttpTransport):
+            mode = "OFFLINE_STUB"
+
+            def get(self, origin, path, req, cancelled):
+                return oa_discovery.Response(origin, path, 200,
+                                             {"Content-Type": "application/json"},
+                                             body, response.elapsed_ticks)
+
+        adapter = src.OpenAlexSourceAdapter(_Stub())
+        result = adapter.fetch(doi="10.7717/peerj.4375", target="A",
+                               batch_id="a" * 64, item_id="i1")
+        self.assertEqual(result.code, "DOI_MISMATCH")
+        self.assertEqual(result.candidates, [])

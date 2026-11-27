@@ -72,6 +72,22 @@ def channel_precheck() -> dict:
     }
 
 
+def _family_from_author(value) -> str | None:
+    """Derive a family name from a document's own author field. Never invents one."""
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip().split(";")[0].split(" and ")[0].strip()
+    if not text:
+        return None
+    if "," in text:
+        family = text.split(",")[0].strip()
+    else:
+        parts = text.split()
+        family = parts[-1] if parts else ""
+    family = "".join(ch for ch in family if ch.isalpha() or ch in " -'")
+    return family.strip() or None
+
+
 def _magic_is_pdf(path: Path) -> bool:
     try:
         with open(path, "rb") as stream:
@@ -130,8 +146,13 @@ def run_trial(*, execute: bool) -> dict:
                     time.sleep(MIN_GAP_SECONDS)
 
             negative = results["negative"]
+            openalex_trail = [row for row in report["dois"]["negative"]["trail"]
+                              if row.get("source") == "openalex"]
+            report["dois"]["negative"]["openalex_code"] = (
+                openalex_trail[0]["code"] if openalex_trail else None)
             report["dois"]["negative"]["mismatch_as_expected"] = (
-                negative.code == "DOI_MISMATCH" and len(negative.candidates) == 0)
+                bool(openalex_trail) and openalex_trail[0]["code"] == "DOI_MISMATCH"
+                and len(negative.candidates) == 0)
 
             positive = results["positive"]
             report["dois"]["positive"]["has_candidates"] = bool(positive.candidates)
@@ -143,8 +164,11 @@ def run_trial(*, execute: bool) -> dict:
                                               sleep=time.sleep)
                 item_id = report["dois"]["positive"]["job_item_id"]
                 chosen = None
-                for url in [c.url for c in positive.candidates][:MAX_CANDIDATES]:
-                    attempt = {"url": sanitize_url(url)}
+                ordered = sorted(positive.candidates,
+                                 key=lambda c: 0 if (c.note or "") == "oa_pdf" else 1)
+                for candidate in ordered[:MAX_CANDIDATES]:
+                    url = candidate.url
+                    attempt = {"url": sanitize_url(url), "note": candidate.note}
                     began = time.monotonic()
                     try:
                         outcome = downloader.download(
@@ -179,14 +203,33 @@ def run_trial(*, execute: bool) -> dict:
                         "bytes": chosen.bytes_written,
                         "seconds": round(time.monotonic() - began, 3),
                     }
-                    if outcome_v.decision == "VERIFIED":
-                        archived = archive_verified(db, pdf, outcome_v, target, "live-trial",
-                                                    job_item_id=item_id)
+                    meta = outcome_v.tech.metadata or {}
+                    author = _family_from_author(meta.get("author")) or \
+                        _family_from_author(meta.get("creator"))
+                    title = positive.title or (meta.get("title") or None)
+                    year = positive.year
+                    report["validation"]["metadata_provenance"] = {
+                        "title": "openalex" if positive.title else ("pdf" if title else None),
+                        "author": "pdf" if author else None,
+                        "year": "openalex" if year else None,
+                        "raw_author": (meta.get("author") or meta.get("creator") or None),
+                    }
+                    if outcome_v.decision == "VERIFIED" and author and title:
+                        naming_target = WorkTarget(doi=POSITIVE, title=title,
+                                                   first_author_family=author, year=year,
+                                                   kind="ARTICLE")
+                        archived = archive_verified(db, pdf, outcome_v, naming_target,
+                                                    "live-trial", job_item_id=item_id)
                         report["archive"] = {
                             "rel_path": archived["rel_path"],
                             "library": archived["library_id"],
                             "old_backup_kept": archived["old_backup_kept"],
+                            "author_used": author,
                         }
+                    elif outcome_v.decision == "VERIFIED":
+                        report["archive_skipped"] = (
+                            "verified but no author/title observable in the PDF or metadata; "
+                            "refusing to invent one")
 
                 out_dir = base / "reports"
                 export_doi_lists(db, job, out_dir)

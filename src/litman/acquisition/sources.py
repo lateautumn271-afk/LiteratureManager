@@ -7,6 +7,7 @@ explicitly enabled is reported as skipped and never contacted.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import urllib.error
@@ -82,6 +83,9 @@ class SourceResult:
     detail: str = ""
     skipped: bool = False
     http_status: int | None = None
+    work_id: str | None = None
+    title: str | None = None
+    year: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -97,8 +101,15 @@ class HttpTransport:
         self.timeout = timeout
 
     def open_stream(self, url: str, headers: dict | None = None):
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **(headers or {})})
         return urllib.request.urlopen(request, timeout=self.timeout)
+
+    @staticmethod
+    def ticks(started: float) -> int:
+        """Seconds, rounded up and clamped to the frozen 1..512 contract."""
+        return max(1, min(512, math.ceil(time.monotonic() - started)))
 
     def get(self, origin, path, request, cancelled):
         """oa_discovery transport protocol (used by OpenAlexSourceAdapter)."""
@@ -113,13 +124,11 @@ class HttpTransport:
                 headers = dict(response.headers.items())
         except urllib.error.HTTPError as exc:
             return oa_discovery.Response(origin, path, exc.code, dict(exc.headers or {}), b"",
-                                         int((time.monotonic() - started) * 1000), "HTTP_ERROR")
+                                         self.ticks(started), "HTTP_ERROR")
         except (urllib.error.URLError, OSError) as exc:
             return oa_discovery.Response(origin, path, None, {}, b"",
-                                         int((time.monotonic() - started) * 1000),
-                                         type(exc).__name__)
-        return oa_discovery.Response(origin, path, status, headers, body,
-                                     int((time.monotonic() - started) * 1000))
+                                         self.ticks(started), type(exc).__name__)
+        return oa_discovery.Response(origin, path, status, headers, body, self.ticks(started))
 
 
 class OpenAlexSourceAdapter:
@@ -145,11 +154,18 @@ class OpenAlexSourceAdapter:
                                 http_status=status)
         rows = []
         for location in getattr(outcome, "locations", ()) or ():
-            url = getattr(location, "pdf_url", None) or getattr(location, "landing_page_url", None)
-            if url:
-                rows.append(Candidate(self.name, sanitize_url(url), doi=doi,
-                                      note="oa_location")) 
-        return SourceResult(self.name, "CANDIDATES" if rows else "NO_OA_CANDIDATE", rows)
+            pdf_url = getattr(location, "pdf_url", None)
+            landing = getattr(location, "landing_page_url", None)
+            if pdf_url:
+                rows.append(Candidate(self.name, sanitize_url(pdf_url), doi=doi, note="oa_pdf"))
+            elif landing:
+                rows.append(Candidate(self.name, sanitize_url(landing), doi=doi, note="oa_landing"))
+        # Direct PDF links first: a landing page wastes a download attempt on HTML.
+        rows.sort(key=lambda candidate: 0 if candidate.note == "oa_pdf" else 1)
+        return SourceResult(self.name, "CANDIDATES" if rows else "NO_OA_CANDIDATE", rows,
+                            work_id=getattr(outcome, "work_id", None),
+                            title=getattr(outcome, "title", None),
+                            year=getattr(outcome, "year", None))
 
 
 class GenericOpenPDFAdapter:

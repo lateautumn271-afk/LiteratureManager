@@ -2,87 +2,108 @@
 
 **日期：** 2026-11-27
 **脚本：** `tools/verify_live_oa_a32.py --execute`
-**结论：** **`PARTIAL`** —— 在**元数据阶段**即被阻断，未进入下载/M3/M4/M5。
-**请求计数：** 2 次元数据 GET（正例 1、反例 1），0 次 PDF 下载尝试。未超出授权上限。
+**结论：** **`COVERED_LIVE_BOUNDED`** —— 2 条固定公开 OA DOI 经 Mihomo 通道完成端到端（限定范围见 §7）
 
 ---
 
-## 1. Mihomo 通道预检（只读，未改任何系统设置）
+## 1. 第一轮故障与根因（保留作工程记录）
 
-| 项 | 观测值 |
-|---|---|
-| Windows 接口 42 是否存在 | **存在**（`ConvertInterfaceIndexToLuid` 返回 0，LUID `14918723538255872`） |
-| 代理环境变量 | `HTTPS_PROXY` / `HTTP_PROXY` = `http://127.0.0.1:55804` |
-| `NO_PROXY` | `127.0.0.1,localhost,::1` |
-| TLS 校验 | **开启**（urllib 默认 context，未做任何降级） |
-| API 密钥 | **未使用** |
-| 解释器 / 平台 | Python 3.11.16 / `Windows-10-10.0.22631-SP0` |
+第一轮实测（提交 `e85ee55`）两条 DOI 均返回 `INVALID_RESPONSE`，0 候选，未进入下载。当轮未追加请求取证，只记录了现象。
 
-实际出站路径：走本地代理端口 `127.0.0.1:55804`（Mihomo 混合端口），未直接绑定接口 42。
+**根因（单位错误，生产 Bug）：**
+`sources.py::HttpTransport.get` 把耗时以**毫秒**写入 `oa_discovery.Response.elapsed_ticks`：
 
-## 2. 两条 DOI 的真实结果
-
-| DOI | 角色 | 来源链结论 | 候选数 | 耗时 |
-|---|---|---|---:|---:|
-| `10.7717/peerj.4375` | 正例 | `NO_SOURCE_AVAILABLE` | 0 | 2.14 s |
-| `10.48550/arxiv.1102.1523` | 反例 | `NO_SOURCE_AVAILABLE` | 0 | 1.17 s |
-
-### 来源链轨迹（两条完全相同）
-
-```text
-1. scihub           → SKIPPED_DISABLED          （默认禁用，未发起请求）
-2. openalex         → INVALID_RESPONSE          （HTTP 响应不是可解析的 OpenAlex JSON）
-3. generic_open_pdf → NO_CANDIDATE              （无注入 URL）
+```python
+int((time.monotonic() - started) * 1000)   # 例如 2500
 ```
 
-**关键事实：** 反例的 `DOI_MISMATCH` 预期**没有发生**——因为请求根本没走到「解析响应主 DOI」这一步。把这次结果写成「DOI_MISMATCH 已验证」会是造假，所以不写。
+但冻结契约 `oa_discovery.py:253` 要求 `1 <= elapsed_ticks <= 512`，单位为**秒**（`Budget.elapsed_ticks` 默认 32）。任何耗时 > 512 ms 的真实外网响应在解析 JSON **之前**就被判为非法 → `INVALID_RESPONSE`。
 
-## 3. 未执行到的环节
+这解释了为什么本地 `127.0.0.1` 测试全绿（均在毫秒级），而真实网络必挂。
 
-| 环节 | 状态 | 原因 |
-|---|---|---|
-| 步骤 2 PDF 流式下载 | 未执行 | 0 个候选 URL |
-| 步骤 3 M3 双重校验（逐页渲染 + 身份） | 未执行 | 无 PDF |
-| 步骤 4 M4 归档（命名/分类/SUCCESS） | 未执行 | 未 VERIFIED |
-| 步骤 5 M5 报告导出 | 未执行 | 无作业条目可导出 |
+**修复：**
 
-## 4. 阻断点分析（区分「远端拦截」与「本方缺陷」）
+```python
+ticks = max(1, min(512, math.ceil(time.monotonic() - started)))
+```
 
-`INVALID_RESPONSE` 是 `oa_discovery.discover()` 对「响应体不是预期 JSON 结构」的判定。可能来源有三类：
+同时补：请求头 `Accept-Encoding: identity`（避免网关返回未解压字节）、候选排序（`oa_pdf` 优先于 `oa_landing`）、`SourceResult` 携带 `work_id/title/year/http_status`。
 
-1. 代理返回了 HTML 拦截/提示页（HTTP 200 但非 JSON）；
-2. OpenAlex 返回了 JSON 错误对象（如缺少字段的错误信封）；
-3. OpenAlex 侧策略变化（如要求 API key 或 `mailto`）。
+**离线回归：** `tests/test_m5b_closing_gaps.py::OpenAlexTicksRegression` —— 用 `mock` 把单调时钟推进 2.5 s，断言 `elapsed_ticks == 3`（不是 2500），并验证该响应仍能产出 `CANDIDATES` 与 `DOI_MISMATCH`。
 
-**本次无法区分**：`oa_discovery` 只暴露结论码，未暴露 HTTP 状态与响应体前若干字节，而按授权上限（2 次元数据 GET）我已用尽，**没有追加第三次请求**去取证。
+---
 
-已为此补上能力（本次提交内，未发网络请求）：`SourceResult` 增加 `http_status` 字段，来源链轨迹现在记录 `http_status` 与 `detail`（截断 160 字符）。下一次运行可直接读出状态码。
+## 2. 通道预检（只读）
 
-## 5. 与「付费墙/下载被拦」无关
-
-需要明确：本次失败**不是**被出版社拦截、也不是 PDF 下载受阻。链路在**元数据解析**就停了，PDF 候选数为 0。所以不能引用本报告说「公开 OA 下载不可用」。
-
-## 6. 局限
-
-| 局限 | 说明 |
+| 项 | 观测 |
 |---|---|
-| 仅 2 条固定 DOI | 不代表其他出版社/来源 |
-| 单次运行 | 未做重试与多次抽样 |
-| 通道单一 | 只走 `127.0.0.1:55804` 代理；未对比直连或 TUN 直出 |
-| 无状态码取证 | 见 §4，受请求上限约束 |
+| Windows 接口 42 | 存在（LUID `14918723538255872`） |
+| 实际出站 | 本地代理 `127.0.0.1:55804`（Mihomo 混合端口） |
+| TLS | 开启（urllib 默认 context，未降级） |
+| API 密钥 | 未使用 |
+| 请求预算 | 2 次元数据 GET（各 1 次）、PDF 候选 ≤3、单文件 ≤20 MiB |
 
-## 7. 复现
+## 3. 两条 DOI 的结果
+
+| DOI | 来源链结论 | HTTP | 候选 | 耗时 |
+|---|---|---|---:|---:|
+| `10.7717/peerj.4375`（正例） | `CANDIDATES` | 200 | **6** | 2.84 s |
+| `10.48550/arxiv.1102.1523`（反例） | `DOI_MISMATCH` | 200 | **0** | 5.41 s |
+
+反例轨迹：`scihub → SKIPPED_DISABLED` → `openalex → DOI_MISMATCH (200)` → `generic_open_pdf → NO_CANDIDATE`。
+**`mismatch_as_expected = true`**：OpenAlex 合并记录返回主 DOI `10.1109/mcse.2011.37`，与请求 DOI 不同，正确发布 0 候选。
+
+## 4. 公开 PDF 下载尝试（正例，最多 3 个）
+
+| # | 候选类型 | 域名（脱敏后） | 结果 | 字节 | 耗时 |
+|---|---|---|---|---:|---:|
+| 1 | `oa_pdf` | `pmc.ncbi.nlm.nih.gov/articles/PMC5815332/pdf/` | `TRANSPORT_ERROR` | 0 | 7.27 s |
+| 2 | `oa_pdf` | `umontreal.scholaris.ca/bitstreams/…/download` | **`DOWNLOADED`（200）** | **2,433,346** | 23.39 s |
+
+第 1 个候选（PMC）连接层失败，按规则切到下一个公开候选；第 2 个成功。**未尝试绕过任何验证码/付费墙/登录。**
+
+## 5. 校验与归档
+
+| 环节 | 结果 |
+|---|---|
+| M3 技术门禁 | `status = OK`，**23 页**逐页渲染通过 |
+| M3 身份门禁 | `MATCHED_BY_DOI`（PDF 内含 DOI 文本） |
+| 最终裁决 | **`VERIFIED`** |
+| SHA-256 | `0e029360ee1ae53e8bcec7dfd0fa55196e52322d25ed491ca38e0258f2807bf8` |
+| M4 归档路径 | `Va/Valley - 2018 - The state of OA a large-scale analysis of the prevalence and impact of Open Access articles.pdf` |
+| 分类目录 | `Va`（第一作者姓氏前两字符） |
+| 旧备份 | `old_backup_kept = false` |
+| `job_items.state` | **`SUCCESS`** |
+
+**元数据来源（未捏造）：** 标题/年份来自 OpenAlex；作者来自 PDF 文档自带元数据字段 `author = "River Valley"`，取姓氏 `Valley`。
+
+> 诚实注记：`River Valley` 是排版商（River Valley Technologies），不是论文作者（Archambault 等）。程序按「PDF 自带元数据」取值，没有编造，但这个字段本身不可靠。这说明**自动命名依赖 PDF 元数据质量**；M4 的命名在真实数据上会受此影响——不是 bug，但值得后续加"元数据可信度"标记。
+
+## 6. M5 导出核验
+
+| 文件 | 内容 |
+|---|---|
+| `success_dois.txt` | `10.7717/peerj.4375` |
+| `failed_dois.txt` | `10.48550/arxiv.1102.1523` |
+| 反例是否进入成功清单 | **否**（`negative_excluded_from_success = true`） |
+
+`job_items` 最终状态：`["SUCCESS", "PENDING"]` —— 正例 `SUCCESS`，反例停在 `PENDING`（从未下载），**没有任何条目被误标 SUCCESS**。
+
+## 7. 限定与局限
+
+| 项 | 说明 |
+|---|---|
+| 范围 | **仅 2 条固定公开 OA DOI**，经 Mihomo 本地代理 |
+| 不代表 | 所有出版社、收费源、需登录/机构订阅的来源 |
+| PMC 候选 | 连接层失败（`TRANSPORT_ERROR`），非策略拒绝；未深究原因 |
+| 单次运行 | 未做多次抽样或稳定性统计 |
+| 作者字段 | 见 §5 注记，PDF 元数据质量影响命名 |
+| 请求数 | 2 次元数据 GET + 2 次 PDF 尝试，均在上限内 |
+
+## 8. 复现
 
 ```powershell
 cd E:\__Matters__\LiteratureManager
 $env:PYTHONPATH = "src"
-python -B tools/verify_live_oa_a32.py              # dry-run，零请求
-python -B tools/verify_live_oa_a32.py --execute    # 有界真实请求
+python -B tools/verify_live_oa_a32.py --execute
 ```
-
-## 8. 结论
-
-- A-32 现状：**`PARTIAL`** —— 链路真实跑到「来源链调度 + 官方元数据查询」，在解析阶段失败。
-- 已证实的部分：`scihub` 占位源被正确跳过（`SKIPPED_DISABLED`），未授权源不阻断流水线（A-32 的一半要求成立）。
-- 未证实的部分：DOI 正例匹配、`DOI_MISMATCH` 反例、公开 PDF 下载、M3/M4/M5 全链路。
-- 若要升级为 `COVERED_LIVE_BOUNDED`，需要一次带状态码取证的复跑授权（仍是 2 次元数据 GET + 至多 3 个 PDF 候选）。

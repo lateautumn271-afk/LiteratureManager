@@ -1,7 +1,7 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-27
+**执行日期：** 2026-11-27（`sources.py` 单位修复后重新打包并复跑）
 **结论：** 6/6 步一致（退出码 + 关键 JSON 字段）
 
 ---
@@ -11,10 +11,11 @@
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| 大小 | **25,356,959 字节（≈24.2 MiB）** |
-| SHA-256 | `f489f7ac6a3ef97a2eddf162e99361a7611ef0aaa191d104683829ab7e19f3bc` |
+| 大小 | **25,357,651 字节（≈24.2 MiB）** |
+| SHA-256 | `d4dad177644043bed6f742ec88777fa1f3f7cb83660a79f8185793621d86ee6d` |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机安装） |
+| 重打包原因 | `src/litman/acquisition/sources.py` 修复 `elapsed_ticks` 单位 Bug（毫秒→秒）后需同步刷新 |
 | 入口 | 仓库根 `main.py` |
 
 `dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。

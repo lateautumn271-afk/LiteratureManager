@@ -250,3 +250,29 @@ Decision {
 .narrow #acq-mode {
     width: 100%;
 }
+
+/* ---- v1.0.1: five-tab workbench, forms and help ---- */
+TabPane { padding: 0 1; }
+.pane { height: 100%; }
+.pane-title { text-style: bold; padding: 1 0 0 0; }
+.note { color: $text-muted; padding: 0 0 1 0; }
+.onboarding { color: $warning; text-style: bold; padding: 0 0 1 0; }
+.card {
+    border: round $primary-darken-2;
+    padding: 1 2;
+    margin: 1 0;
+    height: auto;
+}
+.card Label { padding: 0 0 0 0; }
+.card Input { margin: 0 0 1 0; }
+.row { height: auto; padding: 0 0 1 0; }
+.row Button { margin-right: 2; }
+.status-line { padding: 1 0; }
+.status-ok { color: $success; text-style: bold; }
+.status-error { color: $error; text-style: bold; }
+#settings-status { min-height: 1; }
+#env-status { color: $text-muted; }
+.help-body { padding: 1 2; }
+#help-text { width: 100%; }
+DataTable { height: auto; max-height: 12; }
+#summary-table { height: auto; max-height: 10; }

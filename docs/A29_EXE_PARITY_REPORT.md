@@ -11,11 +11,11 @@
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| 大小 | **25,357,651 字节（≈24.2 MiB）** |
-| SHA-256 | `d4dad177644043bed6f742ec88777fa1f3f7cb83660a79f8185793621d86ee6d` |
+| 大小 | **25,371,902 字节（≈24.2 MiB）** |
+| SHA-256 | `e57035780d441e632a9359a88e4e270c466b22d8e6c043c50fc6f262c9db8c53` |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机安装） |
-| 重打包原因 | `src/litman/acquisition/sources.py` 修复 `elapsed_ticks` 单位 Bug（毫秒→秒）后需同步刷新 |
+| 重打包原因 | v1.0.1：新增 5 页签 TUI（设置/帮助）、修复无参启动未指定便携根目录 |
 | 入口 | 仓库根 `main.py` |
 
 `dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。
@@ -83,3 +83,24 @@ python -B tools/verify_exe_vs_source_a29.py
 ```
 
 > 注意：`--clean` 会删除 `build/` 与旧的 `dist/LiteratureManager/`。若目标目录已存在且文件数较多，本机会触发安全删除提示，需要先手动移走旧产物。
+
+## 8. 冻结态便携根探测（v1.0.1）
+
+新增诊断命令 `litman where --json`，用于确认冻结环境下的默认便携根：
+
+```text
+> dist\LiteratureManager\LiteratureManager.exe where --json
+{
+  "frozen": true,
+  "ok": true,
+  "portable_root": "E:////__Matters__////LiteratureManager////dist////LiteratureManager",
+  "writable": true
+}
+```
+
+结论：双击 EXE 时默认便携根 = **EXE 所在目录**（`dist/LiteratureManager`），可写，
+不会再出现「启动失败：未指定便携根目录」。源码运行时为仓库根目录。
+
+局限：该命令验证的是**路径推断**；GUI 首屏是否正常渲染由离线无头测试
+（`tests/test_v101_tui_ux.py`）覆盖，未在无 Python 的干净机器上实机双击验证。
+

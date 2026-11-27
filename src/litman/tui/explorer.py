@@ -27,6 +27,17 @@ class Explorer(Vertical):
         table.add_columns("相对路径", "字节", "后缀")
         self.refresh_listing()
 
+    def on_show(self) -> None:
+        self.refresh_listing()
+
+    def set_library(self, library_path) -> None:
+        """Rebind after mount, a root switch, or a new library registration."""
+        self.library_path = Path(library_path) if library_path else None
+        try:
+            self.refresh_listing()
+        except Exception:  # noqa: BLE001 - the table may not be mounted yet
+            pass
+
     def refresh_listing(self) -> None:
         table = self.query_one("#explorer-table", DataTable)
         table.clear()

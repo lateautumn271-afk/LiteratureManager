@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -171,3 +172,31 @@ def read_secret(name: str) -> str:
     if not value:
         raise PortableError("E_SECRET_MISSING", "environment variable %s is not set" % name)
     return value
+
+
+def default_portable_root() -> Path:
+    """Where the app keeps its data when no root is given.
+
+    Frozen EXE  -> the directory holding the executable (portable by design).
+    Source run  -> the repository root.
+    Never %APPDATA% / %LOCALAPPDATA%.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def save_config(paths: "PortablePaths", config: "PortableConfig") -> Path:
+    """Write settings.json (overwriting), still refusing any sensitive field."""
+    payload = config.to_dict()
+    hits = find_sensitive(payload)
+    if hits:
+        raise PortableError("E_CONFIG_SECRET",
+                            "refusing to store secret fields: %s" % ", ".join(hits))
+    target = paths.settings
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_suffix(".json.tmp")
+    staging.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8", newline="\n")
+    os.replace(staging, target)
+    return target

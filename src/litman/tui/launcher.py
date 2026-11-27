@@ -23,6 +23,9 @@ def textual_available() -> bool:
 def run(portable_root: str | None = None, *, stream=None) -> int:
     """Run the workbench. Returns a deterministic exit code instead of raising."""
     out = stream or sys.stderr
+    if portable_root is None:
+        from ..portable import default_portable_root
+        portable_root = str(default_portable_root())
     if not textual_available():
         print(INSTALL_HINT, file=out)
         return EXIT_TUI_MISSING

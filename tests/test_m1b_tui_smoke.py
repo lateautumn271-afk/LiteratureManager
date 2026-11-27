@@ -67,7 +67,8 @@ class WorkbenchSmoke(unittest.IsolatedAsyncioTestCase):
     async def test_tab_ids_are_stable(self):
         from litman.tui.app import TABS
 
-        self.assertEqual(TABS, ("pane-workbench", "pane-browse", "pane-acquire"))
+        self.assertEqual(TABS, ("pane-workbench", "pane-browse", "pane-acquire",
+                              "pane-settings", "pane-help"))
 
 
 if __name__ == "__main__":

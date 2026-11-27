@@ -25,6 +25,17 @@ class AcquisitionView(Vertical):
             "作业", "库", "阶段", "状态", "条目")
         self.refresh_jobs()
 
+    def on_show(self) -> None:
+        self.refresh_jobs()
+
+    def set_database(self, database) -> None:
+        """Rebind after mount or a portable-root switch, then repaint."""
+        self.database = database
+        try:
+            self.refresh_jobs()
+        except Exception:  # noqa: BLE001 - table may not be mounted yet
+            pass
+
     def refresh_jobs(self) -> None:
         table = self.query_one("#acquisition-table", DataTable)
         table.clear()

@@ -464,6 +464,26 @@ def cmd_export(args) -> int:
     return EXIT_OK
 
 
+def cmd_where(args) -> int:
+    """Report the default portable root and whether we are frozen (diagnostics)."""
+    import sys as _sys
+    from litman.portable import default_portable_root
+    root = default_portable_root()
+    _emit({"ok": True, "frozen": bool(getattr(_sys, "frozen", False)),
+           "portable_root": str(root), "writable": _writable_dir(root)}, args.json)
+    return EXIT_OK
+
+
+def _writable_dir(path) -> bool:
+    import tempfile as _tempfile
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with _tempfile.NamedTemporaryFile(dir=str(path), prefix=".probe-", delete=True):
+            return True
+    except OSError:
+        return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -597,6 +617,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--output", required=True)
     p_export.add_argument("--json", action="store_true")
     p_export.set_defaults(func=cmd_export)
+
+    p_where = sub.add_parser("where", help="show the default portable root (diagnostics)")
+    p_where.add_argument("--json", action="store_true")
+    p_where.set_defaults(func=cmd_where)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

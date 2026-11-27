@@ -1,0 +1,9 @@
+{
+  "tests/test_core_sec001_slice03.py": "950869a36725e48aee13485041c6b8e9f4b142ab217255a2d69b42e7172f4a01",
+  "tests/test_core_sec001_slice03_security.py": "dbb66a254582693a7d314e7f265ecb304a3eae945b4df1f93507d03609e98df5",
+  "src/literature_manager/native_boundary_contract.py": "eca04276b4f54f997307c39d80bf968bf243572a8f1956ea3908c0bf93a78353",
+  "src/literature_manager/capabilities.py": "6119a3eb1f8ad9ac6563607f154ae83e6e875f405b29187bf48ced64758f054d",
+  "src/literature_manager/native_probe_worker.py": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+  "src/literature_manager/native_readonly_probe.py": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36",
+  "src/literature_manager/core_readonly_facade.py": "2982b8662b4c88a72f859cb22a7599fd0b3d9cac3b787c31c1de54b169964404"
+}

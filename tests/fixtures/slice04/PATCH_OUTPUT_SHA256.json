@@ -1,0 +1,6 @@
+{
+  "tests/test_core_sec001_slice03.py": "950869a36725e48aee13485041c6b8e9f4b142ab217255a2d69b42e7172f4a01",
+  "tests/test_core_sec001_slice03_security.py": "dbb66a254582693a7d314e7f265ecb304a3eae945b4df1f93507d03609e98df5",
+  "src/literature_manager/native_probe_worker.py": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+  "src/literature_manager/native_readonly_probe.py": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36"
+}

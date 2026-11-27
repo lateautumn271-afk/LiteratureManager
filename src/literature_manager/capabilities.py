@@ -98,3 +98,15 @@ def inspect_core_read_only(kind: object, evidence: object):
     require_capability("read_metadata")
     from .core_readonly_facade import inspect_read_only_claim
     return inspect_read_only_claim(kind, evidence)
+
+
+def inspect_core_native_synthetic_read_only(lab_dir: object, leaf: object = "probe.txt"):
+    """Slice03 Windows native diagnostic on a fresh synthetic lab only.
+
+    Runs under the existing ``read_metadata`` gate; refuses all effect and
+    security authorization even if a real NT query returns STATUS_SUCCESS.
+    On non-Windows systems the call refuses without any native dispatch.
+    """
+    require_capability("read_metadata")
+    from .native_readonly_probe import probe_synthetic_readonly
+    return probe_synthetic_readonly(lab_dir, leaf)

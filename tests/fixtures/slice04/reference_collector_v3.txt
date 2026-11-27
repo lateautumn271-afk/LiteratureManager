@@ -1,0 +1,334 @@
+"""Windows x64 NTFS synthetic-only evidence collection for Slice03-R1.
+
+Creates new E:\\_test synthetic directories and files. Does not delete them.
+No real PDFs, library, DOI history, database, ACL or production configuration.
+Only observed results can support Reviewer evidence; formal_gate_approval=false.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import asdict
+from datetime import datetime,timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import struct
+import subprocess
+import sys
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def canonical(path):
+    raw=Path(path).read_bytes()
+    raw.decode('utf-8','strict')
+    if b'\r' in raw.replace(b'\r\n',b''):
+        raise ValueError('unexpected source EOL')
+    return hashlib.sha256(raw.replace(b'\r\n',b'\n')).hexdigest()
+
+
+def assert_ntfs_root(path):
+    # Strictly require E:\\_test, not a redirected E: drive or arbitrary path.
+    if os.path.normcase(os.path.abspath(str(path))) != os.path.normcase(r'E:\_test'):
+        raise RuntimeError('test parent must be exactly E:\\_test')
+    if not path.is_dir() or not path.exists():
+        raise RuntimeError('lab parent unavailable')
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.GetFileAttributesW.argtypes=[ctypes.c_wchar_p]
+    k.GetFileAttributesW.restype=ctypes.c_uint32
+    flags=k.GetFileAttributesW(str(path))
+    if flags == 0xFFFFFFFF or flags & 0x400:
+        raise RuntimeError('lab parent missing or reparse point')
+    volume=ctypes.create_unicode_buffer(64)
+    filesystem=ctypes.create_unicode_buffer(64)
+    k.GetVolumeInformationW.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint32,
+                                     ctypes.POINTER(ctypes.c_uint32),ctypes.POINTER(ctypes.c_uint32),
+                                     ctypes.POINTER(ctypes.c_uint32),ctypes.c_wchar_p,ctypes.c_uint32]
+    k.GetVolumeInformationW.restype=ctypes.c_int
+    serial=ctypes.c_uint32();max_component=ctypes.c_uint32();flags2=ctypes.c_uint32()
+    if not k.GetVolumeInformationW('E:\\',volume,64,ctypes.byref(serial),
+                                   ctypes.byref(max_component),ctypes.byref(flags2),filesystem,64):
+        raise RuntimeError('GetVolumeInformationW failed')
+    if filesystem.value.upper()!='NTFS':
+        raise RuntimeError('E: must be native NTFS')
+    return dict(file_system=filesystem.value,volume_serial=serial.value,
+                max_component_length=max_component.value)
+
+
+def one_case(label,call):
+    try:
+        return dict(case=label, outcome='RETURN',detail=call())
+    except Exception as exc:
+        return dict(case=label,outcome='REFUSED',error_type=type(exc).__name__,
+                    error_message=str(exc)[:256])
+
+
+def assert_attribute_probe_consistent(observation, baseline):
+    """Validate either legitimate attribute-only outcome without granting authority.
+
+    Sharing-mode denial does not by itself bar FILE_READ_ATTRIBUTES access.
+    This helper does NOT prove anchored ancestry or T1, and is only for
+    a synthetic diagnostic receipt already validated by the R1 parent.
+    """
+    if (observation.trusted_os_evidence is not False or
+            observation.authorizes_any_effect is not False or
+            observation.formal_gate_approval is not False):
+        raise RuntimeError('attribute observation claimed formal authority')
+    if observation.category == 'SUCCESS':
+        if (observation.ntstatus != '0x00000000' or
+                observation.native_status_domain != 'NTSTATUS' or
+                observation.native_call_attempted is not True or
+                observation.same_handle_identity_stable is not True or
+                observation.file_id != baseline['file_id'] or
+                observation.volume_serial != baseline['volume_serial'] or
+                observation.iosb_ntstatus != '0x00000000' or
+                observation.iosb_information != 8 or
+                observation.native_internal_index != baseline['file_id'] or
+                observation.win32_error is not None):
+            raise RuntimeError('incoherent attribute-only native success')
+    elif observation.category == 'WIN32_OPEN_FAILED':
+        if (observation.native_status_domain != 'WIN32' or
+                observation.native_call_attempted is not False or
+                observation.same_handle_identity_stable is not False or
+                observation.ntstatus is not None or
+                observation.file_id is not None or
+                observation.volume_serial is not None or
+                observation.iosb_ntstatus is not None or
+                observation.iosb_information is not None or
+                observation.native_internal_index is not None or
+                type(observation.win32_error) is not int or
+                observation.win32_error <= 0):
+            raise RuntimeError('incoherent attribute-only Win32 refusal')
+    else:
+        raise RuntimeError('unexpected category under exclusive holder: '+str(observation.category))
+
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument('--repo',required=True)
+    ap.add_argument('--lab-parent',default=r'E:\_test')
+    args=ap.parse_args()
+    if sys.platform!='win32' or struct.calcsize('P')!=8:
+        raise SystemExit('Windows x64 only; NOT_RUN on other OS/architectures')
+    repo=Path(args.repo).resolve(strict=True)
+    labparent=Path(args.lab_parent)
+    volume_info=assert_ntfs_root(labparent)
+    expected=json.loads((ROOT/'PATCH_OUTPUT_SHA256.json').read_text(encoding='utf-8'))
+    # Windows evidence requires the exact reviewed Slice03-R1 units.
+    for rel,expected_sha in expected.items():
+        file=repo/rel
+        if not file.is_file() or canonical(file)!=expected_sha:
+            raise RuntimeError('installed R1 source differs: '+rel)
+    sys.path.insert(0,str(repo/'src'))
+    from literature_manager.capabilities import inspect_core_native_synthetic_read_only
+    from literature_manager import native_readonly_probe as probe
+    from literature_manager.native_boundary_contract import BoundaryRefusal
+    from literature_manager.sec001_restricted_core import (
+        secure_delete,secure_replace,commit_repair_staged,export_archival_success,
+    )
+    git=subprocess.run(['git','-C',str(repo),'rev-parse','HEAD'],capture_output=True,text=True)
+    head=git.stdout.strip() if git.returncode==0 else 'UNAVAILABLE'
+    lab=labparent/('LM_CORE03_SYNTH_'+secrets.token_hex(16))
+    lab.mkdir(exist_ok=False)
+    p=lab/'probe.txt'
+    with p.open('xb') as f:f.write(b'Slice03-R1 isolated synthetic Windows x64 NTFS metadata query\r\n')
+    pre=digest(p)
+    results=[]
+    obj=inspect_core_native_synthetic_read_only(str(lab),'probe.txt')
+    positive=asdict(obj)
+    positive.update(authorizes_any_effect=obj.authorizes_any_effect,
+                    trusted_os_evidence=obj.trusted_os_evidence,
+                    formal_gate_approval=obj.formal_gate_approval)
+    if not (obj.category=='SUCCESS' and obj.ntstatus=='0x00000000'
+            and obj.iosb_ntstatus=='0x00000000' and obj.iosb_information==8
+            and obj.native_internal_index==obj.file_id and obj.file_id>0
+            and obj.same_handle_identity_stable and obj.worker_pid>0
+            and not obj.trusted_os_evidence and not obj.authorizes_any_effect
+            and not obj.formal_gate_approval):
+        raise RuntimeError('native positive did not satisfy read-only ABI contract')
+    results.append(dict(case='native_positive',outcome='PASS',detail=positive,
+                        evidence_type='REAL_WINDOWS_NTQUERY'))
+
+    # F02 syscall-before-dispatch refusal: patch the caller's function in this
+    # *test process* so a mistaken call would increment a counter. No native
+    # syscall can be reached when the invalid leaf is refused.
+    unsafe=['..','probe.txt.','probe.txt:ads','CON','a\\b','\ud800']
+    with patch.object(probe,'_invoke_worker') as dispatch:
+        for leaf in unsafe:
+            try:inspect_core_native_synthetic_read_only(str(lab),leaf)
+            except (BoundaryRefusal,probe.NativeProbeRefusal):pass
+            else:raise RuntimeError('unsafe leaf unexpectedly accepted')
+        if dispatch.call_count!=0:
+            raise RuntimeError('invalid leaf unexpectedly dispatched worker')
+    results.append(dict(case='invalid_names_no_worker_dispatch',outcome='PASS',
+                        count=len(unsafe),dispatch_count=0,evidence_type='TEST_SPY'))
+
+    # A new synthetic lab deliberately lacks probe.txt; the worker must refuse.
+    empty=labparent/('LM_CORE03_SYNTH_'+secrets.token_hex(16))
+    empty.mkdir(exist_ok=False)
+    empty_run=one_case('missing_synthetic_probe_file',lambda:
+                       asdict(inspect_core_native_synthetic_read_only(str(empty))))
+    if empty_run['outcome']!='REFUSED':
+        raise RuntimeError('missing file did not fail closed')
+    results.append(dict(**empty_run,evidence_type='REAL_WINDOWS_PREOPEN_REFUSAL'))
+
+    # Separate data-share denial from metadata access semantics. Windows
+    # explicitly exempts attribute access from FILE_SHARE_READ/WRITE/DELETE.
+    # A metadata-only holder would not establish the required
+    # data-read conflict. We therefore hold GENERIC_READ in this synthetic lab.
+    # The production Worker still requests only FILE_READ_ATTRIBUTES.
+    # A second GENERIC_READ must be denied because the holder requests
+    # GENERIC_READ with share=0.
+    k=ctypes.WinDLL('kernel32',use_last_error=True)
+    k.CreateFileW.argtypes=[ctypes.c_wchar_p,ctypes.c_uint32,ctypes.c_uint32,
+                            ctypes.c_void_p,ctypes.c_uint32,ctypes.c_uint32,
+                            ctypes.c_void_p]
+    k.CreateFileW.restype=ctypes.c_void_p
+    k.CloseHandle.argtypes=[ctypes.c_void_p]
+    k.CloseHandle.restype=ctypes.c_int
+    invalid=ctypes.c_void_p(-1).value
+    # Exclusive DATA-reader holder: metadata-only (0x80) cannot establish the
+    # data-read sharing conflict this experiment is intended to demonstrate.
+    # GENERIC_READ + share=0 is deliberately LIMITED TO THIS SYNTHETIC LAB.
+    held_access=0x80000000  # GENERIC_READ
+    held_share=0
+    held=k.CreateFileW(str(p),held_access,held_share,None,3,0x00200000,None)
+    if not held or held == invalid:
+        raise RuntimeError('exclusive synthetic data-read holder open failed; win32='+str(ctypes.get_last_error()))
+    try:
+        requested_access=0x80000000  # GENERIC_READ
+        requested_share=0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        data_read=k.CreateFileW(str(p),requested_access,requested_share,None,3,0x00200000,None)
+        data_read_error=int(ctypes.get_last_error()) if not data_read or data_read==invalid else None
+        print('SHARE_ACCESS_V3_RAW='+json.dumps(dict(
+            holder_access='GENERIC_READ',holder_share_mode=held_share,
+            second_access='GENERIC_READ',second_share_mode=requested_share,
+            second_handle_opened=bool(data_read and data_read!=invalid),
+            second_win32_error=data_read_error),sort_keys=True),flush=True)
+        if data_read and data_read!=invalid:
+            k.CloseHandle(data_read)
+            raise RuntimeError('data-reader sharing test did not conflict (unexpected); preserve lab')
+        if data_read_error!=32:
+            raise RuntimeError('GENERIC_READ denial is not ERROR_SHARING_VIOLATION: '+str(data_read_error))
+        attribute_observation=inspect_core_native_synthetic_read_only(str(lab))
+        assert_attribute_probe_consistent(attribute_observation,positive)
+    finally:
+        k.CloseHandle(held)
+    results.append(dict(case='real_win32_data_read_sharing_conflict',outcome='PASS',
+                        detail=dict(generic_read_requested=True,second_handle_opened=False,
+                                    holder_access='GENERIC_READ',holder_share_mode=0,
+                                    second_access='GENERIC_READ',second_share_mode=7,
+                                    win32_error=data_read_error,expected_error='ERROR_SHARING_VIOLATION'),
+                        evidence_type='REAL_WINDOWS_CREATEFILE'))
+    attribute_detail=asdict(attribute_observation)
+    attribute_detail.update(authorizes_any_effect=attribute_observation.authorizes_any_effect,
+                            trusted_os_evidence=attribute_observation.trusted_os_evidence,
+                            formal_gate_approval=attribute_observation.formal_gate_approval)
+    results.append(dict(case='attribute_only_worker_under_exclusive_holder',outcome='PASS',
+                        detail=attribute_detail,evidence_type='REAL_WINDOWS_ATTR_ONLY_WORKER'))
+    print('SHARE_ACCESS_V3='+json.dumps(dict(data_read_error=data_read_error,
+          attribute_worker_category=attribute_observation.category),sort_keys=True))
+
+    # Actual module-shadow injection: create a fake same-name package in a
+    # throwaway CWD and inherited PYTHONPATH. The isolated pinned worker must
+    # ignore it and still query the real lab object successfully.
+    evil=lab/'fake_cwd';evil.mkdir()
+    pkg=evil/'literature_manager';pkg.mkdir()
+    (pkg/'__init__.py').write_text('',encoding='utf-8')
+    fake_marker = evil/'FAKE_WORKER_EXECUTED'
+    (pkg/'native_probe_worker.py').write_text(
+        'from pathlib import Path\nPath('+repr(str(fake_marker))+').write_text("yes")\n'
+        'print("spoofed")\n',encoding='utf-8')
+    cwd=os.getcwd();envpath=os.environ.get('PYTHONPATH')
+    try:
+        os.chdir(evil);os.environ['PYTHONPATH']=str(evil)
+        shadow_obj=inspect_core_native_synthetic_read_only(str(lab))
+    finally:
+        os.chdir(cwd)
+        if envpath is None:os.environ.pop('PYTHONPATH',None)
+        else:os.environ['PYTHONPATH']=envpath
+    if (evil/'FAKE_WORKER_EXECUTED').exists() or shadow_obj.category!='SUCCESS':
+        raise RuntimeError('child-worker shadow injection not rejected')
+    results.append(dict(case='actual_child_worker_shadow_negative',outcome='PASS',
+                        fake_executed=False,source_sha256=shadow_obj.worker_source_sha256,
+                        worker_pid=shadow_obj.worker_pid,evidence_type='REAL_CHILD_PROCESS'))
+
+    # Synthetic negative-only tests: these simulate a process failure and
+    # a pending status; they are NOT native asynchronous success evidence.
+    with patch.object(probe,'_invoke_worker',return_value=probe._WorkerRun(5,'','',999)):
+        fail=one_case('simulated_process_failure',lambda:
+                      asdict(inspect_core_native_synthetic_read_only(str(lab))))
+    if fail['outcome']!='REFUSED':raise RuntimeError('child failure accepted')
+    results.append(dict(**fail,evidence_type='SYNTHETIC_NEGATIVE'))
+    pinned = probe._reviewed_sources()
+    simulated_pending = dict(
+        schema='LM-CORE03-NATIVE-OBS-R1',category='PENDING',
+        native_status_domain='NTSTATUS',native_call_attempted=True,
+        ntstatus='0x00000103',file_id=positive['file_id'],
+        volume_serial=positive['volume_serial'],same_handle_identity_stable=True,
+        iosb_ntstatus=None,iosb_information=None,native_internal_index=None,
+        win32_error=None,
+        provenance=dict(
+            pid=999,python_executable=sys.executable,
+            worker_path=str(pinned['paths']['worker']),
+            worker_sha256=pinned['hashes']['worker'],
+            probe_sha256=pinned['hashes']['probe'],
+            contract_sha256=pinned['hashes']['contract'],
+            isolated=True,no_site=True,
+        ),
+    )
+    with patch.object(probe,'_invoke_worker',return_value=probe._WorkerRun(0,json.dumps(simulated_pending),'',999)):
+        pending=one_case('simulated_status_pending_receipt',lambda:
+                         asdict(inspect_core_native_synthetic_read_only(str(lab))))
+    if pending['outcome']!='REFUSED':raise RuntimeError('STATUS_PENDING was accepted')
+    results.append(dict(**pending,evidence_type='SYNTHETIC_NEGATIVE'))
+
+    # All observed files must remain byte-exact unchanged.
+    if digest(p)!=pre:raise RuntimeError('synthetic probe changed')
+    for effect in (secure_delete,secure_replace,commit_repair_staged,export_archival_success):
+        try:effect('synthetic')
+        except Exception:pass
+        else:raise RuntimeError('unexpected destructive capability')
+    units={rel:dict(raw_sha256=digest(repo/rel),canonical_sha256=canonical(repo/rel))
+           for rel in sorted(expected)}
+    report=dict(
+        collector_script_sha256=digest(Path(__file__)),
+        schema='LM-CORE03-R1-WINDOWS-EVIDENCE-v3',
+        evidence_collector_revision='SHARE_ACCESS_DATA_HOLDER_FIX_V3',
+        generated_utc=datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
+        git_head=head,root=str(repo),synthetic_lab=str(lab),empty_synthetic_lab=str(empty),
+        synthetic_only=True,lab_files_preserved=True,
+        windows_version=str(sys.getwindowsversion()),platform=platform.platform(),
+        python_version=sys.version,python_executable=sys.executable,
+        python_executable_sha256=digest(sys.executable),
+        process_pid=os.getpid(),bits=struct.calcsize('P')*8,volume=volume_info,
+        source_units=units,positive_sha256_before_after_equal=True,
+        positive_probe_sha256=pre,results=results,
+        reviewer_independence='NOT_ESTABLISHED',
+        production_effect='NONE',authorizes_any_effect=False,
+        trusted_os_evidence=False,formal_gate_approval=False,
+        gates=dict(SEC001='RED_BLOCKED',G2_SAFE_REPLACE='BLOCKED',
+                   G2_TOCTOU='BLOCKED',T1='NOT_PROVEN',
+                   P1='NOT_CLOSED',P2='BLOCKED_B2'),
+    )
+    out=lab/'SLICE03_R1_WINDOWS_EVIDENCE.json'
+    with out.open('x',encoding='utf-8') as f:json.dump(report,f,ensure_ascii=False,indent=2)
+    print('EVIDENCE_PATH='+str(out))
+    print('RESULTS='+str([(r['case'],r['outcome']) for r in results]))
+    print('WINDOWS_NATIVE_R1_V3_LAB_PASS_NOT_GATE_APPROVAL')
+
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:
+        print('BLOCKED_NATIVE_EVIDENCE:',repr(exc),file=sys.stderr)
+        raise SystemExit(2)

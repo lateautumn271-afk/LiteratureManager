@@ -1,0 +1,166 @@
+{
+  "collector_script_sha256": "97000a987a4e3bfe862c29b5f8df7c42fd4cd44f64a45a7e1b7d66a481d5c146",
+  "schema": "LM-CORE03-R1-WINDOWS-EVIDENCE-v3",
+  "evidence_collector_revision": "SHARE_ACCESS_DATA_HOLDER_FIX_V3",
+  "generated_utc": "2026-11-01T09:26:00.625075Z",
+  "git_head": "618c9874d8fe583f2d4a420bf1cfc4f867385246",
+  "root": "E:\\__Matters__\\LiteratureManager",
+  "synthetic_lab": "E:\\_test\\LM_CORE03_SYNTH_2abdcea1c36f1bbffd835d08c0567dcf",
+  "empty_synthetic_lab": "E:\\_test\\LM_CORE03_SYNTH_8126f0a610f14ad62782a6dbe2efdfd3",
+  "synthetic_only": true,
+  "lab_files_preserved": true,
+  "windows_version": "sys.getwindowsversion(major=10, minor=0, build=22631, platform=2, service_pack='')",
+  "platform": "Windows-10-10.0.22631-SP0",
+  "python_version": "3.11.16 (main, Aug 14 2026, 00:25:50) [MSC v.1944 64 bit (AMD64)]",
+  "python_executable": "E:\\Softwares\\Python-3.11.16\\PCbuild\\amd64\\python.exe",
+  "python_executable_sha256": "33642177ec1e912dcf8568d5e062fb61a1f0f0925733003d7c95501a8b332c50",
+  "process_pid": 7588,
+  "bits": 64,
+  "volume": {
+    "file_system": "NTFS",
+    "volume_serial": 385765411,
+    "max_component_length": 255
+  },
+  "source_units": {
+    "src/literature_manager/native_probe_worker.py": {
+      "raw_sha256": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+      "canonical_sha256": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f"
+    },
+    "src/literature_manager/native_readonly_probe.py": {
+      "raw_sha256": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36",
+      "canonical_sha256": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36"
+    },
+    "tests/test_core_sec001_slice03.py": {
+      "raw_sha256": "950869a36725e48aee13485041c6b8e9f4b142ab217255a2d69b42e7172f4a01",
+      "canonical_sha256": "950869a36725e48aee13485041c6b8e9f4b142ab217255a2d69b42e7172f4a01"
+    },
+    "tests/test_core_sec001_slice03_security.py": {
+      "raw_sha256": "dbb66a254582693a7d314e7f265ecb304a3eae945b4df1f93507d03609e98df5",
+      "canonical_sha256": "dbb66a254582693a7d314e7f265ecb304a3eae945b4df1f93507d03609e98df5"
+    }
+  },
+  "positive_sha256_before_after_equal": true,
+  "positive_probe_sha256": "7ef906c04b5eb7a220c86d0c673d607d09fbef6783a31bfac0368901c369d2ae",
+  "results": [
+    {
+      "case": "native_positive",
+      "outcome": "PASS",
+      "detail": {
+        "category": "SUCCESS",
+        "ntstatus": "0x00000000",
+        "native_status_domain": "NTSTATUS",
+        "native_call_attempted": true,
+        "file_id": 281474977172508,
+        "volume_serial": 385765411,
+        "same_handle_identity_stable": true,
+        "worker_exit_code": 0,
+        "iosb_ntstatus": "0x00000000",
+        "iosb_information": 8,
+        "native_internal_index": 281474977172508,
+        "win32_error": null,
+        "worker_pid": 8364,
+        "worker_source_sha256": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+        "probe_source_sha256": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36",
+        "contract_source_sha256": "eca04276b4f54f997307c39d80bf968bf243572a8f1956ea3908c0bf93a78353",
+        "worker_path": "E:\\__Matters__\\LiteratureManager\\src\\literature_manager\\native_probe_worker.py",
+        "python_executable": "E:\\Softwares\\Python-3.11.16\\PCbuild\\amd64\\python.exe",
+        "authorizes_any_effect": false,
+        "trusted_os_evidence": false,
+        "formal_gate_approval": false
+      },
+      "evidence_type": "REAL_WINDOWS_NTQUERY"
+    },
+    {
+      "case": "invalid_names_no_worker_dispatch",
+      "outcome": "PASS",
+      "count": 6,
+      "dispatch_count": 0,
+      "evidence_type": "TEST_SPY"
+    },
+    {
+      "case": "missing_synthetic_probe_file",
+      "outcome": "REFUSED",
+      "error_type": "NativeProbeRefusal",
+      "error_message": "native worker exited unsuccessfully or produced oversized receipt",
+      "evidence_type": "REAL_WINDOWS_PREOPEN_REFUSAL"
+    },
+    {
+      "case": "real_win32_data_read_sharing_conflict",
+      "outcome": "PASS",
+      "detail": {
+        "generic_read_requested": true,
+        "second_handle_opened": false,
+        "holder_access": "GENERIC_READ",
+        "holder_share_mode": 0,
+        "second_access": "GENERIC_READ",
+        "second_share_mode": 7,
+        "win32_error": 32,
+        "expected_error": "ERROR_SHARING_VIOLATION"
+      },
+      "evidence_type": "REAL_WINDOWS_CREATEFILE"
+    },
+    {
+      "case": "attribute_only_worker_under_exclusive_holder",
+      "outcome": "PASS",
+      "detail": {
+        "category": "SUCCESS",
+        "ntstatus": "0x00000000",
+        "native_status_domain": "NTSTATUS",
+        "native_call_attempted": true,
+        "file_id": 281474977172508,
+        "volume_serial": 385765411,
+        "same_handle_identity_stable": true,
+        "worker_exit_code": 0,
+        "iosb_ntstatus": "0x00000000",
+        "iosb_information": 8,
+        "native_internal_index": 281474977172508,
+        "win32_error": null,
+        "worker_pid": 20824,
+        "worker_source_sha256": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+        "probe_source_sha256": "b0db3afb45f61b3602927425a9139bce2a5c9152c6af9ea819347afba275ed36",
+        "contract_source_sha256": "eca04276b4f54f997307c39d80bf968bf243572a8f1956ea3908c0bf93a78353",
+        "worker_path": "E:\\__Matters__\\LiteratureManager\\src\\literature_manager\\native_probe_worker.py",
+        "python_executable": "E:\\Softwares\\Python-3.11.16\\PCbuild\\amd64\\python.exe",
+        "authorizes_any_effect": false,
+        "trusted_os_evidence": false,
+        "formal_gate_approval": false
+      },
+      "evidence_type": "REAL_WINDOWS_ATTR_ONLY_WORKER"
+    },
+    {
+      "case": "actual_child_worker_shadow_negative",
+      "outcome": "PASS",
+      "fake_executed": false,
+      "source_sha256": "6ac36a9c12843879ea867452a7f59aea8ebc9a2704b68030efb27eb2fb82df8f",
+      "worker_pid": 10060,
+      "evidence_type": "REAL_CHILD_PROCESS"
+    },
+    {
+      "case": "simulated_process_failure",
+      "outcome": "REFUSED",
+      "error_type": "NativeProbeRefusal",
+      "error_message": "native worker exited unsuccessfully or produced oversized receipt",
+      "evidence_type": "SYNTHETIC_NEGATIVE"
+    },
+    {
+      "case": "simulated_status_pending_receipt",
+      "outcome": "REFUSED",
+      "error_type": "NativeProbeRefusal",
+      "error_message": "STATUS_PENDING is never final evidence",
+      "evidence_type": "SYNTHETIC_NEGATIVE"
+    }
+  ],
+  "reviewer_independence": "NOT_ESTABLISHED",
+  "production_effect": "NONE",
+  "authorizes_any_effect": false,
+  "trusted_os_evidence": false,
+  "formal_gate_approval": false,
+  "gates": {
+    "SEC001": "RED_BLOCKED",
+    "G2_SAFE_REPLACE": "BLOCKED",
+    "G2_TOCTOU": "BLOCKED",
+    "T1": "NOT_PROVEN",
+    "P1": "NOT_CLOSED",
+    "P2": "BLOCKED_B2"
+  }
+}

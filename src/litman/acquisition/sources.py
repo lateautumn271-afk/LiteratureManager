@@ -81,6 +81,7 @@ class SourceResult:
     candidates: list = field(default_factory=list)
     detail: str = ""
     skipped: bool = False
+    http_status: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -134,10 +135,14 @@ class OpenAlexSourceAdapter:
         outcome = oa_discovery.discover(request, self.transport,
                                         clock=lambda: datetime.now(timezone.utc),
                                         cancelled=lambda: False)
+        status = getattr(outcome, "http_status", None)
         if outcome.code == "DOI_MISMATCH":
-            return SourceResult(self.name, "DOI_MISMATCH", [], "response DOI differs; no candidates")
+            return SourceResult(self.name, "DOI_MISMATCH", [], "response DOI differs; no candidates",
+                                http_status=status)
         if outcome.code != "CANDIDATES":
-            return SourceResult(self.name, outcome.code, [], outcome.code)
+            return SourceResult(self.name, outcome.code, [],
+                                "unexpected response body (status=%s)" % status,
+                                http_status=status)
         rows = []
         for location in getattr(outcome, "locations", ()) or ():
             url = getattr(location, "pdf_url", None) or getattr(location, "landing_page_url", None)
@@ -197,7 +202,9 @@ class SourceChain:
                 attempt += 1
                 result = adapter.fetch(**kwargs)
                 trail.append({"source": adapter.name, "code": result.code,
-                              "attempt": attempt, "skipped": result.skipped})
+                              "attempt": attempt, "skipped": result.skipped,
+                              "http_status": result.http_status,
+                              "detail": result.detail[:160]})
                 if result.ok or result.code not in RETRYABLE_CODES or attempt >= self.max_attempts:
                     break
                 self.sleep(min(2.0 ** attempt, 8.0))

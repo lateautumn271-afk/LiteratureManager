@@ -40,14 +40,14 @@
 | A-29 | Windows EXE 与源码版行为对比 | COVERED_AUTOMATED | `docs/A29_EXE_PARITY_REPORT.md` + `tools/verify_exe_vs_source_a29.py`（实测 6/6 一致） | 仅覆盖 CLI 链路与离线场景；TUI、无 Python 机器、代码签名未验证 |
 | A-30 | 大规模扫描性能基准报告 | COVERED_AUTOMATED | `docs/BENCHMARK_A30_REPORT.md` + `tools/benchmark_scan_a30.py` + `test_m5b_closing_gaps.py::BenchmarkSmoke` | 2,000 文件实测 2.13 s / 峰值 128 KiB（`tracemalloc` 口径）；语料为合成，无并发与冷缓存测量 |
 | A-31 | 零背景新用户隔离演练 | COVERED_AUTOMATED | `test_m5a_migration_export_and_docs.py::ZeroBackgroundDrill.test_init_to_export_with_samples_only` | 仅覆盖离线链路（不含真实下载） |
-| A-32 | 真实外部来源实测 | PARTIAL | `test_m2_download_and_resume.py::SourceChainOrdering.*` | 只对 `127.0.0.1` 本地模拟源验证；真实 OpenAlex/Europe PMC 等未在授权范围内发起请求 |
+| A-32 | 真实外部来源实测 | **PARTIAL** | `docs/A32_LIVE_OA_TRIAL_REPORT.md`（`tools/verify_live_oa_a32.py --execute`）+ `test_m2_download_and_resume.py::SourceChainOrdering.*` | 已真实发起 2 次有界元数据 GET（经 `127.0.0.1:55804` Mihomo 代理，TLS 校验开启、无密钥）：`scihub` 正确 `SKIPPED_DISABLED` 不阻断；但 OpenAlex 返回 `INVALID_RESPONSE`（响应非预期 JSON），2 条 DOI 均 0 候选，**未进入下载/M3/M4/M5**。反例的 `DOI_MISMATCH` 未获验证 |
 
 ## 统计
 
 | 状态 | 数量 |
 |---|---:|
 | `COVERED_AUTOMATED` | **31** |
-| `PARTIAL` | **1**（A-32） |
+| `PARTIAL` | **1**（A-32，阻断于元数据解析，非下载） |
 | `PENDING_M5B` | **0** |
 | 合计 | **32** |
 
@@ -58,3 +58,5 @@
 3. **A-30 的语料是合成的**（最小 PDF 壳），2,000 文件 2.13 s 不代表真实论文库；报告里已标注无并发、无冷缓存测量。
 
 > 任何「A-01～A-32 全部通过」的表述都不成立：A-32 仍是 PARTIAL，A-29 的覆盖范围有明确边界。
+
+4. **A-32 的阻断点在元数据，不在下载**：真实链路跑到「来源链 + 官方元数据查询」即失败（`INVALID_RESPONSE`），PDF 候选数为 0。因此本报告**不能**用来支持「公开 OA 下载不可用」的结论，也不能支持「DOI_MISMATCH 已验证」。

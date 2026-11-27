@@ -276,6 +276,46 @@ def cmd_cleanup_parts(args) -> int:
     return EXIT_OK
 
 
+EXIT_NEED_REVIEW = 6
+EXIT_INVALID_PDF = 7
+
+
+def cmd_validate(args) -> int:
+    from litman.validation import WorkTarget, ValidationBackendUnavailable, validate_candidate
+
+    path = Path(args.file).expanduser()
+    if not path.is_file():
+        _emit({"ok": False, "error": "E_INPUT_MISSING", "detail": str(path)}, args.json)
+        return EXIT_INVALID
+
+    target = WorkTarget(doi=args.doi, title=args.title, first_author_family=args.author,
+                        year=args.year, kind=args.kind, isbn=args.isbn, edition=args.edition)
+
+    db = None
+    try:
+        if args.portable_root:
+            db = _open_db(args)
+        outcome = validate_candidate(path, target, db=db)
+    except ValidationBackendUnavailable as exc:
+        _emit({"ok": False, "error": exc.code, "detail": str(exc)}, args.json)
+        return EXIT_INVALID
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+
+    payload = {"ok": outcome.passed, "file": path.name, **outcome.as_dict()}
+    _emit(payload, args.json)
+    if outcome.decision == "VERIFIED":
+        return EXIT_OK
+    if outcome.decision == "INVALID_PDF":
+        return EXIT_INVALID_PDF
+    return EXIT_NEED_REVIEW
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -335,6 +375,19 @@ def build_parser() -> argparse.ArgumentParser:
         sub_parser.add_argument("--portable-root", required=True)
         sub_parser.add_argument("--json", action="store_true")
         sub_parser.set_defaults(func=func)
+
+    p_validate = sub.add_parser("validate", help="dual PDF validation (technical + identity)")
+    p_validate.add_argument("--file", required=True)
+    p_validate.add_argument("--doi", default=None)
+    p_validate.add_argument("--title", default=None)
+    p_validate.add_argument("--author", default=None)
+    p_validate.add_argument("--year", type=int, default=None)
+    p_validate.add_argument("--kind", choices=["ARTICLE", "BOOK", "CHAPTER"], default="ARTICLE")
+    p_validate.add_argument("--isbn", default=None)
+    p_validate.add_argument("--edition", default=None)
+    p_validate.add_argument("--portable-root", default=None)
+    p_validate.add_argument("--json", action="store_true")
+    p_validate.set_defaults(func=cmd_validate)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

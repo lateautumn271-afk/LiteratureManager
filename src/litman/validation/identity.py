@@ -1,0 +1,208 @@
+"""Second gate: bibliographic identity, with the evidence spelled out (R1-03/R3-12C/R6-38C).
+
+Never returns a bare score. Every decision carries the extracted values and the
+field-level comparisons that produced it, so a reviewer can re-check by hand.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+from ..intake import doi as doi_mod
+
+KINDS = ("ARTICLE", "BOOK", "CHAPTER")
+TITLE_MATCH_THRESHOLD = 0.85
+
+ISBN10 = re.compile(r"\b(\d{9}[\dXx])\b")
+ISBN13 = re.compile(r"\b(97[89]\d{10})\b")
+EDITION = re.compile(r"\b(\d{1,2})\s*(?:st|nd|rd|th)?\s*(?:ed\.?|edition)\b|第\s*(\d{1,2})\s*版", re.I)
+CHAPTER = re.compile(r"^\s*(chapter|ch\.)\s*(\d{1,3})\b", re.I | re.M)
+YEAR = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
+
+
+@dataclass(frozen=True)
+class WorkTarget:
+    doi: str | None = None
+    title: str | None = None
+    first_author_family: str | None = None
+    year: int | None = None
+    kind: str = "ARTICLE"
+    isbn: str | None = None
+    edition: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise ValueError("kind must be one of %s" % (KINDS,))
+
+
+@dataclass
+class IdentityResult:
+    method: str
+    evidence: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return {"method": self.method, "evidence": self.evidence}
+
+
+def _fold(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _words(text: str) -> list:
+    return [w for w in re.split(r"[^0-9a-z\u4e00-\u9fff]+", _fold(text)) if w]
+
+
+def title_similarity(left: str | None, right: str | None) -> float:
+    """Token-containment ratio; deliberately conservative and explainable."""
+    a, b = _words(left or ""), _words(right or "")
+    if not a or not b:
+        return 0.0
+    left_set, right_set = set(a), set(b)
+    overlap = len(left_set & right_set)
+    return overlap / max(len(left_set), len(right_set))
+
+
+def normalize_isbn(value: str | None) -> str | None:
+    if not value:
+        return None
+    digits = re.sub(r"[^0-9Xx]", "", value).upper()
+    if len(digits) == 10:
+        total = sum((10 - index) * (10 if ch == "X" else int(ch)) for index, ch in enumerate(digits))
+        if total % 11:
+            return None
+        body = "978" + digits[:9]
+        check = (10 - sum((1 if i % 2 == 0 else 3) * int(ch) for i, ch in enumerate(body)) % 10) % 10
+        return body + str(check)
+    if len(digits) == 13:
+        total = sum((1 if index % 2 == 0 else 3) * int(ch) for index, ch in enumerate(digits))
+        return digits if total % 10 == 0 else None
+    return None
+
+
+def extract_dois(text: str) -> list:
+    found = []
+    for line in (text or "").splitlines():
+        for item in doi_mod.normalize_line(line):
+            if item.key and item.key not in found:
+                found.append(item.key)
+    return found
+
+
+def extract_isbns(text: str) -> list:
+    values = []
+    for pattern in (ISBN13, ISBN10):
+        for match in pattern.findall(text or ""):
+            normal = normalize_isbn(match)
+            if normal and normal not in values:
+                values.append(normal)
+    return values
+
+
+def extract_editions(text: str) -> list:
+    found = []
+    for match in EDITION.finditer(text or ""):
+        number = match.group(1) or match.group(2)
+        if number and int(number) not in found:
+            found.append(int(number))
+    return found
+
+
+def has_chapter_marker(text: str) -> bool:
+    return bool(CHAPTER.search(text or ""))
+
+
+def _corpus(metadata: dict, text_sample: str) -> str:
+    parts = [str(value) for value in (metadata or {}).values() if value]
+    parts.append(text_sample or "")
+    return "\n".join(parts)
+
+
+def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
+                      *, page_count: int = 0, has_text_layer: bool = True) -> IdentityResult:
+    corpus = _corpus(metadata, text_sample)
+    dois = extract_dois(corpus)
+    isbns = extract_isbns(corpus)
+    editions = extract_editions(corpus)
+    chapter = has_chapter_marker(text_sample or corpus)
+
+    target_doi = (target.doi or "").strip().lower() or None
+    target_isbn = normalize_isbn(target.isbn)
+    target_edition = None
+    if target.edition:
+        parsed = extract_editions(str(target.edition))
+        target_edition = parsed[0] if parsed else None
+
+    # Compare the title against the metadata title and against each short line,
+    # then keep the best score: comparing against the whole page would dilute it.
+    candidates = []
+    meta_title = str((metadata or {}).get("title") or "").strip()
+    if meta_title:
+        candidates.append(meta_title)
+    for line in (text_sample or "").splitlines():
+        line = line.strip()
+        if 0 < len(line) <= 300:
+            candidates.append(line)
+    title_score = max((title_similarity(target.title, c) for c in candidates), default=0.0)
+    author_hit = bool(target.first_author_family) and \
+        _fold(target.first_author_family) in _fold(corpus)
+    year_hit = bool(target.year) and str(target.year) in corpus
+    isbn_hit = bool(target_isbn) and target_isbn in isbns
+
+    evidence = {
+        "target": {"doi": target_doi, "title": target.title, "kind": target.kind,
+                   "isbn": target_isbn, "edition": target_edition,
+                   "year": target.year, "first_author_family": target.first_author_family},
+        "extracted": {"dois": dois, "isbns": isbns, "editions": editions,
+                      "chapter_marker": chapter, "page_count": page_count,
+                      "has_text_layer": has_text_layer},
+        "fields": {"title_similarity": round(title_score, 4),
+                   "title_threshold": TITLE_MATCH_THRESHOLD,
+                   "author_family_found": author_hit, "year_found": year_hit,
+                   "isbn_matched": isbn_hit},
+    }
+
+    if not has_text_layer:
+        evidence["reason"] = "no_text_layer"
+        return IdentityResult("INSUFFICIENT_EVIDENCE", evidence)
+
+    # --- conflicts first: a conflict is never downgraded to "match" -----------
+    if target_doi and dois and target_doi not in dois:
+        evidence["reason"] = "doi_conflict"
+        evidence["conflict"] = {"target_doi": target_doi, "found_dois": dois}
+        return IdentityResult("CONFLICT", evidence)
+
+    if target.kind == "BOOK" and chapter:
+        evidence["reason"] = "kind_conflict"
+        evidence["conflict"] = {"target_kind": "BOOK", "candidate_looks_like": "CHAPTER"}
+        return IdentityResult("CONFLICT", evidence)
+
+    if target.kind == "CHAPTER" and not chapter and target_edition and editions:
+        evidence["reason"] = "kind_conflict"
+        evidence["conflict"] = {"target_kind": "CHAPTER", "candidate_looks_like": "BOOK"}
+        return IdentityResult("CONFLICT", evidence)
+
+    if target_edition is not None and editions and target_edition not in editions:
+        evidence["reason"] = "edition_conflict"
+        evidence["conflict"] = {"target_edition": target_edition, "found": editions}
+        return IdentityResult("CONFLICT", evidence)
+
+    if target_isbn and isbns and target_isbn not in isbns:
+        evidence["reason"] = "isbn_conflict"
+        evidence["conflict"] = {"target_isbn": target_isbn, "found": isbns}
+        return IdentityResult("CONFLICT", evidence)
+
+    # --- positive identification ---------------------------------------------
+    if target_doi and target_doi in dois:
+        evidence["reason"] = "doi_match"
+        return IdentityResult("MATCHED_BY_DOI", evidence)
+
+    title_ok = title_score >= TITLE_MATCH_THRESHOLD
+    if (title_ok and author_hit and year_hit) or (isbn_hit and (title_ok or author_hit)):
+        evidence["reason"] = "composite_evidence"
+        return IdentityResult("MATCHED_BY_COMPOSITE_EVIDENCE", evidence)
+
+    evidence["reason"] = "insufficient_fields"
+    return IdentityResult("INSUFFICIENT_EVIDENCE", evidence)

@@ -145,3 +145,17 @@ CREATE TABLE IF NOT EXISTS backups (
     created_at TEXT NOT NULL,
     note       TEXT
 );
+
+CREATE TABLE IF NOT EXISTS validation_cache (
+    sha256            TEXT NOT NULL,
+    validator_version TEXT NOT NULL,
+    status            TEXT NOT NULL,
+    page_count        INTEGER NOT NULL,
+    has_text_layer    INTEGER NOT NULL,
+    is_image_scan     INTEGER NOT NULL,
+    anomalies_json    TEXT NOT NULL,
+    metadata_json     TEXT NOT NULL,
+    text_sample       TEXT NOT NULL,
+    checked_at        TEXT NOT NULL,
+    PRIMARY KEY (sha256, validator_version)
+);

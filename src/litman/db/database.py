@@ -405,3 +405,56 @@ class Database:
             "SELECT id, doi_key, source, stage, state, attempts, error_code FROM job_items"
             " WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
         return [dict(row) for row in rows]
+
+
+
+    # -- M3: validation cache and identity evidence ------------------------
+
+    def get_validation_cache(self, sha256: str, validator_version: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT status, page_count, has_text_layer, is_image_scan, anomalies_json,"
+            " metadata_json, text_sample FROM validation_cache"
+            " WHERE sha256 = ? AND validator_version = ?", (sha256, validator_version)).fetchone()
+        if row is None:
+            return None
+        return {"status": row["status"], "page_count": row["page_count"],
+                "has_text_layer": row["has_text_layer"], "is_image_scan": row["is_image_scan"],
+                "anomalies": json.loads(row["anomalies_json"]),
+                "metadata": json.loads(row["metadata_json"]),
+                "text_sample": row["text_sample"]}
+
+    def put_validation_cache(self, *, sha256: str, validator_version: str, status: str,
+                             page_count: int, has_text_layer: bool, is_image_scan: bool,
+                             anomalies, metadata, text_sample: str) -> None:
+        with self.tx():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO validation_cache (sha256, validator_version, status,"
+                " page_count, has_text_layer, is_image_scan, anomalies_json, metadata_json,"
+                " text_sample, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sha256, validator_version, status, int(page_count), int(bool(has_text_layer)),
+                 int(bool(is_image_scan)), json.dumps(list(anomalies or [])),
+                 json.dumps(dict(metadata or {}), sort_keys=True), text_sample or "", _now()))
+
+    def record_identity_evidence(self, work_id, method: str, evidence) -> int:
+        if method not in ("MATCHED_BY_DOI", "MATCHED_BY_COMPOSITE_EVIDENCE",
+                          "CONFLICT", "INSUFFICIENT_EVIDENCE"):
+            raise DatabaseError("E_IDENTITY_METHOD", method)
+        with self.tx():
+            cursor = self._conn.execute(
+                "INSERT INTO identity_evidence (work_id, method, evidence_json, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (work_id, method, json.dumps(evidence or {}, sort_keys=True, default=str), _now()))
+        return int(cursor.lastrowid)
+
+    def list_identity_evidence(self, work_id=None) -> list:
+        if work_id is None:
+            rows = self._conn.execute(
+                "SELECT id, work_id, method, evidence_json, created_at FROM identity_evidence"
+                " ORDER BY id").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id, work_id, method, evidence_json, created_at FROM identity_evidence"
+                " WHERE work_id = ? ORDER BY id", (work_id,)).fetchall()
+        return [{"id": row["id"], "work_id": row["work_id"], "method": row["method"],
+                 "evidence": json.loads(row["evidence_json"]), "created_at": row["created_at"]}
+                for row in rows]

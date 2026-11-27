@@ -256,3 +256,47 @@ class StreamDownloader:
             self.db.record_source_attempt(item_id, source, sanitize_url(url), status, code)
         except Exception:  # noqa: BLE001 - telemetry must not break the transfer
             pass
+
+
+    # -- M5B: controlled batch execution (A-16) ----------------------------
+
+    def download_batch(self, items, *, on_item=None, on_before_dispatch=None) -> dict:
+        """Run items one at a time; pause stops *dispatching*, never the in-flight item.
+
+        ``pause()`` is only honoured between items, so the current transfer always
+        reaches a safe boundary (slot released, intent committed, DB updated).
+        ``stop()`` additionally records what was left untouched.
+        """
+        completed = []
+        outstanding = []
+        self._in_flight = 0
+
+        for index, item in enumerate(items):
+            if self._stopped:
+                outstanding = list(items[index:])
+                return {"completed": completed, "outstanding": outstanding,
+                        "paused": False, "stopped": True}
+            if self._paused:
+                outstanding = list(items[index:])
+                return {"completed": completed, "outstanding": outstanding,
+                        "paused": True, "stopped": False}
+            if on_before_dispatch is not None:
+                on_before_dispatch(item)
+
+            self._in_flight = 1
+            try:
+                outcome = self.download(job_id=item["job_id"], item_id=item["item_id"],
+                                        library_id=item["library_id"], doi=item["doi"],
+                                        url=item["url"], source=item.get("source", "generic_open_pdf"))
+            finally:
+                self._in_flight = 0
+            completed.append({"item": item, "outcome": outcome})
+            if on_item is not None:
+                on_item(item, outcome)
+
+        return {"completed": completed, "outstanding": [], "paused": self._paused,
+                "stopped": self._stopped}
+
+    @property
+    def in_flight(self) -> int:
+        return self._in_flight

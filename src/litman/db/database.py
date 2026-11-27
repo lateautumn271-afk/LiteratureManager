@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,7 @@ class Database:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise DatabaseError("E_DB_DIR", "cannot create %s" % self.path.parent) from exc
+        self._lock = threading.RLock()
         if lock:
             self._acquire_lock()
         try:
@@ -97,7 +99,8 @@ class Database:
 
     def _open(self) -> sqlite3.Connection:
         try:
-            conn = sqlite3.connect(str(self.path), isolation_level=None, timeout=15.0)
+            conn = sqlite3.connect(str(self.path), isolation_level=None, timeout=15.0,
+                                   check_same_thread=False)
         except sqlite3.Error as exc:
             raise DatabaseError("E_DB_OPEN", str(exc)) from exc
         conn.row_factory = sqlite3.Row
@@ -150,18 +153,19 @@ class Database:
     @contextmanager
     def tx(self):
         """BEGIN IMMEDIATE ... COMMIT; any exception rolls the whole block back."""
-        if self._conn.in_transaction:
-            raise DatabaseError("E_DB_NESTED_TX", "caller is already inside a transaction")
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._conn
-        except BaseException:
+        with self._lock:
             if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
-        else:
-            if self._conn.in_transaction:
-                self._conn.execute("COMMIT")
+                raise DatabaseError("E_DB_NESTED_TX", "caller is already inside a transaction")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
 
     # -- libraries ---------------------------------------------------------
 

@@ -424,6 +424,46 @@ def cmd_reconcile(args) -> int:
     return EXIT_OK
 
 
+def cmd_migrate_legacy(args) -> int:
+    from litman.migration import migrate_legacy
+
+    db = None
+    try:
+        paths, config = _portable(args)
+        db = _open_db(args)
+        report = migrate_legacy(db, config, library_id=args.library,
+                                doi_txt=args.doi_txt,
+                                scihub_config=args.scihub_config,
+                                openalex_config=args.openalex_config,
+                                badpdf_xlsx=args.badpdf_xlsx)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **report}, args.json)
+    return EXIT_OK
+
+
+def cmd_export(args) -> int:
+    from litman.reporting import export_doi_lists, export_job_report
+
+    db = None
+    try:
+        db = _open_db(args)
+        if args.format == "txt":
+            result = export_doi_lists(db, args.job, args.output)
+        else:
+            result = export_job_report(db, args.job, fmt=args.format, output_path=args.output)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **result}, args.json)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -539,6 +579,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_reconcile.add_argument("--portable-root", required=True)
     p_reconcile.add_argument("--json", action="store_true")
     p_reconcile.set_defaults(func=cmd_reconcile)
+
+    p_migrate = sub.add_parser("migrate-legacy", help="snapshot and sanitise legacy data")
+    p_migrate.add_argument("--portable-root", required=True)
+    p_migrate.add_argument("--library", default=None)
+    p_migrate.add_argument("--doi-txt", default=None)
+    p_migrate.add_argument("--scihub-config", default=None)
+    p_migrate.add_argument("--openalex-config", default=None)
+    p_migrate.add_argument("--badpdf-xlsx", default=None)
+    p_migrate.add_argument("--json", action="store_true")
+    p_migrate.set_defaults(func=cmd_migrate_legacy)
+
+    p_export = sub.add_parser("export", help="export job reports from the database")
+    p_export.add_argument("--portable-root", required=True)
+    p_export.add_argument("--job", type=int, required=True)
+    p_export.add_argument("--format", choices=["txt", "csv", "json"], required=True)
+    p_export.add_argument("--output", required=True)
+    p_export.add_argument("--json", action="store_true")
+    p_export.set_defaults(func=cmd_export)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

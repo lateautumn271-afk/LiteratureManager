@@ -72,6 +72,13 @@ class LitmanApp(App):
                     yield Static("LiteratureManager v1.0 便携工作台", classes="pane-title")
                     yield DataTable(id="summary-table", zebra_stripes=True)
                     yield Static("", id="summary-note")
+                    yield Static(
+                        "整理流程（必须在命令行完成，界面只显示指引）：\n"
+                        "1) litman plan --kind organize --output plan.json\n"
+                        "2) litman approve --plan plan.json\n"
+                        "3) litman apply --plan plan.json --approval <id>\n"
+                        "本界面不直接执行应用，也不会跳过审批。",
+                        id="organize-guide")
             with TabPane("浏览器", id="pane-browse"):
                 yield Explorer(self.library_root, id="pane-explorer")
             with TabPane("获取", id="pane-acquire"):

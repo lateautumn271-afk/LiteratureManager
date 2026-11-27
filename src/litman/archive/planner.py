@@ -172,7 +172,11 @@ def apply_plan(db, plan: dict, approval_id: str) -> dict:
                 db.delete_file_record(plan["library_id"], _rel(source, root))
             elif action["op_type"] in ("MOVE", "REPLACE"):
                 target.parent.mkdir(parents=True, exist_ok=True)
+                old_rel = _rel(source, root)
+                new_rel = _rel(target, root)
                 os.replace(source, target)
+                if action["op_type"] == "MOVE":
+                    db.move_file_record(plan["library_id"], old_rel, new_rel)
         except OSError as exc:
             db.commit_file_operation(op_id, status="NEEDS_RECONCILIATION")
             raise PlanError("E_OP_FAILED", "%s: %s" % (action["op_type"], exc)) from exc
@@ -223,16 +227,35 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
         candidates = [root / name for name in os.listdir(root)
                       if name.lower().endswith(".pdf") and (root / name).is_file()]
 
+    # Registry facts only: never invent an author to make a folder name.
+    registry = {}
+    for link in db.list_work_files(library_id=library_id):
+        registry[link["rel_path"]] = link
+
     actions = []
+    review = []
     for path in sorted(candidates):
-        work = db.list_work_files()
-        doi = None
-        for link in work:
-            if link["rel_path"] and str(Path(link["rel_path"]).name) == path.name:
-                doi = link.get("doi")
-                break
-        target = WorkTargetStub(title=path.stem, doi=doi)
-        naming = naming_mod.build_name(target, template=template)
+        rel = str(path.relative_to(root)).replace(os.sep, "/")
+        link = registry.get(rel)
+        if link is None:
+            review.append({"path": str(path), "reason": "E_NOT_REGISTERED"})
+            continue
+        work = db.get_work_by_doi(link.get("doi")) if link.get("doi") else None
+        bib = {}
+        if work and work.get("bib_json"):
+            try:
+                bib = json.loads(work["bib_json"])
+            except ValueError:
+                bib = {}
+        target = WorkTargetStub(title=(work or {}).get("title") or path.stem,
+                                doi=link.get("doi"),
+                                first_author_family=(work or {}).get("first_author_family"),
+                                year=bib.get("year"))
+        try:
+            naming = naming_mod.build_name(target, template=template)
+        except naming_mod.NamingError as exc:
+            review.append({"path": str(path), "reason": exc.code})
+            continue
         destination = root / naming.directory / naming.filename
         actions.append({
             "op_type": "MOVE",
@@ -240,9 +263,12 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
             "target_path": str(destination),
             "expected_source_sha256": sha256_of(path),
             "expected_target_sha256": None,
-            "work_doi": doi,
+            "work_doi": link.get("doi"),
         })
-    return build_plan(db, library_id, "organize", actions, recursive=recursive)
+    plan = build_plan(db, library_id, "organize", actions, recursive=recursive)
+    plan["review_required"] = review
+    plan["plan_sha256"] = compute_plan_sha256(plan)
+    return plan
 
 
 class WorkTargetStub:
@@ -250,7 +276,7 @@ class WorkTargetStub:
 
     kind = "ARTICLE"
 
-    def __init__(self, *, title: str, doi=None, first_author_family="Unknown", year=None):
+    def __init__(self, *, title: str, doi=None, first_author_family=None, year=None):
         self.title = title
         self.doi = doi
         self.first_author_family = first_author_family

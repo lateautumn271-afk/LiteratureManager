@@ -1,0 +1,9 @@
+{
+  "temp_max_bytes": 104857600,
+  "temp_max_bytes_unit": "MiB",
+  "temp_max_age_days": 7,
+  "temp_single_file_max_bytes": null,
+  "legacy_part_max_age_hours": 24,
+  "source_order": ["scihub", "openalex"],
+  "libraries": {}
+}

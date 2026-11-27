@@ -254,16 +254,26 @@ class FailureAndRecovery(Base):
 class PlansAndApprovals(Base):
     """A-24 / A-25 / A-26 + CLI end to end"""
 
+    def _register(self, path: Path, doi="10.1234/alpha", author="Zhang"):
+        rel = str(path.relative_to(self.lib_a)).replace(os.sep, "/")
+        work = self.db.upsert_work(doi=doi, title=path.stem, first_author_family=author,
+                                   year=2020)
+        file_id = self.db.upsert_file(library_id="lib-a", rel_path=rel,
+                                      size_bytes=path.stat().st_size, sha256=sha256_of(path))
+        self.db.link_work_file(work, file_id, "lib-a", is_primary=True)
+
     def _loose_pdf(self, name="loose.pdf"):
         path = self.lib_a / name
         make_pdf(path, ["doi:10.1234/alpha", "Zhang", "2020", "Loose paper"])
+        self._register(path)
         return path
 
     def test_organize_only_touches_root_by_default(self):
         self._loose_pdf()
         classified = self.lib_a / "Zh" / "already.pdf"
         classified.parent.mkdir(parents=True)
-        make_pdf(classified, ["doi:10.1234/alpha", "Zhang", "2020"])
+        make_pdf(classified, ["doi:10.1234/beta", "Zhang", "2020"])
+        self._register(classified, doi="10.1234/beta")
 
         plan = plan_organize(self.db, "lib-a")
         self.assertEqual(len(plan["actions"]), 1)

@@ -567,6 +567,19 @@ class Database:
             " WHERE w.doi = ? AND wf.library_id != ?", (normalised, exclude_library_id)).fetchall()
         return [dict(row) for row in rows]
 
+    def move_file_record(self, library_id: str, old_rel: str, new_rel: str) -> bool:
+        """Keep files.rel_path in step with a completed on-disk move."""
+        if old_rel == new_rel:
+            return False
+        with self.tx():
+            row = self._conn.execute(
+                "SELECT id FROM files WHERE library_id = ? AND rel_path = ?",
+                (library_id, old_rel)).fetchone()
+            if row is None:
+                return False
+            self._conn.execute("UPDATE files SET rel_path = ? WHERE id = ?", (new_rel, row["id"]))
+        return True
+
     def delete_file_record(self, library_id: str, rel_path: str) -> None:
         with self.tx():
             row = self._conn.execute(

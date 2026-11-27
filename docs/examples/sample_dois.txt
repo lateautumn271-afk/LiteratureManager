@@ -1,0 +1,5 @@
+10.1234/example.alpha
+10.1234/example.beta
+10.5555/example.gamma
+https://doi.org/10.1234/example.delta
+doi:10.1234/example.epsilon

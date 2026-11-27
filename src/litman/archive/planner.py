@@ -1,0 +1,257 @@
+"""Two-phase archive plans: read-only preflight, one-shot approval, drift checks.
+
+Nothing here writes to a library before ``db.verify_and_consume_approval`` returns.
+Every planned action carries the hashes the executor must find on disk (A-10).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ..validation.pdf_tech import sha256_of
+
+PLAN_VERSION = "lm.archive.plan.v1"
+OP_TYPES = ("MOVE", "DELETE", "REPLACE")
+DESTRUCTIVE = ("DELETE", "REPLACE")
+
+
+class PlanError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def canonical(plan: dict) -> str:
+    body = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    return json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def compute_plan_sha256(plan: dict) -> str:
+    return hashlib.sha256(canonical(plan).encode("utf-8")).hexdigest()
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        import stat as stat_mod
+        info = path.stat(follow_symlinks=False)
+        return bool(getattr(info, "st_file_attributes", 0) & getattr(
+            stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    except OSError:
+        return True
+
+
+def assert_inside(root: Path, candidate) -> Path:
+    """Reject anything that escapes the library root or crosses a reparse point."""
+    root_resolved = root.resolve(strict=True)
+    resolved = Path(candidate).resolve(strict=True) if Path(candidate).exists() else \
+        Path(candidate).resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise PlanError("E_PATH_ESCAPE", str(candidate))
+    return resolved
+
+
+def _walk_guard(root: Path) -> None:
+    current = root
+    parts = root.parts[1:]
+    for part in parts:
+        current = current / part
+        if current.exists() and _is_reparse(current):
+            raise PlanError("E_PATH_ESCAPE", "reparse point in path: %s" % current)
+
+
+def build_plan(db, library_id: str, kind: str, actions: list, *, recursive: bool = False) -> dict:
+    library = db.get_library(library_id)
+    if library is None:
+        raise PlanError("E_LIBRARY_MISSING", library_id)
+    root = Path(library["root_path"])
+    if not root.is_dir():
+        raise PlanError("E_LIBRARY_ROOT", str(root))
+    _walk_guard(root)
+
+    normalised = []
+    for action in actions:
+        op_type = action.get("op_type")
+        if op_type not in OP_TYPES:
+            raise PlanError("E_OP_TYPE", str(op_type))
+        source = Path(action["source_path"])
+        resolved_source = assert_inside(root, source)
+        target = action.get("target_path")
+        resolved_target = assert_inside(root, target) if target else None
+        normalised.append({
+            "op_type": op_type,
+            "source_path": str(resolved_source),
+            "target_path": str(resolved_target) if resolved_target else None,
+            "expected_source_sha256": action.get("expected_source_sha256"),
+            "expected_target_sha256": action.get("expected_target_sha256"),
+            "work_doi": (action.get("work_doi") or "").lower() or None,
+        })
+
+    plan = {
+        "plan_version": PLAN_VERSION,
+        "library_id": library_id,
+        "kind": kind,
+        "recursive": bool(recursive),
+        "created_at": _now(),
+        "actions": normalised,
+        "summary": {
+            "total": len(normalised),
+            "by_type": {name: sum(1 for a in normalised if a["op_type"] == name) for name in OP_TYPES},
+            "bytes": sum(Path(a["source_path"]).stat().st_size for a in normalised
+                         if Path(a["source_path"]).exists()),
+        },
+    }
+    plan["plan_sha256"] = compute_plan_sha256(plan)
+    return plan
+
+
+def write_plan(plan: dict, output) -> Path:
+    path = Path(output)
+    path.write_text(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+    return path
+
+
+def read_plan(path) -> dict:
+    plan = json.loads(Path(path).read_text(encoding="utf-8"))
+    expected = plan.get("plan_sha256")
+    if not expected or expected != compute_plan_sha256(plan):
+        raise PlanError("E_PLAN_TAMPERED", "plan digest mismatch")
+    return plan
+
+
+def _verify_sha(path: Path, expected: str | None) -> None:
+    if expected is None:
+        return
+    if not path.exists():
+        raise PlanError("E_TARGET_DRIFT", "missing: %s" % path)
+    if sha256_of(path) != expected:
+        raise PlanError("E_TARGET_DRIFT", "hash changed: %s" % path)
+
+
+def apply_plan(db, plan: dict, approval_id: str) -> dict:
+    """Consume the approval, then execute with per-action hash re-checks."""
+    if compute_plan_sha256(plan) != plan.get("plan_sha256"):
+        raise PlanError("E_PLAN_TAMPERED", "plan digest mismatch")
+    if not approval_id:
+        raise PlanError("E_APPROVAL_REQUIRED", "--approval is mandatory; no --yes shortcut")
+    db.verify_and_consume_approval(approval_id, plan["plan_sha256"], plan["library_id"])
+
+    library = db.get_library(plan["library_id"])
+    if library is None:
+        raise PlanError("E_LIBRARY_MISSING", plan["library_id"])
+    root = Path(library["root_path"])
+
+    executed = []
+    for action in plan["actions"]:
+        source = Path(action["source_path"])
+        target = Path(action["target_path"]) if action["target_path"] else None
+        assert_inside(root, source)
+        if target is not None:
+            assert_inside(root, target)
+        _verify_sha(source, action["expected_source_sha256"])
+        if target is not None and action["op_type"] == "REPLACE":
+            _verify_sha(target, action["expected_target_sha256"])
+
+        op_id = db.prepare_file_operation(action["op_type"], plan["library_id"], str(target or source),
+                                          source_sha256=action["expected_source_sha256"],
+                                          expected_sha256=action["expected_target_sha256"])
+        try:
+            if action["op_type"] == "DELETE":
+                source.unlink()
+                db.delete_file_record(plan["library_id"], _rel(source, root))
+            elif action["op_type"] in ("MOVE", "REPLACE"):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(source, target)
+        except OSError as exc:
+            db.commit_file_operation(op_id, status="NEEDS_RECONCILIATION")
+            raise PlanError("E_OP_FAILED", "%s: %s" % (action["op_type"], exc)) from exc
+        db.commit_file_operation(op_id, status="COMMITTED")
+        executed.append({"op_type": action["op_type"], "source": str(source),
+                         "target": str(target) if target else None})
+
+    return {"executed": executed, "count": len(executed), "plan_sha256": plan["plan_sha256"]}
+
+
+def _rel(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve())).replace(os.sep, "/")
+    except ValueError:
+        return str(path)
+
+
+def plan_organize(db, library_id: str, *, recursive: bool = False,
+                  template: str | None = None) -> dict:
+    """Move loose PDFs at the library root into <Class>/ folders.
+
+    Classified subdirectories are strictly read-only unless ``recursive`` is set,
+    and even then the action list is the only thing that changes: nothing moves
+    before an approval is consumed (A-24 / A-25).
+    """
+    from . import naming as naming_mod
+
+    library = db.get_library(library_id)
+    if library is None:
+        raise PlanError("E_LIBRARY_MISSING", library_id)
+    root = Path(library["root_path"])
+    if not root.is_dir():
+        raise PlanError("E_LIBRARY_ROOT", str(root))
+
+    candidates = []
+    if recursive:
+        for current, dirnames, filenames in os.walk(root, followlinks=False):
+            current_path = Path(current)
+            dirnames[:] = [d for d in dirnames if not _is_reparse(current_path / d)
+                           and d != ".staging"]
+            if current_path == root:
+                continue
+            candidates.extend(current_path / name for name in filenames
+                              if name.lower().endswith(".pdf"))
+        candidates.extend(root / name for name in os.listdir(root)
+                          if name.lower().endswith(".pdf") and (root / name).is_file())
+    else:
+        candidates = [root / name for name in os.listdir(root)
+                      if name.lower().endswith(".pdf") and (root / name).is_file()]
+
+    actions = []
+    for path in sorted(candidates):
+        work = db.list_work_files()
+        doi = None
+        for link in work:
+            if link["rel_path"] and str(Path(link["rel_path"]).name) == path.name:
+                doi = link.get("doi")
+                break
+        target = WorkTargetStub(title=path.stem, doi=doi)
+        naming = naming_mod.build_name(target, template=template)
+        destination = root / naming.directory / naming.filename
+        actions.append({
+            "op_type": "MOVE",
+            "source_path": str(path),
+            "target_path": str(destination),
+            "expected_source_sha256": sha256_of(path),
+            "expected_target_sha256": None,
+            "work_doi": doi,
+        })
+    return build_plan(db, library_id, "organize", actions, recursive=recursive)
+
+
+class WorkTargetStub:
+    """Minimal target for naming a file that has no bibliographic metadata yet."""
+
+    kind = "ARTICLE"
+
+    def __init__(self, *, title: str, doi=None, first_author_family="Unknown", year=None):
+        self.title = title
+        self.doi = doi
+        self.first_author_family = first_author_family
+        self.year = year

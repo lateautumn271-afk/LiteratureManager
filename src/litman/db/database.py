@@ -316,7 +316,8 @@ class Database:
 
     def find_incomplete_operations(self) -> list:
         rows = self._conn.execute(
-            "SELECT op_id, action, library_id, target_path, status FROM file_operations"
+            "SELECT op_id, action, library_id, target_path, source_sha256, expected_sha256,"
+            " status FROM file_operations"
             " WHERE status IN ('PLANNED', 'PREPARED', 'NEEDS_RECONCILIATION')"
             " ORDER BY created_at").fetchall()
         return [dict(row) for row in rows]
@@ -458,3 +459,133 @@ class Database:
         return [{"id": row["id"], "work_id": row["work_id"], "method": row["method"],
                  "evidence": json.loads(row["evidence_json"]), "created_at": row["created_at"]}
                 for row in rows]
+
+    # -- M4: works / files / links -----------------------------------------
+
+    def get_library(self, library_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT id, name, root_path, relocatable FROM libraries WHERE id = ?",
+            (library_id,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_work(self, *, doi=None, kind="ARTICLE", title=None, first_author_family=None,
+                    isbn=None, edition=None, year=None, bib=None, conn=None) -> int:
+        """One works row per normalised DOI; extra copies live in work_files."""
+        normalised = (doi or "").strip().lower() or None
+        stamp = _now()
+        bib_json = json.dumps({"year": year, **(bib or {})}, sort_keys=True)
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            if normalised:
+                row = active.execute("SELECT id FROM works WHERE doi = ?", (normalised,)).fetchone()
+                if row is not None:
+                    active.execute(
+                        "UPDATE works SET title = COALESCE(?, title),"
+                        " first_author_family = COALESCE(?, first_author_family),"
+                        " kind = ?, edition = COALESCE(?, edition), bib_json = ?, updated_at = ?"
+                        " WHERE id = ?",
+                        (title, first_author_family, kind, edition, bib_json, stamp, row["id"]))
+                    return int(row["id"])
+            try:
+                cursor = active.execute(
+                    "INSERT INTO works (doi, isbn, kind, edition, title, first_author_family,"
+                    " bib_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (normalised, isbn, kind, edition, title, first_author_family, bib_json,
+                     stamp, stamp))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("E_WORK_DUPLICATE", str(exc)) from exc
+        return int(cursor.lastrowid)
+
+    def get_work_by_doi(self, doi: str) -> dict | None:
+        normalised = (doi or "").strip().lower()
+        if not normalised:
+            return None
+        row = self._conn.execute("SELECT * FROM works WHERE doi = ?", (normalised,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_file(self, *, library_id: str, rel_path: str, size_bytes: int, sha256: str,
+                    mtime_ns: int | None = None, tech_state: str = "OK",
+                    validator_version: str | None = None, conn=None) -> int:
+        stamp = _now()
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            row = active.execute(
+                "SELECT id FROM files WHERE library_id = ? AND rel_path = ?",
+                (library_id, rel_path)).fetchone()
+            if row is not None:
+                active.execute(
+                    "UPDATE files SET size_bytes = ?, sha256 = ?, mtime_ns = ?, tech_state = ?,"
+                    " validator_version = ?, validated_at = ? WHERE id = ?",
+                    (int(size_bytes), sha256, mtime_ns, tech_state, validator_version, stamp,
+                     row["id"]))
+                return int(row["id"])
+            cursor = active.execute(
+                "INSERT INTO files (library_id, rel_path, size_bytes, mtime_ns, sha256,"
+                " tech_state, validator_version, validated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (library_id, rel_path, int(size_bytes), mtime_ns, sha256, tech_state,
+                 validator_version, stamp))
+        return int(cursor.lastrowid)
+
+    def link_work_file(self, work_id: int, file_id: int, library_id: str, *,
+                       is_primary: bool = False, status: str = "LINKED", conn=None) -> int:
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            row = active.execute(
+                "SELECT id FROM work_files WHERE work_id = ? AND file_id = ?",
+                (work_id, file_id)).fetchone()
+            if row is not None:
+                return int(row["id"])
+            cursor = active.execute(
+                "INSERT INTO work_files (work_id, file_id, library_id, is_primary, status)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (work_id, file_id, library_id, int(bool(is_primary)), status))
+        return int(cursor.lastrowid)
+
+    def list_work_files(self, work_id=None, library_id=None) -> list:
+        sql = ("SELECT wf.id, wf.work_id, wf.file_id, wf.library_id, wf.is_primary, wf.status,"
+               " f.rel_path, f.sha256, f.size_bytes, w.doi"
+               " FROM work_files wf JOIN files f ON f.id = wf.file_id"
+               " LEFT JOIN works w ON w.id = wf.work_id WHERE 1 = 1")
+        params = []
+        if work_id is not None:
+            sql += " AND wf.work_id = ?"
+            params.append(work_id)
+        if library_id is not None:
+            sql += " AND wf.library_id = ?"
+            params.append(library_id)
+        sql += " ORDER BY wf.id"
+        return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def find_verified_work_in_other_libraries(self, doi: str, exclude_library_id: str) -> list:
+        normalised = (doi or "").strip().lower()
+        rows = self._conn.execute(
+            "SELECT wf.library_id, wf.work_id, f.rel_path, f.sha256 FROM work_files wf"
+            " JOIN files f ON f.id = wf.file_id JOIN works w ON w.id = wf.work_id"
+            " WHERE w.doi = ? AND wf.library_id != ?", (normalised, exclude_library_id)).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_file_record(self, library_id: str, rel_path: str) -> None:
+        with self.tx():
+            row = self._conn.execute(
+                "SELECT id FROM files WHERE library_id = ? AND rel_path = ?",
+                (library_id, rel_path)).fetchone()
+            if row is None:
+                return
+            self._conn.execute("DELETE FROM work_files WHERE file_id = ?", (row["id"],))
+            self._conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+
+
+class _nullctx:
+    """Tiny adapter so a caller-supplied connection can join an outer transaction."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self.conn
+
+    def __exit__(self, *exc_info):
+        return False

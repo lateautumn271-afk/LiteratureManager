@@ -316,6 +316,114 @@ def cmd_validate(args) -> int:
     return EXIT_NEED_REVIEW
 
 
+def _fail(args, exc) -> int:
+    _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+           "detail": getattr(exc, "detail", str(exc))}, args.json)
+    return EXIT_INVALID
+
+
+def cmd_plan(args) -> int:
+    from litman.archive import plan_dedup, plan_organize
+    from litman.archive.planner import write_plan
+
+    db = None
+    try:
+        db = _open_db(args)
+        if args.kind == "dedup":
+            plan = plan_dedup(db, args.library)
+        else:
+            plan = plan_organize(db, args.library, recursive=args.recursive)
+        write_plan(plan, args.output)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, "plan_sha256": plan["plan_sha256"], "kind": plan["kind"],
+           "library_id": plan["library_id"], "actions": len(plan["actions"]),
+           "summary": plan["summary"], "plan_path": str(args.output)}, args.json)
+    return EXIT_OK
+
+
+def cmd_approve(args) -> int:
+    from litman.archive.planner import read_plan
+
+    db = None
+    try:
+        plan = read_plan(args.plan)
+        db = _open_db(args)
+        approval = db.record_plan_approval(plan["plan_sha256"], plan["library_id"],
+                                           "%s plan with %d actions"
+                                           % (plan["kind"], len(plan["actions"])),
+                                           ttl_minutes=args.ttl_minutes)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, "approval_id": approval["approval_id"],
+           "expires_at": approval["expires_at"], "plan_sha256": plan["plan_sha256"]}, args.json)
+    return EXIT_OK
+
+
+def cmd_apply(args) -> int:
+    from litman.archive import apply_plan
+    from litman.archive.planner import read_plan
+
+    db = None
+    try:
+        if not args.approval:
+            _emit({"ok": False, "error": "E_APPROVAL_REQUIRED",
+                   "detail": "--approval is mandatory; there is no --yes shortcut"}, args.json)
+            return EXIT_USAGE
+        plan = read_plan(args.plan)
+        db = _open_db(args)
+        result = apply_plan(db, plan, args.approval)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **result}, args.json)
+    return EXIT_OK
+
+
+def cmd_manual_import(args) -> int:
+    from litman.archive import import_manual_pdf
+    from litman.validation import WorkTarget
+
+    db = None
+    try:
+        db = _open_db(args)
+        target = WorkTarget(doi=args.doi, title=args.title, first_author_family=args.author,
+                            year=args.year, kind=args.kind, isbn=args.isbn, edition=args.edition)
+        result = import_manual_pdf(db, Path(args.file).expanduser(), target, args.library,
+                                   job_item_id=args.job_item)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **result}, args.json)
+    return EXIT_OK
+
+
+def cmd_reconcile(args) -> int:
+    from litman.archive import reconcile_incomplete_operations
+
+    db = None
+    try:
+        db = _open_db(args)
+        report = reconcile_incomplete_operations(db)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if db is not None:
+            db.close()
+    _emit({"ok": True, **report}, args.json)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -388,6 +496,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument("--portable-root", default=None)
     p_validate.add_argument("--json", action="store_true")
     p_validate.set_defaults(func=cmd_validate)
+
+    p_plan = sub.add_parser("plan", help="read-only archive preflight (no changes)")
+    p_plan.add_argument("--portable-root", required=True)
+    p_plan.add_argument("--library", required=True)
+    p_plan.add_argument("--kind", choices=["dedup", "organize"], required=True)
+    p_plan.add_argument("--recursive", action="store_true")
+    p_plan.add_argument("--output", required=True)
+    p_plan.add_argument("--json", action="store_true")
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_approve = sub.add_parser("approve", help="record a one-shot human approval")
+    p_approve.add_argument("--portable-root", required=True)
+    p_approve.add_argument("--plan", required=True)
+    p_approve.add_argument("--ttl-minutes", type=int, default=30)
+    p_approve.add_argument("--json", action="store_true")
+    p_approve.set_defaults(func=cmd_approve)
+
+    p_apply = sub.add_parser("apply", help="execute a plan with a consumed approval")
+    p_apply.add_argument("--portable-root", required=True)
+    p_apply.add_argument("--plan", required=True)
+    p_apply.add_argument("--approval", required=True)
+    p_apply.add_argument("--json", action="store_true")
+    p_apply.set_defaults(func=cmd_apply)
+
+    p_manual = sub.add_parser("manual-import", help="archive a hand-supplied PDF")
+    p_manual.add_argument("--portable-root", required=True)
+    p_manual.add_argument("--library", required=True)
+    p_manual.add_argument("--file", required=True)
+    p_manual.add_argument("--doi", default=None)
+    p_manual.add_argument("--title", default=None)
+    p_manual.add_argument("--author", default=None)
+    p_manual.add_argument("--year", type=int, default=None)
+    p_manual.add_argument("--kind", choices=["ARTICLE", "BOOK", "CHAPTER"], default="ARTICLE")
+    p_manual.add_argument("--isbn", default=None)
+    p_manual.add_argument("--edition", default=None)
+    p_manual.add_argument("--job-item", type=int, default=None)
+    p_manual.add_argument("--json", action="store_true")
+    p_manual.set_defaults(func=cmd_manual_import)
+
+    p_reconcile = sub.add_parser("reconcile", help="reconcile incomplete intents with disk")
+    p_reconcile.add_argument("--portable-root", required=True)
+    p_reconcile.add_argument("--json", action="store_true")
+    p_reconcile.set_defaults(func=cmd_reconcile)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

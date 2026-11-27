@@ -1,0 +1,117 @@
+"""Canonical naming and first-author classification (R4-19B / R4-21A / R4-24B / A-11).
+
+Classification comes from the structured author field only. The final filename is
+never parsed back to guess a category.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_TEMPLATE = "{author} - {year} - {title}.pdf"
+ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} | \
+           {"lpt%d" % i for i in range(1, 10)}
+MAX_COMPONENT = 150
+MAX_PATH = 240
+DIR_CHARS = 2
+
+
+class NamingError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class Naming:
+    directory: str
+    filename: str
+    relative_path: str
+
+
+def fold_author(name: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", name or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def sanitize_component(text: str, *, fallback: str = "untitled") -> str:
+    cleaned = ILLEGAL.sub(" ", fold_author(text)).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = cleaned.strip(" .")
+    if not cleaned:
+        cleaned = fallback
+    if cleaned.split(".")[0].lower() in RESERVED:
+        cleaned = "_" + cleaned
+    return cleaned[:MAX_COMPONENT].strip(" .") or fallback
+
+
+def classify_directory(author: str) -> str:
+    """First two letters of the folded family name, e.g. Zhang -> Zh."""
+    folded = "".join(ch for ch in fold_author(author) if ch.isalnum())
+    if not folded:
+        raise NamingError("E_AUTHOR_MISSING", "author field has no usable characters")
+    head = folded[:DIR_CHARS]
+    return head[:1].upper() + head[1:]
+
+
+def resolve_author(target, *, editor: str | None = None, institution: str | None = None) -> str:
+    """First author, then editor/institution as documented fallbacks; never invented."""
+    for candidate in (target.first_author_family, editor, institution):
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    raise NamingError("E_AUTHOR_MISSING",
+                      "no first author, editor or institution; refusing to invent one")
+
+
+def doi_suffix(doi: str | None) -> str:
+    if not doi:
+        return ""
+    return " [doi-%s]" % hashlib.sha256(doi.strip().lower().encode("utf-8")).hexdigest()[:8]
+
+
+def _truncate_for_path(directory: Path, filename: str) -> str:
+    stem, dot, ext = filename.rpartition(".")
+    if not dot:
+        stem, ext = filename, "pdf"
+    budget = MAX_PATH - len(str(directory)) - 1
+    if budget < 20:
+        raise NamingError("E_PATH_TOO_LONG", "target directory leaves no room for a filename")
+    allowed_stem = min(len(stem), max(10, budget - len(ext) - 1))
+    return "%s.%s" % (stem[:allowed_stem].strip(" ."), ext)
+
+
+def build_name(target, *, template: str | None = None, editor: str | None = None,
+               institution: str | None = None) -> Naming:
+    author = resolve_author(target, editor=editor, institution=institution)
+    title = sanitize_component(target.title or "", fallback="untitled")
+    year = str(target.year) if target.year else "nd"
+    pattern = template or DEFAULT_TEMPLATE
+    try:
+        filename = pattern.format(author=sanitize_component(author), year=year, title=title,
+                                  kind=target.kind, doi=sanitize_component(target.doi or "no-doi"))
+    except (KeyError, IndexError) as exc:
+        raise NamingError("E_TEMPLATE", "unsupported placeholder: %s" % exc) from exc
+    filename = sanitize_component(filename, fallback="untitled.pdf")
+    if not filename.lower().endswith(".pdf"):
+        filename += ".pdf"
+    directory = classify_directory(author)
+    return Naming(directory=directory, filename=filename, relative_path=directory + "/" + filename)
+
+
+def resolve_target_path(library_root: Path, naming: Naming, *, doi: str | None,
+                        same_work: bool = False) -> Path:
+    """Pick a path that never overwrites a different work (A-11)."""
+    target_dir = library_root / naming.directory
+    target_dir.mkdir(parents=True, exist_ok=True)
+    candidate = target_dir / _truncate_for_path(target_dir, naming.filename)
+    if not candidate.exists() or same_work:
+        return candidate
+    stem = candidate.stem
+    suffix = doi_suffix(doi) or " [dup]"
+    return target_dir / _truncate_for_path(target_dir, stem + suffix + ".pdf")

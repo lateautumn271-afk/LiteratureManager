@@ -212,17 +212,28 @@ class TransportProxyTests(unittest.TestCase):
             sources.HttpTransport(proxy_url="http://u:p@127.0.0.1:7890")
 
     def test_api_client_assembles_its_own_opener(self):
+        """无系统代理的环境（Mihomo TUN 等）下，urllib 会省略空 ProxyHandler。
+
+        所以未配代理时只能断言「没挂代理 + 仍有 HTTPSHandler」，不能断言
+        ProxyHandler 一定存在：那是环境相关，不是产品行为。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache" / "metadata.json"
             plain = DOFE_v6.ApiClient("", 0.0, 1.0, cache)
             self.assertIsNone(plain.proxy_url)
-            self.assertIn("ProxyHandler", [type(h).__name__ for h in plain.opener.handlers])
+            names = [type(h).__name__ for h in plain.opener.handlers]
+            self.assertIn("HTTPSHandler", names, "默认 TLS 校验处理器必须还在")
 
             proxied = DOFE_v6.ApiClient("", 0.0, 1.0, cache,
                                         proxy_url="http://127.0.0.1:7890")
             self.assertEqual(proxied.proxy_url, "http://127.0.0.1:7890")
-            self.assertIn("ProxyHandler",
-                          [type(h).__name__ for h in proxied.opener.handlers])
+            proxy_handlers = [h for h in proxied.opener.handlers
+                              if type(h).__name__ == "ProxyHandler"]
+            self.assertEqual(len(proxy_handlers), 1, "配了代理就必须挂上 ProxyHandler")
+            self.assertEqual(proxy_handlers[0].proxies.get("http"), proxied.proxy_url)
+            self.assertEqual(proxy_handlers[0].proxies.get("https"), proxied.proxy_url)
+            self.assertIn("HTTPSHandler", [type(h).__name__ for h in proxied.opener.handlers],
+                          "挂了代理也不能丢掉默认 TLS 校验")
 
     def test_client_cache_is_keyed_by_proxy(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -54,6 +54,9 @@ class Settings:
     cache_path: str = field(default_factory=lambda: str(doi_storage.cache_file()))
     cache_mib: int = DEFAULT_CACHE_MIB
     cache_days: int = DEFAULT_CACHE_DAYS
+    # v2.0 Q11：与 PortableConfig.proxy_url 共享同一个代理串。留空 = 跟随系统代理
+    # / Mihomo TUN；只影响本进程的 opener，绝不改系统设置、不关 TLS 校验。
+    proxy_url: str = ''
 
     def validate(self) -> 'Settings':
         if self.reference_style not in STYLES:
@@ -90,6 +93,9 @@ class Settings:
             raise ValueError('输出位置和缓存路径不能为空')
         if '\x00' in self.output_dir or '\x00' in self.cache_path:
             raise ValueError('文件路径包含无效字符')
+        # 代理串与 PortableConfig 用同一套规则：只认 http(s)、拒明文凭证。
+        from ..portable import normalize_proxy_url
+        self.proxy_url = normalize_proxy_url(self.proxy_url) or ''
         return self
 
 
@@ -341,7 +347,8 @@ def run_job(text: str, cfg: Settings, mode: str = 'search',
     if not refs:
         raise ValueError('没有识别到参考文献；请检查输入文本或分段模式')
     client = core.client_for(cfg.email, cfg.delay, cfg.timeout, Path(cfg.cache_path).expanduser(),
-                             cfg.cache_mib, cfg.cache_days)
+                             cfg.cache_mib, cfg.cache_days,
+                             proxy_url=(getattr(cfg, 'proxy_url', '') or None))
     base_counts = dict(getattr(client, 'counts', {}) or {})
     if hasattr(client, 'source_flags'):
         client.source_flags = {'europepmc': cfg.use_europepmc,

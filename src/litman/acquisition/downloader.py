@@ -56,6 +56,15 @@ class StreamDownloader:
         self._paused = False
         self._stopped = False
         self._in_flight = 0
+        # Q11：共享代理只作用于本下载器的 opener。transport 已注入时由它自己负责；
+        # 不提供 proxy_url 就沿用系统默认（含系统代理 / Mihomo TUN），
+        # TLS 校验保持默认级别，绝不改成 unverified。
+        self.proxy_url = getattr(config, "proxy_url", None) if transport is None else None
+        self._opener = None
+        if self.proxy_url:
+            handler = urllib.request.ProxyHandler({"http": self.proxy_url,
+                                                   "https": self.proxy_url})
+            self._opener = urllib.request.build_opener(handler)
 
     # -- control -----------------------------------------------------------
 
@@ -242,6 +251,8 @@ class StreamDownloader:
         if self.transport is not None:
             return self.transport.open_stream(url, headers)
         request = urllib.request.Request(url, headers=headers)
+        if self._opener is not None:
+            return self._opener.open(request, timeout=15)
         return urllib.request.urlopen(request, timeout=15)
 
     def _http_failure(self, status: int | None) -> DownloadOutcome:

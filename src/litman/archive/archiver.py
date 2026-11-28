@@ -49,8 +49,14 @@ def _require_verified(outcome) -> None:
 
 
 def archive_verified(db, candidate_pdf, outcome, target: WorkTarget, library_id: str, *,
-                     job_item_id: int | None = None, template: str | None = None) -> dict:
-    """Copy -> stage -> PREPARED -> os.replace -> single-tx DB writes -> SUCCESS."""
+                     job_item_id: int | None = None, template: str | None = None,
+                     bib: dict | None = None) -> dict:
+    """Copy -> stage -> PREPARED -> os.replace -> single-tx DB writes -> SUCCESS.
+
+    ``bib`` is the structured provenance payload from the discovery stage
+    (ADR-0002); it is merged into ``works.bib_json`` so the identity of the
+    metadata source survives archiving. It never overrides a non-empty ``isbn``.
+    """
     _require_verified(outcome)
     library = db.get_library(library_id)
     if library is None:
@@ -88,7 +94,7 @@ def archive_verified(db, candidate_pdf, outcome, target: WorkTarget, library_id:
         work_id = db.upsert_work(doi=target.doi, kind=target.kind, title=target.title,
                                  first_author_family=target.first_author_family,
                                  isbn=target.isbn, edition=target.edition, year=target.year,
-                                 conn=conn)
+                                 bib=bib, conn=conn)
         file_id = db.upsert_file(library_id=library_id, rel_path=rel_path, size_bytes=size,
                                  sha256=staged_sha, mtime_ns=mtime_ns,
                                  tech_state=outcome.tech.status,

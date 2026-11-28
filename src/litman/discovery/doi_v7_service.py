@@ -27,7 +27,8 @@ def search_pending(items: list[tuple[str,int,str,core.Reference]], cfg:Settings,
         return {'finished':0,'cancelled':False,'network':0,'cache':0}
     cfg.validate()
     client=core.client_for(cfg.email,cfg.delay,cfg.timeout,Path(cfg.cache_path),
-                           cfg.cache_mib,cfg.cache_days)
+                           cfg.cache_mib,cfg.cache_days,
+                           proxy_url=(getattr(cfg,'proxy_url','') or None))
     base_counts=dict(getattr(client,'counts',{}) or {})
     if hasattr(client,'source_flags'):
         client.source_flags={'europepmc':cfg.use_europepmc,

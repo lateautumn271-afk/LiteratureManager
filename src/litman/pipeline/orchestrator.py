@@ -1,0 +1,717 @@
+"""v2.0 统一流水线编排：发现 → 全库短路 → 下载/双重校验/安全新增归档。
+
+设计边界（不可协商）：
+
+* **阶段一不写目标库**。`run_discovery` 只解析、检索、裁决，产出 `BibRecord`；
+  两段式模式在这里停下等人工确认。
+* **只有 `confirmed` 且 DOI 非空的条目才会进入下载链**。`review` / `not_found`
+  原样归入结果，绝不"顺手试一下"——那正是把不确定条目变成错误 PDF 的入口。
+* **全库短路优先于联网**（Q12）：本库已有完好文件就 `SUCCESS_EXISTING`，
+  别的学科库有已验证文件就跨库复制 `SUCCESS_COPIED`，两者都不发网络请求。
+* **破坏性动作一律停在一次性审批计划**（ADR-0003 / R6-40B / R7-48A）：目标库
+  已有该 DOI 的登记文件但磁盘损坏/哈希漂移时，无论 two-stage 还是 unattended
+  都不覆盖，只产出审批计划并把条目置为 `NEED_APPROVAL`。
+* **单条失败不中断整批**：某条拿不到候选、下载失败、校验不过，只影响它自己。
+
+`SUCCESS` 仍然只由 `litman.archive.archive_verified` 写出；本模块不自己写终态。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..acquisition.downloader import StreamDownloader
+from ..acquisition.sources import (
+    HttpTransport,
+    OpenAlexSourceAdapter,
+    SciHubPolicyStubAdapter,
+    SourceChain,
+)
+from ..acquisition.temp_workspace import TempWorkspace
+from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
+from ..archive import planner as planner_mod
+from ..discovery import DOFE_v6 as dofe
+from ..discovery import doi_llm, doi_pdf_source, doi_storage
+from ..discovery.bib_record import (
+    BibRecord,
+    load_bib_batch,
+    save_bib_batch,
+    session_to_bib_records,
+)
+from ..discovery.doi_service import Settings
+from ..discovery.doi_session import Session
+from ..portable import PortableConfig, init_portable_root, normalize_workflow_mode
+from ..validation import validate_candidate
+from ..validation.pdf_tech import sha256_of
+from .metadata import resolve_work_target
+
+INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text")
+MODES = ("two-stage", "unattended")
+
+# 审批计划里候选文件的落地目录（库内，plan 的路径校验要求 source 在库内）。
+APPROVAL_STAGING = os.path.join(".staging", "approvals")
+
+
+# --------------------------------------------------------------------------- #
+# 结果结构
+# --------------------------------------------------------------------------- #
+@dataclass
+class DiscoveryResult:
+    input_kind: str
+    source_path: str
+    records: list = field(default_factory=list)
+    confirmed: list = field(default_factory=list)
+    review: list = field(default_factory=list)
+    not_found: list = field(default_factory=list)
+    tier_counts: dict = field(default_factory=dict)
+    pdf_tiers: dict = field(default_factory=dict)
+    grobid_used: bool = False
+    llm_summary: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "input_kind": self.input_kind,
+            "source_path": self.source_path,
+            "records": [r.to_dict() for r in self.records],
+            "confirmed": len(self.confirmed),
+            "review": len(self.review),
+            "not_found": len(self.not_found),
+            "tier_counts": dict(self.tier_counts),
+            "pdf_tiers": dict(self.pdf_tiers),
+            "grobid_used": self.grobid_used,
+            "llm_summary": dict(self.llm_summary),
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass
+class PipelineResult:
+    ok: bool
+    mode: str
+    stage: str
+    library_id: str | None = None
+    job_id: int | None = None
+    discovery: DiscoveryResult | None = None
+    batch_path: str | None = None
+    counts: dict = field(default_factory=dict)
+    items: list = field(default_factory=list)
+    pending_approval_plans: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        payload = {
+            "ok": self.ok,
+            "mode": self.mode,
+            "stage": self.stage,
+            "library_id": self.library_id,
+            "job_id": self.job_id,
+            "batch_path": self.batch_path,
+            "counts": dict(self.counts),
+            "items": list(self.items),
+            "pending_approval_plans": list(self.pending_approval_plans),
+            "warnings": list(self.warnings),
+        }
+        if self.discovery is not None:
+            payload["discovery"] = self.discovery.as_dict()
+        return payload
+
+
+# --------------------------------------------------------------------------- #
+# 输入识别
+# --------------------------------------------------------------------------- #
+def read_text(path) -> str:
+    target = Path(path)
+    for encoding in ("utf-8-sig", "utf-16", "gb18030"):
+        try:
+            return target.read_text(encoding=encoding)
+        except UnicodeError:
+            continue
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+_DOI_PREFIXES = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
+                 "http://dx.doi.org/", "doi:")
+
+
+def doi_of_line(line: str) -> str | None:
+    """一行文本若"就是一个 DOI"（可带 doi.org 链接前缀），返回规范化 DOI。"""
+    text = str(line or "").strip()
+    lowered = text.casefold()
+    for prefix in _DOI_PREFIXES:
+        if lowered.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    text = text.strip().strip("<>")
+    candidate = dofe.tidy_doi(text)
+    return candidate if dofe.is_doi(candidate) else None
+
+
+def classify_input(path) -> str:
+    """按内容而不是扩展名判断输入类型——用户手里常常是 .txt 包着 DOI 列表。"""
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix == ".pdf":
+        return "pdf"
+    if suffix == ".json":
+        return "bib_batch"
+    text = read_text(target)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines and all(doi_of_line(line) for line in lines):
+        return "doi_list"
+    return "text"
+
+
+# --------------------------------------------------------------------------- #
+# 阶段一：发现
+# --------------------------------------------------------------------------- #
+def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
+                  use_grobid: bool = True, use_llm: bool = False,
+                  offline: bool = False, proxy_url: str | None = None,
+                  api_client=None, settings: Settings | None = None,
+                  grobid_base: str | None = None) -> DiscoveryResult:
+    """把一份输入变成 `BibRecord` 列表；两段式与无人值守共用这一段。"""
+    config = config or PortableConfig()
+    # 必须先绑定：Settings 的默认 output_dir / cache_path 在实例化时取值。
+    doi_storage.bind_portable_paths(paths)
+    settings = settings or Settings()
+
+    source_path = str(Path(input_path))
+    kind = classify_input(input_path)
+    warnings: list = []
+    pdf_tiers: dict = {}
+    grobid_used = False
+
+    if kind == "bib_batch":
+        records = load_bib_batch(input_path)
+        return _discovery_result(kind, source_path, records, pdf_tiers={}, grobid_used=False,
+                                 llm_summary={"requested": False}, warnings=warnings)
+
+    if kind == "doi_list":
+        doi_values = [doi_of_line(line) for line in read_text(input_path).splitlines()
+                      if line.strip()]
+        records, seen = [], set()
+        for doi in doi_values:
+            if not doi or doi.casefold() in seen:
+                continue
+            seen.add(doi.casefold())
+            records.append(BibRecord(doi=doi, confirmation_status="confirmed",
+                                     decided_by="direct_doi", source="direct_doi",
+                                     tier="DIRECT", raw_citation=doi))
+        return _discovery_result(kind, source_path, records, pdf_tiers={}, grobid_used=False,
+                                 llm_summary={"requested": False}, warnings=warnings)
+
+    # PDF / 自由引文文本：先构造 Session。
+    session = Session()
+    if kind == "pdf":
+        import_result = doi_pdf_source.load_pdf(
+            input_path, use_grobid=use_grobid,
+            **({"base": grobid_base} if grobid_base else {}))
+        if import_result.status != "ok":
+            raise ValueError("%s: %s" % (import_result.status, import_result.message))
+        grobid_used = use_grobid and not import_result.degraded
+        if import_result.degraded:
+            warnings.append("GROBID 不可用，PDF 字段退回内置解析器（已优雅降级）")
+        pdf_tiers = doi_pdf_source.tier_counts(import_result)
+        session.replace([entry.ref for entry in import_result.entries])
+        # 只自动检索 A 档；B/C 档留在 review，不盲目打接口。
+        for entry in session.entries:
+            tier = _tier_of_pdf_entry(import_result, entry.ref.number)
+            if tier != "A":
+                entry.status = "REVIEW"
+                entry.decision_note = "%s 档：不自动检索，需人工核对" % (tier or "C")
+    else:
+        text = read_text(input_path)
+        session.replace(_refs_from_text(text, settings))
+
+    if offline:
+        records = session_to_bib_records(session)
+        return _discovery_result(kind, source_path, records, pdf_tiers=pdf_tiers,
+                                 grobid_used=grobid_used,
+                                 llm_summary={"requested": bool(use_llm), "applied": False,
+                                              "reason": "offline：未联网，未做 LLM 裁决"},
+                                 warnings=warnings)
+
+    settings.use_llm = bool(use_llm)
+    settings.use_llm_confirm = bool(use_llm)
+    client = api_client or _make_client(settings, proxy_url or config.proxy_url)
+    if hasattr(client, "source_flags"):
+        client.source_flags = {"europepmc": settings.use_europepmc,
+                               "openalex": settings.use_openalex,
+                               "semantic_scholar": getattr(settings, "use_semantic_scholar", True),
+                               "llm": settings.use_llm}
+    try:
+        _search_session(session, client, settings)
+    finally:
+        saver = getattr(client, "save", None)
+        if callable(saver):
+            try:
+                saver()
+            except Exception:  # noqa: BLE001 - 缓存落盘失败不影响已得结果
+                warnings.append("检索缓存保存失败（不影响本次结果）")
+
+    llm_summary = {"requested": bool(use_llm)}
+    if use_llm:
+        if not doi_llm.enabled():
+            llm_summary.update({"applied": False, "reason": "未配置 DOFE_LLM_CMD，已静默跳过"})
+            warnings.append("已请求 LLM 裁决，但未配置 DOFE_LLM_CMD，本轮跳过")
+        else:
+            llm_summary.update({"applied": True, **doi_v7_confirm(session, settings)})
+
+    records = session_to_bib_records(session)
+    return _discovery_result(kind, source_path, records, pdf_tiers=pdf_tiers,
+                             grobid_used=grobid_used, llm_summary=llm_summary,
+                             warnings=warnings)
+
+
+def _tier_of_pdf_entry(import_result, number: str) -> str:
+    for entry in import_result.entries:
+        if str(entry.ref.number) == str(number):
+            return entry.tier
+    return "C"
+
+
+def _refs_from_text(text: str, settings: Settings) -> list:
+    """自由引文 → Reference 列表。
+
+    `make_reference` 会把 "doi: 10.x" 这类标签当作行内杂物删掉（它服务于版面
+    清理），但流水线不能因此丢掉用户明确写出的 DOI：这里从原文补回
+    `embedded_dois`，让直查链路仍可用。
+    """
+    entries, _warnings, _strategy = dofe.split_reference_entries(text, settings.reference_style)
+    refs = []
+    for number, raw in entries:
+        ref = dofe.make_reference(number, raw)
+        if not ref.embedded_dois:
+            found = dofe.extract_dois(raw)
+            if found:
+                ref = dofe.Reference(ref.number, ref.raw, ref.title, ref.author, ref.year,
+                                     found, ref.journal, ref.volume, ref.pages, ref.kind)
+        refs.append(ref)
+    if settings.limit:
+        refs = refs[:int(settings.limit)]
+    return refs
+
+
+def _make_client(settings: Settings, proxy_url: str | None):
+    return dofe.client_for(settings.email, settings.delay, settings.timeout,
+                           Path(settings.cache_path).expanduser(), settings.cache_mib,
+                           settings.cache_days, proxy_url=(proxy_url or None))
+
+
+def _search_session(session: Session, client, settings: Settings) -> None:
+    """同步逐条检索（顺序执行：结果可复现，缓存与限流也更可预期）。"""
+    items = session.start()
+    for reference_id, revision, job_id, ref in items:
+        candidates: list = []
+
+        def collect(_number, supplied, _sink=candidates):
+            _sink[:] = list(supplied or [])
+
+        try:
+            result = dofe.resolve(ref, client, settings.use_datacite, collect)
+        except Exception as exc:  # noqa: BLE001 - 单条异常不能中断整批
+            result = dofe.Result(ref.number, "查询失败", "", None, "", ref.title, "",
+                                 "%s: %s" % (type(exc).__name__, exc), ref.raw)
+        session.apply(reference_id, revision, job_id, result, candidates)
+    session.finish()
+
+
+def doi_v7_confirm(session: Session, settings: Settings) -> dict:
+    """跑一轮 LLM 裁决（延迟导入，避免无 LLM 场景付出导入成本）。"""
+    from ..discovery import doi_v7_service
+
+    try:
+        return doi_v7_service.llm_confirm_pending(session, settings)
+    except Exception as exc:  # noqa: BLE001 - 裁决失败不应该毁掉已确认的结果
+        return {"applied": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
+
+
+def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm_summary,
+                      warnings) -> DiscoveryResult:
+    confirmed = [r for r in records if r.is_confirmed]
+    review = [r for r in records if r.confirmation_status == "review"]
+    not_found = [r for r in records if r.confirmation_status == "not_found"]
+    if kind == "pdf" and pdf_tiers:
+        tier_counts = dict(pdf_tiers)
+    else:
+        tier_counts = {name: 0 for name in ("A", "B", "C", "DIRECT")}
+        for record in records:
+            tier_counts[record.tier] = tier_counts.get(record.tier, 0) + 1
+    return DiscoveryResult(input_kind=kind, source_path=source_path, records=records,
+                           confirmed=confirmed, review=review, not_found=not_found,
+                           tier_counts=tier_counts, pdf_tiers=dict(pdf_tiers),
+                           grobid_used=grobid_used, llm_summary=dict(llm_summary),
+                           warnings=list(warnings))
+
+
+# --------------------------------------------------------------------------- #
+# 阶段二：短路 → 下载 → 校验 → 归档
+# --------------------------------------------------------------------------- #
+def execute_bib_records(db, paths, config: PortableConfig, library_id: str, records,
+                        *, source_chain=None, downloader=None, validator_backend=None,
+                        allow_network: bool = True, mode: str = "two-stage",
+                        proxy_url: str | None = None) -> PipelineResult:
+    """对已确认记录逐条执行「短路 → 下载 → 双重校验 → 安全新增归档」。"""
+    library = db.get_library(library_id)
+    if library is None:
+        raise ValueError("E_LIBRARY_MISSING: %s" % library_id)
+    root = Path(library["root_path"])
+    if not root.is_dir():
+        raise ValueError("E_LIBRARY_ROOT: %s" % root)
+
+    job_id = db.create_job(library_id, "pipeline")
+    db.update_job_state(job_id, "RUNNING")
+
+    counts = {"confirmed": 0, "short_circuited_existing": 0, "short_circuited_copied": 0,
+              "archived_new": 0, "need_approval": 0, "queued_offline": 0,
+              "failed": 0, "review": 0, "not_found": 0, "total": 0}
+    items: list = []
+    plans: list = []
+    warnings: list = []
+
+    workspace = None
+    active_downloader = downloader
+    if active_downloader is None and allow_network:
+        workspace = TempWorkspace(paths, config)
+        active_downloader = StreamDownloader(workspace, db, config, sleep=lambda _s: None)
+    chain = source_chain if source_chain is not None else _default_source_chain(config, proxy_url)
+    proxy_used = proxy_url or config.proxy_url
+
+    seen = set()
+    for record in records:
+        if not record.is_confirmed or not record.doi:
+            status = "not_found" if record.confirmation_status == "not_found" else "review"
+            counts[status] += 1
+            counts["total"] += 1
+            items.append({"doi": record.doi or "", "title": record.title,
+                          "status": status, "stage": status.upper(),
+                          "detail": "未确认条目：不进入下载链"})
+            continue
+        if record.doi.casefold() in seen:
+            continue
+        seen.add(record.doi.casefold())
+        counts["confirmed"] += 1
+        counts["total"] += 1
+        item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
+        outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
+                              item_id=item_id, chain=chain, downloader=active_downloader,
+                              validator_backend=validator_backend,
+                              allow_network=allow_network, proxy_url=proxy_used)
+        counts[outcome["status"]] += 1
+        plan_entry = outcome.pop("plan", None)
+        items.append(outcome)
+        if plan_entry is not None:
+            plans.append(plan_entry)
+
+    db.update_job_state(job_id, "DONE")
+    return PipelineResult(ok=True, mode=mode, stage="COMPLETED", library_id=library_id,
+                          job_id=job_id, counts=counts, items=items,
+                          pending_approval_plans=plans, warnings=warnings)
+
+
+def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain,
+                 downloader, validator_backend, allow_network: bool,
+                 proxy_url: str | None) -> dict:
+    """单条记录的完整判定链。返回的是"条目结果"，不是异常。"""
+    doi = record.doi
+    base = {"doi": doi, "title": record.title, "rel_path": None, "detail": ""}
+
+    work = db.get_work_by_doi(doi)
+    links = db.list_work_files(work_id=work["id"], library_id=library_id) if work else []
+
+    if links:
+        healthy, broken = _partition_existing(root, links)
+        if healthy:
+            db.update_item_stage(item_id, "SUCCESS_EXISTING", state="SUCCESS", verified=True)
+            return {**base, "status": "short_circuited_existing", "stage": "SUCCESS_EXISTING",
+                    "rel_path": healthy[0]["rel_path"], "verified": True,
+                    "detail": "目标库已有完好文件（零网络请求）"}
+        # 已有登记文件但损坏 / 哈希漂移 / tech_state != OK → 硬停审批。
+        return _approval_path(db=db, root=root, library_id=library_id, record=record,
+                              item_id=item_id, old_link=broken[0], chain=chain,
+                              downloader=downloader, validator_backend=validator_backend,
+                              allow_network=allow_network, base=base)
+
+    donor = _pick_donor(db, doi, library_id)
+    if donor is not None:
+        target, _bib = resolve_work_target(record)
+        try:
+            copied = copy_verified_across_libraries(
+                db, doi, donor["library_id"], library_id, target,
+                job_item_id=item_id, validator_backend=validator_backend)
+        except ArchiveError as exc:
+            return _mark_review(db, item_id, base, exc.code, exc.detail)
+        except Exception as exc:  # noqa: BLE001
+            return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+        db.update_item_stage(item_id, "SUCCESS_COPIED", state="SUCCESS", verified=True)
+        return {**base, "status": "short_circuited_copied", "stage": "SUCCESS_COPIED",
+                "rel_path": copied["rel_path"], "verified": True,
+                "detail": "从学科库 %s 跨库复制（源文件只读，零网络请求）"
+                          % donor["library_id"]}
+
+    if not allow_network:
+        db.update_item_stage(item_id, "QUEUED_OFFLINE", state="PENDING")
+        return {**base, "status": "queued_offline", "stage": "QUEUED_OFFLINE",
+                "detail": "离线模式：未发起任何网络请求"}
+
+    fetched = _fetch_and_validate(record=record, item_id=item_id, chain=chain,
+                                  downloader=downloader, db=db,
+                                  validator_backend=validator_backend)
+    if not fetched["ok"]:
+        if fetched["kind"] == "review":
+            return _mark_review(db, item_id, base, fetched["code"], fetched["detail"])
+        return _mark_failed(db, item_id, base, fetched["code"], fetched["detail"])
+
+    target, bib = resolve_work_target(record, pdf_metadata=fetched["validation"].tech.metadata)
+    try:
+        archived = archive_verified(db, fetched["path"], fetched["validation"], target,
+                                    library_id, job_item_id=item_id, bib=bib)
+    except ArchiveError as exc:
+        return _mark_review(db, item_id, base, exc.code, exc.detail or str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+    return {**base, "status": "archived_new", "stage": "SUCCESS", "verified": True,
+            "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
+
+
+def _approval_path(*, db, root, library_id, record, item_id, old_link, chain, downloader,
+                   validator_backend, allow_network, base) -> dict:
+    """ADR-0003 / R6-40B / R7-48A：损坏文件的替换必须停在一次性审批。"""
+    old_path = root / old_link["rel_path"]
+    old_sha = sha256_of(old_path) if old_path.is_file() else None
+    if old_sha is None:
+        return _mark_failed(db, item_id, base, "E_EXISTING_MISSING",
+                            "登记文件已不在磁盘上，无法建立替换计划")
+
+    candidate_pdf = None
+    candidate_sha = None
+    detail = "目标库已有该 DOI 的登记文件但已损坏，等待一次性人工审批"
+    if allow_network:
+        fetched = _fetch_and_validate(record=record, item_id=item_id, chain=chain,
+                                      downloader=downloader, db=db,
+                                      validator_backend=validator_backend)
+        if fetched["ok"]:
+            candidate_pdf = fetched["path"]
+            candidate_sha = sha256_of(candidate_pdf)
+        else:
+            detail += "；替换件未能取得（%s）" % fetched["code"]
+
+    plan = None
+    staged = None
+    if candidate_pdf is not None:
+        staged = _stage_approval_candidate(root, candidate_pdf)
+        actions = [{
+            "op_type": "REPLACE",
+            "source_path": str(staged),
+            "target_path": str(old_path),
+            "expected_source_sha256": sha256_of(staged),
+            "expected_target_sha256": old_sha,
+            "work_doi": (record.doi or "").lower() or None,
+        }]
+        try:
+            plan = planner_mod.build_plan(db, library_id, "replace", actions)
+        except Exception as exc:  # noqa: BLE001 - 计划建不起来也只是"没有可执行计划"
+            detail += "；审批计划生成失败（%s）" % type(exc).__name__
+            plan = None
+
+    db.update_item_stage(item_id, "NEED_APPROVAL", error_code="E_EXISTING_DAMAGED")
+    entry = {
+        "doi": record.doi,
+        "library_id": library_id,
+        "old_rel_path": old_link["rel_path"],
+        "expected_target_sha256": old_sha,
+        "candidate_pdf": str(staged) if staged is not None else None,
+        "candidate_sha256": candidate_sha,
+        "plan_sha256": plan["plan_sha256"] if plan else None,
+        "summary": plan["summary"] if plan else None,
+        "plan": plan,
+        "reason": "E_EXISTING_DAMAGED",
+        "detail": detail,
+    }
+    return {**base, "status": "need_approval", "stage": "NEED_APPROVAL",
+            "rel_path": old_link["rel_path"], "detail": detail, "plan": entry}
+
+
+def _stage_approval_candidate(root: Path, candidate_pdf) -> Path:
+    """把已校验的替换件放进库内 `.staging/approvals`，供审批计划引用。
+
+    只新增这一个候选文件，目标库里原有的任何文件都不动。
+    """
+    directory = root / APPROVAL_STAGING
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / (sha256_of(candidate_pdf) + ".pdf")
+    if not destination.is_file():
+        shutil.copyfile(candidate_pdf, destination)
+    return destination
+
+
+def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend) -> dict:
+    """按候选顺序取第一个能下载且双重校验通过的 PDF。"""
+    if chain is None or downloader is None:
+        return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
+                "detail": "未配置检索链或下载器"}
+    try:
+        result = chain.lookup(record.doi, item_id=str(item_id))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "kind": "failed", "code": "E_SOURCE_LOOKUP",
+                "detail": "%s: %s" % (type(exc).__name__, exc)}
+    if not getattr(result, "ok", False):
+        code = getattr(result, "code", "NO_CANDIDATE")
+        return {"ok": False, "kind": "failed", "code": code,
+                "detail": getattr(result, "detail", "") or "没有可用下载候选"}
+
+    target, _bib = resolve_work_target(record)
+    last = {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
+    for candidate in list(result.candidates)[:3]:
+        try:
+            outcome = downloader.download(job_id=_job_of(item_id), item_id=item_id,
+                                          library_id=_library_of(db, item_id),
+                                          doi=record.doi, url=candidate.url,
+                                          source=getattr(candidate, "source", "generic_open_pdf"))
+        except Exception as exc:  # noqa: BLE001
+            last = {"code": "E_DOWNLOAD", "detail": "%s: %s" % (type(exc).__name__, exc)}
+            continue
+        if not outcome.ok or not outcome.path:
+            last = {"code": outcome.code, "detail": outcome.reason or outcome.code}
+            continue
+        validation = validate_candidate(outcome.path, target, db=db, job_item_id=item_id,
+                                        backend=validator_backend)
+        if validation.passed and validation.decision == "VERIFIED":
+            return {"ok": True, "path": outcome.path, "validation": validation}
+        last = {"code": validation.decision, "detail": validation.identity.method}
+    kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
+    return {"ok": False, "kind": kind, **last}
+
+
+def _job_of(item_id: int) -> int:
+    """下载器只把 job_id 用于临时槽命名；这里给一个稳定值即可，不参与判定。"""
+    return 0
+
+
+def _library_of(db, item_id: int) -> str:
+    row = db._conn.execute(
+        "SELECT j.library_id FROM job_items i JOIN jobs j ON j.id = i.job_id WHERE i.id = ?",
+        (item_id,)).fetchone()
+    return row["library_id"] if row else ""
+
+
+def _partition_existing(root: Path, links) -> tuple:
+    healthy, broken = [], []
+    for link in links:
+        path = root / link["rel_path"]
+        if not path.is_file():
+            broken.append({**link, "reason": "E_FILE_MISSING"})
+            continue
+        if link.get("tech_state") != "OK":
+            broken.append({**link, "reason": "E_TECH_STATE_%s" % link.get("tech_state")})
+            continue
+        recorded = (link.get("sha256") or "").lower()
+        if recorded and sha256_of(path) != recorded:
+            broken.append({**link, "reason": "E_HASH_DRIFT"})
+            continue
+        healthy.append(link)
+    return healthy, broken
+
+
+def _pick_donor(db, doi: str, library_id: str):
+    for row in db.find_verified_work_in_other_libraries(doi, library_id):
+        donor_library = db.get_library(row["library_id"])
+        if donor_library is None:
+            continue
+        path = Path(donor_library["root_path"]) / row["rel_path"]
+        if not path.is_file() or row.get("tech_state") != "OK":
+            continue
+        recorded = (row.get("sha256") or "").lower()
+        if recorded and sha256_of(path) != recorded:
+            continue
+        return row
+    return None
+
+
+def _default_source_chain(config: PortableConfig, proxy_url: str | None) -> SourceChain:
+    transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
+    return SourceChain([SciHubPolicyStubAdapter(), OpenAlexSourceAdapter(transport)],
+                       config, sleep=lambda _s: None, min_interval_seconds=0)
+
+
+def _mark_review(db, item_id, base, code, detail) -> dict:
+    db.update_item_stage(item_id, "NEED_REVIEW", error_code=(code or "")[:64] or None)
+    return {**base, "status": "review", "stage": "NEED_REVIEW",
+            "error_code": code, "detail": detail or code}
+
+
+def _mark_failed(db, item_id, base, code, detail) -> dict:
+    db.update_item_stage(item_id, "FAILED", state="FAILED", error_code=(code or "")[:64] or None)
+    return {**base, "status": "failed", "stage": "FAILED",
+            "error_code": code, "detail": detail or code}
+
+
+# --------------------------------------------------------------------------- #
+# 总入口
+# --------------------------------------------------------------------------- #
+def run_pipeline(input_path, *, library_id: str, db, paths=None, config: PortableConfig | None = None,
+                 mode: str | None = None, use_grobid: bool = True, use_llm: bool = False,
+                 offline: bool = False, batch_output=None, execute_stage2: bool = False,
+                 source_chain=None, downloader=None, validator_backend=None,
+                 api_client=None, allow_network: bool | None = None,
+                 proxy_url: str | None = None) -> PipelineResult:
+    """两段式 / 无人值守的统一入口（ADR-0003）。
+
+    * ``two-stage``：发现后停在 ``AWAITING_CONFIRMATION``（不下载、不写目标库），
+      或直接执行已确认批次（``input`` 是 ``lm.bib_batch.v1`` / ``execute_stage2``）。
+    * ``unattended``：发现 → 只取 confirmed → 立即执行阶段二；破坏性动作仍硬停。
+    """
+    if paths is None:
+        db_root = getattr(db, "root", None)
+        if db_root is None:
+            raise ValueError("E_PATHS_REQUIRED: 需要显式传入 PortablePaths")
+        paths = init_portable_root(db_root)
+    config = config or PortableConfig()
+    effective_mode = normalize_workflow_mode(mode or config.workflow_mode)
+    if effective_mode not in MODES:
+        raise ValueError("E_PIPELINE_MODE: %s" % effective_mode)
+    if allow_network is None:
+        allow_network = not offline
+
+    kind = classify_input(input_path)
+    discovery = None
+    batch_path = None
+
+    if kind == "bib_batch" or execute_stage2:
+        records = load_bib_batch(input_path)
+        if batch_output:
+            batch_path = str(save_bib_batch(records, batch_output))
+    else:
+        discovery = run_discovery(input_path, paths=paths, config=config,
+                                  use_grobid=use_grobid, use_llm=use_llm,
+                                  offline=offline, proxy_url=proxy_url,
+                                  api_client=api_client)
+        records = discovery.records
+        if batch_output:
+            batch_path = str(save_bib_batch(records, batch_output))
+        if effective_mode == "two-stage":
+            return PipelineResult(
+                ok=True, mode=effective_mode, stage="AWAITING_CONFIRMATION",
+                library_id=library_id, discovery=discovery, batch_path=batch_path,
+                counts={"discovered": len(records),
+                        "confirmed": len(discovery.confirmed),
+                        "review": len(discovery.review),
+                        "not_found": len(discovery.not_found),
+                        "archived_new": 0, "queued_offline": 0},
+                warnings=list(discovery.warnings))
+        records = discovery.confirmed
+
+    result = execute_bib_records(db, paths, config, library_id, records,
+                                 source_chain=source_chain, downloader=downloader,
+                                 validator_backend=validator_backend,
+                                 allow_network=allow_network, mode=effective_mode,
+                                 proxy_url=proxy_url)
+    result.discovery = discovery
+    result.batch_path = batch_path
+    if discovery is not None:
+        result.warnings = list(discovery.warnings) + list(result.warnings)
+    return result

@@ -474,23 +474,37 @@ class Database:
 
     def upsert_work(self, *, doi=None, kind="ARTICLE", title=None, first_author_family=None,
                     isbn=None, edition=None, year=None, bib=None, conn=None) -> int:
-        """One works row per normalised DOI; extra copies live in work_files."""
+        """One works row per normalised DOI; extra copies live in work_files.
+
+        ``bib`` carries structured bibliographic fields plus upstream provenance
+        (``authors`` / ``journal`` / ``volume`` / ``pages`` / ``decided_by`` /
+        ``discovery_source`` / ``tier`` / ``metadata_source``). On an existing row
+        it is *merged*, never replaced wholesale: a later partial update (e.g. a
+        re-download that only knows the DOI) must not erase the provenance the
+        first pass recorded. Empty values never overwrite non-empty ones, and an
+        existing non-empty ``isbn`` is never clobbered.
+        """
         normalised = (doi or "").strip().lower() or None
         stamp = _now()
-        bib_json = json.dumps({"year": year, **(bib or {})}, sort_keys=True)
+        incoming_bib = dict(bib or {})
         own = conn is None
         ctx = self.tx() if own else _nullctx(conn)
         with ctx as active:
             if normalised:
-                row = active.execute("SELECT id FROM works WHERE doi = ?", (normalised,)).fetchone()
+                row = active.execute("SELECT id, isbn, bib_json FROM works WHERE doi = ?",
+                                     (normalised,)).fetchone()
                 if row is not None:
+                    merged = _merge_bib(row["bib_json"], year, incoming_bib)
                     active.execute(
                         "UPDATE works SET title = COALESCE(?, title),"
                         " first_author_family = COALESCE(?, first_author_family),"
-                        " kind = ?, edition = COALESCE(?, edition), bib_json = ?, updated_at = ?"
+                        " kind = ?, edition = COALESCE(?, edition),"
+                        " isbn = COALESCE(NULLIF(isbn, ''), ?), bib_json = ?, updated_at = ?"
                         " WHERE id = ?",
-                        (title, first_author_family, kind, edition, bib_json, stamp, row["id"]))
+                        (title, first_author_family, kind, edition, isbn, merged, stamp,
+                         row["id"]))
                     return int(row["id"])
+            bib_json = _merge_bib(None, year, incoming_bib)
             try:
                 cursor = active.execute(
                     "INSERT INTO works (doi, isbn, kind, edition, title, first_author_family,"
@@ -550,7 +564,7 @@ class Database:
 
     def list_work_files(self, work_id=None, library_id=None) -> list:
         sql = ("SELECT wf.id, wf.work_id, wf.file_id, wf.library_id, wf.is_primary, wf.status,"
-               " f.rel_path, f.sha256, f.size_bytes, w.doi"
+               " f.rel_path, f.sha256, f.size_bytes, f.tech_state, f.validator_version, w.doi"
                " FROM work_files wf JOIN files f ON f.id = wf.file_id"
                " LEFT JOIN works w ON w.id = wf.work_id WHERE 1 = 1")
         params = []
@@ -566,7 +580,7 @@ class Database:
     def find_verified_work_in_other_libraries(self, doi: str, exclude_library_id: str) -> list:
         normalised = (doi or "").strip().lower()
         rows = self._conn.execute(
-            "SELECT wf.library_id, wf.work_id, f.rel_path, f.sha256 FROM work_files wf"
+            "SELECT wf.library_id, wf.work_id, f.rel_path, f.sha256, f.tech_state FROM work_files wf"
             " JOIN files f ON f.id = wf.file_id JOIN works w ON w.id = wf.work_id"
             " WHERE w.doi = ? AND wf.library_id != ?", (normalised, exclude_library_id)).fetchall()
         return [dict(row) for row in rows]
@@ -593,6 +607,32 @@ class Database:
                 return
             self._conn.execute("DELETE FROM work_files WHERE file_id = ?", (row["id"],))
             self._conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+
+
+def _merge_bib(existing_json, year, incoming: dict) -> str:
+    """Merge structured bibliographic provenance without erasing earlier facts.
+
+    Empty strings / empty containers in ``incoming`` are skipped: a partial
+    update (only a DOI was known) must not blank out authors or journal that a
+    previous, better-informed pass recorded.
+    """
+    base = {}
+    if existing_json:
+        try:
+            parsed = json.loads(existing_json)
+            if isinstance(parsed, dict):
+                base = parsed
+        except (TypeError, ValueError):
+            base = {}
+    for key, value in (incoming or {}).items():
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        base[key] = value
+    if year is not None:
+        base["year"] = year
+    elif "year" not in base:
+        base["year"] = None
+    return json.dumps(base, sort_keys=True, default=str)
 
 
 class _nullctx:

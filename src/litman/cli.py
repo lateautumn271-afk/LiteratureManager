@@ -474,6 +474,99 @@ def cmd_where(args) -> int:
     return EXIT_OK
 
 
+def _pipeline_paths(args):
+    """解析便携根：显式传入就用它，否则按冻结/源码规则取默认根。"""
+    from litman.portable import default_portable_root, init_portable_root, load_config
+    raw = getattr(args, "portable_root", None)
+    paths = init_portable_root(Path(raw).expanduser() if raw else default_portable_root())
+    return paths, load_config(paths)
+
+
+def _discovery_summary(discovery) -> dict:
+    if discovery is None:
+        return {}
+    payload = discovery.as_dict()
+    # 流水线输出只留摘要；逐条明细由 counts / items 与批次文件承载。
+    payload.pop("records", None)
+    return payload
+
+
+def cmd_discover(args) -> int:
+    from litman.discovery import save_bib_batch
+    from litman.pipeline import run_discovery
+
+    source = Path(args.input).expanduser()
+    if not source.is_file():
+        _emit({"ok": False, "error": "E_INPUT_MISSING", "detail": str(source)}, args.json)
+        return EXIT_INVALID
+    try:
+        paths, config = _pipeline_paths(args)
+        discovery = run_discovery(source, paths=paths, config=config,
+                                  use_grobid=args.grobid, use_llm=args.llm,
+                                  offline=args.offline, proxy_url=config.proxy_url)
+        batch_path = None
+        if args.output:
+            batch_path = str(save_bib_batch(discovery.records, args.output))
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+
+    payload = {"ok": True, "input_kind": discovery.input_kind,
+               "source": discovery.source_path,
+               "records": [r.to_dict() for r in discovery.records],
+               "confirmed": len(discovery.confirmed),
+               "review": len(discovery.review),
+               "not_found": len(discovery.not_found),
+               "tier_counts": dict(discovery.tier_counts),
+               "grobid_used": discovery.grobid_used,
+               "llm_summary": dict(discovery.llm_summary),
+               "warnings": list(discovery.warnings),
+               "batch_path": batch_path,
+               "proxy_configured": bool(config.proxy_url),
+               "wrote_library": False}
+    _emit(payload, args.json)
+    return EXIT_OK
+
+
+def cmd_pipeline(args) -> int:
+    from litman.pipeline import run_pipeline
+
+    source = Path(args.input).expanduser()
+    if not source.is_file():
+        _emit({"ok": False, "error": "E_INPUT_MISSING", "detail": str(source)}, args.json)
+        return EXIT_INVALID
+
+    db = None
+    try:
+        paths, config = _pipeline_paths(args)
+        db = _open_db(args)
+        if db.get_library(args.library) is None:
+            _emit({"ok": False, "error": "E_LIBRARY_MISSING", "detail": args.library}, args.json)
+            return EXIT_INVALID
+        result = run_pipeline(source, library_id=args.library, db=db, paths=paths,
+                              config=config, mode=args.mode, use_grobid=args.grobid,
+                              use_llm=args.llm, offline=args.offline,
+                              batch_output=args.batch_output)
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+
+    payload = {"ok": bool(result.ok), "stage": result.stage, "mode": result.mode,
+               "library_id": result.library_id, "job_id": result.job_id,
+               "counts": dict(result.counts), "items": list(result.items),
+               "pending_approval_plans": list(result.pending_approval_plans),
+               "batch_path": result.batch_path, "warnings": list(result.warnings),
+               "discovery": _discovery_summary(result.discovery),
+               "proxy_configured": bool(config.proxy_url)}
+    _emit(payload, args.json)
+    return EXIT_OK if result.ok else EXIT_INVALID
+
+
 def _writable_dir(path) -> bool:
     import tempfile as _tempfile
     try:
@@ -621,6 +714,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_where = sub.add_parser("where", help="show the default portable root (diagnostics)")
     p_where.add_argument("--json", action="store_true")
     p_where.set_defaults(func=cmd_where)
+
+    p_discover = sub.add_parser("discover", help="stage 1: parse PDF/citations into BibRecords")
+    p_discover.add_argument("--input", required=True)
+    p_discover.add_argument("--portable-root", default=None)
+    p_discover.add_argument("--grobid", dest="grobid", action="store_true", default=True,
+                            help="use local GROBID when available (degrades silently)")
+    p_discover.add_argument("--no-grobid", dest="grobid", action="store_false")
+    p_discover.add_argument("--llm", dest="llm", action="store_true", default=False,
+                            help="run one LLM review round over 'review' entries")
+    p_discover.add_argument("--no-llm", dest="llm", action="store_false")
+    p_discover.add_argument("--offline", action="store_true",
+                            help="parse/tier only: no network at all")
+    p_discover.add_argument("--output", default=None, help="write an lm.bib_batch.v1 file")
+    p_discover.add_argument("--json", action="store_true")
+    p_discover.set_defaults(func=cmd_discover)
+
+    p_pipeline = sub.add_parser("pipeline", help="run the unified discovery/archive pipeline")
+    p_pipeline.add_argument("--input", required=True)
+    p_pipeline.add_argument("--library", required=True)
+    p_pipeline.add_argument("--portable-root", default=None)
+    p_pipeline.add_argument("--mode", choices=["two-stage", "unattended"], default=None)
+    p_pipeline.add_argument("--grobid", dest="grobid", action="store_true", default=True)
+    p_pipeline.add_argument("--no-grobid", dest="grobid", action="store_false")
+    p_pipeline.add_argument("--llm", dest="llm", action="store_true", default=False)
+    p_pipeline.add_argument("--no-llm", dest="llm", action="store_false")
+    p_pipeline.add_argument("--offline", action="store_true")
+    p_pipeline.add_argument("--batch-output", default=None,
+                            help="write the stage-1 batch here (two-stage hand-off)")
+    p_pipeline.add_argument("--json", action="store_true")
+    p_pipeline.set_defaults(func=cmd_pipeline)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

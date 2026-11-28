@@ -248,6 +248,17 @@ class SourceChain:
                 return result, trail
         return SourceResult("chain", "NO_SOURCE_AVAILABLE", [], "all sources skipped or failed"), trail
 
+    def lookup(self, doi: str, *, target: str = "A", batch_id: str | None = None,
+               item_id: str = "0") -> SourceResult:
+        """Convenience wrapper for one DOI lookup (used by the v2 pipeline).
+
+        Keeps the trail out of the caller's way; callers that need the per-source
+        reasoning should call :meth:`run` directly.
+        """
+        result, _trail = self.run(doi=doi, target=target,
+                                  batch_id=batch_id or "0" * 64, item_id=item_id)
+        return result
+
     def _throttle(self) -> None:
         now = time.monotonic()
         wait = self.min_interval - (now - self._last_call)

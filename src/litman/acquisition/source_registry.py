@@ -34,6 +34,7 @@ from ..runtime_log import write_runtime_log
 from . import builtin_sources
 from .source_sdk import (
     RESERVED_SOURCE_NAMES,
+    SOURCE_NAME_RE,
     PluginValidationError,
     SafePluginAdapter,
     SourceContext,
@@ -417,6 +418,10 @@ def list_sources(paths, config: PortableConfig) -> list:
 # --------------------------------------------------------------------------- #
 # 4. 启停
 # --------------------------------------------------------------------------- #
+# 与 portable.PortableConfig 的默认 source_order 保持一致；清理残留后回退到它。
+DEFAULT_SOURCE_ORDER = ["scihub", "openalex"]
+
+
 def _clone(config: PortableConfig) -> PortableConfig:
     return PortableConfig.from_dict(config.to_dict())
 
@@ -425,8 +430,27 @@ def _is_builtin(name: str) -> bool:
     return builtin_sources.spec_for(name) is not None
 
 
-def _effective(config: PortableConfig, name: str) -> bool:
-    return name not in config.disabled_sources
+def _is_safe_source_name(name: str) -> bool:
+    """自定义源名必须能安全拼进文件名：``../x`` 之类的路径穿越一律拒绝。"""
+    return bool(SOURCE_NAME_RE.match(str(name or "")))
+
+
+def _required_env(name: str, manifest: dict | None = None) -> list:
+    spec = builtin_sources.spec_for(name)
+    if spec is not None:
+        return list(parse_manifest(spec["module"].PLUGIN_MANIFEST,
+                                   builtin=True).required_env)
+    return list((manifest or {}).get("required_env") or [])
+
+
+def _effective(config: PortableConfig, name: str, required_env=()) -> bool:
+    """实际会参与运行 = 配置里启用 + 必需环境变量齐全。"""
+    if _is_builtin(name):
+        if name in config.disabled_sources:
+            return False
+    elif name not in config.enabled_custom_sources:
+        return False
+    return not _missing_env(required_env)
 
 
 def set_source_enabled(paths, config: PortableConfig, name: str,
@@ -446,6 +470,7 @@ def set_source_enabled(paths, config: PortableConfig, name: str,
                         "detail": "scihub 本来就是禁用状态（策略占位）"}
 
     new_config = _clone(config)
+    manifest_hint = None
     if _is_builtin(key):
         if enabled:
             new_config.disabled_sources = [n for n in new_config.disabled_sources
@@ -454,6 +479,10 @@ def set_source_enabled(paths, config: PortableConfig, name: str,
             new_config.disabled_sources = normalize_source_names(
                 list(new_config.disabled_sources) + [key])
     else:
+        # 自定义源名要拼进 <config>/source_plugins/<name>.py，先挡住路径穿越。
+        if not _is_safe_source_name(key):
+            return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
+                            "detail": "来源名非法或不存在"}
         path = _plug_path(paths, key)
         if not path.is_file():
             return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
@@ -464,6 +493,7 @@ def set_source_enabled(paths, config: PortableConfig, name: str,
                 return config, {"ok": False, "error": report["errors"][0],
                                 "name": key, "errors": list(report["errors"]),
                                 "detail": "自定义模块未通过契约校验，拒绝启用"}
+            manifest_hint = report["manifest"]
             new_config.enabled_custom_sources = normalize_source_names(
                 list(new_config.enabled_custom_sources) + [key])
         else:
@@ -478,7 +508,8 @@ def set_source_enabled(paths, config: PortableConfig, name: str,
 
     _log(paths, "INFO", "source_toggled", "name=%s enabled=%s" % (key, bool(enabled)))
     return new_config, {"ok": True, "name": key, "enabled": bool(enabled),
-                        "effective_enabled": _effective(new_config, key)}
+                        "effective_enabled": _effective(
+                            new_config, key, _required_env(key, manifest_hint))}
 
 
 # --------------------------------------------------------------------------- #
@@ -492,6 +523,9 @@ def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
     if key in POLICY_LOCKED_SOURCES or _is_builtin(key):
         return config, {"ok": False, "error": "E_BUILTIN_SOURCE", "name": key,
                         "detail": "内置来源不可删除；请改用 disable"}
+    if not _is_safe_source_name(key):
+        return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
+                        "detail": "来源名非法或不存在"}
 
     path = _plug_path(paths, key)
     if not path.is_file():
@@ -501,6 +535,10 @@ def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
     new_config = _clone(config)
     new_config.enabled_custom_sources = [n for n in new_config.enabled_custom_sources
                                          if n != key]
+    # 删掉模块后，配置里也不该再留着它的痕迹（禁用名单、来源顺序）。
+    new_config.disabled_sources = [n for n in new_config.disabled_sources if n != key]
+    remaining_order = [n for n in new_config.source_order if n != key]
+    new_config.source_order = remaining_order or list(DEFAULT_SOURCE_ORDER)
     try:
         path.unlink()
         new_config.validate()
@@ -536,7 +574,10 @@ def build_source_chain(paths, config: PortableConfig, *,
             _log(paths, "WARN", "builtin_source_build_failed",
                  "name=%s error=%s" % (manifest.name, type(exc).__name__))
             continue
-        adapter.enabled = manifest.name not in config.disabled_sources
+        # 保留适配器自己的判定：没配 UNPAYWALL_EMAIL / CORE_API_KEY / BHL_API_KEY 时
+        # 它在构造时就是 enabled=False，绝不能被这里强行翻成 True。
+        adapter.enabled = (bool(getattr(adapter, "enabled", True))
+                           and manifest.name not in config.disabled_sources)
         adapters.append(adapter)
 
     if paths is not None:

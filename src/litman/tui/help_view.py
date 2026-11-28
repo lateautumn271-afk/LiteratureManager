@@ -7,7 +7,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 HELP_TEXT = """\
-LiteratureManager v2.2 使用说明（DOFE 引文检索 + 文献库全流程一体）
+LiteratureManager v2.3 使用说明（DOFE 引文检索 + 文献库全流程一体）
 ════════════════════════════════════════════════════════════════
 
 【一、这是什么】
@@ -70,7 +70,7 @@ LiteratureManager v2.2 使用说明（DOFE 引文检索 + 文献库全流程一�
 
 
 【四、合法开放获取（OA）多源与可选外挂】
-v2.2 的下载链会**同时**询问以下合法开放源，合并去重后按"先易后难"排序：
+v2.3 的下载链会**同时**询问以下合法开放源，合并去重后按"先易后难"排序：
     Europe PMC（PMC 全文 + 备用直链）→ arXiv / 开放机构库 / 高校 eprints →
     OpenAIRE（免 Key）→ OpenAlex → Semantic Scholar →
     Unpaywall（需 UNPAYWALL_EMAIL）→ CORE（需 CORE_API_KEY，优先机构库直链）→
@@ -108,6 +108,33 @@ v2.2 的下载链会**同时**询问以下合法开放源，合并去重后按"�
   邮箱同样被视为敏感参数，不会进入 URL、数据库或日志。
 
 
+【四之二、下载来源模块：拆装内置源 / 导入自定义源（v2.3）】
+七个内置源已经拆成独立模块，可以单独停用再恢复，互不影响：
+  · 界面：按「5」→「下载来源模块」卡片 → 选中一行 →「停用选中来源」/「启用选中来源」；
+  · 命令行：
+        litman sources list   --portable-root <便携根> --json
+        litman sources disable --portable-root <便携根> --name europepmc
+        litman sources enable  --portable-root <便携根> --name europepmc
+  · scihub 是永久禁用的策略占位：既不能启用，也不能用同名模块覆盖。
+
+自定义来源模块（单个 .py 文件）走同一条管理通道：
+  1) 先只读校验（不写盘、不联网、不调用 fetch）：
+        litman sources validate --file D://my_repo_source.py --json
+     或在页签 5 填路径后点「校验模块（只读）」；
+  2) 导入（落到 <便携根>/config/source_plugins/，**默认停用**）：
+        litman sources import --portable-root <便携根> --file D://my_repo_source.py
+     或点「导入自定义模块（默认停用）」；
+  3) 在表格里选中它 →「启用选中来源」才会参与下载链；
+  4) 不要了就「移除自定义来源」（等价于 litman sources remove --name <id>）。
+安全提示：
+  · 未启用的模块**连顶层代码都不会执行**——列表里的元数据是静态读出来的；
+  · 插件只能拿到一个受限上下文：产出候选 URL、读自己声明过的环境变量，
+    拿不到数据库、文献库路径，也不能写归档；
+  · 产出的链接强制 http(s) + 脱敏，随后仍要过双重校验与审批闸门；
+  · 只导入你信任的代码。开发规范见 docs/SOURCE_PLUGIN_SPEC.md，
+    可直接导入的示例见 docs/examples/custom_source_example.py。
+
+
 【五、便携目录结构与更新】
 默认便携根 = EXE 所在文件夹（源码运行时是仓库根目录），7 个子目录：
     config/   设置：settings.json、dofe_settings.json
@@ -138,7 +165,7 @@ tools\\sync_portable_dist.ps1 的 robocopy /MIR 增量同步，1 秒级）。
     2  下载与校验      目标库、待执行队列、执行、人工救援导入
     3  文献库          只读浏览某个学科库（不改动任何文件）
     4  待核实与报告    待核实/失败/待审批汇总 + 导出 TXT / CSV / JSON
-    5  设置            便携根、学科库、工作流模式、代理、DOFE 数据源、外挂状态
+    5  设置            便携根、学科库、工作流模式、代理、DOFE 数据源、下载来源模块、外挂状态
     6  帮助            就是本页
     q  退出
 说明：数字键在「焦点不在输入框」时切页签；点进输入框后数字就是正常打字，

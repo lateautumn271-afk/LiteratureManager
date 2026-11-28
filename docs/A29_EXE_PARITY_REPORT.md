@@ -1,26 +1,39 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-28（v2.2.0 重打包复跑）
+**执行日期：** 2026-11-28（v2.3.0 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.2.0）
+## 1. 产物（v2.3.0）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,745,183 字节（≈24.55 MiB）** |
-| EXE SHA-256 | `e535a407b80b181cc70f3a8fd8fe0118090e9ee19c90f068ef01682753b27167` |
-| 整目录大小 | **213,661,303 字节（≈203.76 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,796,378 字节（≈24.60 MiB）** |
+| EXE SHA-256 | `c7c29bb231cd61963f96007b6450cf50fc594e851f79be8a7a17ac6b523410fa` |
+| 整目录大小 | **213,712,498 字节（≈203.81 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.2.0` |
-| 重打包原因 | v2.2.0：修复双重校验误杀（Unicode 包裹符 DOI / ±1 年容差 / 折行标题 / 数据仓储 DOI）、NEED_REVIEW 不被后续 403 淹没、镜像上限 10、新增 OpenAIRE / CORE / BHL 合法 OA 源、PMC 备用直链与 BMC 归一化 |
+| 版本 | `litman --version` → `litman 2.3.0` |
+| 重打包原因 | v2.3.0：阶段二下载源模块化（7 个内置源可拆卸）、自定义来源插件框架（导入默认停用、未启用零执行）、`litman sources` CLI、TUI 页签 5 来源管理、插件开发规范与示例、ADR-0004 |
 
-### 1.1 v2.2.0 相对 v2.1.0 的变化（本票）
+### 1.1 v2.3.0 相对 v2.2.0 的变化（本票）
+
+| # | 用户可见变化 | 落点 |
+|---|---|---|
+| 1 | 7 个内置 OA 源拆成独立模块，可单独停用/恢复（`config.disabled_sources`） | `acquisition/builtin_sources/`、`source_registry.py` |
+| 2 | 自定义来源插件：单文件 `.py` + `PLUGIN_MANIFEST` + `create_source(context)`，导入落在 `<便携根>/config/source_plugins/` | `acquisition/source_sdk.py` |
+| 3 | **导入默认停用**；未启用模块在列表与装配中零执行（只读 AST 字面量） | `source_registry.py` |
+| 4 | `litman sources list/validate/import/enable/disable/remove` | `cli.py` |
+| 5 | TUI 页签 5「下载来源模块」表格 + 校验/导入/启停/移除 | `tui/settings_view.py` |
+| 6 | 审计修复：缺 Key/邮箱的内置源不再被强行 `enabled=True`；`../` 路径穿越拒绝；删除自定义源同时清理配置残留 | `source_registry.py` |
+
+回归测试：全量 **777 条**（766 基线 + 11 条新增），纯离线、100% 通过。
+
+### 1.2 v2.2.0 相对 v2.1.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -34,7 +47,7 @@
 
 回归测试：全量 **733 条**（702 基线 + 31 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
 
-### 1.2 v2.1.0 相对 v2.0.1 的变化（历史，保留）
+### 1.3 v2.1.0 相对 v2.0.1 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -47,9 +60,9 @@
 
 回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.2.0 首次打包）被整体移入 `%TEMP%\lm-v220b-archive-20261128-080733` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.2.0）与 `_vendor` 下的陈旧 `__pycache__` 被整体移入 `%TEMP%\lm-v220-final-archive-20261128-092325` 归档目录而非批量删除，避免触发安全删除拦截。
 
-### 1.3 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
+### 1.4 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 
 | # | 生产缺陷 | 根治手法 |
 |---|---|---|
@@ -64,7 +77,7 @@
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.2.0 是否变化 |
+| 资源 | 包内位置 | v2.3.0 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
@@ -170,11 +183,11 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.2.0）
+## 7. 冻结态便携根探测（v2.3.0）
 
 ```text
 > dist\LiteratureManager\LiteratureManager.exe --version
-litman 2.2.0
+litman 2.3.0
 
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {
@@ -191,11 +204,32 @@ litman 2.2.0
 
 补充实测（v2.0.0 时记录，v2.0.1 未变）：在无终端环境下直接启动 EXE（25 s 后被超时终止，无任何 traceback / `ModuleNotFoundError`），进程持续存活，说明 `textual 8.2.8` 与 `pymupdf` 在冻结包内可正常导入；同一次启动自动创建了 7 个便携子目录，**且未生成 `.doi_finder_data/`**。这不等于「TUI 可视化交互已在 EXE 内验证」，见下节。
 
+### 7.1 冻结 EXE 加载外部来源插件（v2.3 新增实证）
+
+用新打出的 EXE，在临时便携根（`%TEMP%\lm-v230-probe`）里跑通"外部 `.py` 来源模块"全链路：
+
+| 步骤 | 命令 | 结果 |
+|---|---|---|
+| 1 | `sources validate --file docs/examples/custom_source_example.py --json` | `ok=true`，清单解析出 `name=my_repo`、`optional_env=[MY_REPO_BASE_URL]`，`sha256=1693fabf…` |
+| 2 | `sources list --portable-root <tmp> --json` | `count=8`（`scihub` + 7 个内置）；`scihub.kind=policy_stub`、`policy_locked=true` |
+| 3 | `sources import --portable-root <tmp> --file …` | `ok=true`、`enabled=false`，文件落到 `<tmp>/config/source_plugins/my_repo.py` |
+| 4 | `sources enable --name my_repo --json` | `enabled_custom_sources=["my_repo"]`、`effective_enabled=true` |
+| 5 | `sources list --json` | `count=9`；`my_repo custom enabled=true effective=true` |
+| 6 | `sources disable` → `sources remove` | 停用后 `effective_enabled=false`；删除后 `source_plugins/` 为空（0 个文件） |
+
+结论：**冻结包内的 Python 3.11 能通过 `importlib.util.spec_from_file_location` 正确加载外部单文件模块**，
+插件里 `from litman.acquisition.sources import SourceResult` 在 EXE 内同样可用（第 1 步即证明：
+校验会真正 `exec_module` 并调用 `create_source`）。
+
+第 5 步同时印证了审计修复：`unpaywall` / `core` / `bhl` 显示
+`enabled=true, effective=false`——配置里是启用的，但缺 `UNPAYWALL_EMAIL` /
+`CORE_API_KEY` / `BHL_API_KEY`，因此实际不参与下载链。
+
 ## 8. 本次对比**没有**覆盖的
 
 | 项 | 说明 |
 |---|---|
-| TUI 可视化交互 | 只验证了冻结包内 `textual` / `pymupdf` 可导入、进程不崩；**未**在 EXE 内逐页签点击、未用 Pilot 驱动冻结版 UI。v2.1 的一键无人值守、全局防重入、实时进度、页签 4 中文原因均由 **源码侧 Pilot 测试**（`tests/test_v21_tui_ux_and_progress.py`，8 条）覆盖，**未**在冻结 EXE 里重跑这 8 条 |
+| TUI 可视化交互（含 v2.3 来源管理卡片） | 只验证了冻结包内 `textual` / `pymupdf` 可导入、进程不崩；**未**在 EXE 内逐页签点击、未用 Pilot 驱动冻结版 UI。页签 5 的来源模块表格与启停操作由源码侧 Pilot 测试覆盖，**未**在冻结 EXE 里重跑 |v2.1 的一键无人值守、全局防重入、实时进度、页签 4 中文原因均由 **源码侧 Pilot 测试**（`tests/test_v21_tui_ux_and_progress.py`，8 条）覆盖，**未**在冻结 EXE 里重跑这 8 条 |
 | 真实下载 | 九步全部离线；未发起任何外部网络请求，未验证真实 DOI 下载链 |
 | 真实 GROBID | 全部带 `--no-grobid`；未接本地 GROBID 实机验证 |
 | 大规模语料 | 5 条示例 DOI + 2 个合成 PDF + 1 条批次记录 |

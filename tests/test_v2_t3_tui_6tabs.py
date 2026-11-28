@@ -191,7 +191,7 @@ class SixTabShellTests(_Base):
             for index, (tab_id, title) in enumerate(zip(TABS, TAB_TITLES)):
                 self.assertEqual(content.get_tab(tab_id).label_text, title)
                 self.assertTrue(title.startswith(str(index + 1)), title)
-            self.assertIn("v2.1", app.TITLE)
+            self.assertIn("v2.3", app.TITLE)
             self.assertEqual(content.active, "pane-discover")
             await pilot.press("q")
 

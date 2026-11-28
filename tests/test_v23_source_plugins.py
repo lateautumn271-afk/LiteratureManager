@@ -25,6 +25,12 @@ try:
 except ImportError:  # pragma: no cover
     pymupdf = None
 
+try:
+    import textual  # noqa: F401
+    HAS_TEXTUAL = True
+except Exception:  # noqa: BLE001
+    HAS_TEXTUAL = False
+
 from litman import cli  # noqa: E402
 from litman.acquisition import builtin_sources  # noqa: E402
 from litman.acquisition import source_registry as reg  # noqa: E402
@@ -647,6 +653,209 @@ class LayoutAndConfigTests(_Base):
         self.assertFalse(stub.enabled)
         result = stub.fetch()
         self.assertEqual(result.code, "BLOCKED_PERMISSION")
+
+
+# --------------------------------------------------------------------------- #
+# 7. V2.3-T1 审计修复回归（Bug A / Bug B）
+# --------------------------------------------------------------------------- #
+class AuditFixTests(_Base):
+    def test_bug_a_missing_env_keeps_adapter_disabled(self):
+        """缺 UNPAYWALL_EMAIL 时，装配不得把适配器强行翻成 enabled=True。"""
+        env = {"UNPAYWALL_EMAIL": "", "LM_UNPAYWALL_EMAIL": "",
+               "CORE_API_KEY": "", "BHL_API_KEY": ""}
+        with mock.patch.dict(os.environ, env):
+            chain = reg.build_source_chain(self.paths, self.config)
+        by_name = {adapter.name: adapter for adapter in chain.order}
+        self.assertFalse(by_name["unpaywall"].enabled)
+        self.assertFalse(by_name["core"].enabled)
+        self.assertFalse(by_name["bhl"].enabled)
+        # 免 Key 的源仍然正常启用
+        self.assertTrue(by_name["europepmc"].enabled)
+        self.assertTrue(by_name["openaire"].enabled)
+
+    def test_bug_a_disabled_by_config_still_disabled_with_key_present(self):
+        with mock.patch.dict(os.environ, {"CORE_API_KEY": "k"}):
+            chain = reg.build_source_chain(
+                self.paths, PortableConfig(disabled_sources=["core"]))
+        by_name = {adapter.name: adapter for adapter in chain.order}
+        self.assertFalse(by_name["core"].enabled, "配置停用优先于有 Key")
+
+    def test_bug_b_disable_custom_reports_not_effective(self):
+        self.assertTrue(self.install_plugin("local_mirror",
+                                            SHORT_FETCH_BODY % "https://e.org/a.pdf")["ok"])
+        config, enabled = reg.set_source_enabled(self.paths, self.config,
+                                                 "local_mirror", True)
+        self.assertTrue(enabled["ok"], enabled)
+        self.assertTrue(enabled["effective_enabled"])
+
+        config, disabled = reg.set_source_enabled(self.paths, config,
+                                                  "local_mirror", False)
+        self.assertTrue(disabled["ok"], disabled)
+        self.assertFalse(disabled["effective_enabled"],
+                         "停用后必须报 effective_enabled=False")
+
+    def test_bug_b_builtin_effective_reflects_missing_env(self):
+        env = {"UNPAYWALL_EMAIL": "", "LM_UNPAYWALL_EMAIL": ""}
+        with mock.patch.dict(os.environ, env):
+            _config, result = reg.set_source_enabled(self.paths, self.config,
+                                                     "unpaywall", True)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["effective_enabled"],
+                         "启用但缺必需邮箱时必须报 effective_enabled=False")
+        _config, other = reg.set_source_enabled(self.paths, self.config,
+                                                "europepmc", True)
+        self.assertTrue(other["effective_enabled"])
+
+    def test_bug_b_path_traversal_is_rejected(self):
+        for bad in ("../evil", "..\\evil", "/abs/path", "a/b"):
+            _config, result = reg.set_source_enabled(self.paths, self.config, bad, True)
+            self.assertFalse(result["ok"], bad)
+            self.assertEqual(result["error"], "E_SOURCE_UNKNOWN", bad)
+            _config, removed = reg.remove_custom_source(self.paths, self.config, bad)
+            self.assertFalse(removed["ok"], bad)
+            self.assertEqual(removed["error"], "E_SOURCE_UNKNOWN", bad)
+
+    def test_remove_clears_disabled_and_order_residue(self):
+        self.assertTrue(self.install_plugin("local_mirror",
+                                            SHORT_FETCH_BODY % "https://e.org/a.pdf")["ok"])
+        config = PortableConfig(disabled_sources=["local_mirror", "bhl"],
+                                enabled_custom_sources=["local_mirror"],
+                                source_order=["local_mirror"])
+        new_config, result = reg.remove_custom_source(self.paths, config, "local_mirror")
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("local_mirror", new_config.disabled_sources)
+        self.assertNotIn("local_mirror", new_config.enabled_custom_sources)
+        self.assertEqual(new_config.source_order, ["scihub", "openalex"],
+                         "清理后为空的 source_order 必须回退默认值")
+        self.assertIn("bhl", new_config.disabled_sources, "其它停用项不得被误删")
+
+
+class ExamplePluginTests(unittest.TestCase):
+    def test_shipped_example_validates(self):
+        example = SOURCE / "docs" / "examples" / "custom_source_example.py"
+        report = reg.validate_plugin_file(example)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["manifest"]["name"], "my_repo")
+        self.assertEqual(report["manifest"]["optional_env"], ["MY_REPO_BASE_URL"])
+        self.assertFalse(report["manifest"]["builtin"])
+
+
+# --------------------------------------------------------------------------- #
+# 8. TUI 页签 5：来源模块管理
+# --------------------------------------------------------------------------- #
+@contextlib.asynccontextmanager
+async def _running_app(root):
+    from litman.tui.app import LitmanApp
+
+    with mock.patch("litman.discovery.pdf_grobid.is_alive", return_value=False):
+        app = LitmanApp(root)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            yield app, pilot
+
+
+@unittest.skipUnless(HAS_TEXTUAL, "textual extra is not installed")
+class SettingsSourceManagerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "portable"
+        saved = doi_storage._ROOT_STATE["root"]
+        self.addCleanup(lambda: doi_storage._ROOT_STATE.__setitem__("root", saved))
+
+    async def _open(self, pilot_actions=None):
+        return _running_app(self.root)
+
+    def _rows(self, app):
+        view = app.query_one("#pane-settings-view")
+        return view._source_rows()
+
+    async def test_table_lists_stub_builtins_and_import_flow(self):
+        async with _running_app(self.root) as (app, pilot):
+            app.action_tab("pane-settings")
+            await pilot.pause()
+            view = app.query_one("#pane-settings-view")
+            table = view.query_one("#source-modules-table")
+            self.assertGreaterEqual(table.row_count, 8, "至少 scihub + 7 个内置源")
+            names = [row["name"] for row in self._rows(app)]
+            self.assertEqual(names[0], "scihub")
+            self.assertFalse(self._rows(app)[0]["effective_enabled"])
+
+            example = SOURCE / "docs" / "examples" / "custom_source_example.py"
+            view.query_one("#plugin-file-input").value = str(example)
+            ok, message = view.validate_plugin()
+            self.assertTrue(ok, message)
+            self.assertIn("校验通过", str(view.query_one("#source-modules-status").render()))
+
+            ok, message = view.import_plugin()
+            self.assertTrue(ok, message)
+            self.assertIn("my_repo", [row["name"] for row in self._rows(app)])
+            self.assertEqual(app.config.enabled_custom_sources, [],
+                             "导入后必须默认停用")
+            await pilot.press("q")
+
+    async def test_enable_disable_remove_selected_custom_source(self):
+        async with _running_app(self.root) as (app, pilot):
+            app.action_tab("pane-settings")
+            await pilot.pause()
+            view = app.query_one("#pane-settings-view")
+            example = SOURCE / "docs" / "examples" / "custom_source_example.py"
+            view.query_one("#plugin-file-input").value = str(example)
+            self.assertTrue(view.import_plugin()[0])
+
+            rows = self._rows(app)
+            index = [row["name"] for row in rows].index("my_repo")
+            view.query_one("#source-modules-table").move_cursor(row=index)
+            await pilot.pause()
+
+            ok, message = view.toggle_source(True)
+            self.assertTrue(ok, message)
+            self.assertIn("my_repo", app.config.enabled_custom_sources)
+
+            ok, message = view.toggle_source(False)
+            self.assertTrue(ok, message)
+            self.assertNotIn("my_repo", app.config.enabled_custom_sources)
+
+            ok, message = view.remove_source()
+            self.assertTrue(ok, message)
+            self.assertNotIn("my_repo", [row["name"] for row in self._rows(app)])
+            await pilot.press("q")
+
+    async def test_enable_scihub_is_refused_from_ui(self):
+        async with _running_app(self.root) as (app, pilot):
+            app.action_tab("pane-settings")
+            await pilot.pause()
+            view = app.query_one("#pane-settings-view")
+            view.query_one("#source-modules-table").move_cursor(row=0)
+            await pilot.pause()
+            ok, message = view.toggle_source(True)
+            self.assertFalse(ok)
+            self.assertIn("E_POLICY_LOCKED", message)
+            self.assertFalse(app.config.enabled_custom_sources)
+            await pilot.press("q")
+
+    async def test_saving_regular_settings_keeps_source_switches(self):
+        async with _running_app(self.root) as (app, pilot):
+            app.action_tab("pane-settings")
+            await pilot.pause()
+            view = app.query_one("#pane-settings-view")
+
+            # 模拟用户先调好来源开关（内存 + 磁盘）
+            app.config.disabled_sources = ["bhl"]
+            app.config.enabled_custom_sources = ["my_repo"]
+            view.query_one("#proxy-url-input").value = ""
+            view.query_one("#temp-max-input").value = "120"
+
+            ok, message = view.apply_settings()
+            self.assertTrue(ok, message)
+            self.assertEqual(app.config.disabled_sources, ["bhl"],
+                             "保存代理/配额绝不能清空来源开关")
+            self.assertEqual(app.config.enabled_custom_sources, ["my_repo"])
+            saved = load_config(app.paths)
+            self.assertEqual(saved.disabled_sources, ["bhl"])
+            self.assertEqual(saved.enabled_custom_sources, ["my_repo"])
+            await pilot.press("q")
 
 
 if __name__ == "__main__":

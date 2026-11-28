@@ -99,9 +99,20 @@ class AcquisitionView(Vertical):
         self.query_one("#acquire-queue-table", DataTable).add_columns(
             "编号", "DOI", "作者", "年份", "分级", "标题")
         self.sync_from_app()
+        self.apply_pipeline_busy(bool(getattr(self.app, "pipeline_busy", False)),
+                                 getattr(self.app, "pipeline_busy_note", ""))
 
     def on_show(self) -> None:
         self.sync_from_app()
+
+    def apply_pipeline_busy(self, busy: bool, note: str = "") -> None:
+        """全局作业锁回调：有批次在跑（本页或页签 1）就置灰「执行队列」。"""
+        enabled = not busy
+        for selector in ("#acquire-run", "#acquire-pause"):
+            try:
+                self.query_one(selector, Button).disabled = not enabled
+            except Exception:  # noqa: BLE001 - 尚未 compose
+                continue
 
     # -- 状态同步 ---------------------------------------------------------
 
@@ -122,6 +133,8 @@ class AcquisitionView(Vertical):
             self._prefill_rescue()
         finally:
             self._syncing = False
+        self.apply_pipeline_busy(bool(getattr(app, "pipeline_busy", False)),
+                                 getattr(app, "pipeline_busy_note", ""))
 
     def _sync_library_select(self) -> None:
         """把学科库下拉框对齐到 app 状态。
@@ -226,6 +239,9 @@ class AcquisitionView(Vertical):
         return None
 
     def execute_queue(self) -> bool:
+        if getattr(self.app, "pipeline_busy", False):
+            self.set_status(self.app.pipeline_busy_reason(), False)
+            return False
         if self.busy:
             self.set_status("上一轮执行还在进行中，请稍候", False)
             return False
@@ -241,9 +257,31 @@ class AcquisitionView(Vertical):
         self.app.set_target_library(library_id)
         self._pause_event.clear()
         self.busy = True
+        self.app.set_pipeline_busy(True, "页签 2 执行队列")
         self.set_status("正在执行 %d 条…（短路优先，只有缺失项才联网）" % len(records), True)
         self._queue_worker(library_id, records, offline)
         return True
+
+    def _progress_relay(self, event: dict) -> None:
+        """工作线程的进度回调 → 主线程刷新状态栏（只读，不参与判定）。"""
+        try:
+            self.app.call_from_thread(self._on_progress, event)
+        except Exception:  # noqa: BLE001 - 界面关闭中静默丢弃
+            pass
+
+    def _on_progress(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        stage = str(event.get("stage") or "")
+        counts = event.get("counts") or {}
+        index, total = event.get("index") or 0, event.get("total") or 0
+        doi = str(event.get("doi") or "") or "-"
+        if stage in ("COMPLETED", "PAUSED"):
+            return  # 收尾文案由 _finish_queue 统一给，避免盖掉作业号与计数
+        self.set_status(
+            "执行中 [%d/%d]：%s（新增 %d · 本库已有 %d · 失败 %d）"
+            % (index, total, doi, counts.get("archived_new", 0),
+               counts.get("short_circuited_existing", 0), counts.get("failed", 0)), True)
 
     @work(thread=True, exclusive=True, group="acquire")
     def _queue_worker(self, library_id: str, records, offline: bool) -> None:
@@ -252,7 +290,8 @@ class AcquisitionView(Vertical):
                 self.app.database, self.app.paths, self.app.config, library_id, records,
                 allow_network=not offline,
                 mode=getattr(self.app.config, "workflow_mode", "two-stage"),
-                should_stop=self._pause_event.is_set)
+                should_stop=self._pause_event.is_set,
+                on_progress=self._progress_relay)
         except Exception as exc:  # noqa: BLE001 - 单批异常只报错，不崩界面
             detail = "执行失败：%s: %s" % (type(exc).__name__, exc)
             write_runtime_log(getattr(self.app, "paths", None) or
@@ -275,6 +314,7 @@ class AcquisitionView(Vertical):
 
     def _finish_queue(self, result, error: str, offline: bool) -> None:
         self.busy = False
+        self.app.set_pipeline_busy(False)
         if result is None:
             self.set_status(error, False)
             return

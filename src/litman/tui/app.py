@@ -117,11 +117,11 @@ def _register_exit_hooks(app) -> None:
 
 
 class LitmanApp(App):
-    """LiteratureManager v2.0 工作台：DOFE 发现 + LM 下载/校验/归档一体化。"""
+    """LiteratureManager v2.1 工作台：DOFE 发现 + LM 下载/校验/归档一体化。"""
 
     CSS_PATH = "workbench.tcss"
-    TITLE = "LiteratureManager v2.0 工作台"
-    SUB_TITLE = "引文 → 确认 DOI → 全库短路/下载/双重校验/自动归类"
+    TITLE = "LiteratureManager v2.1 工作台"
+    SUB_TITLE = "引文 → 确认 DOI → 合法 OA 多源 → 全库短路/下载/双重校验/自动归类"
 
     # 数字键 1–6 只在「焦点不在输入框」时切页签：用户在 Input 里打 DOI 时，
     # 数字必须进输入框而不是跳页。启动不自动抢焦点，所以一进来就能按数字切页。
@@ -157,6 +157,12 @@ class LitmanApp(App):
         self.selected_review_title: str = ""
         self.selected_review_author: str = ""
         self._target_library_id: str | None = None
+
+        # **全局作业锁**：页签 1（一键无人值守）与页签 2（执行队列）共用。
+        # 两个页签各自 busy 只能挡住自己，挡不住"另一个页签再起一个作业"——
+        # 那正是同一批 44 条被并发跑两遍、互相抢临时槽与归档路径的根因。
+        self.pipeline_busy: bool = False
+        self.pipeline_busy_note: str = ""
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -348,6 +354,33 @@ class LitmanApp(App):
             return self.query_one(selector, expected)
         except Exception:  # noqa: BLE001 - 尚未挂载 / 页签已被卸载
             return None
+
+    # -- 全局作业锁 --------------------------------------------------------
+
+    def set_pipeline_busy(self, busy: bool, note: str = "") -> None:
+        """切换"有批次作业在跑"的全局状态，并让页签 1 / 2 同步置灰按钮。
+
+        这是**唯一**的并发入口：任一页签开始跑批前必须先把这里置为 True，
+        另一个页签再点就会被拒。锁的所有权仍由发起方负责在 finally 里释放。
+        """
+        self.pipeline_busy = bool(busy)
+        self.pipeline_busy_note = (note or "") if busy else ""
+        for selector, expected in (("#pane-discovery-view", DiscoveryView),
+                                   ("#pane-acquisition", AcquisitionView)):
+            view = self._view(selector, expected)
+            if view is None:
+                continue
+            handler = getattr(view, "apply_pipeline_busy", None)
+            if callable(handler):
+                try:
+                    handler(self.pipeline_busy, self.pipeline_busy_note)
+                except Exception:  # noqa: BLE001 - 界面细节不得反噬作业锁
+                    pass
+
+    def pipeline_busy_reason(self) -> str:
+        """给"另一个页签正在跑"的拒绝提示用的一句话。"""
+        return ("已有批次作业在运行中（%s），请等它结束再启动第二个。"
+                % (self.pipeline_busy_note or "其它页签"))
 
     def _refresh_discovery(self) -> None:
         view = self._view("#pane-discovery-view", DiscoveryView)

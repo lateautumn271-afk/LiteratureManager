@@ -143,6 +143,13 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         saved = doi_storage._ROOT_STATE["root"]
         self.addCleanup(lambda: doi_storage._ROOT_STATE.__setitem__("root", saved))
 
+        # 本机可能正跑着真实 GROBID（127.0.0.1:8070）。测试一律把它当作"未安装"，
+        # 这样 `use_grobid=True` 也只会走优雅降级，既不连真实服务，结果也 100% 确定。
+        grobid_patch = mock.patch("litman.discovery.pdf_grobid.is_alive",
+                                  return_value=False)
+        grobid_patch.start()
+        self.addCleanup(grobid_patch.stop)
+
     # -- helpers -----------------------------------------------------------
     def alpha_pdf(self, name="alpha.pdf", doi=DOI_ALPHA, author="Smith", year=2020,
                   title=TITLE_ALPHA, directory=None) -> Path:
@@ -184,7 +191,7 @@ class SixTabShellTests(_Base):
             for index, (tab_id, title) in enumerate(zip(TABS, TAB_TITLES)):
                 self.assertEqual(content.get_tab(tab_id).label_text, title)
                 self.assertTrue(title.startswith(str(index + 1)), title)
-            self.assertIn("v2.0", app.TITLE)
+            self.assertIn("v2.1", app.TITLE)
             self.assertEqual(content.active, "pane-discover")
             await pilot.press("q")
 
@@ -296,12 +303,14 @@ class DiscoveryTabTests(_Base):
 
     @unittest.skipUnless(pymupdf is not None, "pymupdf extra is not installed")
     async def test_offline_preview_of_pdf_references(self):
-        from textual.widgets import Input
+        from textual.widgets import Checkbox, Input
 
         pdf = make_reference_pdf(self.base / "paper.pdf", REFERENCES)
         async with running_app(self.root) as (app, pilot):
             view = app.query_one("#pane-discovery-view")
             view.query_one("#discover-path-input", Input).value = str(pdf)
+            # GROBID 复选框默认勾选；这里显式关掉，锁定"纯内置解析器"这条基线。
+            view.query_one("#discover-grobid", Checkbox).value = False
             self.assertTrue(view.run_offline())
             self.assertEqual(view.result.input_kind, "pdf")
             self.assertEqual(len(view.result.records), 8)

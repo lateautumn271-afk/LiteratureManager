@@ -20,6 +20,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, DataTable, Label, Static
 
 from ..archive import planner as planner_mod
+from ..pipeline import explain_error_code
 from ..reporting import export_doi_lists, export_job_report
 
 TAB_TITLE = "4 待核实与报告（没搞定的都在这，覆盖/删除永远要人工审批）"
@@ -28,6 +29,15 @@ MAX_PLAN_FILES = 20
 SOURCE_DISCOVERY = "DOFE 发现"
 SOURCE_PIPELINE = "LM 执行"
 SOURCE_APPROVAL = "破坏性审批"
+
+
+def explain_with_code(code) -> str:
+    """「中文原因（原始错误码）」——码保留，方便对照日志与开票。"""
+    key = str(code or "").strip()
+    if not key:
+        return "未记录错误码（详情见 logs/litman.log）"
+    reason = explain_error_code(key).rstrip("。")
+    return "%s（%s）" % (reason, key)
 
 
 class ReviewReportView(Vertical):
@@ -86,6 +96,7 @@ class ReviewReportView(Vertical):
     def collect_rows(self) -> list:
         """DOFE 未确认条目 + 最近作业的待核实/失败/待审批条目（按出现顺序）。"""
         rows = []
+        titles = self._title_map()
         discovery = getattr(self.app, "last_discovery_result", None)
         if discovery is not None:
             for record in list(discovery.review) + list(discovery.not_found):
@@ -103,8 +114,9 @@ class ReviewReportView(Vertical):
         if job_id is not None and getattr(self.app, "database", None) is not None:
             try:
                 records = self.app.database._conn.execute(
-                    "SELECT i.doi_key, i.stage, i.state, i.error_code"
-                    " FROM job_items i WHERE i.job_id = ?"
+                    "SELECT i.doi_key, i.stage, i.state, i.error_code, w.title AS work_title"
+                    " FROM job_items i LEFT JOIN works w ON w.doi = lower(i.doi_key)"
+                    " WHERE i.job_id = ?"
                     " AND (i.stage IN ('NEED_REVIEW','NEED_APPROVAL','FAILED')"
                     "      OR i.state = 'FAILED') ORDER BY i.id", (job_id,)).fetchall()
             except Exception:  # noqa: BLE001 - 只读查询失败不该炸界面
@@ -113,12 +125,14 @@ class ReviewReportView(Vertical):
                 doi = row["doi_key"]
                 if row["stage"] == "NEED_APPROVAL" and (doi or "").casefold() in plan_dois:
                     continue      # 审批块里已经逐条列了，不重复占一行
+                code = row["error_code"] or row["state"]
                 rows.append({
                     "source": "%s #%s" % (SOURCE_PIPELINE, job_id),
                     "kind": "待审批" if row["stage"] == "NEED_APPROVAL" else "待核实",
-                    "status": row["stage"], "doi": doi, "title": "",
+                    "status": row["stage"], "doi": doi,
+                    "title": row["work_title"] or titles.get((doi or "").casefold(), ""),
                     "author": "",
-                    "detail": row["error_code"] or row["state"],
+                    "detail": explain_with_code(code),
                 })
 
         plans = getattr(getattr(self.app, "last_pipeline_result", None),
@@ -129,10 +143,26 @@ class ReviewReportView(Vertical):
                 "kind": "待审批",
                 "status": "NEED_APPROVAL",
                 "doi": plan.get("doi"),
-                "title": "", "author": "",
-                "detail": "plan_sha256=%s" % ((plan.get("plan_sha256") or "")[:16] or "（无）"),
+                "title": titles.get((plan.get("doi") or "").casefold(), ""),
+                "author": "",
+                "detail": "替换件已备好，等待一次性审批（plan_sha256=%s）"
+                          % ((plan.get("plan_sha256") or "")[:16] or "（无）"),
             })
         return rows
+
+    def _title_map(self) -> dict:
+        """DOI → 标题：先取记忆里的结果，库里查不到时用它兜底补全「标题」列。"""
+        titles: dict = {}
+        discovery = getattr(self.app, "last_discovery_result", None)
+        for record in getattr(discovery, "records", None) or []:
+            if getattr(record, "doi", None) and getattr(record, "title", None):
+                titles.setdefault(record.doi.casefold(), record.title)
+        result = getattr(self.app, "last_pipeline_result", None)
+        for item in getattr(result, "items", None) or []:
+            doi = (item.get("doi") or "").casefold()
+            if doi and item.get("title"):
+                titles.setdefault(doi, item["title"])
+        return titles
 
     def _paint_summary(self) -> None:
         widget = self.query_one("#review-summary", Static)
@@ -142,12 +172,19 @@ class ReviewReportView(Vertical):
         plans = self._pending_plans()
         job_id = self.app.latest_job_id() if hasattr(self.app, "latest_job_id") else None
         widget.update(
-            "待核实汇总：DOFE 阶段 %d 条 ｜ 执行阶段 %d 条 ｜ 待审批计划 %d 份 ｜ 最近作业 %s"
-            % (discovery, pipeline, len(plans), "#%s" % job_id if job_id else "（无）"))
+            "待核实汇总：DOFE 阶段 %d 条 ｜ 执行阶段 %d 条 ｜ 待审批计划 %d 份 ｜ 最近作业 %s\n"
+            "逐条失败原因见「说明」列；整批统计与按错误码拆解已写入 %s"
+            % (discovery, pipeline, len(plans), "#%s" % job_id if job_id else "（无）",
+               self._log_path()))
 
     def _pending_plans(self) -> list:
         result = getattr(self.app, "last_pipeline_result", None)
         return list(getattr(result, "pending_approval_plans", None) or [])
+
+    def _log_path(self) -> str:
+        paths = getattr(self.app, "paths", None)
+        root = getattr(paths, "logs", None) or getattr(self.app, "portable_root", "")
+        return str(Path(root) / "litman.log")
 
     def _paint_approvals(self) -> None:
         widget = self.query_one("#review-approvals", Static)

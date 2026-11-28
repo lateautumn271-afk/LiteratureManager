@@ -1,28 +1,41 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-28（v2.0.1 热修复后重打包复跑）
+**执行日期：** 2026-11-28（v2.1.0 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.0.1）
+## 1. 产物（v2.1.0）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,702,621 字节（≈24.51 MiB）** |
-| EXE SHA-256 | `2ce1e509439c85c68e76b0566605648dfcf62a107ecd300e4f20f956f31acb71` |
-| 整目录大小 | **213,618,741 字节（≈203.72 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,733,679 字节（≈24.54 MiB）** |
+| EXE SHA-256 | `df25cac6a4f3eba912346388d3480537c7d04f8ac7dbd07a1b4c1b114e156bbc` |
+| 整目录大小 | **213,649,799 字节（≈203.75 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.0.1` |
-| 重打包原因 | v2.0.1：根治多库切换死循环、进程存活感知锁、启动错误横幅、`logs/litman.log` 运行诊断日志 |
+| 版本 | `litman --version` → `litman 2.1.0` |
+| 重打包原因 | v2.1.0：合法 OA 多源（Europe PMC / Unpaywall / Semantic Scholar）、HTML 快跳、GROBID 回环直连与离线启用、TUI 一键无人值守端到端 + 实时进度 + 全局防重入、页签 4 中文失败原因、`logs/litman.log` 作业拆解 |
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.0.0）被整体移入 `%TEMP%\lm-v200-archive-20261128-013838` 归档目录而非批量删除，避免触发安全删除拦截。
+### 1.1 v2.1.0 相对 v2.0.1 的变化（本票）
 
-### 1.1 v2.0.1 相对 v2.0.0 的四处根治
+| # | 用户可见变化 | 落点 |
+|---|---|---|
+| 1 | 下载链一次问四个官方免费源，PMC/HAL/arXiv 落地页自动转 PDF 直链，HTML 响应立刻跳过并换镜像 | `acquisition/sources.py`、`acquisition/downloader.py` |
+| 2 | GROBID 复选框默认勾选，离线预览与联网检索都生效；回环强制直连不吃代理；本机没起时秒级降级 | `tui/discovery_view.py`、`discovery/pdf_grobid.py` |
+| 3 | 页签 1「一键无人值守运行」变真端到端（无确认结果时从输入跑完整条链），逐条 `[i/N]` 进度 | `tui/discovery_view.py` |
+| 4 | 页签 1 / 2 共享一把全局作业锁，同一时刻只允许一个批次作业；按钮同步置灰/恢复 | `tui/app.py`、两个页签视图 |
+| 5 | 页签 4「说明」列给出中文原因 + 原始错误码，标题列用 `works` 表补全；摘要指向 `logs/litman.log` | `tui/review_report_view.py`、`pipeline/errors.py` |
+| 6 | `jobs.stage` 不再永远 `QUEUED`（`RUNNING` → `COMPLETED` / `PAUSED`） | `db/database.py`、`pipeline/orchestrator.py` |
+
+回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
+
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.0.1）被整体移入 `%TEMP%\lm-v201-archive-20261128-051103` 归档目录而非批量删除，避免触发安全删除拦截。
+
+### 1.2 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 
 | # | 生产缺陷 | 根治手法 |
 |---|---|---|
@@ -37,11 +50,11 @@
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.0.1 是否变化 |
+| 资源 | 包内位置 | v2.1.0 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
-| `src/litman/tui/workbench.tcss` | `litman/tui` | 是（6 页签样式 + 启动横幅，7,094 字节） |
+| `src/litman/tui/workbench.tcss` | `litman/tui` | 否（仍为 7,094 字节；本票未改样式） |
 | `src/litman/_vendor/`（含 `scihub_dl`） | `litman/_vendor` | 否 |
 
 `litman.discovery` / `litman.pipeline` / `litman.tui` / `litman.runtime_log` 的全部子模块由 `--collect-submodules litman` 收集；`textual` 子模块与 `pymupdf`、`sqlite3` 一并打入。**`_vendor` 绝不加 `--paths` 或 `--hidden-import scihub_dl`**（原因见第 3 节）。
@@ -143,11 +156,11 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.0.1）
+## 7. 冻结态便携根探测（v2.1.0）
 
 ```text
 > dist\LiteratureManager\LiteratureManager.exe --version
-litman 2.0.1
+litman 2.1.0
 
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {
@@ -168,7 +181,7 @@ litman 2.0.1
 
 | 项 | 说明 |
 |---|---|
-| TUI 可视化交互 | 只验证了冻结包内 `textual` / `pymupdf` 可导入、进程不崩；**未**在 EXE 内逐页签点击、未用 Pilot 驱动冻结版 UI |
+| TUI 可视化交互 | 只验证了冻结包内 `textual` / `pymupdf` 可导入、进程不崩；**未**在 EXE 内逐页签点击、未用 Pilot 驱动冻结版 UI。v2.1 的一键无人值守、全局防重入、实时进度、页签 4 中文原因均由 **源码侧 Pilot 测试**（`tests/test_v21_tui_ux_and_progress.py`，8 条）覆盖，**未**在冻结 EXE 里重跑这 8 条 |
 | 真实下载 | 九步全部离线；未发起任何外部网络请求，未验证真实 DOI 下载链 |
 | 真实 GROBID | 全部带 `--no-grobid`；未接本地 GROBID 实机验证 |
 | 大规模语料 | 5 条示例 DOI + 2 个合成 PDF + 1 条批次记录 |

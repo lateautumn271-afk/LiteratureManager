@@ -21,6 +21,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static, T
 from ..discovery import DOFE_v6 as dofe
 from ..discovery import BibRecord, Settings, save_bib_batch
 from ..pipeline import DiscoveryResult, run_discovery
+from ..runtime_log import write_runtime_log
 from . import dofe_bridge
 
 TAB_TITLE = "1 引文与 DOI（DOFE 发现阶段，不下载、不写库）"
@@ -169,8 +170,10 @@ class DiscoveryView(Vertical):
                                    use_grobid=use_grobid, use_llm=use_llm, offline=False,
                                    settings=self._settings(use_llm=use_llm))
         except Exception as exc:  # noqa: BLE001
-            self.app.call_from_thread(self._finish_worker, None,
-                                      "联网检索失败：%s: %s" % (type(exc).__name__, exc))
+            detail = "联网检索失败：%s: %s" % (type(exc).__name__, exc)
+            write_runtime_log(getattr(self.app, "paths", None), "ERROR",
+                              "discovery_online_failed", detail)
+            self.app.call_from_thread(self._finish_worker, None, detail)
             return
         self.app.call_from_thread(self._finish_worker, result, "联网检索完成")
 
@@ -332,8 +335,10 @@ class DiscoveryView(Vertical):
                                   paths=self.app.paths, config=self.app.config,
                                   mode="unattended")
         except Exception as exc:  # noqa: BLE001
-            self.app.call_from_thread(self._finish_unattended, None,
-                                      "无人值守运行失败：%s: %s" % (type(exc).__name__, exc))
+            detail = "无人值守运行失败：%s: %s" % (type(exc).__name__, exc)
+            write_runtime_log(getattr(self.app, "paths", None), "ERROR",
+                              "unattended_failed", detail)
+            self.app.call_from_thread(self._finish_unattended, None, detail)
             return
         self.app.call_from_thread(self._finish_unattended, result, "")
 

@@ -15,7 +15,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -25,8 +27,17 @@ from pathlib import Path
 DB_FILENAME = "litman.sqlite3"
 LOCK_FILENAME = ".litman.lock"
 STALE_LOCK_SECONDS = 6 * 3600
+
+# Windows 的 PID 会被复用：一个已经退出的 litman 留下的 "36500" 完全可能在十分钟
+# 后变成 smartscreen.exe。所以判活不能只看 PID，还要比进程创建时间。
+PID_REUSE_TOLERANCE_SECONDS = 5.0
+
 ITEM_STATES = ("PENDING", "RUNNING", "DOWNLOADED", "VERIFIED", "SUCCESS", "FAILED", "SKIPPED")
 TERMINAL_STATES = ("SUCCESS", "FAILED", "SKIPPED")
+
+# 同一进程内的活跃锁：同进程二次打开同一库必须立刻拒绝（跨进程交给 O_EXCL）。
+_ACTIVE_LOCK_PATHS: set = set()
+_ACTIVE_LOCK_GUARD = threading.Lock()
 
 
 class DatabaseError(RuntimeError):
@@ -46,6 +57,126 @@ def schema_sql() -> str:
     return resources.files(__package__).joinpath("schema_v1.sql").read_text(encoding="utf-8")
 
 
+# --------------------------------------------------------------------------- #
+# 进程存活探测（纯标准库；探测不出来就诚实地说"不知道"，绝不猜成"已死"）
+# --------------------------------------------------------------------------- #
+
+def _lock_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+_WIN32_API = None
+
+
+def _load_win32():
+    """惰性加载 kernel32 原型；失败返回 None（非 Windows / 受限环境）。"""
+    global _WIN32_API
+    if _WIN32_API is not None:
+        return _WIN32_API or None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE,
+                                                ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = (
+            wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME))
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        _WIN32_API = (ctypes, wintypes, kernel32)
+    except Exception:  # noqa: BLE001 - 没有 kernel32 就退回"不知道"
+        _WIN32_API = False
+    return _WIN32_API or None
+
+
+def _win32_probe(pid: int):
+    """返回 ``(alive, started_at)``；alive 为 None 表示无权/无法判断。"""
+    api = _load_win32()
+    if api is None:
+        return None, None
+    ctypes, wintypes, kernel32 = api
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_INVALID_PARAMETER = 87
+    ERROR_ACCESS_DENIED = 5
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == ERROR_INVALID_PARAMETER:
+            return False, None            # 没有这个 PID：已退出
+        if err == ERROR_ACCESS_DENIED:
+            return True, None             # 活着，但是受保护的系统进程
+        return None, None
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return None, None
+        if code.value != STILL_ACTIVE:
+            return False, None            # 僵尸/已退出
+        creation, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(handle, ctypes.byref(creation),
+                                        ctypes.byref(exited), ctypes.byref(kernel),
+                                        ctypes.byref(user)):
+            return True, None
+        ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+        if ticks <= 0:
+            return True, None
+        return True, ticks / 10_000_000.0 - 11_644_473_600.0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _posix_probe(pid: int):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False, None
+    except PermissionError:
+        return True, _posix_start_time(pid)
+    except OSError:
+        return None, None
+    return True, _posix_start_time(pid)
+
+
+def _posix_start_time(pid: int):
+    """Linux 上从 /proc 读进程启动时刻；其它 POSIX 返回 None（只用判活）。"""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as stream:
+            data = stream.read()
+        fields = data[data.rindex(b")") + 2:].split()
+        start_ticks = float(fields[19])
+        with open("/proc/uptime", "r", encoding="ascii") as stream:
+            uptime = float(stream.read().split()[0])
+        ticks_per_second = float(os.sysconf("SC_CLK_TCK"))
+        return time.time() - uptime + start_ticks / ticks_per_second
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _probe_process(pid: int):
+    """``(alive, started_at)``；alive=None 表示无法判断，调用方须保守处理。
+
+    单独成函数是为了让测试能注入"PID 已被复用"的现场。
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return False, None
+    if sys.platform == "win32":
+        return _win32_probe(pid)
+    return _posix_probe(pid)
+
+
+def _own_process_started_at():
+    alive, started = _probe_process(os.getpid())
+    return started if alive else None
+
+
 class Database:
     """Single connection owner; create one per process, close on exit."""
 
@@ -53,7 +184,9 @@ class Database:
         self.root = Path(portable_root).expanduser().resolve()
         self.path = self.root / "data" / DB_FILENAME
         self._lock_path = self.root / "data" / LOCK_FILENAME
+        self._lock_key = _lock_key(self._lock_path)
         self._holds_lock = False
+        self.recovered_stale_lock: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -73,29 +206,113 @@ class Database:
 
     def _acquire_lock(self) -> None:
         for _ in range(2):
+            with _ACTIVE_LOCK_GUARD:
+                if self._lock_key in _ACTIVE_LOCK_PATHS:
+                    raise DatabaseError(
+                        "E_DB_LOCKED",
+                        "this process already holds %s" % self._lock_path)
+                try:
+                    handle = os.open(str(self._lock_path),
+                                     os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    handle = None
+            if handle is None:
+                stale, reason = self._lock_staleness()
+                if not stale:
+                    raise DatabaseError("E_DB_LOCKED",
+                                        "%s（%s）" % (self._lock_path, reason))
+                try:
+                    self._lock_path.unlink()
+                except OSError as exc:
+                    raise DatabaseError(
+                        "E_DB_LOCKED",
+                        "stale lock is not removable: %s（%s）" % (self._lock_path, reason)
+                    ) from exc
+                self.recovered_stale_lock = reason
+                continue
+            payload = json.dumps({
+                "pid": os.getpid(),
+                "process_started_at": _own_process_started_at(),
+                "created_at": _now(),
+                "exe": Path(sys.executable).name,
+            }, ensure_ascii=False)
             try:
-                handle = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                if self._lock_is_stale():
-                    try:
-                        self._lock_path.unlink()
-                    except OSError:
-                        raise DatabaseError("E_DB_LOCKED", "stale lock is not removable")
-                    continue
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    stream.write(payload)
+            except OSError as exc:
                 raise DatabaseError("E_DB_LOCKED",
-                                    "another litman instance holds %s" % self._lock_path)
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(str(os.getpid()))
+                                    "cannot write %s" % self._lock_path) from exc
+            with _ACTIVE_LOCK_GUARD:
+                _ACTIVE_LOCK_PATHS.add(self._lock_key)
             self._holds_lock = True
             return
         raise DatabaseError("E_DB_LOCKED", "could not acquire %s" % self._lock_path)
 
-    def _lock_is_stale(self) -> bool:
+    def _read_lock_payload(self):
+        """解析锁载荷；兼容老版本只写纯数字 PID 的格式。"""
         try:
-            age = datetime.now(timezone.utc).timestamp() - self._lock_path.stat().st_mtime
+            raw = self._lock_path.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
-            return False
-        return age > STALE_LOCK_SECONDS
+            return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            return data
+        head = raw.splitlines()[0].strip()
+        if head.isdigit():
+            return {"pid": int(head), "process_started_at": None, "legacy": True}
+        return None
+
+    def _lock_staleness(self) -> tuple:
+        """``(是否失效, 原因)``——「进程已退出」和「PID 被复用」都算失效。
+
+        判不准的时候一律**不回收**：宁可让用户看到一个带 PID 的 E_DB_LOCKED，
+        也不能抢走另一个仍在运行的实例的锁。
+        """
+        try:
+            stat = self._lock_path.stat()
+        except OSError:
+            return False, "锁文件已消失"
+        age = time.time() - stat.st_mtime
+        payload = self._read_lock_payload()
+        if payload is None:
+            if age > STALE_LOCK_SECONDS:
+                return True, "无法解析的锁已存在 %.1f 小时，按兜底规则回收" % (age / 3600.0)
+            return False, "锁文件无法解析，且未超过 6 小时"
+        pid = payload.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            if age > STALE_LOCK_SECONDS:
+                return True, "锁内没有可用的 PID，且已超过 6 小时"
+            return False, "锁内没有可用的 PID"
+        if pid == os.getpid():
+            # 本进程没有把它记进活跃集合 → 上一轮没清干净的残留（进程内崩溃/测试预置）。
+            return True, "锁由本进程遗留（PID %d），自动回收" % pid
+
+        alive, started = _probe_process(pid)
+        if alive is False:
+            return True, "持有锁的进程 PID %d 已退出，自动回收" % pid
+        if alive is True and started is not None:
+            recorded = payload.get("process_started_at")
+            if isinstance(recorded, (int, float)):
+                drift = abs(started - float(recorded))
+                if drift > PID_REUSE_TOLERANCE_SECONDS:
+                    return True, ("PID %d 已被其它进程复用（启动时间相差 %.1f 秒），自动回收"
+                                  % (pid, drift))
+            elif payload.get("legacy") and started > stat.st_mtime + PID_REUSE_TOLERANCE_SECONDS:
+                return True, ("PID %d 已被其它进程复用（进程比锁文件新 %.1f 秒），自动回收"
+                              % (pid, started - stat.st_mtime))
+        if alive is None and age > STALE_LOCK_SECONDS:
+            return True, "无法判断持有进程是否存活，锁已超过 6 小时，按兜底规则回收"
+        if alive is True:
+            return False, "另一个 litman 实例正在运行（PID %d）" % pid
+        return False, "锁被 PID %d 持有，无法确认其状态" % pid
+
+    def _lock_is_stale(self) -> bool:
+        return self._lock_staleness()[0]
 
     def _open(self) -> sqlite3.Connection:
         try:
@@ -141,6 +358,8 @@ class Database:
             except OSError:
                 pass
             self._holds_lock = False
+        with _ACTIVE_LOCK_GUARD:
+            _ACTIVE_LOCK_PATHS.discard(self._lock_key)
 
     def __enter__(self) -> "Database":
         return self

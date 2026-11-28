@@ -59,6 +59,8 @@ class SettingsView(VerticalScroll):
             with Horizontal(classes="row"):
                 yield Button("只读连通性检测（代理语法 + 本地 GROBID）", id="check-network")
             yield Static("", id="network-status")
+            # 数据库即使被锁，这一页依然要能如实说明状态并保留已保存的配置。
+            yield Static("", id="settings-db-status")
 
         with Vertical(classes="card"):
             yield Label("常用配置")
@@ -118,10 +120,27 @@ class SettingsView(VerticalScroll):
             select = self.query_one("#workflow-mode-select", Select)
             mode = getattr(config, "workflow_mode", "two-stage")
             if select.value != mode:
-                select.value = mode
+                # 程序侧赋值必须屏蔽 Changed：Textual 的消息是异步投递的，
+                # 用布尔量挡不住（v2.0.0 死循环根因）。
+                with select.prevent(Select.Changed):
+                    select.value = mode
 
+        self._paint_db_status()
         self._paint_env()
         self._sync_dofe_sources()
+
+    def _paint_db_status(self) -> None:
+        app = self.app
+        database = getattr(app, "database", None)
+        error = getattr(app, "startup_error", None)
+        widget = self.query_one("#settings-db-status", Static)
+        if database is not None:
+            widget.update("数据库：已打开 %s" % getattr(app, "portable_root", ""))
+        elif error:
+            widget.update("数据库：未打开 —— %s\n（配置仍按磁盘上已保存的值显示；"
+                          "修复后到顶部横幅点「重试打开数据库」）" % error)
+        else:
+            widget.update("数据库：未打开（原因未知，见 logs/litman.log）")
 
     def _paint_env(self) -> None:
         present = [name for name in ENV_KEYS if os.environ.get(name)]

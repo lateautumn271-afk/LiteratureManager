@@ -14,18 +14,23 @@
 
 from __future__ import annotations
 
+import atexit
+import sys
+import threading
+import weakref
 from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
-from textual.widgets import Footer, Header, TabbedContent, TabPane
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Button, Footer, Header, Static, TabbedContent, TabPane
 
 from ..db import Database, DatabaseError
 from ..discovery import BibRecord, bind_portable_paths
 from ..portable import (
     PortableConfig, PortableError, init_portable_root, load_config, save_config,
 )
+from ..runtime_log import write_runtime_log
 from .acquisition_view import AcquisitionView
 from .discovery_view import DiscoveryView
 from .explorer import Explorer
@@ -53,6 +58,62 @@ TAB_TITLES = (
 )
 
 TAB_LABELS = ("引文与 DOI", "下载与校验", "文献库", "待核实与报告", "设置", "帮助")
+
+# --------------------------------------------------------------------------- #
+# 关窗兜底：Textual 的 on_unmount 在用户点终端右上角 × 时根本不会跑，
+# .litman.lock 就会留在磁盘上。这里挂 atexit + Windows 控制台事件处理器，
+# 尽量在进程消失前把 SQLite 连接关掉、把锁删掉。
+# --------------------------------------------------------------------------- #
+_APPS: "weakref.WeakSet[LitmanApp]" = weakref.WeakSet()
+_EXIT_GUARD = threading.Lock()
+_EXIT_STATE = {"registered": False, "handler": None}
+
+
+def _close_all_databases() -> None:
+    try:
+        with _EXIT_GUARD:
+            apps = list(_APPS)
+    except Exception:  # noqa: BLE001 - 解释器关闭阶段什么都可能已经拆了
+        return
+    for app in apps:
+        try:
+            app.shutdown_database()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _install_console_handler() -> None:
+    """Windows 上 CTRL_CLOSE_EVENT 走这条路；注册失败就算了，不影响功能。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        prototype = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+        def _handler(_ctrl_type):
+            _close_all_databases()
+            return False        # 交给默认处理器继续终止进程
+
+        handler = prototype(_handler)
+        if ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, True):
+            _EXIT_STATE["handler"] = handler     # 必须留引用，否则会被 GC 掉
+    except Exception:  # noqa: BLE001 - 没有控制台/受限环境，忽略
+        pass
+
+
+def _register_exit_hooks(app) -> None:
+    try:
+        with _EXIT_GUARD:
+            _APPS.add(app)
+            first = not _EXIT_STATE["registered"]
+            if first:
+                _EXIT_STATE["registered"] = True
+    except Exception:  # noqa: BLE001
+        return
+    if first:
+        atexit.register(_close_all_databases)
+        _install_console_handler()
 
 
 class LitmanApp(App):
@@ -100,6 +161,7 @@ class LitmanApp(App):
     # -- lifecycle ---------------------------------------------------------
 
     def on_mount(self) -> None:
+        _register_exit_hooks(self)
         self._open()
         self.refresh_all()
 
@@ -107,41 +169,94 @@ class LitmanApp(App):
         """Open (or re-open) the portable root. Returns success.
 
         只读本地文件、建目录、开库、绑定 DOFE 存储——没有一步会联网。
+
+        分成两段是刻意的：**即使数据库被别的实例锁住**，`paths` 与 `config` 也要
+        先赋上。否则设置页只会说"便携目录尚未初始化"，用户永远看不到真正的原因
+        （E_DB_LOCKED），也看不到自己已经保存过的 workflow_mode / proxy_url。
         """
         self.startup_error = None
+        previous_database = self.database
+
+        # -- 第一段：便携根 + 配置 + DOFE 存储收编（不依赖数据库） ----------
         try:
             paths = init_portable_root(self.portable_root)
-            config = load_config(paths)
-            database = Database(paths.root)
-        except (PortableError, DatabaseError) as exc:
-            self.startup_error = "%s：%s" % (
-                getattr(exc, "code", type(exc).__name__),
-                getattr(exc, "detail", str(exc)))
+        except PortableError as exc:
+            self.startup_error = "%s：%s" % (exc.code, exc.detail)
+            write_runtime_log(self.portable_root, "ERROR", "portable_root_failed",
+                              self.startup_error)
             return False
-
         self.paths = paths
-        self.config = config
-        self.database = database
+        try:
+            self.config = load_config(paths)
+        except PortableError as exc:
+            # 配置读不出来不等于便携根不可用：留默认值，把原因记下来。
+            self.config = PortableConfig()
+            self.startup_error = "%s：%s" % (exc.code, exc.detail)
         # DOFE 的 config/dofe_settings.json、cache/dofe_metadata.json、
         # logs/dofe_technical.log 全部收编进这个便携根；不存在 .doi_finder_data/。
         try:
             bind_portable_paths(paths)
         except OSError as exc:  # 子目录不可写时不能让界面直接崩掉
             self.startup_error = "E_DOFE_STORAGE：%s" % exc
+
+        # -- 第二段：数据库（可能被锁） -------------------------------------
+        try:
+            database = Database(paths.root)
+        except DatabaseError as exc:
+            self.startup_error = "%s：%s" % (exc.code, exc.detail)
+            self.database = previous_database if previous_database is not None else None
+            write_runtime_log(paths, "ERROR", "database_open_failed", self.startup_error)
+            return False
+
+        self.database = database
+        if getattr(database, "recovered_stale_lock", None):
+            write_runtime_log(paths, "WARN", "stale_lock_recovered",
+                              database.recovered_stale_lock)
         libraries = database.list_libraries()
         self.library_root = libraries[0]["root_path"] if libraries else None
         self._target_library_id = libraries[0]["id"] if libraries else None
+        write_runtime_log(paths, "INFO", "database_opened",
+                          "libraries=%d root=%s" % (len(libraries), paths.root))
         return True
 
-    def on_unmount(self) -> None:
+    def retry_open_db(self) -> tuple:
+        """启动横幅上的「重试打开数据库」：只重开数据库，不动便携根。"""
         if self.database is not None:
-            self.database.close()      # 释放 .litman.lock
-            self.database = None
+            return True, "数据库已打开，无需重试"
+        ok = self._open()
+        self.refresh_all()
+        if ok:
+            message = "数据库已重新打开：%s" % self.portable_root
+            write_runtime_log(self.paths or self.portable_root, "INFO", "database_retry_ok",
+                              message)
+            return True, message
+        message = self.startup_error or "仍然无法打开数据库"
+        write_runtime_log(self.paths or self.portable_root, "ERROR", "database_retry_failed",
+                          message)
+        return False, message
+
+    def shutdown_database(self) -> None:
+        """幂等地关库放锁；`on_unmount`、`atexit`、控制台事件处理器共用。"""
+        database = self.database
+        self.database = None
+        if database is not None:
+            try:
+                database.close()      # 释放 .litman.lock
+            except Exception:  # noqa: BLE001 - 退出路径上不能再抛
+                pass
+
+    def on_unmount(self) -> None:
+        self.shutdown_database()
 
     # -- compose -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
+        # 启动错误横幅：全页签可见。正常时 display:none，出错时把精确错误码摊开，
+        # 而不是让用户去设置页猜"便携目录尚未初始化"。
+        with Horizontal(id="startup-banner"):
+            yield Static("", id="startup-banner-text")
+            yield Button("重试打开数据库", id="retry-open-db", variant="warning")
         with TabbedContent(initial=TABS[0]):
             with TabPane(TAB_TITLES[0], id=TABS[0]):
                 yield DiscoveryView(id="pane-discovery-view")
@@ -158,9 +273,42 @@ class LitmanApp(App):
                 yield HelpView(id="pane-help-view")
         yield Footer()
 
+    def on_button_pressed(self, event) -> None:
+        if event.button.id == "retry-open-db":
+            ok, message = self.retry_open_db()
+            self.notify(message, severity="information" if ok else "error")
+
+    def on_tabbed_content_tab_activated(self, event) -> None:
+        """切到「3 文献库」时才让 Explorer 去后台扫盘——用户停在页签 2 时绝不扫。"""
+        if event.tabbed_content is None or event.pane.id != TABS[2]:
+            return
+        view = self._view("#pane-explorer", Explorer)
+        if view is not None:
+            view.request_listing()
+
+    def _refresh_banner(self) -> None:
+        """按 `startup_error` 显示/隐藏横幅；没有错误就彻底不占屏幕。"""
+        try:
+            banner = self.query_one("#startup-banner", Horizontal)
+            text = self.query_one("#startup-banner-text", Static)
+        except Exception:  # noqa: BLE001 - 尚未 compose
+            return
+        message = self.startup_error or ""
+        if message and self.database is None:
+            text.update("启动未完成 — %s\n数据库当前不可用；下方各页签只读展示，"
+                        "修复后点右侧按钮重试。" % message)
+            banner.display = True
+        elif message:
+            text.update("启动告警 — %s" % message)
+            banner.display = True
+        else:
+            text.update("")
+            banner.display = False
+
     # -- refresh -----------------------------------------------------------
 
     def refresh_all(self) -> None:
+        self._refresh_banner()
         for method in (self._refresh_discovery, self._refresh_acquisition,
                        self._refresh_explorer, self._refresh_review,
                        self._refresh_settings):
@@ -179,9 +327,18 @@ class LitmanApp(App):
         return self._target_library_id
 
     def set_target_library(self, library_id: str | None) -> None:
-        self._target_library_id = library_id or None
-        if library_id:
-            row = self.database.get_library(library_id) if self.database else None
+        """切换目标学科库。
+
+        **短路**：值没变就直接返回。否则页签 2 的下拉框回写会再次触发
+        `Select.Changed` → 回到这里 → 又刷新下拉框，形成无限递归（v2.0.0 实机
+        卡死的根因）。这里只更新状态与 Explorer 的懒标记，**绝不同步扫盘**。
+        """
+        wanted = library_id or None
+        if wanted == self._target_library_id:
+            return
+        self._target_library_id = wanted
+        if wanted:
+            row = self.database.get_library(wanted) if self.database else None
             if row is not None:
                 self.library_root = row["root_path"]
         self._refresh_explorer()
@@ -278,6 +435,13 @@ class LitmanApp(App):
 
     # -- actions used by the settings tab ----------------------------------
 
+    def _db_unavailable_message(self) -> str:
+        """数据库没打开时，把**真正的原因**带出来，而不是笼统的「未打开」。"""
+        if self.startup_error:
+            return "数据库未打开（%s）" % self.startup_error
+        return "数据库未打开（原因未知，请查看 %s）" % (
+            "logs/litman.log" if self.paths is not None else "启动横幅")
+
     def switch_portable_root(self, new_root: str) -> tuple:
         if not new_root:
             return False, "请填写便携根目录路径"
@@ -288,9 +452,15 @@ class LitmanApp(App):
         previous = self.portable_root
         self.portable_root = target
         if not self._open():
+            message = "切换失败：%s" % (self.startup_error or "未知原因")
+            write_runtime_log(previous, "ERROR", "switch_portable_root_failed",
+                              "%s -> %s：%s" % (previous, target, message))
             self.portable_root = previous
             self._open()                   # try to restore the old, working root
-            return False, "切换失败：%s" % (self.startup_error or "未知原因")
+            self.refresh_all()
+            return False, message
+        write_runtime_log(self.paths or target, "INFO", "switch_portable_root",
+                          "%s -> %s" % (previous, self.portable_root))
         if self.startup_error:
             self.refresh_all()
             return False, self.startup_error
@@ -299,7 +469,10 @@ class LitmanApp(App):
 
     def register_library(self, library_id: str, name: str, path: str) -> tuple:
         if self.database is None:
-            return False, "数据库未打开"
+            message = self._db_unavailable_message()
+            write_runtime_log(self.paths or self.portable_root, "ERROR",
+                              "register_library_no_db", message)
+            return False, message
         if not library_id or not name or not path:
             return False, "库 ID、名称、路径都必须填写"
         target = Path(path).expanduser()
@@ -308,21 +481,31 @@ class LitmanApp(App):
         try:
             self.database.register_library(library_id, name, str(target.resolve()))
         except DatabaseError as exc:
+            write_runtime_log(self.paths or self.portable_root, "ERROR",
+                              "register_library_failed", "%s：%s" % (exc.code, exc.detail))
             return False, "%s：%s" % (exc.code, exc.detail)
         self.library_root = str(target.resolve())
         if not self._target_library_id:
             self._target_library_id = library_id
+        write_runtime_log(self.paths or self.portable_root, "INFO", "library_registered",
+                          "%s -> %s" % (library_id, target))
         self.refresh_all()
         return True, "已登记学科库 %s → %s（未改动其中任何文件）" % (name, target)
 
     def save_settings(self, config: PortableConfig) -> tuple:
         if self.paths is None:
-            return False, "便携目录尚未初始化"
+            return False, "便携目录尚未初始化（%s）" % (self.startup_error or "原因未知")
         try:
             save_config(self.paths, config)
         except PortableError as exc:
+            write_runtime_log(self.paths, "ERROR", "save_settings_failed",
+                              "%s：%s" % (exc.code, exc.detail))
             return False, "%s：%s" % (exc.code, exc.detail)
         self.config = config
+        write_runtime_log(self.paths, "INFO", "settings_saved",
+                          "workflow_mode=%s proxy=%s"
+                          % (getattr(config, "workflow_mode", ""),
+                             "set" if getattr(config, "proxy_url", None) else "none"))
         self._refresh_discovery()
         self._refresh_acquisition()
         self._refresh_explorer()

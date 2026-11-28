@@ -1,41 +1,52 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-27（v2.0.0 重打包后复跑）
-**结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`，`robocopy` 实盘同步通过
+**执行日期：** 2026-11-28（v2.0.1 热修复后重打包复跑）
+**结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.0.0）
+## 1. 产物（v2.0.1）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,677,317 字节（≈24.49 MiB）** |
-| EXE SHA-256 | `d6d04ea59288ae40f7c5c1cf836a878ec2381b1ff7bb5e665df7afa6c3a64e26` |
-| 整目录大小 | **213,592,866 字节（≈203.70 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,702,621 字节（≈24.51 MiB）** |
+| EXE SHA-256 | `2ce1e509439c85c68e76b0566605648dfcf62a107ecd300e4f20f956f31acb71` |
+| 整目录大小 | **213,618,741 字节（≈203.72 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.0.0` |
-| 重打包原因 | v2.0：迁入 DOFE 引擎（`litman.discovery`）、统一流水线（`litman.pipeline`）、6 页签 TUI（`litman.tui`） |
+| 版本 | `litman --version` → `litman 2.0.1` |
+| 重打包原因 | v2.0.1：根治多库切换死循环、进程存活感知锁、启动错误横幅、`logs/litman.log` 运行诊断日志 |
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物被整体移入 `%TEMP%` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.0.0）被整体移入 `%TEMP%\lm-v200-archive-20261128-013838` 归档目录而非批量删除，避免触发安全删除拦截。
+
+### 1.1 v2.0.1 相对 v2.0.0 的四处根治
+
+| # | 生产缺陷 | 根治手法 |
+|---|---|---|
+| Fix 1 | 页签 2 切学科库无限死循环 + 主线程全盘 `rglob` 卡死 | 程序侧 `Select` 赋值一律 `with select.prevent(Select.Changed)`；选项列表缓存，未变不 `set_options`；`app.set_target_library` 值相同直接返回；页签 3 改为**后台线程单次 `os.walk`** + `generation` 防旧结果覆盖 |
+| Fix 2 | 硬关终端后 `.litman.lock` 残留，6 小时内打不开库 | 锁载荷改 JSON（`pid`/`process_started_at`/`created_at`/`exe`），兼容老式纯数字；`OpenProcess`+`GetProcessTimes` 判活并识别 **Windows PID 复用**（启动时间差 > 5 s）；死锁立即回收，活锁严格 `E_DB_LOCKED`；`atexit` + `SetConsoleCtrlHandler` 兜底释放 |
+| Fix 3 | `E_DB_LOCKED` 时 `paths`/`config` 没赋值，设置页误报「便携目录尚未初始化」 | `_open()` 拆两段：先便携根+配置+DOFE 收编，再开数据库；新增全页签可见 `#startup-banner`（含错误码 + 「重试打开数据库」）；依赖数据库的方法返回消息带出真实原因 |
+| Fix 4 | 用户关窗后无从排查 | 新增 `litman/runtime_log.py`：`<便携根>/logs/litman.log`，脱敏 URL 凭证 / `api_key=` / `Bearer`，>5 MiB 轮转 `.1`，不可写时静默 `None` |
+
+回归测试：`tests/test_v201_lock_and_tui_perf.py`（19 条，全离线）。
 
 ## 2. 打包时必须显式携带的资源
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.0 是否变化 |
+| 资源 | 包内位置 | v2.0.1 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
-| `src/litman/tui/workbench.tcss` | `litman/tui` | 是（6 页签样式，6,523 字节） |
+| `src/litman/tui/workbench.tcss` | `litman/tui` | 是（6 页签样式 + 启动横幅，7,094 字节） |
 | `src/litman/_vendor/`（含 `scihub_dl`） | `litman/_vendor` | 否 |
 
-`litman.discovery` / `litman.pipeline` / `litman.tui` 的全部子模块由 `--collect-submodules litman` 收集；`textual` 子模块与 `pymupdf`、`sqlite3` 一并打入。**`_vendor` 绝不加 `--paths` 或 `--hidden-import scihub_dl`**（原因见第 3 节）。
+`litman.discovery` / `litman.pipeline` / `litman.tui` / `litman.runtime_log` 的全部子模块由 `--collect-submodules litman` 收集；`textual` 子模块与 `pymupdf`、`sqlite3` 一并打入。**`_vendor` 绝不加 `--paths` 或 `--hidden-import scihub_dl`**（原因见第 3 节）。
 
-实测确认包内 `_internal/litman/tui/workbench.tcss`、`_internal/litman/_vendor/{scihub_dl,VENDOR_MANIFEST.json,LICENSE}`、`_internal/pymupdf/`、`textual-8.2.8.dist-info` 全部到位。
+实测确认包内 `_internal/litman/tui/workbench.tcss`（7,094 字节，与源一致）、`_internal/litman/_vendor/{scihub_dl,VENDOR_MANIFEST.json,LICENSE}`、`_internal/pymupdf/`、`textual-8.2.8.dist-info` 全部到位。
 
 ## 3. 两次真实失败（v1.0.1 历史，如实保留）
 
@@ -96,7 +107,11 @@
 
 结论：DOFE 的配置/缓存/日志已完全收编到 `<便携根>/config|data|cache|logs|reports`，v1 那种「在工作目录旁边偷偷建 `.doi_finder_data/`」的行为在源码版与 EXE 版**都不再存在**。
 
-## 6. `robocopy` 实盘同步演练（真实 v2.0 产物）
+## 6. `robocopy` 实盘同步演练（v2.0.0 产物，方法未变）
+
+> **诚实边界**：本节耗时数据来自 2026-11-27 的 v2.0.0 产物演练。v2.0.1 的产物
+> 文件数（895）与体量（203.72 MiB）与 v2.0.0 几乎一致，`sync_portable_dist.ps1`
+> 本身未改动，故未重跑；若需要 v2.0.1 的独立耗时基线，按第 9 节命令重跑一次即可。
 
 用 `tools/sync_portable_dist.ps1` 对**真实构建产物** `dist/LiteratureManager/` 做增量镜像，目标为临时目录（**未触碰 `F:\PapersBack\` 或任何真实用户目录**）。
 
@@ -128,9 +143,12 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.0.0）
+## 7. 冻结态便携根探测（v2.0.1）
 
 ```text
+> dist\LiteratureManager\LiteratureManager.exe --version
+litman 2.0.1
+
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {
   "frozen": true,
@@ -142,7 +160,9 @@
 
 结论：双击 EXE 时默认便携根 = **EXE 所在目录**（`dist/LiteratureManager`），可写，不会再出现「启动失败：未指定便携根目录」。源码运行时为仓库根目录。
 
-补充实测：在无终端环境下直接启动 EXE（`LiteratureManager.exe`，25 s 后被超时终止，无任何 traceback / `ModuleNotFoundError`），进程持续存活，说明 `textual 8.2.8` 与 `pymupdf` 在冻结包内可正常导入；同一次启动自动创建了 7 个便携子目录，**且未生成 `.doi_finder_data/`**。这不等于「TUI 可视化交互已在 EXE 内验证」，见下节。
+分发目录本身干净：`dist/LiteratureManager/` 只有 `LiteratureManager.exe` 与 `_internal/`，**没有 `data/` 残留**（A-29 的探针便携根都在系统临时目录里，不写发布目录）。
+
+补充实测（v2.0.0 时记录，v2.0.1 未变）：在无终端环境下直接启动 EXE（25 s 后被超时终止，无任何 traceback / `ModuleNotFoundError`），进程持续存活，说明 `textual 8.2.8` 与 `pymupdf` 在冻结包内可正常导入；同一次启动自动创建了 7 个便携子目录，**且未生成 `.doi_finder_data/`**。这不等于「TUI 可视化交互已在 EXE 内验证」，见下节。
 
 ## 8. 本次对比**没有**覆盖的
 
@@ -155,6 +175,9 @@
 | 干净机器 | 在本机（已装 Python/依赖）验证；未在无 Python 的机器上试运行 |
 | 代码签名 | EXE 未签名，Windows SmartScreen 可能提示「未知发布者」 |
 | 真实用户目录 | 同步演练只在临时目录进行，未对 `F:\PapersBack\` 等真实库演练 |
+| 锁回收的实机验证 | 死 PID / PID 复用 / 活锁拒绝由 19 条离线单测覆盖（含 mock 进程探测），**未**在 EXE 内手工制造"硬关终端"现场 |
+| 启动横幅的实机验证 | 横幅逻辑由 Pilot 测试覆盖（预置 `E_DB_LOCKED` → 横幅可见 → 释放锁 → 重试恢复），**未**在真实 EXE 窗口里肉眼确认配色与排版 |
+| 崩溃时的锁释放 | `atexit` / `SetConsoleCtrlHandler` 是"尽力而为"：任务管理器强杀进程（`TerminateProcess`）不给任何清理机会，此时依赖下次启动的**死 PID 自动回收**兜底 |
 
 ## 9. 复现
 

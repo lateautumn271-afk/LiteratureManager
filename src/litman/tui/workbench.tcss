@@ -298,6 +298,23 @@ DataTable { height: auto; max-height: 12; }
 #acquisition-table { height: 10; }
 #acquire-run { min-width: 30; }
 #acquire-pause { min-width: 8; }
+
+/* 启动错误横幅：正常时 display:none（由 app._refresh_banner 控制），
+   出错时横跨整个窗口顶部，6 个页签都看得见。 */
+#startup-banner {
+    display: none;
+    height: auto;
+    padding: 0 1;
+    background: $error 20%;
+    border: round $error;
+    align: left middle;
+}
+#startup-banner-text { width: 1fr; color: $text; }
+#retry-open-db { min-width: 22; }
+
+/* 文献库页：只读提示要显眼，且不抢走表格的空间。 */
+#library-guide { height: auto; max-height: 8; }
+#library-summary { height: auto; }
 #rescue-path, #rescue-doi { margin: 0 0 1 0; }
 
 #library-summary { min-height: 1; }

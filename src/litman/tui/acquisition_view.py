@@ -28,6 +28,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Label, Select, S
 from ..archive import ArchiveError, import_manual_pdf
 from ..discovery import DOFE_v6 as dofe
 from ..pipeline import execute_bib_records
+from ..runtime_log import write_runtime_log
 from ..validation import WorkTarget
 
 TAB_TITLE = "2 下载与校验（全库短路 → 下载 → 双重校验 → 安全新增归档）"
@@ -54,6 +55,7 @@ class AcquisitionView(Vertical):
         self.busy = False
         self._syncing = False
         self._library_ids: list = []
+        self._select_options: tuple = ()
         self._pause_event = threading.Event()
 
     # -- compose -----------------------------------------------------------
@@ -122,19 +124,33 @@ class AcquisitionView(Vertical):
             self._syncing = False
 
     def _sync_library_select(self) -> None:
+        """把学科库下拉框对齐到 app 状态。
+
+        两个关键点（v2.0.0 死循环的根治处）：
+
+        * 选项没变就**不调用** `set_options()`——它会重建下拉框并再投递一次
+          `Changed`；
+        * 程序侧赋值一律包在 `select.prevent(Select.Changed)` 里。Textual 的
+          `Select.Changed` 是**异步投递**的，用 `_syncing` 布尔量根本挡不住，
+          消息到达时标志早就被复位了。
+        """
         app = self.app
         libraries = app.libraries() if hasattr(app, "libraries") else []
         self._library_ids = [row["id"] for row in libraries]
         select = self.query_one("#acquire-library", Select)
         if not libraries:
-            select.set_options([("（未登记学科库）", "")])
-            select.value = ""
-            return
-        select.set_options([(row["name"] or row["id"], row["id"])
-                            for row in libraries])
-        wanted = getattr(app, "target_library_id", None) or self._library_ids[0]
-        if wanted in self._library_ids and select.value != wanted:
-            select.value = wanted
+            options = (("（未登记学科库）", ""),)
+            wanted = ""
+        else:
+            options = tuple((row["name"] or row["id"], row["id"]) for row in libraries)
+            wanted = getattr(app, "target_library_id", None) or self._library_ids[0]
+        if options != self._select_options:
+            self._select_options = options
+            with select.prevent(Select.Changed):
+                select.set_options(options)
+        if select.value != wanted:
+            with select.prevent(Select.Changed):
+                select.value = wanted
 
     def _paint_summary(self) -> None:
         app = self.app
@@ -238,9 +254,11 @@ class AcquisitionView(Vertical):
                 mode=getattr(self.app.config, "workflow_mode", "two-stage"),
                 should_stop=self._pause_event.is_set)
         except Exception as exc:  # noqa: BLE001 - 单批异常只报错，不崩界面
-            self.app.call_from_thread(self._finish_queue, None,
-                                      "执行失败：%s: %s" % (type(exc).__name__, exc),
-                                      offline)
+            detail = "执行失败：%s: %s" % (type(exc).__name__, exc)
+            write_runtime_log(getattr(self.app, "paths", None) or
+                              getattr(self.app, "portable_root", None),
+                              "ERROR", "execute_queue_failed", detail)
+            self.app.call_from_thread(self._finish_queue, None, detail, offline)
             return
         self.app.call_from_thread(self._finish_queue, result, "", offline)
 
@@ -315,7 +333,10 @@ class AcquisitionView(Vertical):
             return self._fail("未通过双重校验，未归档：%s（%s）%s"
                               % (exc.code, exc.detail, hint))
         except Exception as exc:  # noqa: BLE001
-            return self._fail("导入失败：%s: %s" % (type(exc).__name__, exc))
+            detail = "导入失败：%s: %s" % (type(exc).__name__, exc)
+            write_runtime_log(getattr(self.app, "paths", None), "ERROR",
+                              "manual_import_failed", detail)
+            return self._fail(detail)
         message = "已导入并归档到 %s：%s（逐页渲染 + 文献身份双校验通过）" % (
             library_id, archived.get("rel_path"))
         self.set_status(message, True)
@@ -332,9 +353,13 @@ class AcquisitionView(Vertical):
         if self._syncing or event.select.id != "acquire-library":
             return
         value = event.value
-        if isinstance(value, str) and value:
-            self.app.set_target_library(value)
-            self._paint_summary()
+        if not isinstance(value, str) or not value:
+            return
+        # 短路：下拉框回写自身当前值时不做事，否则会跟 app/Explorer 形成回环。
+        if value == getattr(self.app, "target_library_id", None):
+            return
+        self.app.set_target_library(value)
+        self._paint_summary()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id

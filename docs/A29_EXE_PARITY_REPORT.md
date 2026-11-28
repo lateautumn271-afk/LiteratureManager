@@ -11,9 +11,9 @@
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,743,817 字节（≈24.55 MiB）** |
-| EXE SHA-256 | `850442cc961a5217e410f23b1c1e21e82a518e79e943ad377b085be1e6242752` |
-| 整目录大小 | **213,659,937 字节（≈203.76 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,745,183 字节（≈24.55 MiB）** |
+| EXE SHA-256 | `e535a407b80b181cc70f3a8fd8fe0118090e9ee19c90f068ef01682753b27167` |
+| 整目录大小 | **213,661,303 字节（≈203.76 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
@@ -30,8 +30,9 @@
 | 4 | 封面同时印着数据集 DOI（Dryad/Zenodo/Figshare…）时，高置信同篇论文不再被一票否决 | `validation/identity.py` |
 | 5 | 已下载但身份存疑的候选停在「待核实」，不会被后续镜像的 403 淹没成「失败」 | `pipeline/orchestrator.py` |
 | 6 | 单条文献最多试 10 个镜像；新增 OpenAIRE（免 Key）/ CORE / BHL，PMC 双直链，BMC 直链归一化 | `acquisition/sources.py` |
+| 7 | **V2.2-T1b 线上级修复**：OpenAIRE 按 COAR 词表识别 `accessRight.code = "c_abf2"`（此前只看 label，实网 100% 开放链接被静默跳过）；`pid` 带 `https://doi.org/` / `doi:` 前缀时先清洗再比对 | `acquisition/sources.py` |
 
-回归测试：全量 **731 条**（702 基线 + 29 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
+回归测试：全量 **733 条**（702 基线 + 31 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
 
 ### 1.2 v2.1.0 相对 v2.0.1 的变化（历史，保留）
 
@@ -46,7 +47,7 @@
 
 回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.1.0）被整体移入 `%TEMP%\lm-v210-archive-20261128-074043` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.2.0 首次打包）被整体移入 `%TEMP%\lm-v220b-archive-20261128-080733` 归档目录而非批量删除，避免触发安全删除拦截。
 
 ### 1.3 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 

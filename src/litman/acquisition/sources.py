@@ -734,6 +734,62 @@ def _iter_strings(value) -> list:
     return []
 
 
+# OpenAIRE Graph v2 的 `accessRight` 遵循 COAR 词表：真正表示"开放获取"的是
+# **编码**（`{"code": "c_abf2", "label": "OPEN"}`），不是 label 本身。只认 label
+# 会让线上 100% 的开放链接被静默跳过——所以 code 与 label 都要看过。
+OPEN_ACCESS_TOKENS = frozenset({
+    "OPEN", "OPEN ACCESS", "OA", "OPEN_SOURCE", "C_ABF2", "UNKNOWN",
+})
+CLOSED_ACCESS_TOKENS = frozenset({
+    "CLOSED", "RESTRICTED", "EMBARGO", "C_14CB", "C_16EC", "C_F1CF",
+    "C_2F6D", "METADATA_ONLY", "C_1FBB",
+})
+
+# OpenAIRE 的部分记录把 DOI 写成 `https://doi.org/10.x/y` 或 `doi:10.x/y`。
+_DOI_URL_PREFIXES = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
+                     "http://dx.doi.org/", "doi:")
+
+
+def _clean_doi_value(value) -> str:
+    text = str(value or "").strip()
+    lowered = text.casefold()
+    for prefix in _DOI_URL_PREFIXES:
+        if lowered.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    return text.strip().strip("<>").strip()
+
+
+def _access_tokens(instance: dict) -> list:
+    """取出该 instance 上所有可用的访问权标记（code / label / 字符串形态）。"""
+    raw = instance.get("accessRight")
+    tokens = []
+
+    def push(value):
+        if isinstance(value, str) and value.strip():
+            tokens.append(" ".join(value.split()).upper())
+
+    if isinstance(raw, dict):
+        push(raw.get("code"))
+        push(raw.get("label"))
+    else:
+        push(raw)
+    # 少数记录把访问权平铺在 instance 层
+    push(instance.get("accessRightCode"))
+    push(instance.get("accessRightLabel"))
+    return tokens
+
+
+def _is_open_access(instance: dict) -> bool:
+    """只要任一标记命中开放集合就放行；仅明确闭源才跳过；无信号按放行处理。"""
+    tokens = _access_tokens(instance)
+    if any(token in OPEN_ACCESS_TOKENS for token in tokens):
+        return True
+    if any(token in CLOSED_ACCESS_TOKENS for token in tokens):
+        return False
+    return True
+
+
 def _pid_values(record: dict) -> list:
     """从 OpenAIRE 形状的记录里取出所有 DOI 值（兼容 pid / pids / doi）。"""
     values = []
@@ -741,12 +797,12 @@ def _pid_values(record: dict) -> list:
     for item in (raw if isinstance(raw, list) else [raw]):
         if isinstance(item, dict):
             scheme = str(item.get("scheme") or "").casefold()
-            value = str(item.get("value") or "").strip()
+            value = _clean_doi_value(item.get("value"))
             if value and (not scheme or scheme == "doi"):
                 values.append(value)
         elif isinstance(item, str) and item.strip():
-            values.append(item.strip())
-    plain = str(record.get("doi") or "").strip()
+            values.append(_clean_doi_value(item))
+    plain = _clean_doi_value(record.get("doi"))
     if plain:
         values.append(plain)
     return values
@@ -782,11 +838,7 @@ class OpenAireOAAdapter(_JsonSourceAdapter):
             for instance in record.get("instances") or []:
                 if not isinstance(instance, dict):
                     continue
-                access = instance.get("accessRight")
-                if isinstance(access, dict):
-                    access = access.get("code") or access.get("label")
-                if isinstance(access, str) and access and access.upper() not in (
-                        "OPEN", "OA", "OPEN_SOURCE", "UNKNOWN"):
+                if not _is_open_access(instance):
                     continue
                 for link in _iter_strings([instance.get("urls"), instance.get("url"),
                                            instance.get("downloadUrl")]):

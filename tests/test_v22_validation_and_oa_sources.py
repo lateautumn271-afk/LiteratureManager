@@ -370,6 +370,45 @@ class OpenAireTests(unittest.TestCase):
         self.assertEqual(result.code, "NO_OA_CANDIDATE")
         self.assertEqual(result.candidates, [])
 
+    def test_coar_open_access_code_is_accepted(self):
+        """真实 Graph v2 形态：`{"code": "c_abf2", "label": "OPEN"}`（以及只有 code 时）。
+
+        这是线上级回归：只认 label 的旧实现会把 100% 的开放链接静默跳过。
+        """
+        payload = {"results": [
+            {   # 带 URL 前缀的 pid：也必须清洗后精确匹配，不能误判 DOI_MISMATCH
+                "pid": "https://doi.org/" + DOI_ALPHA,
+                "instances": [{
+                    "accessRight": {"code": "c_abf2", "label": "OPEN"},
+                    "urls": ["https://eprints.gla.ac.uk/123/1/paper.pdf"],
+                }],
+            },
+            {   # 只有 code、没有 label 的记录同样必须放行
+                "pids": [{"scheme": "doi", "value": "doi:" + DOI_ALPHA}],
+                "instances": [{
+                    "accessRight": {"code": "c_abf2"},
+                    "urls": ["https://eprints.gla.ac.uk/456/1/other.pdf"],
+                }],
+            },
+        ]}
+        with LocalServer({"/graph/v2/researchProducts": json_route(payload)}) as server:
+            result = self._adapter(server).fetch(doi=DOI_ALPHA)
+        self.assertEqual(result.code, "CANDIDATES", result.detail)
+        urls = [candidate.url for candidate in result.candidates]
+        self.assertIn("https://eprints.gla.ac.uk/123/1/paper.pdf", urls)
+        self.assertIn("https://eprints.gla.ac.uk/456/1/other.pdf", urls)
+
+    def test_coar_closed_code_is_skipped(self):
+        """明确闭源/受限（c_14cb / CLOSED）必须跳过，不产出候选。"""
+        payload = {"results": [{"pid": DOI_ALPHA, "instances": [{
+            "accessRight": {"code": "c_14cb", "label": "CLOSED"},
+            "urls": ["https://eprints.gla.ac.uk/789/1/closed.pdf"],
+        }]}]}
+        with LocalServer({"/graph/v2/researchProducts": json_route(payload)}) as server:
+            result = self._adapter(server).fetch(doi=DOI_ALPHA)
+        self.assertEqual(result.code, "NO_OA_CANDIDATE")
+        self.assertEqual(result.candidates, [])
+
 
 # --------------------------------------------------------------------------- #
 # 4. CORE / BHL：无 Key 禁用，有 Key 只走头/约定参数

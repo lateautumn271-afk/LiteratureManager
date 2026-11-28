@@ -1,3 +1,3 @@
-"""LiteratureManager core package (M1A)."""
+"""LiteratureManager core package (v2.0 portable suite)."""
 
-__version__ = "0.5.0-m1a"
+__version__ = "2.0.0"

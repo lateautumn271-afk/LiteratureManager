@@ -17,11 +17,17 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SUBDIRS = ("config", "data", "cache", "logs", "reports", "backups", "temp")
 
 # A key is treated as sensitive if any of these appear in its name.
 SENSITIVE_KEY = re.compile(r"(api[_-]?key|apikey|token|secret|password|passwd|credential)", re.I)
+
+# ADR-0003: 两段式（人工在中间看一次）或无人值守（只跑受控自动段）。
+WORKFLOW_MODES = ("two-stage", "unattended")
+
+_PROXY_SCHEME = re.compile(r"^https?://", re.I)
 
 MB = 1024 * 1024
 
@@ -90,6 +96,37 @@ def init_portable_root(root: Path | str) -> PortablePaths:
     return PortablePaths(root=target, **made)
 
 
+def normalize_workflow_mode(value) -> str:
+    """校验并规范化流水线模式；未知值直接报错而不是悄悄退回默认。"""
+    mode = str(value or "").strip().casefold()
+    if mode not in WORKFLOW_MODES:
+        raise PortableError("E_CONFIG_WORKFLOW_MODE",
+                            "workflow_mode must be one of %s" % (WORKFLOW_MODES,))
+    return mode
+
+
+def normalize_proxy_url(value) -> str | None:
+    """规范化共享代理地址；空值表示跟随系统代理。
+
+    凭证绝不进配置：带用户名/密码的 URL 一律拒绝（凭证只从环境变量读）。
+    也绝不因为配了代理就改系统代理或放宽 TLS 校验——这只影响本进程的 opener。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not _PROXY_SCHEME.match(text):
+        raise PortableError("E_CONFIG_PROXY", "proxy_url must start with http:// or https://")
+    parts = urlsplit(text)
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise PortableError("E_CONFIG_PROXY_SECRET",
+                            "proxy_url must not embed credentials; read them from the environment")
+    if not parts.hostname:
+        raise PortableError("E_CONFIG_PROXY", "proxy_url must include a host")
+    return text
+
+
 @dataclass
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
@@ -100,6 +137,19 @@ class PortableConfig:
     legacy_part_max_age_hours: int = 24
     source_order: list = field(default_factory=lambda: ["scihub", "openalex"])
     libraries: dict = field(default_factory=dict)
+    workflow_mode: str = "two-stage"
+    proxy_url: str | None = None
+
+    def __post_init__(self) -> None:
+        # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
+        self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
+        self.proxy_url = normalize_proxy_url(self.proxy_url)
+
+    def validate(self) -> "PortableConfig":
+        """落盘/使用前再验一次，防住构造后直接改字段的调用方。"""
+        self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
+        self.proxy_url = normalize_proxy_url(self.proxy_url)
+        return self
 
     def to_dict(self) -> dict:
         return {
@@ -110,6 +160,8 @@ class PortableConfig:
             "legacy_part_max_age_hours": self.legacy_part_max_age_hours,
             "source_order": list(self.source_order),
             "libraries": dict(self.libraries),
+            "workflow_mode": self.workflow_mode,
+            "proxy_url": self.proxy_url,
         }
 
     @classmethod
@@ -124,6 +176,8 @@ class PortableConfig:
             legacy_part_max_age_hours=int(data.get("legacy_part_max_age_hours", 24)),
             source_order=list(data.get("source_order", ["scihub", "openalex"])),
             libraries=dict(data.get("libraries", {})),
+            workflow_mode=data.get("workflow_mode", "two-stage"),
+            proxy_url=data.get("proxy_url"),
         )
 
 
@@ -144,7 +198,7 @@ def find_sensitive(data, path="") -> list:
 
 def write_settings(paths: PortablePaths, config: PortableConfig | None = None) -> bool:
     """Write ``config/settings.json`` only when absent. Refuses secret material."""
-    payload = (config or PortableConfig()).to_dict()
+    payload = (config or PortableConfig()).validate().to_dict()
     hits = find_sensitive(payload)
     if hits:
         raise PortableError("E_CONFIG_SECRET", "refusing to store secret fields: %s" % ", ".join(hits))
@@ -188,7 +242,7 @@ def default_portable_root() -> Path:
 
 def save_config(paths: "PortablePaths", config: "PortableConfig") -> Path:
     """Write settings.json (overwriting), still refusing any sensitive field."""
-    payload = config.to_dict()
+    payload = config.validate().to_dict()
     hits = find_sensitive(payload)
     if hits:
         raise PortableError("E_CONFIG_SECRET",

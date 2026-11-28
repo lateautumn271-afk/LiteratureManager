@@ -1,0 +1,189 @@
+"""GROBID 文本端点客户端（只用 processCitationList，不吃 PDF）。
+
+字段名是 `citations`（可重复），不是 `citation`；页码在 biblScope 的 from/to 属性里。
+"""
+from __future__ import annotations
+
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+NS = {'tei': 'http://www.tei-c.org/ns/1.0'}
+DEFAULT_BASE = 'http://localhost:8070'
+
+
+def is_alive(base: str = DEFAULT_BASE, timeout: float = 3.0) -> bool:
+    try:
+        with urllib.request.urlopen(f'{base.rstrip("/")}/api/isalive', timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _text(node, path: str) -> str:
+    found = node.find(path, NS)
+    if found is None:
+        return ''
+    return ' '.join(''.join(found.itertext()).split())
+
+
+def _pages(bibl) -> str:
+    node = bibl.find('.//tei:imprint/tei:biblScope[@unit="page"]', NS)
+    if node is None:
+        return ''
+    start = node.get('from') or ''
+    end = node.get('to') or ''
+    if not start:
+        return ' '.join((node.text or '').split())
+    return f'{start}-{end}' if end and end != start else start
+
+
+def _authors(bibl) -> list[str]:
+    out: list[str] = []
+    for author in bibl.findall('.//tei:analytic/tei:author', NS):
+        surname = _text(author, 'tei:persName/tei:surname')
+        forenames = [(_text(f, '.') or '') for f in author.findall('tei:persName/tei:forename', NS)]
+        if surname:
+            initials = ''.join(f[:1] for f in forenames if f)
+            out.append(f'{surname} {initials}'.strip())
+            continue
+        org = _text(author, 'tei:orgName') or ' '.join(''.join(author.itertext()).split())
+        if org:
+            out.append(org)
+    return out
+
+
+_CHAPTER_RE = re.compile(r'\bIn\s*:\s*|\(eds?\.?\)|\beds?\.\s', re.I)
+_BOOK_HINT_RE = re.compile(r'\bpp?\.\s*\d|Press|Publisher|Springer|Elsevier|Wiley|'
+                           r'Academic Press|CRC|Sinauer|Univ\.?\s*Press', re.I)
+_THESIS_RE = re.compile(r'\b(?:Ph\.?\s?D\.?|master|doctoral)\s+(?:thesis|dissertation)|'
+                        r'\bdissertation\b|\bthesis\b', re.I)
+_PREPRINT_RE = re.compile(r'\b(?:arXiv|bioRxiv|medRxiv|ChemRxiv|Preprint|Research\s+Square)\b', re.I)
+_CONF_RE = re.compile(r'\b(?:Proceedings|Conference|Symposium|Workshop|Annual\s+Meeting)\b', re.I)
+
+
+def classify_kind(raw: str, tei_kind: str = 'other') -> str:
+    """文献类型：article / preprint / conference / chapter / book / thesis / other。
+
+    GROBID 的 TEI 只按 monogr 的 level 判断，遇到「In: 某书, Publisher, pp.113-151」
+    会把书名当刊名，所以还要看原文里的出版线索。
+    """
+    text = raw or ''
+    if _THESIS_RE.search(text):
+        return 'thesis'
+    if _PREPRINT_RE.search(text):
+        return 'preprint'
+    if _CONF_RE.search(text) and not re.search(r'\b\d+\s*\(\d+\)', text):
+        return 'conference'
+    if tei_kind == 'book':
+        # TEI 说 book 只说明"没解析出期刊名"，很多期刊论文都这样；
+        # 必须原文也像书（出版社/pp./ISBN）或完全没有「年;卷:页」尾巴，才判 book
+        if _BOOK_HINT_RE.search(text) or not re.search(r'\b(?:19|20)\d{2}\s*[;:,)]', text):
+            return 'book'
+        return 'article'
+    if _CHAPTER_RE.search(text) and _BOOK_HINT_RE.search(text):
+        return 'chapter'
+    if tei_kind in ('article', 'chapter'):
+        return tei_kind
+    # 没有 TEI 结构时（离线复用），靠「年;卷(期):页」这种期刊型尾部兜底判 article
+    if re.search(r'\b(?:19|20)\d{2}\s*[;:,]?\s*\d+\s*[:(]', text):
+        return 'article'
+    if re.search(r'\b(?:19|20)\d{2}\s*;\s*\d+', text):
+        return 'article'
+    return tei_kind or 'other'
+
+
+def _tei_kind(bibl) -> str:
+    analytic = bibl.find('.//tei:analytic', NS)
+    journal = bibl.find('.//tei:monogr/tei:title[@level="j"]', NS)
+    book = bibl.find('.//tei:monogr/tei:title[@level="m"]', NS)
+    monogr = bibl.find('.//tei:monogr', NS)
+    if journal is not None:
+        return 'article'
+    if analytic is not None and book is not None:
+        return 'chapter'
+    if analytic is None and monogr is not None:
+        return 'book'
+    return 'other'
+
+
+def _bibl_to_ref(bibl) -> dict:
+    date = bibl.find('.//tei:imprint/tei:date', NS)
+    year = (date.get('when') if date is not None else '') or \
+        (' '.join(''.join(date.itertext()).split()) if date is not None else '')
+    digits = ''.join(ch for ch in year if ch.isdigit())[:4]
+    doi = ''
+    for idno in bibl.findall('.//tei:idno', NS):
+        if (idno.get('type') or '').lower() == 'doi':
+            doi = (idno.text or '').strip().lower()   # DOI 大小写不敏感，统一小写
+            break
+    raw = ''
+    for note in bibl.findall('.//tei:note', NS):
+        if (note.get('type') or '') == 'raw_reference':
+            raw = ' '.join(''.join(note.itertext()).split())
+            break
+    if not raw:                      # 没有原始串时用标题拼一个，至少能判类型
+        raw = _text(bibl, './/tei:analytic/tei:title') or _text(bibl, './/tei:monogr/tei:title')
+    return dict(
+        kind=classify_kind(raw, _tei_kind(bibl)),
+        authors=_authors(bibl),
+        title=_text(bibl, './/tei:analytic/tei:title[@level="a"]') or _text(bibl, './/tei:analytic/tei:title'),
+        journal=_text(bibl, './/tei:monogr/tei:title[@level="j"]') or _text(bibl, './/tei:monogr/tei:title'),
+        year=int(digits) if digits else None,
+        volume=_text(bibl, './/tei:imprint/tei:biblScope[@unit="volume"]'),
+        issue=_text(bibl, './/tei:imprint/tei:biblScope[@unit="issue"]'),
+        pages=_pages(bibl),
+        doi=doi,
+        raw=raw,
+    )
+
+
+_CTRL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def sanitize(text: str) -> str:
+    """GROBID 的 XML 输出会被控制字符打断（ParseError: invalid token），先清掉。"""
+    return _CTRL_RE.sub(' ', text or '')
+
+
+def parse_citations(citations: list[str], base: str = DEFAULT_BASE,
+                    timeout: float = 300.0) -> list[dict]:
+    """把若干条「已切好的」引文字符串交给 GROBID 做字段解析。"""
+    if not citations:
+        return []
+    citations = [sanitize(c) for c in citations]
+    body = urllib.parse.urlencode(
+        [('citations', c) for c in citations] + [('includeRawCitations', '1')]
+    ).encode('utf-8')
+    request = urllib.request.Request(
+        f'{base.rstrip("/")}/api/processCitationList', data=body,
+        headers={'Content-Type': 'application/x-www-form-urlencoded',
+                 'Accept': 'application/xml'})
+    payload = b''
+    last_error = None
+    for attempt in (0, 1):                 # 500 多为偶发的模型侧异常，重试一次即可
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = response.read()
+            last_error = None
+            break
+        except urllib.error.HTTPError as exc:
+            last_error = f'GROBID 返回 {exc.code}: {exc.read()[:200]!r}'
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f'连不上 GROBID（{base}），先跑 E:/Softwares/GROBID/start-grobid.bat：{exc}') from exc
+        if attempt == 0:
+            time.sleep(1.5)
+    if last_error:
+        raise RuntimeError(last_error)
+    if not payload:
+        return [dict(authors=[], title='', journal='', year=None, volume='', issue='',
+                     pages='', doi='', raw=c) for c in citations]
+    root = ET.fromstring(payload)
+    refs = [_bibl_to_ref(b) for b in root.findall('.//tei:listBibl/tei:biblStruct', NS)]
+    while len(refs) < len(citations):          # 个别条目 GROBID 会吞掉，保持一一对应
+        refs.append(dict(authors=[], title='', journal='', year=None, volume='', issue='',
+                         pages='', doi='', raw=citations[len(refs)]))
+    return refs

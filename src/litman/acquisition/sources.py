@@ -16,7 +16,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from ..portable import PortableConfig
+from ..portable import PortableConfig, normalize_proxy_url
 from . import oa_discovery
 
 SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "mailto",
@@ -24,6 +24,14 @@ SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "m
 REDACTED = "REDACTED"
 RETRYABLE_CODES = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}
 USER_AGENT = "LiteratureManager/1.0 (+offline-first; no credential storage)"
+
+
+def _normalize_proxy(value):
+    """共享的代理地址规则（同 config：只认 http(s)、拒明文凭证）。
+
+    空值 = 跟随系统代理/Mihomo TUN；这里不做任何全局设置变更。
+    """
+    return normalize_proxy_url(value)
 
 
 def sanitize_url(url: str) -> str:
@@ -97,14 +105,26 @@ class HttpTransport:
 
     mode = "HTTP"
 
-    def __init__(self, *, timeout: float = 10.0) -> None:
+    def __init__(self, *, timeout: float = 10.0, proxy_url: str | None = None) -> None:
         self.timeout = timeout
+        # 代理只用本进程的 opener 装配：不动系统代理、不关 TLS 校验。
+        self.proxy_url = _normalize_proxy(proxy_url)
+        self._opener = None
+        if self.proxy_url:
+            handler = urllib.request.ProxyHandler({"http": self.proxy_url,
+                                                   "https": self.proxy_url})
+            self._opener = urllib.request.build_opener(handler)
+
+    def _send(self, request, timeout):
+        if self._opener is not None:
+            return self._opener.open(request, timeout=timeout)
+        return urllib.request.urlopen(request, timeout=timeout)
 
     def open_stream(self, url: str, headers: dict | None = None):
         request = urllib.request.Request(
             url,
             headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **(headers or {})})
-        return urllib.request.urlopen(request, timeout=self.timeout)
+        return self._send(request, self.timeout)
 
     @staticmethod
     def ticks(started: float) -> int:

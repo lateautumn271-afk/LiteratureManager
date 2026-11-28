@@ -7,7 +7,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 HELP_TEXT = """\
-LiteratureManager v2.1 使用说明（DOFE 引文检索 + 文献库全流程一体）
+LiteratureManager v2.2 使用说明（DOFE 引文检索 + 文献库全流程一体）
 ════════════════════════════════════════════════════════════════
 
 【一、这是什么】
@@ -70,12 +70,18 @@ LiteratureManager v2.1 使用说明（DOFE 引文检索 + 文献库全流程一�
 
 
 【四、合法开放获取（OA）多源与可选外挂】
-v2.1 的下载链会**同时**询问四个合法开放源，合并去重后按"先易后难"排序：
-    Europe PMC（PMC/机构库全文）→ arXiv / 开放机构库 → OpenAlex →
-    Semantic Scholar → Unpaywall（需配邮箱）→ 最后才是高风控出版商直链。
-· 落地页自动换成直链：PMC 文章页、HAL 条目、arXiv /abs/ 都会先转成 PDF 直链，
-  纯 HTML 落地页直接跳过（不会再把网页当 PDF 下载后报"文件损坏"）。
-· 任一源超时/限流只跳过该源，不影响其它源；一条文献最多依次试 6 个镜像。
+v2.2 的下载链会**同时**询问以下合法开放源，合并去重后按"先易后难"排序：
+    Europe PMC（PMC 全文 + 备用直链）→ arXiv / 开放机构库 / 高校 eprints →
+    OpenAIRE（免 Key）→ OpenAlex → Semantic Scholar →
+    Unpaywall（需 UNPAYWALL_EMAIL）→ CORE（需 CORE_API_KEY，优先机构库直链）→
+    BHL（需 BHL_API_KEY）→ 最后才是聚合站与高风控出版商直链。
+· 没配 Key 的来源会自动跳过并记 SKIPPED_NO_KEY，**不会**拖慢或阻断其它来源。
+· 落地页自动换成直链：PMC 文章页、HAL 条目、arXiv /abs/、BMC 的 /counter/pdf/
+  与 /track/pdf/ 都会先归一化成 PDF 直链；纯 HTML 落地页直接跳过
+  （不会再把网页当 PDF 下载后报"文件损坏"）。
+· 任一源超时/限流只跳过该源，不影响其它源；一条文献最多依次试 10 个镜像。
+· 某个镜像已经下到 PDF 但身份存疑时，结论会停在"待核实"，不会被后续镜像的
+  403 覆盖成"失败"——已下载的候选路径会一并记在说明里。
 · 全部失败时保留**最能说明问题**的那个原因（例如 FORBIDDEN / HTML_NOT_PDF），
   不会因为最后一条 404 就把真正的原因盖掉。
 · 本工具不绕过付费墙、不代登录、不碰 CAPTCHA；scihub 默认关闭且不可从界面开启。

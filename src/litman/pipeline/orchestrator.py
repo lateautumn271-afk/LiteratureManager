@@ -28,8 +28,11 @@ from pathlib import Path
 
 from ..acquisition.downloader import StreamDownloader
 from ..acquisition.sources import (
+    BhlOAAdapter,
+    CoreOAAdapter,
     EuropePMCSourceAdapter,
     HttpTransport,
+    OpenAireOAAdapter,
     OpenAlexSourceAdapter,
     SciHubPolicyStubAdapter,
     SemanticScholarOAAdapter,
@@ -59,9 +62,9 @@ from .metadata import resolve_work_target
 INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text")
 MODES = ("two-stage", "unattended")
 
-# 多源聚合后最多依次尝试的镜像数：够覆盖 PMC/arXiv/机构库/出版商四类，
-# 又不至于让一条查不到的文献消耗十几分钟。
-MAX_MIRRORS = 6
+# 多源聚合后最多依次尝试的镜像数。V2.2 起提到 10：单个站点（例如被 Cloudflare
+# 拦成 403 的 Europe PMC）不该挤占后面合法机构库的尝试名额。
+MAX_MIRRORS = 10
 
 # 审批计划里候选文件的落地目录（库内，plan 的路径校验要求 source 在库内）。
 APPROVAL_STAGING = os.path.join(".staging", "approvals")
@@ -636,8 +639,10 @@ def _stage_approval_candidate(root: Path, candidate_pdf) -> Path:
 # 全部候选都失败时，保留"信息量最高"的那条码：不能因为最后一个是 404
 # 就把前面真正的 FORBIDDEN / HTML_NOT_PDF 盖掉——那正是用户最需要看到的线索。
 _FAILURE_INFORMATIVENESS = {
-    "FORBIDDEN": 90, "BLOCKED_PERMISSION": 88, "HTML_NOT_PDF": 85,
-    "INVALID_PDF": 80, "NEED_REVIEW": 78, "RATE_LIMITED": 70,
+    # NEED_REVIEW 权重最高：某个镜像**已经下载到 PDF**并跑完双重校验，
+    # 只是身份存疑——这个信息量远大于其它镜像的 403 / HTML 页，绝不能被覆盖成 FAILED。
+    "NEED_REVIEW": 95, "FORBIDDEN": 90, "BLOCKED_PERMISSION": 88, "HTML_NOT_PDF": 85,
+    "INVALID_PDF": 80, "RATE_LIMITED": 70,
     "TRANSPORT_ERROR": 68, "TIMEOUT": 66, "SERVICE_UNAVAILABLE": 60,
     "HTTP_401": 58, "HTTP_202": 56, "TEMP_BUDGET_EXCEEDED": 55,
     "E_DOWNLOAD": 50, "NO_OA_CANDIDATE": 30, "NO_CANDIDATE": 28, "NOT_FOUND": 20,
@@ -722,8 +727,11 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
                                         backend=validator_backend)
         if validation.passed and validation.decision == "VERIFIED":
             return {"ok": True, "path": outcome.path, "validation": validation}
-        worst = _pick_failure(worst, {"code": validation.decision,
-                                      "detail": validation.identity.method})
+        # 保留"已下到文件但身份存疑"的现场：方法名 + 临时文件路径，
+        # 让人工核实时不必从头重下。
+        worst = _pick_failure(worst, {
+            "code": validation.decision,
+            "detail": "%s；已下载候选：%s" % (validation.identity.method, outcome.path)})
     last = worst or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
     return {"ok": False, "kind": kind, **last}
@@ -783,18 +791,21 @@ def _pick_donor(db, doi: str, library_id: str):
 
 
 def _default_source_chain(config: PortableConfig, proxy_url: str | None) -> SourceChain:
-    """默认装配合法 OA 多源（V2.1-T1）。
+    """默认装配合法 OA 多源（V2.2-T1）。
 
-    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。``unpaywall``
-    没有配邮箱时自身就是 ``enabled=False``，不会产生任何请求。
+    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。``unpaywall`` /
+    ``core`` / ``bhl`` 没有配邮箱或 Key 时自身就是 ``enabled=False``，不会产生请求。
     """
     transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
     return SourceChain([
         SciHubPolicyStubAdapter(),
         EuropePMCSourceAdapter(transport),
         UnpaywallSourceAdapter(transport),
+        OpenAireOAAdapter(transport),
         OpenAlexSourceAdapter(transport),
         SemanticScholarOAAdapter(transport),
+        CoreOAAdapter(transport),
+        BhlOAAdapter(transport),
     ], config, sleep=lambda _s: None, min_interval_seconds=0)
 
 

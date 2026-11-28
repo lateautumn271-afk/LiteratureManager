@@ -134,32 +134,73 @@ class HttpTransport:
         """Seconds, rounded up and clamped to the frozen 1..512 contract."""
         return max(1, min(512, math.ceil(time.monotonic() - started)))
 
-    def get(self, origin, path, request, cancelled):
-        """oa_discovery transport protocol (used by OpenAlexSourceAdapter)."""
+    def get(self, origin, path, request, cancelled, *, headers: dict | None = None):
+        """oa_discovery transport protocol (used by OpenAlexSourceAdapter).
+
+        ``headers`` 是可选附加头（例如 OpenAlex 的 ``Authorization: Bearer``）。
+        **path 契约不变**：仍是 ``origin.rstrip('/') + path``，凭证绝不进 URL。
+        """
         if cancelled():
             raise RuntimeError("cancelled")
         started = time.monotonic()
         url = origin.rstrip("/") + path
         try:
-            with self.open_stream(url, {"Accept": "application/json"}) as response:
+            with self.open_stream(url, {"Accept": "application/json",
+                                        **(headers or {})}) as response:
                 body = response.read(oa_discovery.MAX_BODY + 1)
                 status = getattr(response, "status", 200)
-                headers = dict(response.headers.items())
+                resp_headers = dict(response.headers.items())
         except urllib.error.HTTPError as exc:
             return oa_discovery.Response(origin, path, exc.code, dict(exc.headers or {}), b"",
                                          self.ticks(started), "HTTP_ERROR")
         except (urllib.error.URLError, OSError) as exc:
             return oa_discovery.Response(origin, path, None, {}, b"",
                                          self.ticks(started), type(exc).__name__)
-        return oa_discovery.Response(origin, path, status, headers, body, self.ticks(started))
+        return oa_discovery.Response(origin, path, status, resp_headers, body,
+                                     self.ticks(started))
+
+
+class _HeaderTransport:
+    """把固定请求头（API Key）附加到共享 transport 上，URL 保持干净。
+
+    OpenAlex 的 ``OPENALEX_API_KEY`` 只走 ``Authorization`` 头；这里做一层薄包装，
+    既不复用全局 transport 污染其它源，也不改 ``oa_discovery`` 的 path 契约。
+    """
+
+    mode = "HTTP"
+
+    def __init__(self, inner, headers: dict) -> None:
+        self.inner = inner
+        self.headers = dict(headers or {})
+
+    def open_stream(self, url: str, headers: dict | None = None):
+        return self.inner.open_stream(url, {**self.headers, **(headers or {})})
+
+    def get(self, origin, path, request, cancelled):
+        try:
+            return self.inner.get(origin, path, request, cancelled, headers=self.headers)
+        except TypeError:
+            # 兼容只接受 4 个位置参数的旧式 transport 桩：宁可丢 Key，也不能崩。
+            return self.inner.get(origin, path, request, cancelled)
+
+    def ticks(self, started: float) -> int:
+        return self.inner.ticks(started)
+
+
+OPENALEX_KEY_ENV = "OPENALEX_API_KEY"
 
 
 class OpenAlexSourceAdapter:
     name = "openalex"
     enabled = True
 
-    def __init__(self, transport: HttpTransport) -> None:
-        self.transport = transport
+    def __init__(self, transport: HttpTransport, *, api_key: str | None = None) -> None:
+        key = (api_key if api_key is not None
+               else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
+        self.api_key = key
+        # 有 Key 就给它配一个专用包装：只有这一个适配器的请求带 Authorization。
+        self.transport = _HeaderTransport(transport, {"Authorization": "Bearer " + key}) \
+            if key else transport
 
     def fetch(self, *, doi: str, target: str, batch_id: str, item_id: str) -> SourceResult:
         request = oa_discovery.Request(doi, target or "A", batch_id if len(batch_id) == 64 else "0" * 64,
@@ -231,11 +272,19 @@ PUBLISHER_HOSTS = (
     "springer.com", "nature.com", "tandfonline.com", "academic.oup.com",
 )
 OPEN_REPOSITORY_HOSTS = ("hal.science", "zenodo.org", "biorxiv.org", "plos.org",
-                         "peerj.com", "mdpi.com", "europepmc.org", "ncbi.nlm.nih.gov")
+                         "peerj.com", "mdpi.com", "europepmc.org", "ncbi.nlm.nih.gov",
+                         "openaire.eu", "figshare.com", "datadryad.org")
+# 子域名形态的机构库（eprints.soton.ac.uk / strathprints.strath.ac.uk …）：
+# 用"主机名包含 token"判断，不能用后缀匹配。
+OPEN_REPOSITORY_TOKENS = ("eprints", "strathprints", "research-repository", "ir.lib")
+# 抓取型聚合站：能下就用，但排在真正的机构库之后（它们自己也常被 Cloudflare 拦）。
+SECONDARY_HOSTS = ("core.ac.uk",)
 
 _PMC_PATH_RE = re.compile(r"/(?:articles|pmc/articles)/(?:PMC)?(\d+)", re.I)
 _HAL_ITEM_RE = re.compile(r"^/(hal-\d+(?:v\d+)?)/?$", re.I)
 _ARXIV_ABS_RE = re.compile(r"^/abs/(.+)$", re.I)
+# BMC / SpringerOpen 的 CSL 计数与追踪链接，不是 PDF 本体
+_BMC_TRACK_RE = re.compile(r"^/(?:counter|track)/pdf/(.+)$", re.I)
 
 
 def normalize_pmcid(value) -> str:
@@ -251,6 +300,11 @@ def pmc_pdf_url(pmcid: str) -> str:
     """Europe PMC 的公开 PDF 渲染直链（无需登录，PMC 开放获取子集）。"""
     return ("https://europepmc.org/backend/ptpmcrender.fcgi?accid=%s&blobtype=pdf"
             % normalize_pmcid(pmcid))
+
+
+def pmc_backup_pdf_url(pmcid: str) -> str:
+    """PMC 站内备用直链：Europe PMC 渲染端点偶尔 403 时还有一条路。"""
+    return "https://pmc.ncbi.nlm.nih.gov/articles/%s/pdf/" % normalize_pmcid(pmcid)
 
 
 def arxiv_pdf_url(arxiv_id: str) -> str:
@@ -306,6 +360,20 @@ def _normalize_one(url: str) -> tuple:
         if path.casefold().startswith("/pdf/"):
             return url, "arxiv_pdf"
 
+    # BMC / SpringerOpen：/counter/pdf/10.x/y 与 /track/pdf/10.x/y 只是计数/追踪入口，
+    # 真正的开放获取直链是 /content/pdf/<doi>.pdf。
+    if _host_is(host, "biomedcentral.com") or _host_is(host, "springeropen.com"):
+        match = _BMC_TRACK_RE.match(path)
+        if match:
+            doi_part = match.group(1).strip("/")
+            if not doi_part.casefold().endswith(".pdf"):
+                doi_part += ".pdf"
+            direct = parts._replace(path="/content/pdf/" + doi_part,
+                                    query="", fragment="").geturl()
+            return direct, "oa_pdf"
+        if path.casefold().startswith("/content/pdf/") and path.casefold().endswith(".pdf"):
+            return url, "oa_pdf"
+
     return url, None
 
 
@@ -349,7 +417,7 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
 
 
 def candidate_priority(candidate) -> int:
-    """0=开放仓储直链，1=机构库/其它开放源，2=高风控出版商。"""
+    """0=开放仓储直链，1=机构库/其它开放源，2=聚合站与高风控出版商。"""
     note = (getattr(candidate, "note", "") or "").casefold()
     if note in ("pmc_pdf", "arxiv_pdf"):
         return 0
@@ -358,6 +426,9 @@ def candidate_priority(candidate) -> int:
         return 0
     if _host_is(host, "ncbi.nlm.nih.gov"):
         return 0
+    for domain in SECONDARY_HOSTS:
+        if _host_is(host, domain):
+            return 2
     for domain in PUBLISHER_HOSTS:
         if _host_is(host, domain):
             return 2
@@ -366,6 +437,8 @@ def candidate_priority(candidate) -> int:
     for domain in OPEN_REPOSITORY_HOSTS:
         if _host_is(host, domain):
             return 1
+    if any(token in host for token in OPEN_REPOSITORY_TOKENS):
+        return 1
     return 1
 
 
@@ -464,6 +537,8 @@ class EuropePMCSourceAdapter(_JsonSourceAdapter):
             pmcid = normalize_pmcid(entry.get("pmcid"))
             if pmcid:
                 rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi, note="pmc_pdf"))
+                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
+                                      note="pmc_pdf"))
             for item in ((entry.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
                 if str(item.get("documentStyle") or "").casefold() != "pdf":
                     continue
@@ -594,12 +669,255 @@ class SemanticScholarOAAdapter(_JsonSourceAdapter):
             if pmcid:
                 rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
                                       note="pmc_pdf"))
+                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
+                                      note="pmc_pdf"))
             arxiv_id = str(external.get("ArXiv") or "").strip()
             if arxiv_id:
                 rows.append(Candidate(self.name, arxiv_pdf_url(arxiv_id), doi=doi,
                                       note="arxiv_pdf"))
         if not rows:
             return SourceResult(self.name, "NO_OA_CANDIDATE", [], "无开放获取 PDF")
+        return SourceResult(self.name, "CANDIDATES", rows)
+
+
+# --------------------------------------------------------------------------- #
+# V2.2-T1 新增的合法绿 OA 源：OpenAIRE / CORE / BHL
+#
+# 三个都只走官方接口；CORE 与 BHL 需要 Key → 没 Key 就**禁用**（零请求），
+# Key 只从环境变量读，绝不进 URL / Candidate / 日志。
+# --------------------------------------------------------------------------- #
+# 纯跳转页 / 元数据页：不是 PDF，下载了只会得到 HTML。
+_REDIRECT_HOSTS = ("doi.org", "dx.doi.org", "pubmed.ncbi.nlm.nih.gov", "dblp.org",
+                   "semanticscholar.org", "openaire.eu", "core.ac.uk")
+
+
+def _looks_like_pdf_link(url: str) -> bool:
+    """粗筛：`.pdf` 结尾，或落在已知的 PDF 端点形态上。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").casefold()
+    path = (parts.path or "").casefold()
+    query = (parts.query or "").casefold()
+    if not host or any(_host_is(host, blocked) for blocked in _REDIRECT_HOSTS):
+        return False
+    if path.endswith(".pdf"):
+        return True
+    if any(token in path for token in ("/bitstream/", "/document", "article-pdf",
+                                       "/content/pdf/")):
+        return True
+    if "pdf=render" in query or "blobtype=pdf" in query:
+        return True
+    if _host_is(host, "biomedcentral.com") or _host_is(host, "springeropen.com"):
+        return True
+    for domain in OPEN_REPOSITORY_HOSTS:
+        if _host_is(host, domain):
+            return True
+    return any(token in host for token in OPEN_REPOSITORY_TOKENS)
+
+
+def _iter_strings(value) -> list:
+    """把 str / list / dict 里所有 URL 形状的字符串摊平。"""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for item in value:
+            out.extend(_iter_strings(item))
+        return out
+    if isinstance(value, dict):
+        out = []
+        for item in value.values():
+            out.extend(_iter_strings(item))
+        return out
+    return []
+
+
+def _pid_values(record: dict) -> list:
+    """从 OpenAIRE 形状的记录里取出所有 DOI 值（兼容 pid / pids / doi）。"""
+    values = []
+    raw = record.get("pids") or record.get("pid")
+    for item in (raw if isinstance(raw, list) else [raw]):
+        if isinstance(item, dict):
+            scheme = str(item.get("scheme") or "").casefold()
+            value = str(item.get("value") or "").strip()
+            if value and (not scheme or scheme == "doi"):
+                values.append(value)
+        elif isinstance(item, str) and item.strip():
+            values.append(item.strip())
+    plain = str(record.get("doi") or "").strip()
+    if plain:
+        values.append(plain)
+    return values
+
+
+class OpenAireOAAdapter(_JsonSourceAdapter):
+    """OpenAIRE Graph v2：免费免 Key，机构库镜像的主要来源之一。"""
+
+    name = "openaire"
+    default_base = "https://api.openaire.eu/graph/v2"
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        url = "%s/researchProducts?pid=%s" % (self.base_url,
+                                              urllib.parse.quote(doi, safe=""))
+        payload, error, status = self._get_json(url)
+        if error:
+            return SourceResult(self.name, error, [], "OpenAIRE 请求失败",
+                                http_status=status)
+
+        results = (payload or {}).get("results") or []
+        rows, matched, mismatched = [], False, False
+        for record in results:
+            if not isinstance(record, dict):
+                continue
+            found = _pid_values(record)
+            if found and not any(value.casefold() == doi.casefold() for value in found):
+                mismatched = True
+                continue
+            matched = matched or bool(found)
+            for instance in record.get("instances") or []:
+                if not isinstance(instance, dict):
+                    continue
+                access = instance.get("accessRight")
+                if isinstance(access, dict):
+                    access = access.get("code") or access.get("label")
+                if isinstance(access, str) and access and access.upper() not in (
+                        "OPEN", "OA", "OPEN_SOURCE", "UNKNOWN"):
+                    continue
+                for link in _iter_strings([instance.get("urls"), instance.get("url"),
+                                           instance.get("downloadUrl")]):
+                    link = str(link or "").strip()
+                    if not link.startswith(("http://", "https://")):
+                        continue
+                    direct, note = _normalize_one(link)
+                    # 要么本身就是 PDF 形状，要么能被归一化成已知直链（PMC/HAL/arXiv/BMC）。
+                    if not (_looks_like_pdf_link(link) or direct != link):
+                        continue
+                    rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
+                                          note=note or "repo_pdf"))
+        if not rows:
+            code = "DOI_MISMATCH" if mismatched and not matched else "NO_OA_CANDIDATE"
+            detail = ("返回记录 DOI 与查询不一致，未采信" if code == "DOI_MISMATCH"
+                      else "OpenAIRE 无可用开放获取 PDF")
+            return SourceResult(self.name, code, [], detail)
+        return SourceResult(self.name, "CANDIDATES", rows)
+
+
+CORE_KEY_ENV = "CORE_API_KEY"
+
+
+class CoreOAAdapter(_JsonSourceAdapter):
+    """CORE API v3：优先拿高校机构库直链（绕开出版商 Cloudflare）。
+
+    Key 只走 ``Authorization: Bearer`` 头；未配置时整源禁用，零请求。
+    """
+
+    name = "core"
+    default_base = "https://api.core.ac.uk/v3"
+
+    def __init__(self, transport, *, base_url: str | None = None,
+                 api_key: str | None = None, enabled: bool = True) -> None:
+        self.api_key = str(api_key if api_key is not None
+                           else (os.environ.get(CORE_KEY_ENV) or "")).strip()
+        super().__init__(transport, base_url=base_url,
+                         enabled=bool(enabled and self.api_key))
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not self.api_key:
+            return SourceResult(self.name, "SKIPPED_NO_KEY", [],
+                                "未配置 CORE_API_KEY，未发起请求", skipped=True)
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        url = "%s/search/works?q=%s&limit=5" % (
+            self.base_url, urllib.parse.quote('doi:"%s"' % doi, safe=""))
+        payload, error, status = self._get_json(
+            url, headers={"Authorization": "Bearer " + self.api_key})
+        if error:
+            return SourceResult(self.name, error, [], "CORE 请求失败", http_status=status)
+
+        rows, seen, matched = [], set(), False
+        for record in (payload or {}).get("results") or []:
+            if not isinstance(record, dict):
+                continue
+            record_doi = str(record.get("doi") or "").strip()
+            if record_doi and record_doi.casefold() != doi.casefold():
+                continue
+            matched = matched or bool(record_doi)
+            # 机构库直链优先：core.ac.uk 自身域名也常被 Cloudflare 拦。
+            institutional, own = [], []
+            for link in _iter_strings(record.get("sourceFulltextUrls")):
+                link = str(link or "").strip()
+                if not link.startswith(("http://", "https://")):
+                    continue
+                (own if _host_is(_url_host(link), "core.ac.uk") else institutional).append(link)
+            download = str(record.get("downloadUrl") or "").strip()
+            if download.startswith(("http://", "https://")):
+                own.append(download)
+            for link in institutional + own:
+                direct, note = _normalize_one(link)
+                key = direct.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
+                                      note=note or "repo_pdf"))
+        if not rows:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "CORE 无可用全文直链")
+        return SourceResult(self.name, "CANDIDATES", rows)
+
+
+BHL_KEY_ENV = "BHL_API_KEY"
+
+
+class BhlOAAdapter(_JsonSourceAdapter):
+    """BHL API v3：生物多样性遗产图书馆的公开扫描 PDF。
+
+    BHL 要求 ``apikey`` 作为查询参数（这是它的接口约定），因此产出 URL 必须
+    先经 :func:`sanitize_url` 剥离 `apikey` 再进候选。
+    """
+
+    name = "bhl"
+    default_base = "https://www.biodiversitylibrary.org/api3"
+
+    def __init__(self, transport, *, base_url: str | None = None,
+                 api_key: str | None = None, enabled: bool = True) -> None:
+        self.api_key = str(api_key if api_key is not None
+                           else (os.environ.get(BHL_KEY_ENV) or "")).strip()
+        super().__init__(transport, base_url=base_url,
+                         enabled=bool(enabled and self.api_key))
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not self.api_key:
+            return SourceResult(self.name, "SKIPPED_NO_KEY", [],
+                                "未配置 BHL_API_KEY，未发起请求", skipped=True)
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        url = "%s?%s" % (self.base_url, urllib.parse.urlencode({
+            "op": "GetPartByIdentifier", "type": "doi", "value": doi,
+            "format": "json", "apikey": self.api_key}))
+        payload, error, status = self._get_json(url)
+        if error:
+            return SourceResult(self.name, error, [], "BHL 请求失败", http_status=status)
+
+        rows = []
+        for link in _iter_strings(payload):
+            link = str(link or "").strip()
+            if not link.startswith(("http://", "https://")):
+                continue
+            path = urllib.parse.urlsplit(link).path.casefold()
+            if not path.endswith(".pdf"):
+                continue  # 只采信明确的 PDF 直链
+            direct, note = _normalize_one(link)
+            rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
+                                  note=note or "oa_pdf"))
+        if not rows:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "BHL 无 PDF 直链")
         return SourceResult(self.name, "CANDIDATES", rows)
 
 

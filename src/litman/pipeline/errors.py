@@ -95,6 +95,10 @@ ERROR_EXPLANATIONS = {
         "该来源需要联系邮箱才能合规调用，当前未配置，已跳过。",
         "设置环境变量 UNPAYWALL_EMAIL 后重跑。",
     ),
+    "SKIPPED_NO_KEY": (
+        "该来源需要免费 API Key 才能调用，当前未配置，已跳过（未发起任何请求）。",
+        "按需设置 CORE_API_KEY 或 BHL_API_KEY 后重跑；不配置也不影响其它来源。",
+    ),
     "DOI_MISMATCH": (
         "来源返回的记录 DOI 与要查的不一致，已拒绝采信。",
         "检查 DOI 是否写错；不要强行使用该候选。",

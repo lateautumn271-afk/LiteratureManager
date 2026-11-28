@@ -1,26 +1,39 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-28（v2.1.0 重打包复跑）
+**执行日期：** 2026-11-28（v2.2.0 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.1.0）
+## 1. 产物（v2.2.0）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,733,679 字节（≈24.54 MiB）** |
-| EXE SHA-256 | `df25cac6a4f3eba912346388d3480537c7d04f8ac7dbd07a1b4c1b114e156bbc` |
-| 整目录大小 | **213,649,799 字节（≈203.75 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,743,817 字节（≈24.55 MiB）** |
+| EXE SHA-256 | `850442cc961a5217e410f23b1c1e21e82a518e79e943ad377b085be1e6242752` |
+| 整目录大小 | **213,659,937 字节（≈203.76 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.1.0` |
-| 重打包原因 | v2.1.0：合法 OA 多源（Europe PMC / Unpaywall / Semantic Scholar）、HTML 快跳、GROBID 回环直连与离线启用、TUI 一键无人值守端到端 + 实时进度 + 全局防重入、页签 4 中文失败原因、`logs/litman.log` 作业拆解 |
+| 版本 | `litman --version` → `litman 2.2.0` |
+| 重打包原因 | v2.2.0：修复双重校验误杀（Unicode 包裹符 DOI / ±1 年容差 / 折行标题 / 数据仓储 DOI）、NEED_REVIEW 不被后续 403 淹没、镜像上限 10、新增 OpenAIRE / CORE / BHL 合法 OA 源、PMC 备用直链与 BMC 归一化 |
 
-### 1.1 v2.1.0 相对 v2.0.1 的变化（本票）
+### 1.1 v2.2.0 相对 v2.1.0 的变化（本票）
+
+| # | 用户可见变化 | 落点 |
+|---|---|---|
+| 1 | HAL / 机构库封面页的 `⟨10.x/y⟩` 不再被当成 DOI 冲突，按 DOI 精确匹配通过 | `validation/identity.py` |
+| 2 | 出版年允许 ±1 年（online-first vs 卷期印刷年），并在证据里记 `year_exact` / `year_tolerance_used` | `validation/identity.py` |
+| 3 | 首页折行成 2–3 行的长标题能被正确比对，不再因折行被判证据不足 | `validation/identity.py` |
+| 4 | 封面同时印着数据集 DOI（Dryad/Zenodo/Figshare…）时，高置信同篇论文不再被一票否决 | `validation/identity.py` |
+| 5 | 已下载但身份存疑的候选停在「待核实」，不会被后续镜像的 403 淹没成「失败」 | `pipeline/orchestrator.py` |
+| 6 | 单条文献最多试 10 个镜像；新增 OpenAIRE（免 Key）/ CORE / BHL，PMC 双直链，BMC 直链归一化 | `acquisition/sources.py` |
+
+回归测试：全量 **731 条**（702 基线 + 29 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
+
+### 1.2 v2.1.0 相对 v2.0.1 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -33,9 +46,9 @@
 
 回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.0.1）被整体移入 `%TEMP%\lm-v201-archive-20261128-051103` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.1.0）被整体移入 `%TEMP%\lm-v210-archive-20261128-074043` 归档目录而非批量删除，避免触发安全删除拦截。
 
-### 1.2 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
+### 1.3 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 
 | # | 生产缺陷 | 根治手法 |
 |---|---|---|
@@ -50,7 +63,7 @@
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.1.0 是否变化 |
+| 资源 | 包内位置 | v2.2.0 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
@@ -156,11 +169,11 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.1.0）
+## 7. 冻结态便携根探测（v2.2.0）
 
 ```text
 > dist\LiteratureManager\LiteratureManager.exe --version
-litman 2.1.0
+litman 2.2.0
 
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {

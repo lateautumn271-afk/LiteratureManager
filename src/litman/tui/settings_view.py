@@ -79,6 +79,13 @@ class SettingsView(VerticalScroll):
 
         with Vertical(classes="card"):
             yield Label("DOFE 数据源开关（写入 config/dofe_settings.json，不含任何密钥）")
+            yield Static(
+                "下载链同时询问的合法 OA 源（v2.2）：Europe PMC、OpenAIRE（免 Key）、\n"
+                "OpenAlex、Semantic Scholar、Unpaywall（需 UNPAYWALL_EMAIL）、\n"
+                "CORE（需 CORE_API_KEY）、BHL（需 BHL_API_KEY）。\n"
+                "缺 Key 的来源自动跳过并记 SKIPPED_NO_KEY，不影响其它来源；\n"
+                "scihub 始终为政策占位、默认禁用。",
+                classes="note", id="oa-source-note")
             with Horizontal(classes="row"):
                 yield Checkbox("Europe PMC", id="dofe-europepmc", value=True)
                 yield Checkbox("OpenAlex", id="dofe-openalex", value=True)
@@ -253,7 +260,9 @@ class SettingsView(VerticalScroll):
                  "LLM 命令：%s" % ("已配置 %s" % env.get("llm_cmd_program")
                                   if env.get("llm_cmd_configured") else "未配置（裁决链路静默跳过）"),
                  "Semantic Scholar 密钥：%s" % ("已配置" if env.get("s2_key_configured")
-                                               else "未配置")]
+                                               else "未配置"),
+                 "其它合法 OA 源：CORE / BHL 需 CORE_API_KEY / BHL_API_KEY；"
+                 "Unpaywall 需 UNPAYWALL_EMAIL；OpenAIRE 免 Key"]
         self.app.call_from_thread(self._finish_network, "\n".join(lines), True)
 
     def _proxy_note(self, raw: str) -> str:

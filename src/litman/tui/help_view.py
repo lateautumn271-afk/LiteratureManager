@@ -1,4 +1,4 @@
-"""Help tab: self-contained Chinese quick-start, no external files needed."""
+"""页签 6：帮助（v2.0 零基础中文说明，自带全部内容，不依赖任何外部文件）。"""
 
 from __future__ import annotations
 
@@ -7,124 +7,152 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 HELP_TEXT = """\
-LiteratureManager v1.0 使用说明
-════════════════════════════════════════════
+LiteratureManager v2.0 使用说明（DOFE 引文检索 + 文献库全流程一体）
+════════════════════════════════════════════════════════════════
 
 【一、这是什么】
-把一份 DOI 清单变成整理好的 PDF 库：自动查找公开开放获取（OA）版本、逐页校验、
-按「作者 - 年份 - 标题」命名、按第一作者姓氏分类归档。
+一句话：把「一份 PDF / 一串引文 / 一列 DOI」变成「按作者分类、命名规范、
+校验过的 PDF 库」。
 
+它由两半组成，现在装在同一个界面里：
+  · DOFE（引文与 DOI）：解析引文、查注册机构、判断每一条到底对应哪个 DOI；
+  · LM（文献库管理）：全库短路 → 下载 → 双重校验 → 按「作者-年份-标题」命名
+    并按第一作者姓氏自动归类归档。
 便携免安装：所有数据都在你指定的便携目录里，不写系统 AppData。
-    config/   设置（settings.json）
-    data/     数据库（litman.sqlite3）
-    cache/    缓存
-    logs/     日志
-    reports/  导出的报告
+
+
+【二、3 步快速上手】
+第 1 步：给它一份输入
+    按「1」进入「引文与 DOI」：
+      · 有 PDF：在「PDF 路径」里填 D:\\Downloads\\paper.pdf；
+      · 只有引文/DOI 清单：把文本直接粘进下面的输入框（一行一条也行）。
+    先点「离线解析/预览」——这一步不联网、不写库，只让你看清条目和 A/B/C 分级。
+
+第 2 步：确认 DOI，再推送
+    表格里「待核实」的条目需要你点头：
+      · 选中那一行 → 在「补填 DOI」里填真实 DOI → 点「确认选中条目」
+        （确认后 decided_by=human，分级记作 B）。
+      · 满意的条目点「推送已确认条目到下载队列」，界面自动跳到「2 下载与校验」。
+    这就是 DOFE 阶段到 LM 阶段的交接点：只有「已确认」且带 DOI 的条目才会往下走。
+
+第 3 步：执行队列，看结果
+    按「2」进入「下载与校验」：
+      · 选目标学科库 → 点「执行队列（短路+下载校验归档）」。
+      · 先查本库：已有完好文件 → SUCCESS_EXISTING（零网络请求）；
+      · 再查别的库：有已验证文件 → SUCCESS_COPIED 跨库复制（源文件只读，零网络）；
+      · 都没有才下载 → 逐页渲染 + 文献身份双重校验 → 通过才归档为 SUCCESS。
+    没搞定的（待核实 / 失败 / 需审批）按「4」在「待核实与报告」里统一处理，
+    报告按「4」的导出按钮写入 <便携根>/reports/。
+
+
+【三、两种工作流模式（到「5 设置」切换）】
+1) 两段式（默认）
+   发现 → 停下来等你确认 → 再执行。适合第一次用、批量导入、以及不想让程序
+   自作主张的时候。页签 1 的「一键无人值守运行」在这个模式下会提示你先确认。
+
+2) 一键无人值守
+   发现 → 只取「已确认」条目 → 直接执行到底（短路/下载/校验/归档）。
+   适合 DOI 清单已经可靠、你只想让它跑完的场景。
+
+为什么覆盖 / 删除永远要人工审批（无论哪种模式）：
+   目标库已有这个 DOI 的登记文件、但磁盘上的文件损坏或哈希漂移时，程序**不会**
+   自动替换。它只生成一份一次性审批计划（含 plan_sha256），把条目置为
+   NEED_APPROVAL，并在「4 待核实与报告」里显示审批命令：
+       litman approve --portable-root <便携根> --plan plan-xxx.json
+       litman apply   --portable-root <便携根> --plan plan-xxx.json --approval <id>
+   审批令牌一次性、绑定计划与库、30 分钟过期；界面里没有"直接覆盖"按钮。
+   这就是审批门禁：破坏性动作必须由人签字。
+
+
+【四、可选外挂与网络配置（都能缺，缺了自动降级）】
+· 网络：国内环境常用 Mihomo / Clash 的 TUN 模式，此时什么都不用填。
+  想走 HTTP 代理：到「5 设置」的「共享网络代理地址」填 http://127.0.0.1:7890。
+  规则：只影响本进程的请求，不改系统代理、不关 TLS 校验；带用户名密码的
+  URL 一律拒绝（凭证只从环境变量读）。留空 = 跟随系统代理。
+· GROBID（可选）：本机 127.0.0.1:8070 的参考文献解析服务。有它，PDF 里的
+  题名/作者字段更准；没有就用内置解析器（会提示"字段质量较低"，流程照跑）。
+  只有你点「只读连通性检测」时才会去探测这一下。
+· LLM 裁决（可选）：在启动程序之前设置环境变量
+      set DOFE_LLM_CMD=ollama run qwen2.5:7b
+  未配置时 LLM 裁决整条链路静默跳过，规则链照常工作。
+· 免费 API 密钥（可选，全部只从环境变量读，界面只显示"已配置/未配置"）：
+      set DOFE_S2_KEY=...             Semantic Scholar
+      set OPENALEX_API_KEY=...        OpenAlex
+      set CORE_API_KEY=...            CORE
+      set UNPAYWALL_EMAIL=you@x.com   Unpaywall（填邮箱即可）
+      set BHL_API_KEY=...             Biodiversity Heritage Library
+  配置文件里拒绝任何 api_key / token / secret / password 字段，界面也不显示明文。
+
+
+【五、便携目录结构与更新】
+默认便携根 = EXE 所在文件夹（源码运行时是仓库根目录），7 个子目录：
+    config/   设置：settings.json、dofe_settings.json
+    data/     数据库：litman.sqlite3（含 .litman.lock）
+    cache/    缓存：dofe_metadata.json 等
+    logs/     日志：dofe_technical.log 等
+    reports/  导出的报告与待审批计划
     backups/  数据库备份（不含 PDF）
     temp/     下载暂存区（默认 100 MB / 7 天）
+DOFE 的配置、缓存、日志已统一收编进这三个子目录，不再有 .doi_finder_data/，
+也不会往 AppData 写任何东西。
 
-双击 EXE 启动时，便携目录默认就是 EXE 所在文件夹，也可以在「4 设置」里改成别处。
-
-
-【二、零基础 5 步上手】
-第 1 步：确认便携目录
-    双击打开后按「4」进入设置，顶部输入框就是当前便携目录。
-    想换地方：填入新路径（例如 D:\\LM-Portable）→ 点「切换并初始化便携根目录」。
-
-第 2 步：登记第一个学科库（库 = 你放 PDF 的文件夹）
-    在「4 设置」的学科库区域填写：
-        库 ID：main
-        名称：主库
-        路径：D:\\Books
-    点「登记学科库」。程序只记录路径，不会改动该文件夹里的任何文件。
-
-第 3 步：导入 DOI 并执行获取 / 校验
-    在命令行执行（EXE 与源码版命令一致）：
-        LiteratureManager.exe intake  --input dois.txt --library main --json
-        LiteratureManager.exe validate --file paper.pdf --doi 10.1234/xxx --json
-    说明：获取到的 PDF 先落在 temp/，状态是 DOWNLOADED；通过校验才是 VERIFIED；
-    真正写入库并登记成功，才是 SUCCESS。
-
-第 4 步：下载不到 / 文件损坏时，人工补救导入
-        LiteratureManager.exe manual-import --portable-root D:\\LM-Portable ^
-            --library main --file D:\\Downloads\\paper.pdf ^
-            --doi 10.1234/xxx --title "标题" --author "Zhang" --year 2020 --json
-
-第 5 步：导出成功 / 失败清单与报告
-        LiteratureManager.exe export --portable-root D:\\LM-Portable ^
-            --job 1 --format txt  --output reports
-        LiteratureManager.exe export --portable-root D:\\LM-Portable ^
-            --job 1 --format csv  --output report.csv
-    只有真正归档为 SUCCESS 的条目才会出现在 success_dois.txt 里。
+改完源码想更新便携目录：双击「同步到便携目录.bat」（内部是
+tools\\sync_portable_dist.ps1 的 robocopy /MIR 增量同步，1 秒级）。
+它只覆盖程序文件，config/ data/ cache/ logs/ reports/ backups/ temp/ 一律不碰；
+想先看会动哪些文件，用 -DryRun 跑一次。
 
 
-【三、批量整理与去重：必须走安全三步】
-任何覆盖 / 删除 / 移动 / 递归整理都不能一键执行，必须：
-    1) plan     只读预检，生成计划与 plan_sha256，不改任何文件
-    2) approve  你人工确认后签发一次性令牌（绑定计划与库，30 分钟过期）
-    3) apply    用该令牌执行；没令牌、令牌过期、计划被改、跨库使用都会被拒绝
-
-        LiteratureManager.exe plan    --portable-root D:\\LM-Portable --library main ^
-            --kind dedup --output plan.json
-        LiteratureManager.exe approve --portable-root D:\\LM-Portable --plan plan.json
-        LiteratureManager.exe apply   --portable-root D:\\LM-Portable ^
-            --plan plan.json --approval <上一步返回的 approval_id>
-
-没有 --yes 这种绕过方式，这是故意的。
-
-
-【四、界面操作与快捷键】
-鼠标：点页签切换；表单里点输入框直接打字；说明区可用滚轮上下滚动。
-键盘：
-    1  工作台      看便携目录、数据库状态、已登记学科库
-    2  浏览器      只读浏览某个学科库的文件列表
-    3  获取        查看作业与条目状态（离线，不发网络请求）
-    4  设置        便携目录、学科库、预算参数、凭证状态
-    5  帮助        就是本页
+【六、快捷键速查】
+    1  引文与 DOI      输入、离线预览、联网检索、确认、推送到下载队列
+    2  下载与校验      目标库、待执行队列、执行、人工救援导入
+    3  文献库          只读浏览某个学科库（不改动任何文件）
+    4  待核实与报告    待核实/失败/待审批汇总 + 导出 TXT / CSV / JSON
+    5  设置            便携根、学科库、工作流模式、代理、DOFE 数据源、外挂状态
+    6  帮助            就是本页
     q  退出
+说明：数字键在「焦点不在输入框」时切页签；点进输入框后数字就是正常打字，
+Tab 在输入框之间移动，Esc 或点表格可以退出输入框。
 
-表单里用 Tab 在输入框之间移动，Enter 或点击按钮提交。
 
-
-【五、四条重要安全规则】
+【七、四条重要安全规则】
 1. 下载成功 ≠ 入库成功
-   必须通过「逐页渲染 + 文献身份」双重校验才算 VERIFIED，归档成功才是 SUCCESS。
-   扫描版（纯图片）PDF 不会被判为损坏，但会因为无法核实身份进入「待核实」。
-
+   必须过「逐页渲染 + 文献身份」双重校验才算 VERIFIED，归档成功才是 SUCCESS。
+   扫描版（纯图片）PDF 不算损坏，但会因无法核实身份进入「待核实」。
 2. 两套临时文件规则，互不干扰
-   temp/（程序暂存区）：默认上限 100 MB，最长保留 7 天；只清理闲置文件，
-   正在使用的下载不会被删。
-   学科库里的旧 .part：只清理已登记库中超过 24 小时的半成品，绝不碰 .pdf。
-
+   temp/（程序暂存区）：默认 100 MB / 7 天，只清理闲置文件，正在下载的不动。
+   学科库里旧 .part：只清理已登记库中超过 24 小时的半成品，绝不碰 .pdf。
 3. 覆盖损坏 PDF 不留旧备份
-   替换前会重新核对旧文件哈希，不一致就拒绝（E_TARGET_DRIFT）。
-   成功覆盖后不保留旧副本——这是明确的设计，不是遗漏。
-
+   替换前重新核对旧文件哈希，不一致就拒绝（E_TARGET_DRIFT）。成功覆盖后不保留
+   旧副本——这是明确设计，不是遗漏；所以每次覆盖都必须先经你审批。
 4. 密钥只走环境变量
-   配置文件里拒绝任何 api_key / token / secret / password 字段。
-   设置页只显示「已配置 / 未配置」，永远不显示明文。
+   见第四节。界面永远只显示「已配置 / 未配置」。
 
 
-【六、常见问题 FAQ】
+【八、常见问题 FAQ】
 Q1：提示目录不可写 / 权限不足？
-   换一个你有写权限的目录（例如 D:\\LM-Portable），在「4 设置」里切换。
+   换一个你有写权限的目录（例如 D:\\LM-Portable），在「5 设置」里切换。
 
 Q2：提示 E_DB_LOCKED？
    同一便携目录同时只能被一个实例打开。关掉另一个窗口/进程再试。
 
 Q3：扫描书为什么进「待核实」？
-   纯图片 PDF 没有文本层，无法核实文献身份。这不算损坏，需要人工确认或补元数据。
+   纯图片 PDF 没有文本层，无法核实文献身份。这不算损坏，需要人工确认元数据，
+   或者用「2 下载与校验」的「人工救援导入」补上 DOI 后重试。
 
-Q4：换了电脑 / 移动了库文件夹怎么办？
-   把整个便携目录拷过去；如果库路径变了，在数据库里用
-   library 重绑定（或重新 library add 一个新库指向新路径），
-   已登记记录按相对路径保存，不会因为换盘符全部失效。
+Q4：某条引文一直「待核实」？
+   说明没有可信 DOI。在「1 引文与 DOI」里选中它，手动补填 DOI 再点「确认选中
+   条目」；或在「4 待核实与报告」里看它的来源与说明。
 
-Q5：删除的文件能恢复吗？
+Q5：换了电脑 / 移动了库文件夹怎么办？
+   把整个便携目录拷过去；库路径变了就重新登记一个库指向新路径，已登记记录按
+   相对路径保存，不会因为换盘符全部失效。
+
+Q6：删除的文件能恢复吗？
    数据库有自动备份，但 PDF 不备份。删除前必须经你审批，这是硬约束。
 
-Q6：双击 EXE 后想去别的盘？
-   「4 设置」→ 输入新路径 → 切换并初始化便携根目录。
+Q7：为什么页签 1 的「一键无人值守运行」点不动？
+   当前是两段式模式。要么先去「5 设置」把工作流模式切到「一键无人值守」，
+   要么就用「推送已确认条目到下载队列」按两段式走。
 """
 
 

@@ -1,22 +1,40 @@
-"""Settings tab: portable root, library registration, budgets, credential status."""
+"""页签 5：设置（便携根、学科库、预算、工作流模式、代理、DOFE 数据源、外挂状态）。
+
+三条硬规则写在这一页的实现里，而不是文档里：
+
+1. **不存密钥**。配置文件里任何 `api_key / token / secret / password` 字段都会被
+   `portable.find_sensitive` 拒写；界面上只显示「已配置 / 未配置」。
+2. **不自动联网**。启动阶段一次网络探测都不做；`#check-network` 只有用户点下去
+   才运行，而且只在后台线程里做（代理语法 + 本地回环 GROBID）。
+3. **代理不带动系统**。填的地址只影响本进程的 opener，不改系统代理、不关 TLS
+   校验；带用户名密码的 URL 直接拒绝（凭证只从环境变量读）。
+"""
 
 from __future__ import annotations
 
 import os
 
+from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Input, Label, Static
+from textual.widgets import Button, Checkbox, Input, Label, Select, Static
+
+from ..discovery import collect_status
+from ..portable import PortableConfig, PortableError, normalize_proxy_url
+from . import dofe_bridge
 
 ENV_KEYS = ("OPENALEX_API_KEY", "CORE_API_KEY", "BHL_API_KEY", "UNPAYWALL_EMAIL")
+DOFE_ENV_KEYS = ("DOFE_LLM_CMD", "DOFE_S2_KEY", "DOFE_LLM_TIMEOUT")
 MB = 1024 * 1024
+WORKFLOW_OPTIONS = (("两段式（先确认 DOI，再执行）", "two-stage"),
+                    ("一键无人值守（仍守破坏性审批红线）", "unattended"))
 
 
 class SettingsView(VerticalScroll):
     """All the knobs a first-time user needs, with no secrets on screen."""
 
     def compose(self) -> ComposeResult:
-        yield Static("设置", classes="pane-title")
+        yield Static("5 设置（所有数据都在便携根里，不写系统 AppData）", classes="pane-title")
 
         with Vertical(classes="card"):
             yield Label("便携根目录（数据都放在这里，不写 AppData）")
@@ -31,6 +49,16 @@ class SettingsView(VerticalScroll):
             yield Input(id="lib-path-input", placeholder="本地文件夹，例如 D:\\Books")
             with Horizontal(classes="row"):
                 yield Button("登记学科库", id="add-library")
+
+        with Vertical(classes="card"):
+            yield Label("工作流模式")
+            yield Select(list(WORKFLOW_OPTIONS), id="workflow-mode-select",
+                         allow_blank=False)
+            yield Label("共享网络代理地址（留空 = 跟随系统代理 / Mihomo TUN）")
+            yield Input(id="proxy-url-input", placeholder="http://127.0.0.1:7890")
+            with Horizontal(classes="row"):
+                yield Button("只读连通性检测（代理语法 + 本地 GROBID）", id="check-network")
+            yield Static("", id="network-status")
 
         with Vertical(classes="card"):
             yield Label("常用配置")
@@ -48,8 +76,20 @@ class SettingsView(VerticalScroll):
                 yield Button("保存设置", id="save-settings", variant="success")
 
         with Vertical(classes="card"):
-            yield Label("API 凭证状态（只读，不显示任何明文）")
+            yield Label("DOFE 数据源开关（写入 config/dofe_settings.json，不含任何密钥）")
+            with Horizontal(classes="row"):
+                yield Checkbox("Europe PMC", id="dofe-europepmc", value=True)
+                yield Checkbox("OpenAlex", id="dofe-openalex", value=True)
+                yield Checkbox("Semantic Scholar", id="dofe-semantic-scholar", value=True)
+                yield Checkbox("LLM 裁决", id="dofe-llm", value=False)
+            with Horizontal(classes="row"):
+                yield Button("保存 DOFE 数据源开关", id="save-dofe-sources")
+            yield Static("", id="dofe-status")
+
+        with Vertical(classes="card"):
+            yield Label("外挂与凭证状态（只读，不显示任何明文）")
             yield Static("", id="env-status")
+            yield Static("", id="ext-status")
 
         yield Static("", id="settings-status", classes="status-line")
 
@@ -74,12 +114,41 @@ class SettingsView(VerticalScroll):
             self.query_one("#legacy-hours-input", Input).value = str(
                 config.legacy_part_max_age_hours)
             self.query_one("#source-order-input", Input).value = ",".join(config.source_order)
+            self.query_one("#proxy-url-input", Input).value = config.proxy_url or ""
+            select = self.query_one("#workflow-mode-select", Select)
+            mode = getattr(config, "workflow_mode", "two-stage")
+            if select.value != mode:
+                select.value = mode
 
+        self._paint_env()
+        self._sync_dofe_sources()
+
+    def _paint_env(self) -> None:
         present = [name for name in ENV_KEYS if os.environ.get(name)]
         missing = [name for name in ENV_KEYS if not os.environ.get(name)]
         self.query_one("#env-status", Static).update(
             "已通过环境变量配置：%s\n未配置：%s\n（值不会显示，也不会写入配置文件）"
             % (", ".join(present) or "无", ", ".join(missing) or "无"))
+        dofe_present = [name for name in DOFE_ENV_KEYS if os.environ.get(name)]
+        dofe_missing = [name for name in DOFE_ENV_KEYS if not os.environ.get(name)]
+        self.query_one("#ext-status", Static).update(
+            "DOFE 外挂：已配置 %s ｜ 未配置 %s\n"
+            "GROBID 位于 127.0.0.1:8070（可选；缺失时 PDF 字段退回内置解析器，"
+            "按「只读连通性检测」才会去探测）"
+            % (", ".join(dofe_present) or "无", ", ".join(dofe_missing) or "无"))
+
+    def _sync_dofe_sources(self) -> None:
+        settings, warning = dofe_bridge.load(self.app)
+        self.query_one("#dofe-europepmc", Checkbox).value = bool(settings.use_europepmc)
+        self.query_one("#dofe-openalex", Checkbox).value = bool(settings.use_openalex)
+        self.query_one("#dofe-semantic-scholar", Checkbox).value = bool(
+            settings.use_semantic_scholar)
+        self.query_one("#dofe-llm", Checkbox).value = bool(settings.use_llm)
+        self.query_one("#dofe-status", Static).update(
+            warning or "当前：Europe PMC=%s ｜ OpenAlex=%s ｜ Semantic Scholar=%s ｜ LLM=%s"
+            % tuple("开" if flag else "关" for flag in (
+                settings.use_europepmc, settings.use_openalex,
+                settings.use_semantic_scholar, settings.use_llm)))
 
     def set_status(self, message: str, ok: bool) -> None:
         widget = self.query_one("#settings-status", Static)
@@ -87,51 +156,119 @@ class SettingsView(VerticalScroll):
         widget.set_class(ok, "status-ok")
         widget.set_class(not ok, "status-error")
 
-    # -- actions -----------------------------------------------------------
+    # -- 保存普通设置 -----------------------------------------------------
 
     def apply_settings(self) -> tuple:
-        from ..portable import PortableConfig
-
-        def number(widget_id, cast=int, allow_blank=False):
+        def number(widget_id, cast=int):
             raw = self.query_one(widget_id, Input).value.strip()
             if not raw:
-                if allow_blank:
-                    return None
                 raise ValueError("请填写 %s" % widget_id)
             return cast(raw)
 
+        single_raw = self.query_one("#single-max-input", Input).value.strip()
+        workflow = self.query_one("#workflow-mode-select", Select).value
+        proxy_raw = self.query_one("#proxy-url-input", Input).value.strip()
         try:
             config = PortableConfig(
                 temp_max_bytes=max(1, number("#temp-max-input")) * MB,
                 temp_max_age_days=max(1, number("#temp-age-input")),
-                temp_single_file_max_bytes=(None if not self.query_one("#single-max-input",
-                                                                       Input).value.strip()
+                temp_single_file_max_bytes=(None if not single_raw
                                             else max(1, number("#single-max-input")) * MB),
                 legacy_part_max_age_hours=max(1, number("#legacy-hours-input")),
                 source_order=[part.strip() for part in
                               self.query_one("#source-order-input", Input).value.split(",")
                               if part.strip()] or ["openalex"],
+                libraries=dict(getattr(self.app.config, "libraries", {}) or {}),
+                workflow_mode=workflow if isinstance(workflow, str) and workflow else "two-stage",
+                proxy_url=proxy_raw or None,
             )
-        except ValueError as exc:
-            self.set_status("配置无效：%s" % exc, False)
-            return False, str(exc)
+        except (ValueError, PortableError) as exc:
+            message = "配置无效：%s" % exc
+            self.set_status(message, False)
+            return False, message
 
         ok, message = self.app.save_settings(config)
         self.set_status(message, ok)
+        if ok:
+            self.sync_from_app()
         return ok, message
 
+    # -- 保存 DOFE 数据源 -------------------------------------------------
+
+    def save_dofe_sources(self) -> tuple:
+        settings, _warning = dofe_bridge.load(self.app)
+        settings.use_europepmc = bool(self.query_one("#dofe-europepmc", Checkbox).value)
+        settings.use_openalex = bool(self.query_one("#dofe-openalex", Checkbox).value)
+        settings.use_semantic_scholar = bool(
+            self.query_one("#dofe-semantic-scholar", Checkbox).value)
+        settings.use_llm = bool(self.query_one("#dofe-llm", Checkbox).value)
+        settings.use_llm_confirm = settings.use_llm
+        ok, message = dofe_bridge.save(self.app, settings)
+        if ok:
+            self.query_one("#dofe-status", Static).update(message)
+        self.set_status(message, ok)
+        return ok, message
+
+    # -- 只读连通性检测（仅用户点击触发） ---------------------------------
+
+    def check_network(self) -> bool:
+        raw = self.query_one("#proxy-url-input", Input).value.strip()
+        self.query_one("#network-status", Static).update("正在检测…（后台线程，不阻塞界面）")
+        self._network_worker(raw)
+        return True
+
+    @work(thread=True, exclusive=True, group="netcheck")
+    def _network_worker(self, proxy_raw: str) -> None:
+        try:
+            proxy_note = self._proxy_note(proxy_raw)
+            status = collect_status()
+        except Exception as exc:  # noqa: BLE001 - 检测失败只报错
+            self.app.call_from_thread(self._finish_network,
+                                      "检测失败：%s: %s" % (type(exc).__name__, exc), False)
+            return
+        grobid = status.get("grobid", {})
+        env = status.get("dofe_env", {})
+        lines = [proxy_note,
+                 "GROBID：%s（%s）" % ("可用" if grobid.get("available") else "未检测到",
+                                     grobid.get("detail", "")),
+                 "LLM 命令：%s" % ("已配置 %s" % env.get("llm_cmd_program")
+                                  if env.get("llm_cmd_configured") else "未配置（裁决链路静默跳过）"),
+                 "Semantic Scholar 密钥：%s" % ("已配置" if env.get("s2_key_configured")
+                                               else "未配置")]
+        self.app.call_from_thread(self._finish_network, "\n".join(lines), True)
+
+    def _proxy_note(self, raw: str) -> str:
+        if not raw:
+            return "代理：未填写 → 跟随系统代理 / Mihomo TUN（不改动系统设置）"
+        try:
+            value = normalize_proxy_url(raw)
+        except PortableError as exc:
+            return "代理：语法不合法 —— %s：%s" % (exc.code, exc.detail)
+        return "代理：语法合法 %s（仅影响本进程，不带凭证）" % value
+
+    def _finish_network(self, message: str, ok: bool) -> None:
+        self.query_one("#network-status", Static).update(message)
+        self.set_status("连通性检测完成（只读，未改动任何配置）" if ok else message, ok)
+
+    # -- events -----------------------------------------------------------
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "switch-root":
+        button_id = event.button.id
+        if button_id == "switch-root":
             new_root = self.query_one("#root-input", Input).value.strip()
             ok, message = self.app.switch_portable_root(new_root)
             self.set_status(message, ok)
             if ok:
                 self.sync_from_app()
-        elif event.button.id == "add-library":
+        elif button_id == "add-library":
             ok, message = self.app.register_library(
                 self.query_one("#lib-id-input", Input).value.strip(),
                 self.query_one("#lib-name-input", Input).value.strip(),
                 self.query_one("#lib-path-input", Input).value.strip())
             self.set_status(message, ok)
-        elif event.button.id == "save-settings":
+        elif button_id == "save-settings":
             self.apply_settings()
+        elif button_id == "save-dofe-sources":
+            self.save_dofe_sources()
+        elif button_id == "check-network":
+            self.check_network()

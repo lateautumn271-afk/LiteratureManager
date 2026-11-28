@@ -1,4 +1,16 @@
-"""Textual workbench shell: 5 tabs, portable-root aware, no bundled backend."""
+"""Textual 工作台外壳：v2.0 统一 6 页签，便携根感知，启动零外网。
+
+页签顺序就是真实工作流顺序（Q7 信息架构）：先确认「这是哪篇文献」，再决定
+「要不要下载、下到哪」，然后才是「看库里有什么」「处理没搞定的」「调参数」
+「查说明书」。
+
+启动约束（不可协商）：
+    * `on_mount()` 只做本地文件操作——初始化 7 个子目录、打开数据库、把 DOFE
+      的 config/cache/logs 收编进同一便携根；**绝不**发起任何网络请求，也不做
+      阻塞式 GROBID 探测。联网只发生在用户点按钮之后。
+    * 默认便携根是 EXE 同级目录（`default_portable_root()`），绝不写 AppData。
+    * 关闭时必须释放 `.litman.lock`，否则同一目录第二次启动会被 E_DB_LOCKED 拦住。
+"""
 
 from __future__ import annotations
 
@@ -7,33 +19,61 @@ from pathlib import Path
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
-from textual.widgets import DataTable, Footer, Header, Static, TabbedContent, TabPane
+from textual.widgets import Footer, Header, TabbedContent, TabPane
 
 from ..db import Database, DatabaseError
+from ..discovery import BibRecord, bind_portable_paths
 from ..portable import (
     PortableConfig, PortableError, init_portable_root, load_config, save_config,
 )
 from .acquisition_view import AcquisitionView
+from .discovery_view import DiscoveryView
 from .explorer import Explorer
 from .help_view import HelpView
+from .review_report_view import ReviewReportView
 from .settings_view import SettingsView
 
-TABS = ("pane-workbench", "pane-browse", "pane-acquire", "pane-settings", "pane-help")
+# 稳定页签 ID：既做 TabPane 的 id，也是 `action_tab()` 的目标值。
+TABS = (
+    "pane-discover",   # 1 引文与 DOI
+    "pane-acquire",    # 2 下载与校验
+    "pane-library",    # 3 文献库
+    "pane-review",     # 4 待核实与报告
+    "pane-settings",   # 5 设置
+    "pane-help",       # 6 帮助
+)
+
+TAB_TITLES = (
+    "1 引文与 DOI",
+    "2 下载与校验",
+    "3 文献库",
+    "4 待核实与报告",
+    "5 设置",
+    "6 帮助",
+)
+
+TAB_LABELS = ("引文与 DOI", "下载与校验", "文献库", "待核实与报告", "设置", "帮助")
 
 
 class LitmanApp(App):
-    """工作台 / 浏览器 / 获取 / 设置 / 帮助."""
+    """LiteratureManager v2.0 工作台：DOFE 发现 + LM 下载/校验/归档一体化。"""
 
     CSS_PATH = "workbench.tcss"
-    TITLE = "LiteratureManager 工作台"
+    TITLE = "LiteratureManager v2.0 工作台"
+    SUB_TITLE = "引文 → 确认 DOI → 全库短路/下载/双重校验/自动归类"
+
+    # 数字键 1–6 只在「焦点不在输入框」时切页签：用户在 Input 里打 DOI 时，
+    # 数字必须进输入框而不是跳页。启动不自动抢焦点，所以一进来就能按数字切页。
+    AUTO_FOCUS = None
 
     BINDINGS = [
         Binding("q", "quit", "退出"),
-        Binding("1", "tab('pane-workbench')", "工作台"),
-        Binding("2", "tab('pane-browse')", "浏览器"),
-        Binding("3", "tab('pane-acquire')", "获取"),
-        Binding("4", "tab('pane-settings')", "设置"),
-        Binding("5", "tab('pane-help')", "帮助"),
+        Binding("1", "tab('pane-discover')", TAB_LABELS[0]),
+        Binding("2", "tab('pane-acquire')", TAB_LABELS[1]),
+        Binding("3", "tab('pane-library')", TAB_LABELS[2]),
+        Binding("4", "tab('pane-review')", TAB_LABELS[3]),
+        Binding("5", "tab('pane-settings')", TAB_LABELS[4]),
+        Binding("6", "tab('pane-help')", TAB_LABELS[5]),
     ]
 
     def __init__(self, portable_root: str | Path | None = None, **kwargs) -> None:
@@ -48,6 +88,15 @@ class LitmanApp(App):
         self.startup_error = None
         self.library_root = None
 
+        # -- 跨页签工作流状态（也是 headless Pilot 测试的观察窗口） --------
+        self.pending_bib_records: list = []       # 页签 1 → 页签 2 的待处理队列
+        self.last_discovery_result = None         # 页签 1 的最近一次发现结果
+        self.last_pipeline_result = None          # 页签 2 的最近一次执行结果
+        self.selected_review_doi: str | None = None    # 页签 4 → 页签 2 救援导入
+        self.selected_review_title: str = ""
+        self.selected_review_author: str = ""
+        self._target_library_id: str | None = None
+
     # -- lifecycle ---------------------------------------------------------
 
     def on_mount(self) -> None:
@@ -55,7 +104,10 @@ class LitmanApp(App):
         self.refresh_all()
 
     def _open(self) -> bool:
-        """Open (or re-open) the portable root. Returns success."""
+        """Open (or re-open) the portable root. Returns success.
+
+        只读本地文件、建目录、开库、绑定 DOFE 存储——没有一步会联网。
+        """
         self.startup_error = None
         try:
             paths = init_portable_root(self.portable_root)
@@ -70,96 +122,159 @@ class LitmanApp(App):
         self.paths = paths
         self.config = config
         self.database = database
+        # DOFE 的 config/dofe_settings.json、cache/dofe_metadata.json、
+        # logs/dofe_technical.log 全部收编进这个便携根；不存在 .doi_finder_data/。
+        try:
+            bind_portable_paths(paths)
+        except OSError as exc:  # 子目录不可写时不能让界面直接崩掉
+            self.startup_error = "E_DOFE_STORAGE：%s" % exc
         libraries = database.list_libraries()
         self.library_root = libraries[0]["root_path"] if libraries else None
+        self._target_library_id = libraries[0]["id"] if libraries else None
         return True
 
     def on_unmount(self) -> None:
         if self.database is not None:
-            self.database.close()
+            self.database.close()      # 释放 .litman.lock
             self.database = None
 
     # -- compose -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
-        with TabbedContent(initial="pane-workbench"):
-            with TabPane("1 工作台", id="pane-workbench"):
-                with Vertical(classes="pane"):
-                    yield Static("LiteratureManager v1.0.1 便携工作台", classes="pane-title")
-                    yield DataTable(id="summary-table", zebra_stripes=True)
-                    yield Static("", id="summary-note", classes="note")
-                    yield Static("", id="onboarding", classes="onboarding")
-                    yield Static(
-                        "批量整理必须先计划、再审批、后执行（界面不跳过审批）：\n"
-                        "1) litman plan --kind organize --output plan.json\n"
-                        "2) litman approve --plan plan.json\n"
-                        "3) litman apply --plan plan.json --approval <id>",
-                        id="organize-guide", classes="note")
-            with TabPane("2 浏览器", id="pane-browse"):
-                yield Explorer(None, id="pane-explorer")
-            with TabPane("3 获取", id="pane-acquire"):
+        with TabbedContent(initial=TABS[0]):
+            with TabPane(TAB_TITLES[0], id=TABS[0]):
+                yield DiscoveryView(id="pane-discovery-view")
+            with TabPane(TAB_TITLES[1], id=TABS[1]):
                 yield AcquisitionView(None, id="pane-acquisition")
-            with TabPane("4 设置", id="pane-settings"):
+            with TabPane(TAB_TITLES[2], id=TABS[2]):
+                with Vertical(classes="pane"):
+                    yield Explorer(None, id="pane-explorer")
+            with TabPane(TAB_TITLES[3], id=TABS[3]):
+                yield ReviewReportView(id="pane-review-view")
+            with TabPane(TAB_TITLES[4], id=TABS[4]):
                 yield SettingsView(id="pane-settings-view")
-            with TabPane("5 帮助", id="pane-help"):
+            with TabPane(TAB_TITLES[5], id=TABS[5]):
                 yield HelpView(id="pane-help-view")
         yield Footer()
 
     # -- refresh -----------------------------------------------------------
 
     def refresh_all(self) -> None:
-        self.refresh_summary()
-        self._refresh_explorer()
-        self._refresh_acquisition()
-        self._refresh_settings()
+        for method in (self._refresh_discovery, self._refresh_acquisition,
+                       self._refresh_explorer, self._refresh_review,
+                       self._refresh_settings):
+            method()
 
-    def refresh_summary(self) -> None:
-        table = self.query_one("#summary-table", DataTable)
-        note = self.query_one("#summary-note", Static)
-        onboarding = self.query_one("#onboarding", Static)
-        if not table.columns:
-            table.add_columns("项", "值")
-        table.clear()
-
-        if self.startup_error:
-            table.add_row("启动状态", "失败")
-            note.update(self.startup_error)
-            onboarding.update("便携目录不可用。请按 4 进入「设置」，指定一个可写的目录。")
-            return
-
-        table.add_row("便携根", str(self.portable_root))
-        table.add_row("数据库", "已打开" if self.database else "未打开")
-        libraries = self.database.list_libraries() if self.database else []
-        table.add_row("已登记库", str(len(libraries)))
-        for row in libraries:
-            table.add_row("· " + row["name"], row["root_path"])
-
-        note.update("离线模式：不发起网络请求，不写入文献库。")
-        onboarding.update("" if libraries else
-                          "还没有学科库。按 4 进入「设置」添加第一个学科库，"
-                          "或按 5 查看「帮助」快速上手。")
-
-    def _refresh_explorer(self) -> None:
+    def libraries(self) -> list:
+        if self.database is None:
+            return []
         try:
-            explorer = self.query_one("#pane-explorer", Explorer)
-        except Exception:  # noqa: BLE001 - not mounted yet
-            return
-        explorer.set_library(self.library_root)
+            return self.database.list_libraries()
+        except DatabaseError:
+            return []
+
+    @property
+    def target_library_id(self) -> str | None:
+        return self._target_library_id
+
+    def set_target_library(self, library_id: str | None) -> None:
+        self._target_library_id = library_id or None
+        if library_id:
+            row = self.database.get_library(library_id) if self.database else None
+            if row is not None:
+                self.library_root = row["root_path"]
+        self._refresh_explorer()
+
+    def _view(self, selector: str, expected):
+        try:
+            return self.query_one(selector, expected)
+        except Exception:  # noqa: BLE001 - 尚未挂载 / 页签已被卸载
+            return None
+
+    def _refresh_discovery(self) -> None:
+        view = self._view("#pane-discovery-view", DiscoveryView)
+        if view is not None:
+            view.sync_from_app()
 
     def _refresh_acquisition(self) -> None:
-        try:
-            view = self.query_one("#pane-acquisition", AcquisitionView)
-        except Exception:  # noqa: BLE001
-            return
-        view.set_database(self.database)
+        view = self._view("#pane-acquisition", AcquisitionView)
+        if view is not None:
+            view.sync_from_app()
+
+    def _refresh_explorer(self) -> None:
+        view = self._view("#pane-explorer", Explorer)
+        if view is not None:
+            view.sync_from_app()
+
+    def _refresh_review(self) -> None:
+        view = self._view("#pane-review-view", ReviewReportView)
+        if view is not None:
+            view.sync_from_app()
 
     def _refresh_settings(self) -> None:
+        view = self._view("#pane-settings-view", SettingsView)
+        if view is not None:
+            view.sync_from_app()
+
+    # -- 跨页签工作流 ------------------------------------------------------
+
+    def push_confirmed_records(self, records) -> tuple:
+        """页签 1 → 页签 2：把已确认 `BibRecord` 放进待执行队列（按 DOI 去重）。"""
+        existing = {r.doi for r in self.pending_bib_records if r.doi}
+        added, skipped = [], 0
+        for record in records:
+            if not isinstance(record, BibRecord) or not record.is_confirmed:
+                skipped += 1
+                continue
+            if not record.doi:
+                skipped += 1           # 没有 DOI 就没有下载链，明确跳过而不是硬塞
+                continue
+            if record.doi in existing:
+                skipped += 1
+                continue
+            existing.add(record.doi)
+            added.append(record)
+        self.pending_bib_records.extend(added)
+        self._refresh_acquisition()
+        self._refresh_review()
+        self.action_tab(TABS[1])
+        return len(added), skipped
+
+    def clear_pending_records(self) -> None:
+        self.pending_bib_records = []
+        self._refresh_acquisition()
+        self._refresh_review()
+
+    def record_discovery_result(self, result) -> None:
+        self.last_discovery_result = result
+        self._refresh_review()
+
+    def record_pipeline_result(self, result) -> None:
+        self.last_pipeline_result = result
+        self._refresh_acquisition()
+        self._refresh_review()
+
+    def select_review_entry(self, doi: str | None, title: str = "",
+                            author: str = "") -> None:
+        """页签 4 选中一条待核实条目 → 供页签 2 的人工救援导入带出 DOI / 作者。"""
+        self.selected_review_doi = doi or None
+        self.selected_review_title = title or ""
+        self.selected_review_author = author or ""
+        self._refresh_acquisition()
+
+    def latest_job_id(self) -> int | None:
+        """最近一次作业：优先用刚跑完的，其次查库（重启后仍可导出）。"""
+        if self.last_pipeline_result is not None and self.last_pipeline_result.job_id:
+            return int(self.last_pipeline_result.job_id)
+        if self.database is None:
+            return None
         try:
-            view = self.query_one("#pane-settings-view", SettingsView)
-        except Exception:  # noqa: BLE001
-            return
-        view.sync_from_app()
+            row = self.database._conn.execute(
+                "SELECT MAX(id) AS id FROM jobs").fetchone()
+        except Exception:  # noqa: BLE001 - 只读查询失败不该炸界面
+            return None
+        return int(row["id"]) if row is not None and row["id"] is not None else None
 
     # -- actions used by the settings tab ----------------------------------
 
@@ -176,6 +291,9 @@ class LitmanApp(App):
             self.portable_root = previous
             self._open()                   # try to restore the old, working root
             return False, "切换失败：%s" % (self.startup_error or "未知原因")
+        if self.startup_error:
+            self.refresh_all()
+            return False, self.startup_error
         self.refresh_all()
         return True, "已切换到 %s（已初始化 7 个子目录并打开新数据库）" % self.portable_root
 
@@ -192,6 +310,8 @@ class LitmanApp(App):
         except DatabaseError as exc:
             return False, "%s：%s" % (exc.code, exc.detail)
         self.library_root = str(target.resolve())
+        if not self._target_library_id:
+            self._target_library_id = library_id
         self.refresh_all()
         return True, "已登记学科库 %s → %s（未改动其中任何文件）" % (name, target)
 
@@ -203,7 +323,15 @@ class LitmanApp(App):
         except PortableError as exc:
             return False, "%s：%s" % (exc.code, exc.detail)
         self.config = config
+        self._refresh_discovery()
+        self._refresh_acquisition()
+        self._refresh_explorer()
         return True, "设置已保存到 %s" % self.paths.settings
 
     def action_tab(self, tab_id: str) -> None:
-        self.query_one(TabbedContent).active = tab_id
+        if tab_id not in TABS:
+            return
+        try:
+            self.query_one(TabbedContent).active = tab_id
+        except Exception:  # noqa: BLE001 - 尚未 compose
+            return

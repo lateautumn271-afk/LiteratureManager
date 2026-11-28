@@ -1,4 +1,4 @@
-"""v1.0.1 UX: default portable root, 5-tab workbench, settings and help."""
+"""v1.0.1 UX 基线（v2.0 起为 6 页签）：默认便携根、工作台、设置与帮助。"""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class DefaultRoot(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TEXTUAL, "textual extra is not installed")
-class WorkbenchFiveTabs(unittest.IsolatedAsyncioTestCase):
+class WorkbenchSixTabs(unittest.IsolatedAsyncioTestCase):
     async def test_tabs_mount_and_switch(self):
         from textual.widgets import TabbedContent
         from litman.tui.app import TABS, LitmanApp
@@ -73,10 +73,10 @@ class WorkbenchFiveTabs(unittest.IsolatedAsyncioTestCase):
             async with app.run_test() as pilot:
                 await pilot.pause()
                 self.assertIsNone(app.startup_error, app.startup_error)
-                self.assertEqual(len(TABS), 5)
+                self.assertEqual(len(TABS), 6)
 
                 tabs = app.query_one(TabbedContent)
-                for key, expected in zip("12345", TABS):
+                for key, expected in zip("123456", TABS):
                     await pilot.press(key)
                     await pilot.pause()
                     self.assertEqual(tabs.active, expected, "key %s" % key)
@@ -156,13 +156,13 @@ class WorkbenchFiveTabs(unittest.IsolatedAsyncioTestCase):
             app = LitmanApp(Path(tmp) / "portable")
             async with app.run_test() as pilot:
                 await pilot.pause()
-                await pilot.press("5")
+                await pilot.press("6")
                 await pilot.pause()
                 widget = app.query_one("#help-text", Static)
                 body = str(getattr(widget, "content", "")) + str(widget.render())
                 from litman.tui.help_view import HELP_TEXT
-                self.assertIn("零基础 5 步上手", HELP_TEXT)
-                for section in ("零基础 5 步上手", "快捷键", "1  工作台", "5  帮助",
+                self.assertIn("3 步快速上手", HELP_TEXT)
+                for section in ("3 步快速上手", "快捷键", "1  引文与 DOI", "6  帮助",
                                 "plan", "approve", "apply", "环境变量"):
                     self.assertIn(section, body, section)
                 await pilot.press("q")

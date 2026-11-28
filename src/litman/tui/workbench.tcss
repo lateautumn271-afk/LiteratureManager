@@ -276,3 +276,55 @@ TabPane { padding: 0 1; }
 #help-text { width: 100%; }
 DataTable { height: auto; max-height: 12; }
 #summary-table { height: auto; max-height: 10; }
+
+/* ---- v2.0: six-tab unified workbench ---- */
+#discover-scroll, #acquire-scroll, #review-scroll, #library-body {
+    height: 1fr;
+}
+#discover-text-area {
+    height: 6;
+    margin: 1 0 0 0;
+}
+#discover-table { height: 12; }
+#discover-summary { min-height: 2; color: $text-muted; }
+#discover-actions Button { margin-right: 1; }
+#discover-offline, #discover-search { min-width: 15; }
+#discover-confirm, #discover-push { min-width: 20; }
+#discover-run-all { min-width: 18; }
+
+#acquire-summary { min-height: 1; }
+#acquire-library { width: 26; min-width: 16; }
+#acquire-queue-table { height: 8; }
+#acquisition-table { height: 10; }
+#acquire-run { min-width: 30; }
+#acquire-pause { min-width: 8; }
+#rescue-path, #rescue-doi { margin: 0 0 1 0; }
+
+#library-summary { min-height: 1; }
+#library-select { width: 26; min-width: 16; }
+#explorer-table { height: 1fr; min-height: 4; }
+.guide {
+    color: $warning;
+    padding: 1 1;
+    border: round $warning-darken-2;
+    margin: 1 0 1 0;
+    height: auto;
+}
+
+#review-summary { min-height: 1; }
+#review-table { height: 10; }
+#review-approvals { color: $text-muted; height: auto; }
+#export-doi { min-width: 26; }
+#export-report { min-width: 26; }
+
+#workflow-mode-select { width: 46; min-width: 24; }
+#proxy-url-input { width: 1fr; max-width: 60; }
+#network-status { color: $text-muted; min-height: 1; height: auto; }
+#dofe-status { color: $text-muted; min-height: 1; height: auto; }
+#ext-status { color: $text-muted; height: auto; }
+.dofe-switches Checkbox { margin-right: 2; }
+.narrow .row { layout: vertical; height: auto; }
+.narrow #workflow-mode-select, .narrow #acquire-library, .narrow #library-select {
+    width: 100%;
+}
+

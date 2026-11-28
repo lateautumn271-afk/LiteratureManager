@@ -12,6 +12,9 @@
   已有该 DOI 的登记文件但磁盘损坏/哈希漂移时，无论 two-stage 还是 unattended
   都不覆盖，只产出审批计划并把条目置为 `NEED_APPROVAL`。
 * **单条失败不中断整批**：某条拿不到候选、下载失败、校验不过，只影响它自己。
+* **可暂停**：传入 ``should_stop`` 时，每处理下一条之前问一次；为真就停在
+  `PAUSED`，把未处理的条数记进 ``counts["remaining"]``，作业状态写 `PAUSED`。
+  暂停只发生在**条目之间**——不会打断正在写入的归档，也不会留下半个文件。
 
 `SUCCESS` 仍然只由 `litman.archive.archive_verified` 写出；本模块不自己写终态。
 """
@@ -354,8 +357,15 @@ def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm
 def execute_bib_records(db, paths, config: PortableConfig, library_id: str, records,
                         *, source_chain=None, downloader=None, validator_backend=None,
                         allow_network: bool = True, mode: str = "two-stage",
-                        proxy_url: str | None = None) -> PipelineResult:
-    """对已确认记录逐条执行「短路 → 下载 → 双重校验 → 安全新增归档」。"""
+                        proxy_url: str | None = None,
+                        should_stop=None) -> PipelineResult:
+    """对已确认记录逐条执行「短路 → 下载 → 双重校验 → 安全新增归档」。
+
+    ``should_stop`` 是可选的协作式暂停钩子（TUI 的「暂停」按钮用它）：每条记录
+    开始前调用一次，返回真则停下并返回 ``stage="PAUSED"``，已处理的条目照常计入
+    ``items``/``counts``，未处理的条数记在 ``counts["remaining"]``。不传时行为与
+    之前完全一致。
+    """
     library = db.get_library(library_id)
     if library is None:
         raise ValueError("E_LIBRARY_MISSING: %s" % library_id)
@@ -368,7 +378,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
 
     counts = {"confirmed": 0, "short_circuited_existing": 0, "short_circuited_copied": 0,
               "archived_new": 0, "need_approval": 0, "queued_offline": 0,
-              "failed": 0, "review": 0, "not_found": 0, "total": 0}
+              "failed": 0, "review": 0, "not_found": 0, "total": 0, "remaining": 0}
     items: list = []
     plans: list = []
     warnings: list = []
@@ -382,7 +392,13 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     proxy_used = proxy_url or config.proxy_url
 
     seen = set()
-    for record in records:
+    pending = list(records)
+    paused = False
+    for index, record in enumerate(pending):
+        if should_stop is not None and should_stop():
+            paused = True
+            counts["remaining"] = len(pending) - index
+            break
         if not record.is_confirmed or not record.doi:
             status = "not_found" if record.confirmation_status == "not_found" else "review"
             counts[status] += 1
@@ -407,10 +423,10 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         if plan_entry is not None:
             plans.append(plan_entry)
 
-    db.update_job_state(job_id, "DONE")
-    return PipelineResult(ok=True, mode=mode, stage="COMPLETED", library_id=library_id,
-                          job_id=job_id, counts=counts, items=items,
-                          pending_approval_plans=plans, warnings=warnings)
+    db.update_job_state(job_id, "PAUSED" if paused else "DONE")
+    return PipelineResult(ok=True, mode=mode, stage="PAUSED" if paused else "COMPLETED",
+                          library_id=library_id, job_id=job_id, counts=counts,
+                          items=items, pending_approval_plans=plans, warnings=warnings)
 
 
 def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain,
@@ -658,7 +674,8 @@ def run_pipeline(input_path, *, library_id: str, db, paths=None, config: Portabl
                  offline: bool = False, batch_output=None, execute_stage2: bool = False,
                  source_chain=None, downloader=None, validator_backend=None,
                  api_client=None, allow_network: bool | None = None,
-                 proxy_url: str | None = None) -> PipelineResult:
+                 proxy_url: str | None = None,
+                 should_stop=None) -> PipelineResult:
     """两段式 / 无人值守的统一入口（ADR-0003）。
 
     * ``two-stage``：发现后停在 ``AWAITING_CONFIRMATION``（不下载、不写目标库），
@@ -709,7 +726,7 @@ def run_pipeline(input_path, *, library_id: str, db, paths=None, config: Portabl
                                  source_chain=source_chain, downloader=downloader,
                                  validator_backend=validator_backend,
                                  allow_network=allow_network, mode=effective_mode,
-                                 proxy_url=proxy_url)
+                                 proxy_url=proxy_url, should_stop=should_stop)
     result.discovery = discovery
     result.batch_path = batch_path
     if discovery is not None:

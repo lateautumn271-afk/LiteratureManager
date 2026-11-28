@@ -577,6 +577,107 @@ def _writable_dir(path) -> bool:
         return False
 
 
+# --------------------------------------------------------------------------- #
+# sources：自定义来源模块管理（V2.3-T1）
+# --------------------------------------------------------------------------- #
+def _emit_sources_table(entries: list) -> None:
+    print("%-16s %-10s %-8s %-6s %s" % ("名称", "类型", "状态", "版本", "说明"))
+    for row in entries:
+        if row.get("policy_locked"):
+            state = "策略禁用"
+        elif row.get("effective_enabled"):
+            state = "启用"
+        elif row.get("enabled"):
+            state = "启用(缺条件)"
+        else:
+            state = "停用"
+        note = row.get("description") or ""
+        if row.get("missing_env"):
+            note += " ｜ 缺环境变量: %s" % ",".join(row["missing_env"])
+        if row.get("load_error"):
+            note += " ｜ 加载错误: %s" % row["load_error"]
+        elif row.get("needs_validation"):
+            note += " ｜ 需 sources validate 才能读取清单"
+        print("%-16s %-10s %-8s %-6s %s" % (row.get("name", ""), row.get("kind", ""),
+                                            state, row.get("version", ""), note))
+
+
+def cmd_sources_list(args) -> int:
+    from litman.acquisition.source_registry import list_sources
+
+    try:
+        paths, config = _pipeline_paths(args)
+        entries = list_sources(paths, config)
+    except PortableError as exc:
+        _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+        return EXIT_INVALID
+    if args.json:
+        _emit({"ok": True, "count": len(entries), "sources": entries}, True)
+    else:
+        _emit_sources_table(entries)
+    return EXIT_OK
+
+
+def cmd_sources_validate(args) -> int:
+    from litman.acquisition.source_registry import validate_plugin_file
+
+    report = validate_plugin_file(args.file)
+    _emit({**report, "ok": bool(report["ok"])}, args.json)
+    return EXIT_OK if report["ok"] else EXIT_INVALID
+
+
+def cmd_sources_import(args) -> int:
+    from litman.acquisition.source_registry import import_plugin_file
+
+    try:
+        paths, _config = _pipeline_paths(args)
+        result = import_plugin_file(paths, args.file, overwrite=bool(args.overwrite))
+    except PortableError as exc:
+        _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+        return EXIT_INVALID
+    _emit(result, args.json)
+    return EXIT_OK if result.get("ok") else EXIT_INVALID
+
+
+def _toggle(args, enable: bool) -> int:
+    from litman.acquisition.source_registry import set_source_enabled
+
+    try:
+        paths, config = _pipeline_paths(args)
+        new_config, result = set_source_enabled(paths, config, args.name, enable)
+        payload = dict(result)
+        payload["disabled_sources"] = list(new_config.disabled_sources)
+        payload["enabled_custom_sources"] = list(new_config.enabled_custom_sources)
+    except PortableError as exc:
+        _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+        return EXIT_INVALID
+    _emit(payload, args.json)
+    return EXIT_OK if result.get("ok") else EXIT_INVALID
+
+
+def cmd_sources_enable(args) -> int:
+    return _toggle(args, True)
+
+
+def cmd_sources_disable(args) -> int:
+    return _toggle(args, False)
+
+
+def cmd_sources_remove(args) -> int:
+    from litman.acquisition.source_registry import remove_custom_source
+
+    try:
+        paths, config = _pipeline_paths(args)
+        new_config, result = remove_custom_source(paths, config, args.name)
+        payload = dict(result)
+        payload["enabled_custom_sources"] = list(new_config.enabled_custom_sources)
+    except PortableError as exc:
+        _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
+        return EXIT_INVALID
+    _emit(payload, args.json)
+    return EXIT_OK if result.get("ok") else EXIT_INVALID
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litman", description="LiteratureManager offline CLI")
     parser.add_argument("--version", action="version", version="litman %s" % __version__)
@@ -744,6 +845,32 @@ def build_parser() -> argparse.ArgumentParser:
                             help="write the stage-1 batch here (two-stage hand-off)")
     p_pipeline.add_argument("--json", action="store_true")
     p_pipeline.set_defaults(func=cmd_pipeline)
+
+    p_sources = sub.add_parser("sources", help="manage built-in and custom OA sources")
+    sources_sub = p_sources.add_subparsers(dest="sources_command", required=True)
+    p_src_list = sources_sub.add_parser("list", help="list built-in, policy and custom sources")
+    p_src_list.add_argument("--portable-root", required=True)
+    p_src_list.add_argument("--json", action="store_true")
+    p_src_list.set_defaults(func=cmd_sources_list)
+    p_src_validate = sources_sub.add_parser("validate", help="check a plugin file offline")
+    p_src_validate.add_argument("--file", required=True)
+    p_src_validate.add_argument("--json", action="store_true")
+    p_src_validate.set_defaults(func=cmd_sources_validate)
+    p_src_import = sources_sub.add_parser("import", help="copy a validated plugin (disabled)")
+    p_src_import.add_argument("--portable-root", required=True)
+    p_src_import.add_argument("--file", required=True)
+    p_src_import.add_argument("--overwrite", action="store_true")
+    p_src_import.add_argument("--json", action="store_true")
+    p_src_import.set_defaults(func=cmd_sources_import)
+    for action_name, action_func, action_help in (
+            ("enable", cmd_sources_enable, "enable a built-in or custom source"),
+            ("disable", cmd_sources_disable, "disable a built-in or custom source"),
+            ("remove", cmd_sources_remove, "delete a custom source file")):
+        action_parser = sources_sub.add_parser(action_name, help=action_help)
+        action_parser.add_argument("--portable-root", required=True)
+        action_parser.add_argument("--name", required=True)
+        action_parser.add_argument("--json", action="store_true")
+        action_parser.set_defaults(func=action_func)
 
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)

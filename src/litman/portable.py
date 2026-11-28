@@ -29,6 +29,31 @@ WORKFLOW_MODES = ("two-stage", "unattended")
 
 _PROXY_SCHEME = re.compile(r"^https?://", re.I)
 
+# 来源名 / 目录名的形状。这里刻意复制一份而不是从 acquisition 导入：
+# acquisition.sources 依赖本模块，反向导入会形成环。
+_SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
+
+# 永久策略占位：任何启用尝试都必须被拒绝。
+POLICY_LOCKED_SOURCES = ("scihub",)
+
+
+def normalize_source_names(values) -> list:
+    """小写、去空、保序去重；非法名字直接丢弃（配置不应因一行脏数据整份失效）。"""
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    names: list = []
+    for item in values:
+        name = str(item or "").strip().casefold()
+        if not name or not _SOURCE_NAME.match(name):
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
 MB = 1024 * 1024
 
 
@@ -55,6 +80,16 @@ class PortablePaths:
     @property
     def settings(self) -> Path:
         return self.config / "settings.json"
+
+    @property
+    def source_plugins(self) -> Path:
+        """自定义来源模块目录：``<便携根>/config/source_plugins/``。
+
+        刻意**不**进 :data:`SUBDIRS`：顶层必须保持 7 个目录（A-29 与既有测试
+        都按这个布局校验）。这里只是把 ``config/`` 下的固定子路径算出来，
+        不建目录——按需创建由注册中心负责。
+        """
+        return self.config / "source_plugins"
 
     def as_dict(self) -> dict:
         return {name: str(getattr(self, name)) for name in ("root",) + SUBDIRS}
@@ -139,16 +174,35 @@ class PortableConfig:
     libraries: dict = field(default_factory=dict)
     workflow_mode: str = "two-stage"
     proxy_url: str | None = None
+    # V2.3-T1：内置源的停用名单 + 已启用的自定义来源名单。默认空 → 旧配置平滑兼容。
+    disabled_sources: list = field(default_factory=list)
+    enabled_custom_sources: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
+        self.disabled_sources = normalize_source_names(self.disabled_sources)
+        self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        locked = [name for name in self.enabled_custom_sources
+                  if name in POLICY_LOCKED_SOURCES]
+        if locked:
+            raise PortableError(
+                "E_POLICY_LOCKED",
+                "%s 是永久禁用的策略占位，不能出现在 enabled_custom_sources" % locked[0])
 
     def validate(self) -> "PortableConfig":
         """落盘/使用前再验一次，防住构造后直接改字段的调用方。"""
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
+        self.disabled_sources = normalize_source_names(self.disabled_sources)
+        self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        locked = [name for name in self.enabled_custom_sources
+                  if name in POLICY_LOCKED_SOURCES]
+        if locked:
+            raise PortableError(
+                "E_POLICY_LOCKED",
+                "%s 是永久禁用的策略占位，不能启用" % locked[0])
         return self
 
     def to_dict(self) -> dict:
@@ -162,6 +216,8 @@ class PortableConfig:
             "libraries": dict(self.libraries),
             "workflow_mode": self.workflow_mode,
             "proxy_url": self.proxy_url,
+            "disabled_sources": list(self.disabled_sources),
+            "enabled_custom_sources": list(self.enabled_custom_sources),
         }
 
     @classmethod
@@ -178,6 +234,8 @@ class PortableConfig:
             libraries=dict(data.get("libraries", {})),
             workflow_mode=data.get("workflow_mode", "two-stage"),
             proxy_url=data.get("proxy_url"),
+            disabled_sources=list(data.get("disabled_sources") or []),
+            enabled_custom_sources=list(data.get("enabled_custom_sources") or []),
         )
 
 

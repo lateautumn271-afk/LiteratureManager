@@ -27,19 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..acquisition.downloader import StreamDownloader
-from ..acquisition.sources import (
-    BhlOAAdapter,
-    CoreOAAdapter,
-    EuropePMCSourceAdapter,
-    HttpTransport,
-    OpenAireOAAdapter,
-    OpenAlexSourceAdapter,
-    SciHubPolicyStubAdapter,
-    SemanticScholarOAAdapter,
-    SourceChain,
-    UnpaywallSourceAdapter,
-    sanitize_url,
-)
+from ..acquisition.sources import SourceChain, sanitize_url
 from ..acquisition.temp_workspace import TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
@@ -404,7 +392,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     if active_downloader is None and allow_network:
         workspace = TempWorkspace(paths, config)
         active_downloader = StreamDownloader(workspace, db, config, sleep=lambda _s: None)
-    chain = source_chain if source_chain is not None else _default_source_chain(config, proxy_url)
+    chain = (source_chain if source_chain is not None
+             else _default_source_chain(config, proxy_url, paths))
     proxy_used = proxy_url or config.proxy_url
 
     seen = set()
@@ -790,23 +779,21 @@ def _pick_donor(db, doi: str, library_id: str):
     return None
 
 
-def _default_source_chain(config: PortableConfig, proxy_url: str | None) -> SourceChain:
-    """默认装配合法 OA 多源（V2.2-T1）。
+def _default_source_chain(config: PortableConfig, proxy_url: str | None,
+                          paths=None) -> SourceChain:
+    """默认装配：委托给来源注册中心（V2.3-T1）。
 
-    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。``unpaywall`` /
-    ``core`` / ``bhl`` 没有配邮箱或 Key 时自身就是 ``enabled=False``，不会产生请求。
+    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。各内置源是否参与由
+    ``config.disabled_sources`` 决定；``unpaywall`` / ``core`` / ``bhl`` 没有配邮箱
+    或 Key 时自身就是 ``enabled=False``，不会产生请求。自定义源仅在被显式启用后
+    才会加载（见 :mod:`litman.acquisition.source_registry`）。
     """
-    transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
-    return SourceChain([
-        SciHubPolicyStubAdapter(),
-        EuropePMCSourceAdapter(transport),
-        UnpaywallSourceAdapter(transport),
-        OpenAireOAAdapter(transport),
-        OpenAlexSourceAdapter(transport),
-        SemanticScholarOAAdapter(transport),
-        CoreOAAdapter(transport),
-        BhlOAAdapter(transport),
-    ], config, sleep=lambda _s: None, min_interval_seconds=0)
+    from ..acquisition.source_registry import build_source_chain
+
+    if paths is None:
+        # 没有便携根时仍要能装配内置源（自定义源目录无从谈起）。
+        return build_source_chain(None, config, proxy_url=proxy_url)
+    return build_source_chain(paths, config, proxy_url=proxy_url)
 
 
 def _mark_review(db, item_id, base, code, detail) -> dict:

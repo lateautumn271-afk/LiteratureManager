@@ -1,0 +1,570 @@
+"""来源注册中心：内置源清单、自定义插件校验/导入/启停、链装配（V2.3-T1）。
+
+三条硬边界，写在最前面：
+
+1. **查看列表不等于执行代码**。`list_sources()` 对"未启用"的自定义模块只做 AST
+   字面量提取（`ast.literal_eval`），绝不为了一行展示就去 `import` 一段未知代码；
+   只有 `validate_plugin_file()` 与**已启用**的自定义源才会真正加载模块。
+2. **导入后默认停用**。`import_plugin_file()` 只负责落盘 + 校验，不碰
+   `enabled_custom_sources`；要跑起来必须用户显式 `enable`。
+3. **插件拿不到超出契约的能力**。装配时只给 :class:`SourceContext`（传输 + 白名单
+   环境变量 + 脱敏工具），并用 :class:`SafePluginAdapter` 兜住协议/脱敏/异常。
+
+`scihub` 永远是 `SciHubPolicyStubAdapter`：任何启用尝试都返回 `E_POLICY_LOCKED`。
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.util
+import os
+import sys
+import time
+from pathlib import Path
+
+from ..portable import (
+    POLICY_LOCKED_SOURCES,
+    PortableConfig,
+    PortableError,
+    normalize_source_names,
+    save_config,
+)
+from ..runtime_log import write_runtime_log
+from . import builtin_sources
+from .source_sdk import (
+    RESERVED_SOURCE_NAMES,
+    PluginValidationError,
+    SafePluginAdapter,
+    SourceContext,
+    parse_manifest,
+)
+from .sources import HttpTransport, SciHubPolicyStubAdapter, SourceChain
+
+MAX_PLUGIN_BYTES = 512 * 1024
+MANIFEST_NAME = "PLUGIN_MANIFEST"
+
+
+class _NullTransport:
+    """校验期的哑传输：任何联网尝试都立刻失败（校验必须零网络）。"""
+
+    mode = "OFFLINE_NULL"
+
+    def open_stream(self, url, headers=None):  # noqa: ARG002
+        raise RuntimeError("E_PLUGIN_OFFLINE: 校验阶段不允许联网")
+
+    def get(self, origin, path, request, cancelled):  # noqa: ARG002
+        raise RuntimeError("E_PLUGIN_OFFLINE: 校验阶段不允许联网")
+
+
+def _log(paths, level: str, event: str, detail: str = "") -> None:
+    write_runtime_log(paths, level, event, detail)
+
+
+def _plugin_dir(paths) -> Path:
+    return Path(paths.source_plugins)
+
+
+def _plug_path(paths, name: str) -> Path:
+    return _plugin_dir(paths) / ("%s.py" % name)
+
+
+# --------------------------------------------------------------------------- #
+# 读取与 AST 检查（绝不执行代码）
+# --------------------------------------------------------------------------- #
+def _read_source(path: Path) -> tuple:
+    """返回 ``(text, sha256, error_code)``；只读、上限 512 KiB、UTF-8。"""
+    if not path.exists():
+        return None, None, "E_PLUGIN_PATH"
+    if not path.is_file():
+        return None, None, "E_PLUGIN_PATH"
+    if path.suffix.casefold() != ".py":
+        return None, None, "E_PLUGIN_EXT"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None, "E_PLUGIN_READ"
+    if len(raw) > MAX_PLUGIN_BYTES:
+        return None, None, "E_PLUGIN_TOO_LARGE"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None, "E_PLUGIN_ENCODING"
+    return text, hashlib.sha256(raw).hexdigest(), None
+
+
+def _manifest_literal(tree: ast.Module):
+    """从 AST 取 ``PLUGIN_MANIFEST`` 的字面量；动态表达式返回 ``None``（不执行）。"""
+    for node in tree.body:
+        targets, value = [], None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == MANIFEST_NAME:
+                try:
+                    return ast.literal_eval(value)
+                except (ValueError, SyntaxError, TypeError):
+                    return None
+    return None
+
+
+def _ast_check(tree: ast.Module) -> tuple:
+    """返回 ``(has_manifest, has_factory, has_fetch_function)``。"""
+    has_manifest = False
+    has_factory = False
+    has_fetch = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == MANIFEST_NAME:
+                    has_manifest = True
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == MANIFEST_NAME:
+                has_manifest = True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "create_source":
+                has_factory = True
+            elif node.name == "fetch":
+                has_fetch = True
+    return has_manifest, has_factory, has_fetch
+
+
+def _parse_tree(text: str):
+    try:
+        return ast.parse(text), None
+    except SyntaxError:
+        return None, "E_PLUGIN_SYNTAX"
+
+
+# --------------------------------------------------------------------------- #
+# 加载（只有 validate / 已启用源会走到这里）
+# --------------------------------------------------------------------------- #
+def _exec_module(path: Path, *, tag: str = "plugin"):
+    """用唯一模块名加载，加载完立刻从 ``sys.modules`` 摘除（不污染进程）。"""
+    module_name = "lm_source_%s_%s_%d" % (
+        tag, hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12],
+        int(time.time() * 1000) % 100000)
+    spec = importlib.util.spec_from_file_location(module_name, str(path))
+    if spec is None or spec.loader is None:
+        raise PluginValidationError("E_PLUGIN_LOAD", "无法为该文件创建加载器")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(module_name, None)
+    return module
+
+
+def _reserved_names() -> set:
+    return set(builtin_sources.BUILTIN_NAMES) | set(RESERVED_SOURCE_NAMES)
+
+
+def _build_plugin(path: Path, *, transport=None, proxy_url: str | None = None,
+                  tag: str = "plugin"):
+    """加载插件并装配成 ``SafePluginAdapter``；返回 ``(adapter, manifest, error)``。"""
+    text, _sha, read_error = _read_source(path)
+    if read_error:
+        return None, None, read_error
+    tree, syntax_error = _parse_tree(text)
+    if tree is None:
+        return None, None, syntax_error
+    has_manifest, has_factory, has_fetch = _ast_check(tree)
+    if not has_manifest:
+        return None, None, "E_PLUGIN_MANIFEST"
+    if not (has_factory or has_fetch):
+        return None, None, "E_PLUGIN_CONTRACT"
+
+    try:
+        module = _exec_module(path, tag=tag)
+    except PluginValidationError as exc:
+        return None, None, exc.code
+    except Exception:  # noqa: BLE001 - 插件顶层炸了也只是这一个源不可用
+        return None, None, "E_PLUGIN_LOAD"
+
+    raw = getattr(module, MANIFEST_NAME, None)
+    try:
+        manifest = parse_manifest(raw, builtin=False, reserved_names=_reserved_names())
+    except PluginValidationError as exc:
+        return None, None, exc.code
+
+    context = SourceContext(transport if transport is not None else _NullTransport(),
+                            proxy_url=proxy_url, allowed_env=manifest.env_names,
+                            source_name=manifest.name)
+    factory_used = hasattr(module, "create_source")
+    try:
+        if factory_used:
+            source = module.create_source(context)
+        else:
+            # 简写形态：模块级 `fetch(doi, context)` 本身就是可调用对象。
+            source = getattr(module, "fetch")
+    except PluginValidationError as exc:
+        return None, manifest, exc.code
+    except Exception:  # noqa: BLE001
+        return None, manifest, "E_PLUGIN_FACTORY"
+
+    if factory_used:
+        if not callable(getattr(source, "fetch", None)):
+            return None, manifest, "E_PLUGIN_CONTRACT"
+    elif not callable(source):
+        return None, manifest, "E_PLUGIN_CONTRACT"
+    return SafePluginAdapter(source, manifest, context), manifest, None
+
+
+# --------------------------------------------------------------------------- #
+# 1. 校验
+# --------------------------------------------------------------------------- #
+def validate_plugin_file(path) -> dict:
+    """纯校验：读文件 → AST 检查 → 隔离加载 → 清单/工厂契约。**零网络**。"""
+    target = Path(path).expanduser()
+    report = {"ok": False, "manifest": None, "errors": [], "warnings": [],
+              "sha256": None, "path": str(target)}
+
+    text, digest, read_error = _read_source(target)
+    if read_error:
+        report["errors"].append(read_error)
+        return report
+    report["sha256"] = digest
+
+    tree, syntax_error = _parse_tree(text)
+    if tree is None:
+        report["errors"].append(syntax_error)
+        return report
+
+    has_manifest, has_factory, has_fetch = _ast_check(tree)
+    if not has_manifest:
+        report["errors"].append("E_PLUGIN_MANIFEST")
+    if not (has_factory or has_fetch):
+        report["errors"].append("E_PLUGIN_CONTRACT")
+    if report["errors"]:
+        return report
+
+    adapter, manifest, error = _build_plugin(target, tag="validate")
+    if error:
+        report["errors"].append(error)
+        return report
+
+    report["manifest"] = manifest.as_dict()
+    report["ok"] = True
+    missing = [name for name in manifest.required_env if not (os.environ.get(name) or "").strip()]
+    if missing:
+        report["warnings"].append("缺少必需环境变量：%s（启用后该源会被跳过）" % ", ".join(missing))
+    if getattr(adapter, "enabled", True) is False:
+        report["warnings"].append("适配器当前处于禁用状态（可能需要邮箱或 API Key）")
+    return report
+
+
+# --------------------------------------------------------------------------- #
+# 2. 导入（默认停用）
+# --------------------------------------------------------------------------- #
+def import_plugin_file(paths, source_file, *, overwrite: bool = False) -> dict:
+    target_source = Path(source_file).expanduser()
+    report = validate_plugin_file(target_source)
+    if not report["ok"]:
+        return {"ok": False, "error": report["errors"][0] if report["errors"]
+                else "E_PLUGIN_INVALID",
+                "errors": list(report["errors"]), "manifest": None,
+                "path": str(target_source)}
+
+    manifest = report["manifest"]
+    name = manifest["name"]
+    destination = _plug_path(paths, name)
+    if destination.exists() and not overwrite:
+        return {"ok": False, "error": "E_PLUGIN_EXISTS", "name": name,
+                "path": str(destination),
+                "detail": "同名插件已存在；确认覆盖请加 --overwrite",
+                "manifest": manifest}
+
+    try:
+        raw = target_source.read_bytes()
+        _plugin_dir(paths).mkdir(parents=True, exist_ok=True)
+        tmp = destination.with_name(destination.name + ".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, destination)
+    except OSError as exc:
+        return {"ok": False, "error": "E_PLUGIN_WRITE", "detail": type(exc).__name__,
+                "name": name, "manifest": manifest}
+
+    _log(paths, "INFO", "source_plugin_imported",
+         "name=%s sha256=%s enabled=%s" % (name, report["sha256"], False))
+    return {"ok": True, "name": name, "path": str(destination),
+            "sha256": report["sha256"], "manifest": manifest,
+            "enabled": False, "note": "导入后默认停用，需显式 enable 才会参与下载链"}
+
+
+# --------------------------------------------------------------------------- #
+# 3. 列表（未启用 → 只做 AST，不执行）
+# --------------------------------------------------------------------------- #
+def _missing_env(names) -> list:
+    return [name for name in names if not (os.environ.get(name) or "").strip()]
+
+
+def _builtin_entry(spec, config: PortableConfig, order_index: int) -> dict:
+    manifest = parse_manifest(spec["module"].PLUGIN_MANIFEST, builtin=True)
+    disabled = manifest.name in config.disabled_sources
+    missing = _missing_env(manifest.required_env)
+    return {
+        "name": manifest.name,
+        "display_name": manifest.display_name,
+        "version": manifest.version,
+        "description": manifest.description,
+        "kind": "builtin",
+        "enabled": not disabled,
+        "effective_enabled": (not disabled) and not missing,
+        "policy_locked": False,
+        "required_env": list(manifest.required_env),
+        "optional_env": list(manifest.optional_env),
+        "missing_env": missing,
+        "order_index": order_index,
+        "file_path": "",
+        "load_error": "",
+        "needs_validation": False,
+    }
+
+
+def _custom_entry(path: Path, config: PortableConfig, order_index: int) -> dict:
+    name = path.stem
+    enabled = name in config.enabled_custom_sources
+    manifest = None
+    load_error = ""
+    needs_validation = False
+
+    text, _sha, read_error = _read_source(path)
+    if read_error:
+        load_error = read_error
+    else:
+        tree, syntax_error = _parse_tree(text)
+        if tree is None:
+            load_error = syntax_error
+        else:
+            literal = _manifest_literal(tree)
+            if literal is not None:
+                try:
+                    manifest = parse_manifest(literal, builtin=False,
+                                              reserved_names=_reserved_names()).as_dict()
+                except PluginValidationError as exc:
+                    load_error = exc.code
+            else:
+                needs_validation = True   # 动态清单：不执行就不敢下结论
+
+    if enabled:
+        # 已启用的源本来就要跑，这里加载顺带把真实清单补上
+        report = validate_plugin_file(path)
+        if report["ok"]:
+            manifest = report["manifest"]
+            load_error = ""
+            needs_validation = False
+        else:
+            load_error = report["errors"][0] if report["errors"] else "E_PLUGIN_INVALID"
+
+    manifest = manifest or {}
+    required = list(manifest.get("required_env") or [])
+    optional = list(manifest.get("optional_env") or [])
+    missing = _missing_env(required)
+    effective = bool(enabled and not load_error and not missing)
+    return {
+        "name": str(manifest.get("name") or name),
+        "display_name": str(manifest.get("display_name") or name),
+        "version": str(manifest.get("version") or ""),
+        "description": str(manifest.get("description") or ""),
+        "kind": "custom",
+        "enabled": bool(enabled),
+        "effective_enabled": effective,
+        "policy_locked": False,
+        "required_env": required,
+        "optional_env": optional,
+        "missing_env": missing,
+        "order_index": order_index,
+        "file_path": str(path),
+        "load_error": load_error,
+        "needs_validation": needs_validation,
+    }
+
+
+def list_sources(paths, config: PortableConfig) -> list:
+    """列出全部来源：scihub 策略占位 → 7 个内置 → 自定义模块。"""
+    entries = [{
+        "name": "scihub",
+        "display_name": "Sci-Hub（策略占位）",
+        "version": "",
+        "description": "按政策永久禁用：偏好顺序不等于授权，本工具不接入。",
+        "kind": "policy_stub",
+        "enabled": False,
+        "effective_enabled": False,
+        "policy_locked": True,
+        "required_env": [],
+        "optional_env": [],
+        "missing_env": [],
+        "order_index": 0,
+        "file_path": "",
+        "load_error": "",
+        "needs_validation": False,
+    }]
+    for index, spec in enumerate(builtin_sources.BUILTIN_SPECS, start=1):
+        entries.append(_builtin_entry(spec, config, index))
+
+    directory = _plugin_dir(paths)
+    custom_index = 1 + len(builtin_sources.BUILTIN_SPECS)
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.py")):
+            entries.append(_custom_entry(path, config, custom_index))
+            custom_index += 1
+    return entries
+
+
+# --------------------------------------------------------------------------- #
+# 4. 启停
+# --------------------------------------------------------------------------- #
+def _clone(config: PortableConfig) -> PortableConfig:
+    return PortableConfig.from_dict(config.to_dict())
+
+
+def _is_builtin(name: str) -> bool:
+    return builtin_sources.spec_for(name) is not None
+
+
+def _effective(config: PortableConfig, name: str) -> bool:
+    return name not in config.disabled_sources
+
+
+def set_source_enabled(paths, config: PortableConfig, name: str,
+                       enabled: bool) -> tuple:
+    """启用/停用一个来源；返回 ``(new_config, result)``，失败时 config 原样返回。"""
+    key = str(name or "").strip().casefold()
+    if not key:
+        return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": "",
+                        "detail": "缺少来源名"}
+
+    if key in POLICY_LOCKED_SOURCES:
+        if enabled:
+            return config, {"ok": False, "error": "E_POLICY_LOCKED", "name": key,
+                            "detail": "scihub 是永久禁用的策略占位，不能启用"}
+        return config, {"ok": True, "name": key, "enabled": False,
+                        "effective_enabled": False,
+                        "detail": "scihub 本来就是禁用状态（策略占位）"}
+
+    new_config = _clone(config)
+    if _is_builtin(key):
+        if enabled:
+            new_config.disabled_sources = [n for n in new_config.disabled_sources
+                                           if n != key]
+        else:
+            new_config.disabled_sources = normalize_source_names(
+                list(new_config.disabled_sources) + [key])
+    else:
+        path = _plug_path(paths, key)
+        if not path.is_file():
+            return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
+                            "detail": "既不是内置源，也没有同名自定义模块"}
+        if enabled:
+            report = validate_plugin_file(path)
+            if not report["ok"]:
+                return config, {"ok": False, "error": report["errors"][0],
+                                "name": key, "errors": list(report["errors"]),
+                                "detail": "自定义模块未通过契约校验，拒绝启用"}
+            new_config.enabled_custom_sources = normalize_source_names(
+                list(new_config.enabled_custom_sources) + [key])
+        else:
+            new_config.enabled_custom_sources = [
+                n for n in new_config.enabled_custom_sources if n != key]
+
+    try:
+        new_config.validate()
+        save_config(paths, new_config)
+    except PortableError as exc:
+        return config, {"ok": False, "error": exc.code, "name": key, "detail": exc.detail}
+
+    _log(paths, "INFO", "source_toggled", "name=%s enabled=%s" % (key, bool(enabled)))
+    return new_config, {"ok": True, "name": key, "enabled": bool(enabled),
+                        "effective_enabled": _effective(new_config, key)}
+
+
+# --------------------------------------------------------------------------- #
+# 5. 删除自定义源
+# --------------------------------------------------------------------------- #
+def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
+    key = str(name or "").strip().casefold()
+    if not key:
+        return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": "",
+                        "detail": "缺少来源名"}
+    if key in POLICY_LOCKED_SOURCES or _is_builtin(key):
+        return config, {"ok": False, "error": "E_BUILTIN_SOURCE", "name": key,
+                        "detail": "内置来源不可删除；请改用 disable"}
+
+    path = _plug_path(paths, key)
+    if not path.is_file():
+        return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
+                        "detail": "没有这个自定义来源"}
+
+    new_config = _clone(config)
+    new_config.enabled_custom_sources = [n for n in new_config.enabled_custom_sources
+                                         if n != key]
+    try:
+        path.unlink()
+        new_config.validate()
+        save_config(paths, new_config)
+    except OSError as exc:
+        return config, {"ok": False, "error": "E_PLUGIN_WRITE", "name": key,
+                        "detail": type(exc).__name__}
+    except PortableError as exc:
+        return config, {"ok": False, "error": exc.code, "name": key, "detail": exc.detail}
+
+    _log(paths, "INFO", "source_removed", "name=%s" % key)
+    return new_config, {"ok": True, "name": key, "removed": True,
+                        "path": str(path)}
+
+
+# --------------------------------------------------------------------------- #
+# 6. 装配下载链
+# --------------------------------------------------------------------------- #
+def build_source_chain(paths, config: PortableConfig, *,
+                       proxy_url: str | None = None) -> SourceChain:
+    """按配置装配：scihub 占位 + 内置源 + 已启用的自定义源。"""
+    transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
+    adapters = [SciHubPolicyStubAdapter()]
+
+    for spec in builtin_sources.BUILTIN_SPECS:
+        manifest = parse_manifest(spec["module"].PLUGIN_MANIFEST, builtin=True)
+        context = SourceContext(transport, proxy_url=proxy_url or config.proxy_url,
+                                allowed_env=manifest.env_names,
+                                source_name=manifest.name)
+        try:
+            adapter = spec["module"].create_source(context)
+        except Exception as exc:  # noqa: BLE001 - 单个内置源装配失败不拖垮整链
+            _log(paths, "WARN", "builtin_source_build_failed",
+                 "name=%s error=%s" % (manifest.name, type(exc).__name__))
+            continue
+        adapter.enabled = manifest.name not in config.disabled_sources
+        adapters.append(adapter)
+
+    if paths is not None:
+        for name in config.enabled_custom_sources:
+            path = _plug_path(paths, name)
+            if not path.is_file():
+                _log(paths, "WARN", "custom_source_missing", "name=%s" % name)
+                continue
+            adapter, manifest, error = _build_plugin(
+                path, transport=transport,
+                proxy_url=proxy_url or config.proxy_url, tag="chain")
+            if error or adapter is None:
+                _log(paths, "WARN", "custom_source_load_failed",
+                     "name=%s error=%s" % (name, error or "unknown"))
+                continue
+            adapters.append(adapter)
+            _log(paths, "INFO", "custom_source_loaded", "name=%s" % name)
+
+    return SourceChain(adapters, config, sleep=lambda _s: None,
+                       min_interval_seconds=0)
+
+
+__all__ = [
+    "MAX_PLUGIN_BYTES",
+    "validate_plugin_file",
+    "import_plugin_file",
+    "list_sources",
+    "set_source_enabled",
+    "remove_custom_source",
+    "build_source_chain",
+]

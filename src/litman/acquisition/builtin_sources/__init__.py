@@ -1,0 +1,58 @@
+"""内置合法 OA 来源模块（V2.3-T1）。
+
+每个内置来源都是一个**可拆卸模块**，与用户自定义插件遵循完全相同的标准：
+
+* 模块级 ``PLUGIN_MANIFEST``（``api_version == 1``）
+* 一个适配器类（``fetch(doi=..., target=..., batch_id=..., item_id=...)``）
+* ``create_source(context)`` 工厂
+
+`BUILTIN_NAMES` 的顺序就是默认装配顺序（先开放仓储、后聚合站与高风控出版商）。
+"""
+
+from __future__ import annotations
+
+from . import (
+    bhl,
+    core_oa,
+    europepmc,
+    openaire,
+    openalex,
+    semantic_scholar,
+    unpaywall,
+)
+
+# 顺序即默认优先级：PMC/机构库 → 免 Key 聚合 → 元数据源 → 需 Key 的补充源。
+BUILTIN_NAMES = ("europepmc", "unpaywall", "openaire", "openalex",
+                 "semantic_scholar", "core", "bhl")
+
+BUILTIN_SPECS = (
+    {"name": "europepmc", "module": europepmc,
+     "adapter": europepmc.EuropePMCSourceAdapter},
+    {"name": "unpaywall", "module": unpaywall,
+     "adapter": unpaywall.UnpaywallSourceAdapter},
+    {"name": "openaire", "module": openaire,
+     "adapter": openaire.OpenAireOAAdapter},
+    {"name": "openalex", "module": openalex,
+     "adapter": openalex.OpenAlexSourceAdapter},
+    {"name": "semantic_scholar", "module": semantic_scholar,
+     "adapter": semantic_scholar.SemanticScholarOAAdapter},
+    {"name": "core", "module": core_oa,
+     "adapter": core_oa.CoreOAAdapter},
+    {"name": "bhl", "module": bhl,
+     "adapter": bhl.BhlOAAdapter},
+)
+
+_BY_NAME = {spec["name"]: spec for spec in BUILTIN_SPECS}
+
+
+def spec_for(name: str) -> dict | None:
+    """按来源名取内置模块的装配描述；不是内置源时返回 ``None``。"""
+    return _BY_NAME.get(str(name or "").strip().casefold())
+
+
+def manifest_for(name: str) -> dict | None:
+    spec = spec_for(name)
+    return dict(spec["module"].PLUGIN_MANIFEST) if spec else None
+
+
+__all__ = ["BUILTIN_NAMES", "BUILTIN_SPECS", "spec_for", "manifest_for"]

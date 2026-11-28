@@ -187,49 +187,6 @@ class _HeaderTransport:
         return self.inner.ticks(started)
 
 
-OPENALEX_KEY_ENV = "OPENALEX_API_KEY"
-
-
-class OpenAlexSourceAdapter:
-    name = "openalex"
-    enabled = True
-
-    def __init__(self, transport: HttpTransport, *, api_key: str | None = None) -> None:
-        key = (api_key if api_key is not None
-               else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
-        self.api_key = key
-        # 有 Key 就给它配一个专用包装：只有这一个适配器的请求带 Authorization。
-        self.transport = _HeaderTransport(transport, {"Authorization": "Bearer " + key}) \
-            if key else transport
-
-    def fetch(self, *, doi: str, target: str, batch_id: str, item_id: str) -> SourceResult:
-        request = oa_discovery.Request(doi, target or "A", batch_id if len(batch_id) == 64 else "0" * 64,
-                                       item_id, 1, oa_discovery.Budget())
-        outcome = oa_discovery.discover(request, self.transport,
-                                        clock=lambda: datetime.now(timezone.utc),
-                                        cancelled=lambda: False)
-        status = getattr(outcome, "http_status", None)
-        if outcome.code == "DOI_MISMATCH":
-            return SourceResult(self.name, "DOI_MISMATCH", [], "response DOI differs; no candidates",
-                                http_status=status)
-        if outcome.code != "CANDIDATES":
-            return SourceResult(self.name, outcome.code, [],
-                                "unexpected response body (status=%s)" % status,
-                                http_status=status)
-        rows = []
-        for location in getattr(outcome, "locations", ()) or ():
-            pdf_url = getattr(location, "pdf_url", None)
-            landing = getattr(location, "landing_page_url", None)
-            if pdf_url:
-                rows.append(Candidate(self.name, sanitize_url(pdf_url), doi=doi, note="oa_pdf"))
-            elif landing:
-                rows.append(Candidate(self.name, sanitize_url(landing), doi=doi, note="oa_landing"))
-        # Direct PDF links first: a landing page wastes a download attempt on HTML.
-        rows.sort(key=lambda candidate: 0 if candidate.note == "oa_pdf" else 1)
-        return SourceResult(self.name, "CANDIDATES" if rows else "NO_OA_CANDIDATE", rows,
-                            work_id=getattr(outcome, "work_id", None),
-                            title=getattr(outcome, "title", None),
-                            year=getattr(outcome, "year", None))
 
 
 class GenericOpenPDFAdapter:
@@ -259,10 +216,13 @@ class SciHubPolicyStubAdapter:
 
 
 # --------------------------------------------------------------------------- #
-# 合法 OA 多源（V2.1-T1）：Europe PMC / Unpaywall / Semantic Scholar
+# 共享基础设施（V2.3-T1 起）：候选/结果数据结构、URL 归一化与排序、传输层，
+# 以及各内置来源共用的解析助手。
 #
-# 全部走**官方免费 API**，不绕付费墙、不登录取文。适配器只产出 URL 候选，
-# 下载与双重校验仍由 M2/M3 负责：这里的职责边界是"多给几条合法线索"。
+# 7 个内置来源的适配器已经迁到 ``litman.acquisition.builtin_sources``，本模块在
+# 文件末尾用 PEP 562 的模块级 ``__getattr__`` 惰性再导出，既保证
+# ``from litman.acquisition.sources import EuropePMCSourceAdapter`` 继续可用，
+# 又避免 ``sources`` ↔ ``builtin_sources`` 的循环导入。
 # --------------------------------------------------------------------------- #
 _HTML_LANDING_SKIP = True
 
@@ -507,182 +467,14 @@ class _JsonSourceAdapter:
             return None, "INVALID_RESPONSE", status
 
 
-class EuropePMCSourceAdapter(_JsonSourceAdapter):
-    """Europe PMC 官方 REST：PMC 编号 → 公开 PDF 渲染直链。"""
-
-    name = "europepmc"
-    default_base = "https://www.ebi.ac.uk/europepmc/webservices/rest"
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        query = 'DOI:"%s"' % doi.replace('"', "")
-        url = "%s/search?%s" % (self.base_url, urllib.parse.urlencode(
-            {"query": query, "format": "json", "resultType": "core", "pageSize": 5}))
-        payload, error, status = self._get_json(url)
-        if error:
-            return SourceResult(self.name, error, [], "Europe PMC 请求失败",
-                                http_status=status)
-
-        entries = ((payload or {}).get("resultList") or {}).get("result") or []
-        rows, matched, mismatched = [], False, False
-        for entry in entries:
-            entry_doi = str(entry.get("doi") or "").strip()
-            # DOI 必须大小写无关地逐字一致，否则宁可不给候选（错配比缺文更糟）。
-            if entry_doi.casefold() != doi.casefold():
-                mismatched = mismatched or bool(entry_doi)
-                continue
-            matched = True
-            pmcid = normalize_pmcid(entry.get("pmcid"))
-            if pmcid:
-                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi, note="pmc_pdf"))
-                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
-                                      note="pmc_pdf"))
-            for item in ((entry.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
-                if str(item.get("documentStyle") or "").casefold() != "pdf":
-                    continue
-                availability = str(item.get("availability") or "").casefold()
-                code = str(item.get("availabilityCode") or "").upper()
-                if code not in {"OA", "F", "O"} and "open" not in availability \
-                        and "free" not in availability:
-                    continue
-                link = str(item.get("url") or "").strip()
-                if link:
-                    rows.append(Candidate(self.name, sanitize_url(link), doi=doi, note="oa_pdf"))
-
-        if not rows:
-            code = "DOI_MISMATCH" if mismatched and not matched else "NO_OA_CANDIDATE"
-            detail = ("返回条目 DOI 与查询不一致，未采信" if code == "DOI_MISMATCH"
-                      else "Europe PMC 无开放获取全文")
-            return SourceResult(self.name, code, [], detail)
-        work_id = None
-        if matched and entries:
-            work_id = str(entries[0].get("id") or "").strip() or None
-        return SourceResult(self.name, "CANDIDATES", rows, work_id=work_id)
 
 
-UNPAYWALL_EMAIL_ENV = ("UNPAYWALL_EMAIL", "LM_UNPAYWALL_EMAIL")
 
 
-def unpaywall_email_from_env() -> str:
-    for name in UNPAYWALL_EMAIL_ENV:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return value
-    return ""
-
-
-class UnpaywallSourceAdapter(_JsonSourceAdapter):
-    """Unpaywall：只取 ``url_for_pdf``，未配置邮箱时保持禁用（绝不伪造默认邮箱）。"""
-
-    name = "unpaywall"
-    default_base = "https://api.unpaywall.org/v2"
-
-    def __init__(self, transport, *, base_url: str | None = None,
-                 email: str | None = None, enabled: bool = True) -> None:
-        self.email = str(email if email is not None else unpaywall_email_from_env()).strip()
-        super().__init__(transport, base_url=base_url, enabled=bool(enabled and self.email))
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not self.email:
-            return SourceResult(self.name, "SKIPPED_NO_EMAIL", [],
-                                "未配置 UNPAYWALL_EMAIL，未发起请求", skipped=True)
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        url = "%s/%s?email=%s" % (self.base_url,
-                                  urllib.parse.quote(doi, safe=""),
-                                  urllib.parse.quote(self.email, safe="@"))
-        payload, error, status = self._get_json(url)
-        if error:
-            return SourceResult(self.name, error, [], "Unpaywall 请求失败", http_status=status)
-
-        record = payload or {}
-        returned = str(record.get("doi") or "").strip()
-        if returned and returned.casefold() != doi.casefold():
-            return SourceResult(self.name, "DOI_MISMATCH", [], "返回 DOI 与查询不一致")
-        if record.get("is_oa") is False and not record.get("oa_locations"):
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "Unpaywall 标记为闭源")
-
-        rows, seen = [], set()
-        locations = [record.get("best_oa_location")] + list(record.get("oa_locations") or [])
-        for location in locations:
-            if not isinstance(location, dict):
-                continue
-            pdf_url = str(location.get("url_for_pdf") or "").strip()
-            if not pdf_url:
-                continue  # 纯 HTML 落地页不当 PDF 用
-            direct, note = _normalize_one(pdf_url)
-            if direct.casefold() in seen:
-                continue
-            seen.add(direct.casefold())
-            rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
-                                  note=note or "oa_pdf"))
-        if not rows:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "无 url_for_pdf 直链")
-        return SourceResult(self.name, "CANDIDATES", rows)
-
-
-S2_KEY_ENV = "DOFE_S2_KEY"
-
-
-class SemanticScholarOAAdapter(_JsonSourceAdapter):
-    """Semantic Scholar Graph API：openAccessPdf + PMC/arXiv 外部 ID。
-
-    可选 ``DOFE_S2_KEY`` 只走请求头 ``x-api-key``：绝不入 URL、绝不入日志。
-    """
-
-    name = "semantic_scholar"
-    default_base = "https://api.semanticscholar.org/graph/v1"
-
-    def __init__(self, transport, *, base_url: str | None = None,
-                 api_key: str | None = None, enabled: bool = True) -> None:
-        self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(S2_KEY_ENV) or "")).strip()
-        super().__init__(transport, base_url=base_url, enabled=enabled)
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        url = "%s/paper/DOI:%s?fields=openAccessPdf,externalIds" % (
-            self.base_url, urllib.parse.quote(doi, safe="/"))
-        headers = {"x-api-key": self.api_key} if self.api_key else {}
-        payload, error, status = self._get_json(url, headers=headers)
-        if error:
-            return SourceResult(self.name, error, [], "Semantic Scholar 请求失败",
-                                http_status=status)
-
-        record = payload or {}
-        rows = []
-        open_pdf = record.get("openAccessPdf") or {}
-        if isinstance(open_pdf, dict):
-            link = str(open_pdf.get("url") or "").strip()
-            if link:
-                direct, note = _normalize_one(link)
-                rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
-                                      note=note or "oa_pdf"))
-        external = record.get("externalIds") or {}
-        if isinstance(external, dict):
-            pmcid = normalize_pmcid(external.get("PubMedCentral"))
-            if pmcid:
-                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
-                                      note="pmc_pdf"))
-                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
-                                      note="pmc_pdf"))
-            arxiv_id = str(external.get("ArXiv") or "").strip()
-            if arxiv_id:
-                rows.append(Candidate(self.name, arxiv_pdf_url(arxiv_id), doi=doi,
-                                      note="arxiv_pdf"))
-        if not rows:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "无开放获取 PDF")
-        return SourceResult(self.name, "CANDIDATES", rows)
 
 
 # --------------------------------------------------------------------------- #
-# V2.2-T1 新增的合法绿 OA 源：OpenAIRE / CORE / BHL
-#
+# OpenAIRE / CORE / BHL 的共享解析助手（适配器本体在 builtin_sources/）。
 # 三个都只走官方接口；CORE 与 BHL 需要 Key → 没 Key 就**禁用**（零请求），
 # Key 只从环境变量读，绝不进 URL / Candidate / 日志。
 # --------------------------------------------------------------------------- #
@@ -808,169 +600,10 @@ def _pid_values(record: dict) -> list:
     return values
 
 
-class OpenAireOAAdapter(_JsonSourceAdapter):
-    """OpenAIRE Graph v2：免费免 Key，机构库镜像的主要来源之一。"""
-
-    name = "openaire"
-    default_base = "https://api.openaire.eu/graph/v2"
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        url = "%s/researchProducts?pid=%s" % (self.base_url,
-                                              urllib.parse.quote(doi, safe=""))
-        payload, error, status = self._get_json(url)
-        if error:
-            return SourceResult(self.name, error, [], "OpenAIRE 请求失败",
-                                http_status=status)
-
-        results = (payload or {}).get("results") or []
-        rows, matched, mismatched = [], False, False
-        for record in results:
-            if not isinstance(record, dict):
-                continue
-            found = _pid_values(record)
-            if found and not any(value.casefold() == doi.casefold() for value in found):
-                mismatched = True
-                continue
-            matched = matched or bool(found)
-            for instance in record.get("instances") or []:
-                if not isinstance(instance, dict):
-                    continue
-                if not _is_open_access(instance):
-                    continue
-                for link in _iter_strings([instance.get("urls"), instance.get("url"),
-                                           instance.get("downloadUrl")]):
-                    link = str(link or "").strip()
-                    if not link.startswith(("http://", "https://")):
-                        continue
-                    direct, note = _normalize_one(link)
-                    # 要么本身就是 PDF 形状，要么能被归一化成已知直链（PMC/HAL/arXiv/BMC）。
-                    if not (_looks_like_pdf_link(link) or direct != link):
-                        continue
-                    rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
-                                          note=note or "repo_pdf"))
-        if not rows:
-            code = "DOI_MISMATCH" if mismatched and not matched else "NO_OA_CANDIDATE"
-            detail = ("返回记录 DOI 与查询不一致，未采信" if code == "DOI_MISMATCH"
-                      else "OpenAIRE 无可用开放获取 PDF")
-            return SourceResult(self.name, code, [], detail)
-        return SourceResult(self.name, "CANDIDATES", rows)
 
 
-CORE_KEY_ENV = "CORE_API_KEY"
 
 
-class CoreOAAdapter(_JsonSourceAdapter):
-    """CORE API v3：优先拿高校机构库直链（绕开出版商 Cloudflare）。
-
-    Key 只走 ``Authorization: Bearer`` 头；未配置时整源禁用，零请求。
-    """
-
-    name = "core"
-    default_base = "https://api.core.ac.uk/v3"
-
-    def __init__(self, transport, *, base_url: str | None = None,
-                 api_key: str | None = None, enabled: bool = True) -> None:
-        self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(CORE_KEY_ENV) or "")).strip()
-        super().__init__(transport, base_url=base_url,
-                         enabled=bool(enabled and self.api_key))
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not self.api_key:
-            return SourceResult(self.name, "SKIPPED_NO_KEY", [],
-                                "未配置 CORE_API_KEY，未发起请求", skipped=True)
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        url = "%s/search/works?q=%s&limit=5" % (
-            self.base_url, urllib.parse.quote('doi:"%s"' % doi, safe=""))
-        payload, error, status = self._get_json(
-            url, headers={"Authorization": "Bearer " + self.api_key})
-        if error:
-            return SourceResult(self.name, error, [], "CORE 请求失败", http_status=status)
-
-        rows, seen, matched = [], set(), False
-        for record in (payload or {}).get("results") or []:
-            if not isinstance(record, dict):
-                continue
-            record_doi = str(record.get("doi") or "").strip()
-            if record_doi and record_doi.casefold() != doi.casefold():
-                continue
-            matched = matched or bool(record_doi)
-            # 机构库直链优先：core.ac.uk 自身域名也常被 Cloudflare 拦。
-            institutional, own = [], []
-            for link in _iter_strings(record.get("sourceFulltextUrls")):
-                link = str(link or "").strip()
-                if not link.startswith(("http://", "https://")):
-                    continue
-                (own if _host_is(_url_host(link), "core.ac.uk") else institutional).append(link)
-            download = str(record.get("downloadUrl") or "").strip()
-            if download.startswith(("http://", "https://")):
-                own.append(download)
-            for link in institutional + own:
-                direct, note = _normalize_one(link)
-                key = direct.casefold()
-                if key in seen:
-                    continue
-                seen.add(key)
-                rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
-                                      note=note or "repo_pdf"))
-        if not rows:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "CORE 无可用全文直链")
-        return SourceResult(self.name, "CANDIDATES", rows)
-
-
-BHL_KEY_ENV = "BHL_API_KEY"
-
-
-class BhlOAAdapter(_JsonSourceAdapter):
-    """BHL API v3：生物多样性遗产图书馆的公开扫描 PDF。
-
-    BHL 要求 ``apikey`` 作为查询参数（这是它的接口约定），因此产出 URL 必须
-    先经 :func:`sanitize_url` 剥离 `apikey` 再进候选。
-    """
-
-    name = "bhl"
-    default_base = "https://www.biodiversitylibrary.org/api3"
-
-    def __init__(self, transport, *, base_url: str | None = None,
-                 api_key: str | None = None, enabled: bool = True) -> None:
-        self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(BHL_KEY_ENV) or "")).strip()
-        super().__init__(transport, base_url=base_url,
-                         enabled=bool(enabled and self.api_key))
-
-    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
-              item_id: str = "0", **kwargs) -> SourceResult:
-        if not self.api_key:
-            return SourceResult(self.name, "SKIPPED_NO_KEY", [],
-                                "未配置 BHL_API_KEY，未发起请求", skipped=True)
-        if not doi:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
-        url = "%s?%s" % (self.base_url, urllib.parse.urlencode({
-            "op": "GetPartByIdentifier", "type": "doi", "value": doi,
-            "format": "json", "apikey": self.api_key}))
-        payload, error, status = self._get_json(url)
-        if error:
-            return SourceResult(self.name, error, [], "BHL 请求失败", http_status=status)
-
-        rows = []
-        for link in _iter_strings(payload):
-            link = str(link or "").strip()
-            if not link.startswith(("http://", "https://")):
-                continue
-            path = urllib.parse.urlsplit(link).path.casefold()
-            if not path.endswith(".pdf"):
-                continue  # 只采信明确的 PDF 直链
-            direct, note = _normalize_one(link)
-            rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
-                                  note=note or "oa_pdf"))
-        if not rows:
-            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "BHL 无 PDF 直链")
-        return SourceResult(self.name, "CANDIDATES", rows)
 
 
 class SourceChain:
@@ -1051,3 +684,45 @@ class SourceChain:
         if wait > 0:
             self.sleep(wait)
         self._last_call = time.monotonic()
+
+
+# --------------------------------------------------------------------------- #
+# 内置来源模块的惰性再导出（V2.3-T1 / PEP 562）
+#
+# 为什么不在文件顶部 `from .builtin_sources import ...`：那会形成
+# `sources` → `builtin_sources.<mod>` → `sources` 的环。用模块级 `__getattr__`
+# 惰性加载，两种导入顺序都成立：
+#     from litman.acquisition.sources import EuropePMCSourceAdapter
+#     from litman.acquisition.builtin_sources.europepmc import EuropePMCSourceAdapter
+# --------------------------------------------------------------------------- #
+_BUILTIN_EXPORTS = {
+    "EuropePMCSourceAdapter": ("europepmc", "EuropePMCSourceAdapter"),
+    "UnpaywallSourceAdapter": ("unpaywall", "UnpaywallSourceAdapter"),
+    "OpenAireOAAdapter": ("openaire", "OpenAireOAAdapter"),
+    "OpenAlexSourceAdapter": ("openalex", "OpenAlexSourceAdapter"),
+    "SemanticScholarOAAdapter": ("semantic_scholar", "SemanticScholarOAAdapter"),
+    "CoreOAAdapter": ("core_oa", "CoreOAAdapter"),
+    "BhlOAAdapter": ("bhl", "BhlOAAdapter"),
+    "UNPAYWALL_EMAIL_ENV": ("unpaywall", "UNPAYWALL_EMAIL_ENV"),
+    "unpaywall_email_from_env": ("unpaywall", "unpaywall_email_from_env"),
+    "S2_KEY_ENV": ("semantic_scholar", "S2_KEY_ENV"),
+    "OPENALEX_KEY_ENV": ("openalex", "OPENALEX_KEY_ENV"),
+    "CORE_KEY_ENV": ("core_oa", "CORE_KEY_ENV"),
+    "BHL_KEY_ENV": ("bhl", "BHL_KEY_ENV"),
+}
+
+
+def __getattr__(name: str):
+    target = _BUILTIN_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    import importlib
+
+    # 相对导入要相对**包**（litman.acquisition），不是本模块自身。
+    package = __name__.rpartition(".")[0]
+    module = importlib.import_module(".builtin_sources." + target[0], package)
+    return getattr(module, target[1])
+
+
+def __dir__() -> list:
+    return sorted(set(list(globals()) + list(_BUILTIN_EXPORTS)))

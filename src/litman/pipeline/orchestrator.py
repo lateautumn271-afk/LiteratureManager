@@ -28,10 +28,14 @@ from pathlib import Path
 
 from ..acquisition.downloader import StreamDownloader
 from ..acquisition.sources import (
+    EuropePMCSourceAdapter,
     HttpTransport,
     OpenAlexSourceAdapter,
     SciHubPolicyStubAdapter,
+    SemanticScholarOAAdapter,
     SourceChain,
+    UnpaywallSourceAdapter,
+    sanitize_url,
 )
 from ..acquisition.temp_workspace import TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
@@ -47,12 +51,17 @@ from ..discovery.bib_record import (
 from ..discovery.doi_service import Settings
 from ..discovery.doi_session import Session
 from ..portable import PortableConfig, init_portable_root, normalize_workflow_mode
+from ..runtime_log import write_runtime_log
 from ..validation import validate_candidate
 from ..validation.pdf_tech import sha256_of
 from .metadata import resolve_work_target
 
 INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text")
 MODES = ("two-stage", "unattended")
+
+# 多源聚合后最多依次尝试的镜像数：够覆盖 PMC/arXiv/机构库/出版商四类，
+# 又不至于让一条查不到的文献消耗十几分钟。
+MAX_MIRRORS = 6
 
 # 审批计划里候选文件的落地目录（库内，plan 的路径校验要求 source 在库内）。
 APPROVAL_STAGING = os.path.join(".staging", "approvals")
@@ -358,13 +367,17 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                         *, source_chain=None, downloader=None, validator_backend=None,
                         allow_network: bool = True, mode: str = "two-stage",
                         proxy_url: str | None = None,
-                        should_stop=None) -> PipelineResult:
+                        should_stop=None, on_progress=None) -> PipelineResult:
     """对已确认记录逐条执行「短路 → 下载 → 双重校验 → 安全新增归档」。
 
     ``should_stop`` 是可选的协作式暂停钩子（TUI 的「暂停」按钮用它）：每条记录
     开始前调用一次，返回真则停下并返回 ``stage="PAUSED"``，已处理的条目照常计入
     ``items``/``counts``，未处理的条数记在 ``counts["remaining"]``。不传时行为与
     之前完全一致。
+
+    ``on_progress(event)`` 是可选进度回调（V2.1-T2 的实时进度条）：每处理一条前后
+    各触发一次，事件字段固定为 ``phase/index/total/doi/stage/counts/detail``。
+    回调抛异常会被吞掉——**界面出错绝不允许中断作业**。
     """
     library = db.get_library(library_id)
     if library is None:
@@ -374,7 +387,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         raise ValueError("E_LIBRARY_ROOT: %s" % root)
 
     job_id = db.create_job(library_id, "pipeline")
-    db.update_job_state(job_id, "RUNNING")
+    db.update_job_state(job_id, "RUNNING", stage="RUNNING")
 
     counts = {"confirmed": 0, "short_circuited_existing": 0, "short_circuited_copied": 0,
               "archived_new": 0, "need_approval": 0, "queued_offline": 0,
@@ -393,19 +406,25 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
 
     seen = set()
     pending = list(records)
+    total = len(pending)
     paused = False
     for index, record in enumerate(pending):
         if should_stop is not None and should_stop():
             paused = True
             counts["remaining"] = len(pending) - index
             break
+        _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
+                       stage="RUNNING", counts=counts)
         if not record.is_confirmed or not record.doi:
             status = "not_found" if record.confirmation_status == "not_found" else "review"
             counts[status] += 1
             counts["total"] += 1
-            items.append({"doi": record.doi or "", "title": record.title,
-                          "status": status, "stage": status.upper(),
-                          "detail": "未确认条目：不进入下载链"})
+            entry = {"doi": record.doi or "", "title": record.title,
+                     "status": status, "stage": status.upper(),
+                     "detail": "未确认条目：不进入下载链"}
+            items.append(entry)
+            _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
+                           stage=entry["stage"], counts=counts, detail=entry["detail"])
             continue
         if record.doi.casefold() in seen:
             continue
@@ -422,11 +441,60 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         items.append(outcome)
         if plan_entry is not None:
             plans.append(plan_entry)
+        _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
+                       stage=outcome.get("stage", ""), counts=counts,
+                       detail=outcome.get("detail", ""))
 
-    db.update_job_state(job_id, "PAUSED" if paused else "DONE")
-    return PipelineResult(ok=True, mode=mode, stage="PAUSED" if paused else "COMPLETED",
+    final_stage = "PAUSED" if paused else "COMPLETED"
+    db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage)
+    _emit_progress(on_progress, index=len(items), total=total, doi="",
+                   stage=final_stage, counts=counts)
+    _log_job_summary(paths, job_id, library_id, counts, items)
+    return PipelineResult(ok=True, mode=mode, stage=final_stage,
                           library_id=library_id, job_id=job_id, counts=counts,
                           items=items, pending_approval_plans=plans, warnings=warnings)
+
+
+def _emit_progress(on_progress, *, index: int, total: int, doi: str, stage: str,
+                   counts: dict, detail: str = "") -> None:
+    """进度回调的安全包装：界面异常绝不回流到作业。"""
+    if on_progress is None:
+        return
+    event = {"phase": "stage2", "index": index, "total": total, "doi": doi,
+             "stage": stage, "counts": dict(counts or {}), "detail": detail}
+    try:
+        on_progress(event)
+    except Exception:  # noqa: BLE001 - 回调失败不中断整批
+        pass
+
+
+def _failure_breakdown(items) -> dict:
+    """按错误码统计失败条目（供日志一行看懂整批成败原因）。"""
+    breakdown: dict = {}
+    for item in items or ():
+        code = str(item.get("error_code") or "").strip()
+        if code:
+            breakdown[code] = breakdown.get(code, 0) + 1
+    return breakdown
+
+
+def _log_job_summary(paths, job_id, library_id, counts, items) -> None:
+    """把脱敏后的作业统计写进 ``<便携根>/logs/litman.log``。
+
+    用户关掉窗口后最容易问的一句是"这批到底为什么成了 6 篇、败了 14 篇"，
+    所以这里把错误码分组一起落盘。
+    """
+    breakdown = _failure_breakdown(items)
+    detail = ("job=%s library=%s archived=%d existing=%d failed=%d"
+              % (job_id, library_id,
+                 counts.get("archived_new", 0),
+                 counts.get("short_circuited_existing", 0)
+                 + counts.get("short_circuited_copied", 0),
+                 counts.get("failed", 0)))
+    if breakdown:
+        pairs = sorted(breakdown.items(), key=lambda kv: (-kv[1], kv[0]))
+        detail += " breakdown=" + ",".join("%s:%d" % (code, n) for code, n in pairs)
+    write_runtime_log(paths, "INFO", "pipeline_finished", detail)
 
 
 def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain,
@@ -565,42 +633,108 @@ def _stage_approval_candidate(root: Path, candidate_pdf) -> Path:
     return destination
 
 
+# 全部候选都失败时，保留"信息量最高"的那条码：不能因为最后一个是 404
+# 就把前面真正的 FORBIDDEN / HTML_NOT_PDF 盖掉——那正是用户最需要看到的线索。
+_FAILURE_INFORMATIVENESS = {
+    "FORBIDDEN": 90, "BLOCKED_PERMISSION": 88, "HTML_NOT_PDF": 85,
+    "INVALID_PDF": 80, "NEED_REVIEW": 78, "RATE_LIMITED": 70,
+    "TRANSPORT_ERROR": 68, "TIMEOUT": 66, "SERVICE_UNAVAILABLE": 60,
+    "HTTP_401": 58, "HTTP_202": 56, "TEMP_BUDGET_EXCEEDED": 55,
+    "E_DOWNLOAD": 50, "NO_OA_CANDIDATE": 30, "NO_CANDIDATE": 28, "NOT_FOUND": 20,
+}
+
+
+def _info_rank(code: str) -> int:
+    return _FAILURE_INFORMATIVENESS.get(str(code or ""), 42)
+
+
+def _pick_failure(current, candidate) -> dict:
+    if current is None:
+        return candidate
+    return candidate if _info_rank(candidate.get("code")) > _info_rank(current.get("code")) \
+        else current
+
+
+def _collect_candidates(chain, doi: str, item_id) -> tuple:
+    """返回 ``(candidates, error)``；有 ``collect_candidates`` 就聚合，否则回退 lookup。"""
+    collector = getattr(chain, "collect_candidates", None)
+    if callable(collector):
+        try:
+            candidates, _trail = collector(doi, item_id=str(item_id))
+            return list(candidates or ()), None
+        except TypeError:  # 只接受 doi 的实现
+            try:
+                candidates, _trail = collector(doi)
+                return list(candidates or ()), None
+            except Exception as exc:  # noqa: BLE001
+                return [], _lookup_error(exc)
+        except Exception as exc:  # noqa: BLE001
+            return [], _lookup_error(exc)
+
+    try:
+        result = chain.lookup(doi, item_id=str(item_id))
+    except Exception as exc:  # noqa: BLE001
+        return [], _lookup_error(exc)
+    if not getattr(result, "ok", False):
+        return [], {"ok": False, "kind": "failed",
+                    "code": getattr(result, "code", "NO_CANDIDATE"),
+                    "detail": getattr(result, "detail", "") or "没有可用下载候选"}
+    return list(getattr(result, "candidates", ()) or ()), None
+
+
+def _lookup_error(exc) -> dict:
+    return {"ok": False, "kind": "failed", "code": "E_SOURCE_LOOKUP",
+            "detail": "%s: %s" % (type(exc).__name__, exc)}
+
+
 def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend) -> dict:
-    """按候选顺序取第一个能下载且双重校验通过的 PDF。"""
+    """按候选顺序取第一个能下载且双重校验通过的 PDF（多源聚合，最多试 6 个镜像）。"""
     if chain is None or downloader is None:
         return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
                 "detail": "未配置检索链或下载器"}
-    try:
-        result = chain.lookup(record.doi, item_id=str(item_id))
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "kind": "failed", "code": "E_SOURCE_LOOKUP",
-                "detail": "%s: %s" % (type(exc).__name__, exc)}
-    if not getattr(result, "ok", False):
-        code = getattr(result, "code", "NO_CANDIDATE")
-        return {"ok": False, "kind": "failed", "code": code,
-                "detail": getattr(result, "detail", "") or "没有可用下载候选"}
+
+    candidates, fetch_error = _collect_candidates(chain, record.doi, item_id)
+    if fetch_error is not None:
+        return fetch_error
+    if not candidates:
+        return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
+                "detail": "所有检索源都没有给出可下载的开放获取候选"}
 
     target, _bib = resolve_work_target(record)
-    last = {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
-    for candidate in list(result.candidates)[:3]:
+    worst = None
+    for candidate in candidates[:MAX_MIRRORS]:
+        url = getattr(candidate, "url", "") or ""
+        source = getattr(candidate, "source", "generic_open_pdf")
         try:
             outcome = downloader.download(job_id=_job_of(item_id), item_id=item_id,
                                           library_id=_library_of(db, item_id),
-                                          doi=record.doi, url=candidate.url,
-                                          source=getattr(candidate, "source", "generic_open_pdf"))
-        except Exception as exc:  # noqa: BLE001
-            last = {"code": "E_DOWNLOAD", "detail": "%s: %s" % (type(exc).__name__, exc)}
+                                          doi=record.doi, url=url, source=source)
+        except Exception as exc:  # noqa: BLE001 - 单个镜像异常换下一个
+            worst = _pick_failure(worst, {"code": "E_DOWNLOAD",
+                                          "detail": "%s: %s" % (type(exc).__name__, exc)})
+            _record_failure(db, item_id, source, url, "E_DOWNLOAD")
             continue
         if not outcome.ok or not outcome.path:
-            last = {"code": outcome.code, "detail": outcome.reason or outcome.code}
+            worst = _pick_failure(worst, {"code": outcome.code,
+                                          "detail": outcome.reason or outcome.code})
             continue
         validation = validate_candidate(outcome.path, target, db=db, job_item_id=item_id,
                                         backend=validator_backend)
         if validation.passed and validation.decision == "VERIFIED":
             return {"ok": True, "path": outcome.path, "validation": validation}
-        last = {"code": validation.decision, "detail": validation.identity.method}
+        worst = _pick_failure(worst, {"code": validation.decision,
+                                      "detail": validation.identity.method})
+    last = worst or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
     return {"ok": False, "kind": kind, **last}
+
+
+def _record_failure(db, item_id, source, url, code) -> None:
+    """把下载器之外的失败也写进 source_attempts（URL 先脱敏）。"""
+    try:
+        db.record_source_attempt(item_id, source, sanitize_url(url), None, code)
+    except Exception:  # noqa: BLE001 - 遥测不得中断作业
+        pass
 
 
 def _job_of(item_id: int) -> int:
@@ -649,9 +783,19 @@ def _pick_donor(db, doi: str, library_id: str):
 
 
 def _default_source_chain(config: PortableConfig, proxy_url: str | None) -> SourceChain:
+    """默认装配合法 OA 多源（V2.1-T1）。
+
+    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。``unpaywall``
+    没有配邮箱时自身就是 ``enabled=False``，不会产生任何请求。
+    """
     transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
-    return SourceChain([SciHubPolicyStubAdapter(), OpenAlexSourceAdapter(transport)],
-                       config, sleep=lambda _s: None, min_interval_seconds=0)
+    return SourceChain([
+        SciHubPolicyStubAdapter(),
+        EuropePMCSourceAdapter(transport),
+        UnpaywallSourceAdapter(transport),
+        OpenAlexSourceAdapter(transport),
+        SemanticScholarOAAdapter(transport),
+    ], config, sleep=lambda _s: None, min_interval_seconds=0)
 
 
 def _mark_review(db, item_id, base, code, detail) -> dict:
@@ -675,7 +819,7 @@ def run_pipeline(input_path, *, library_id: str, db, paths=None, config: Portabl
                  source_chain=None, downloader=None, validator_backend=None,
                  api_client=None, allow_network: bool | None = None,
                  proxy_url: str | None = None,
-                 should_stop=None) -> PipelineResult:
+                 should_stop=None, on_progress=None) -> PipelineResult:
     """两段式 / 无人值守的统一入口（ADR-0003）。
 
     * ``two-stage``：发现后停在 ``AWAITING_CONFIRMATION``（不下载、不写目标库），
@@ -726,7 +870,8 @@ def run_pipeline(input_path, *, library_id: str, db, paths=None, config: Portabl
                                  source_chain=source_chain, downloader=downloader,
                                  validator_backend=validator_backend,
                                  allow_network=allow_network, mode=effective_mode,
-                                 proxy_url=proxy_url, should_stop=should_stop)
+                                 proxy_url=proxy_url, should_stop=should_stop,
+                                 on_progress=on_progress)
     result.discovery = discovery
     result.batch_path = batch_path
     if discovery is not None:

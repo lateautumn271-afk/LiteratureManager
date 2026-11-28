@@ -8,19 +8,22 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from ..portable import PortableConfig, normalize_proxy_url
 from . import oa_discovery
 
+# ``email`` 与 ``mailto`` 并列：Unpaywall 的礼貌邮箱是个人身份信息，绝不能出现在
+# Candidate.url / 日志 / source_attempts 里。
 SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "mailto",
-                    "access_token", "password", "secret")
+                    "email", "e-mail", "access_token", "password", "secret")
 REDACTED = "REDACTED"
 RETRYABLE_CODES = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}
 USER_AGENT = "LiteratureManager/1.0 (+offline-first; no credential storage)"
@@ -214,6 +217,392 @@ class SciHubPolicyStubAdapter:
                             "disabled by policy: preference order is not authorisation", skipped=True)
 
 
+# --------------------------------------------------------------------------- #
+# 合法 OA 多源（V2.1-T1）：Europe PMC / Unpaywall / Semantic Scholar
+#
+# 全部走**官方免费 API**，不绕付费墙、不登录取文。适配器只产出 URL 候选，
+# 下载与双重校验仍由 M2/M3 负责：这里的职责边界是"多给几条合法线索"。
+# --------------------------------------------------------------------------- #
+_HTML_LANDING_SKIP = True
+
+# 高风控出版商：能拿到 PDF 最好，但排在开放仓储后面（先易后难）。
+PUBLISHER_HOSTS = (
+    "onlinelibrary.wiley.com", "sciencedirect.com", "cell.com", "pnas.org",
+    "springer.com", "nature.com", "tandfonline.com", "academic.oup.com",
+)
+OPEN_REPOSITORY_HOSTS = ("hal.science", "zenodo.org", "biorxiv.org", "plos.org",
+                         "peerj.com", "mdpi.com", "europepmc.org", "ncbi.nlm.nih.gov")
+
+_PMC_PATH_RE = re.compile(r"/(?:articles|pmc/articles)/(?:PMC)?(\d+)", re.I)
+_HAL_ITEM_RE = re.compile(r"^/(hal-\d+(?:v\d+)?)/?$", re.I)
+_ARXIV_ABS_RE = re.compile(r"^/abs/(.+)$", re.I)
+
+
+def normalize_pmcid(value) -> str:
+    """``PMC3845118`` / ``3845118`` / ``pmc3845118`` → ``PMC3845118``；无效值返回空串。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"(\d+)", text)
+    return "PMC" + match.group(1) if match else ""
+
+
+def pmc_pdf_url(pmcid: str) -> str:
+    """Europe PMC 的公开 PDF 渲染直链（无需登录，PMC 开放获取子集）。"""
+    return ("https://europepmc.org/backend/ptpmcrender.fcgi?accid=%s&blobtype=pdf"
+            % normalize_pmcid(pmcid))
+
+
+def arxiv_pdf_url(arxiv_id: str) -> str:
+    return "https://arxiv.org/pdf/%s.pdf" % str(arxiv_id or "").strip().strip("/")
+
+
+def _host_is(host: str, domain: str) -> bool:
+    host = (host or "").casefold()
+    return host == domain or host.endswith("." + domain)
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").casefold()
+    except ValueError:
+        return ""
+
+
+def _normalize_one(url: str) -> tuple:
+    """把一个 URL 归一化为 PDF 直链；返回 ``(url, note_or_None)``。
+
+    只处理**公开、无凭证**的仓储落地页：PMC / HAL / arXiv。其它一律原样返回。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url, None
+    host = (parts.hostname or "").casefold()
+    path = parts.path or ""
+
+    if _host_is(host, "ncbi.nlm.nih.gov"):
+        match = _PMC_PATH_RE.search(path)
+        if match:
+            return pmc_pdf_url("PMC" + match.group(1)), "pmc_pdf"
+
+    if _host_is(host, "europepmc.org"):
+        if "ptpmcrender" in path.casefold():
+            return url, "pmc_pdf"
+
+    if _host_is(host, "hal.science"):
+        match = _HAL_ITEM_RE.match(path)
+        if match:
+            direct = parts._replace(path="/%s/document" % match.group(1),
+                                    query="", fragment="").geturl()
+            return direct, "repo_pdf"
+        if path.casefold().endswith((".pdf", "/document")):
+            return url, "repo_pdf"
+
+    if _host_is(host, "arxiv.org"):
+        match = _ARXIV_ABS_RE.match(path)
+        if match:
+            return arxiv_pdf_url(match.group(1)), "arxiv_pdf"
+        if path.casefold().startswith("/pdf/"):
+            return url, "arxiv_pdf"
+
+    return url, None
+
+
+def _with_url(candidate: Candidate, url: str, note: str) -> Candidate:
+    try:
+        return replace(candidate, url=url, note=note)
+    except TypeError:  # 非 Candidate 类型的替身：退回最小重建
+        return Candidate(getattr(candidate, "source", "unknown"), url,
+                         doi=getattr(candidate, "doi", None), note=note)
+
+
+def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LANDING_SKIP) -> list:
+    """落地页 → PDF 直链；无法归一化的纯 HTML 落地页在多源聚合中直接丢弃。
+
+    ``drop_html_landing=False`` 时保留原始行为（单源模式仍允许尝试落地页）。
+    """
+    normalized = []
+    for candidate in candidates or ():
+        url = sanitize_url(getattr(candidate, "url", "") or "")
+        if not url:
+            continue
+        direct, note = _normalize_one(url)
+        if direct != url:
+            normalized.append(_with_url(candidate, direct, note or getattr(candidate, "note", "")))
+            continue
+        current = getattr(candidate, "note", "") or ""
+        if note:
+            normalized.append(_with_url(candidate, url, note))
+            continue
+        if current == "oa_landing":
+            path = urllib.parse.urlsplit(url).path.casefold()
+            if path.endswith(".pdf"):
+                normalized.append(_with_url(candidate, url, "oa_pdf"))
+            elif drop_html_landing:
+                continue  # 无谓地下载一个网页只会换来 INVALID_PDF
+            else:
+                normalized.append(candidate)
+            continue
+        normalized.append(candidate)
+    return normalized
+
+
+def candidate_priority(candidate) -> int:
+    """0=开放仓储直链，1=机构库/其它开放源，2=高风控出版商。"""
+    note = (getattr(candidate, "note", "") or "").casefold()
+    if note in ("pmc_pdf", "arxiv_pdf"):
+        return 0
+    host = _url_host(getattr(candidate, "url", "") or "")
+    if _host_is(host, "europepmc.org") or _host_is(host, "arxiv.org"):
+        return 0
+    if _host_is(host, "ncbi.nlm.nih.gov"):
+        return 0
+    for domain in PUBLISHER_HOSTS:
+        if _host_is(host, domain):
+            return 2
+    if note == "repo_pdf":
+        return 1
+    for domain in OPEN_REPOSITORY_HOSTS:
+        if _host_is(host, domain):
+            return 1
+    return 1
+
+
+def rank_candidates(candidates) -> list:
+    """按可靠度排序并按归一化 URL 去重（稳定排序：同优先级保持原相对次序）。"""
+    seen = set()
+    unique = []
+    for candidate in candidates or ():
+        url = getattr(candidate, "url", "") or ""
+        key = url.casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(candidate)
+    return sorted(unique, key=candidate_priority)
+
+
+def _status_code(status) -> str:
+    if status is None:
+        return "TRANSPORT_ERROR"
+    if status == 403:
+        return "FORBIDDEN"
+    if status == 404:
+        return "NOT_FOUND"
+    if status == 429:
+        return "RATE_LIMITED"
+    if isinstance(status, int) and status >= 500:
+        return "SERVICE_UNAVAILABLE"
+    return "HTTP_%s" % status
+
+
+class _JsonSourceAdapter:
+    """官方 JSON API 的公共骨架：只读、限长、异常一律转成 SourceResult。"""
+
+    name = "json"
+    enabled = True
+    default_base = ""
+    max_body = 512 * 1024
+
+    def __init__(self, transport, *, base_url: str | None = None,
+                 enabled: bool = True) -> None:
+        self.transport = transport
+        self.base_url = str(base_url or self.default_base).rstrip("/")
+        self.enabled = bool(enabled)
+
+    def _get_json(self, url: str, *, headers: dict | None = None) -> tuple:
+        """返回 ``(payload, error_code, http_status)``；成功时 ``error_code`` 为 None。"""
+        try:
+            response = self.transport.open_stream(
+                url, {"Accept": "application/json", **(headers or {})})
+        except urllib.error.HTTPError as exc:
+            return None, _status_code(exc.code), exc.code
+        except (urllib.error.URLError, OSError, ValueError):
+            return None, "TRANSPORT_ERROR", None
+        with response:
+            status = getattr(response, "status", 200)
+            try:
+                body = response.read(self.max_body)
+            except (OSError, ConnectionError):
+                return None, "TRANSPORT_ERROR", status
+        if status != 200:
+            return None, _status_code(status), status
+        try:
+            return json.loads(body.decode("utf-8", "replace")), None, status
+        except ValueError:
+            return None, "INVALID_RESPONSE", status
+
+
+class EuropePMCSourceAdapter(_JsonSourceAdapter):
+    """Europe PMC 官方 REST：PMC 编号 → 公开 PDF 渲染直链。"""
+
+    name = "europepmc"
+    default_base = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        query = 'DOI:"%s"' % doi.replace('"', "")
+        url = "%s/search?%s" % (self.base_url, urllib.parse.urlencode(
+            {"query": query, "format": "json", "resultType": "core", "pageSize": 5}))
+        payload, error, status = self._get_json(url)
+        if error:
+            return SourceResult(self.name, error, [], "Europe PMC 请求失败",
+                                http_status=status)
+
+        entries = ((payload or {}).get("resultList") or {}).get("result") or []
+        rows, matched, mismatched = [], False, False
+        for entry in entries:
+            entry_doi = str(entry.get("doi") or "").strip()
+            # DOI 必须大小写无关地逐字一致，否则宁可不给候选（错配比缺文更糟）。
+            if entry_doi.casefold() != doi.casefold():
+                mismatched = mismatched or bool(entry_doi)
+                continue
+            matched = True
+            pmcid = normalize_pmcid(entry.get("pmcid"))
+            if pmcid:
+                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi, note="pmc_pdf"))
+            for item in ((entry.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
+                if str(item.get("documentStyle") or "").casefold() != "pdf":
+                    continue
+                availability = str(item.get("availability") or "").casefold()
+                code = str(item.get("availabilityCode") or "").upper()
+                if code not in {"OA", "F", "O"} and "open" not in availability \
+                        and "free" not in availability:
+                    continue
+                link = str(item.get("url") or "").strip()
+                if link:
+                    rows.append(Candidate(self.name, sanitize_url(link), doi=doi, note="oa_pdf"))
+
+        if not rows:
+            code = "DOI_MISMATCH" if mismatched and not matched else "NO_OA_CANDIDATE"
+            detail = ("返回条目 DOI 与查询不一致，未采信" if code == "DOI_MISMATCH"
+                      else "Europe PMC 无开放获取全文")
+            return SourceResult(self.name, code, [], detail)
+        work_id = None
+        if matched and entries:
+            work_id = str(entries[0].get("id") or "").strip() or None
+        return SourceResult(self.name, "CANDIDATES", rows, work_id=work_id)
+
+
+UNPAYWALL_EMAIL_ENV = ("UNPAYWALL_EMAIL", "LM_UNPAYWALL_EMAIL")
+
+
+def unpaywall_email_from_env() -> str:
+    for name in UNPAYWALL_EMAIL_ENV:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+class UnpaywallSourceAdapter(_JsonSourceAdapter):
+    """Unpaywall：只取 ``url_for_pdf``，未配置邮箱时保持禁用（绝不伪造默认邮箱）。"""
+
+    name = "unpaywall"
+    default_base = "https://api.unpaywall.org/v2"
+
+    def __init__(self, transport, *, base_url: str | None = None,
+                 email: str | None = None, enabled: bool = True) -> None:
+        self.email = str(email if email is not None else unpaywall_email_from_env()).strip()
+        super().__init__(transport, base_url=base_url, enabled=bool(enabled and self.email))
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not self.email:
+            return SourceResult(self.name, "SKIPPED_NO_EMAIL", [],
+                                "未配置 UNPAYWALL_EMAIL，未发起请求", skipped=True)
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        url = "%s/%s?email=%s" % (self.base_url,
+                                  urllib.parse.quote(doi, safe=""),
+                                  urllib.parse.quote(self.email, safe="@"))
+        payload, error, status = self._get_json(url)
+        if error:
+            return SourceResult(self.name, error, [], "Unpaywall 请求失败", http_status=status)
+
+        record = payload or {}
+        returned = str(record.get("doi") or "").strip()
+        if returned and returned.casefold() != doi.casefold():
+            return SourceResult(self.name, "DOI_MISMATCH", [], "返回 DOI 与查询不一致")
+        if record.get("is_oa") is False and not record.get("oa_locations"):
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "Unpaywall 标记为闭源")
+
+        rows, seen = [], set()
+        locations = [record.get("best_oa_location")] + list(record.get("oa_locations") or [])
+        for location in locations:
+            if not isinstance(location, dict):
+                continue
+            pdf_url = str(location.get("url_for_pdf") or "").strip()
+            if not pdf_url:
+                continue  # 纯 HTML 落地页不当 PDF 用
+            direct, note = _normalize_one(pdf_url)
+            if direct.casefold() in seen:
+                continue
+            seen.add(direct.casefold())
+            rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
+                                  note=note or "oa_pdf"))
+        if not rows:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "无 url_for_pdf 直链")
+        return SourceResult(self.name, "CANDIDATES", rows)
+
+
+S2_KEY_ENV = "DOFE_S2_KEY"
+
+
+class SemanticScholarOAAdapter(_JsonSourceAdapter):
+    """Semantic Scholar Graph API：openAccessPdf + PMC/arXiv 外部 ID。
+
+    可选 ``DOFE_S2_KEY`` 只走请求头 ``x-api-key``：绝不入 URL、绝不入日志。
+    """
+
+    name = "semantic_scholar"
+    default_base = "https://api.semanticscholar.org/graph/v1"
+
+    def __init__(self, transport, *, base_url: str | None = None,
+                 api_key: str | None = None, enabled: bool = True) -> None:
+        self.api_key = str(api_key if api_key is not None
+                           else (os.environ.get(S2_KEY_ENV) or "")).strip()
+        super().__init__(transport, base_url=base_url, enabled=enabled)
+
+    def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,
+              item_id: str = "0", **kwargs) -> SourceResult:
+        if not doi:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "DOI 为空")
+        url = "%s/paper/DOI:%s?fields=openAccessPdf,externalIds" % (
+            self.base_url, urllib.parse.quote(doi, safe="/"))
+        headers = {"x-api-key": self.api_key} if self.api_key else {}
+        payload, error, status = self._get_json(url, headers=headers)
+        if error:
+            return SourceResult(self.name, error, [], "Semantic Scholar 请求失败",
+                                http_status=status)
+
+        record = payload or {}
+        rows = []
+        open_pdf = record.get("openAccessPdf") or {}
+        if isinstance(open_pdf, dict):
+            link = str(open_pdf.get("url") or "").strip()
+            if link:
+                direct, note = _normalize_one(link)
+                rows.append(Candidate(self.name, sanitize_url(direct), doi=doi,
+                                      note=note or "oa_pdf"))
+        external = record.get("externalIds") or {}
+        if isinstance(external, dict):
+            pmcid = normalize_pmcid(external.get("PubMedCentral"))
+            if pmcid:
+                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
+                                      note="pmc_pdf"))
+            arxiv_id = str(external.get("ArXiv") or "").strip()
+            if arxiv_id:
+                rows.append(Candidate(self.name, arxiv_pdf_url(arxiv_id), doi=doi,
+                                      note="arxiv_pdf"))
+        if not rows:
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "无开放获取 PDF")
+        return SourceResult(self.name, "CANDIDATES", rows)
+
+
 class SourceChain:
     def __init__(self, adapters, config: PortableConfig, *, sleep=time.sleep,
                  min_interval_seconds: float = 1.0, max_attempts: int = 2) -> None:
@@ -258,6 +647,33 @@ class SourceChain:
         result, _trail = self.run(doi=doi, target=target,
                                   batch_id=batch_id or "0" * 64, item_id=item_id)
         return result
+
+    def collect_candidates(self, doi: str, *, target: str = "A", batch_id: str | None = None,
+                           item_id: str = "0") -> tuple:
+        """问遍所有已启用源，合并、归一化、排序后返回 ``(candidates, trail)``。
+
+        单源出错/超时/限流只写进 trail，绝不中断其它源——这正是"多给几条合法
+        线索"的意义。``run()`` / ``lookup()`` 的行为保持不变（首个可用源即返回）。
+        """
+        trail = []
+        merged = []
+        for adapter in self.order:
+            if not getattr(adapter, "enabled", True):
+                trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
+                continue
+            try:
+                self._throttle()
+                result = adapter.fetch(doi=doi, target=target,
+                                       batch_id=batch_id or "0" * 64, item_id=item_id)
+            except Exception as exc:  # noqa: BLE001 - 单源异常不得中断聚合
+                trail.append({"source": adapter.name, "code": "SOURCE_ERROR",
+                              "detail": type(exc).__name__})
+                continue
+            trail.append({"source": adapter.name, "code": result.code,
+                          "skipped": result.skipped, "http_status": result.http_status,
+                          "detail": (result.detail or "")[:160]})
+            merged.extend(list(result.candidates or ()))
+        return rank_candidates(normalize_candidate_urls(merged)), trail
 
     def _throttle(self) -> None:
         now = time.monotonic()

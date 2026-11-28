@@ -613,16 +613,29 @@ class Database:
                  None if code in ("CANDIDATES", "DOWNLOADED") else code, None, stamp))
         return int(cursor.lastrowid)
 
-    def update_job_state(self, job_id: int, state: str, recovery_point: str | None = None) -> dict:
+    def update_job_state(self, job_id: int, state: str, recovery_point: str | None = None,
+                         *, stage: str | None = None) -> dict:
+        """更新作业状态；``stage`` 只在显式传入时同步覆盖（旧调用零影响）。
+
+        V2.1-T1：``jobs.stage`` 以前一直停在创建时的 ``QUEUED``，界面上看不出
+        作业其实已经跑完。这里让状态与阶段一起前进，参数保持向后兼容。
+        """
         if state not in ("PENDING", "RUNNING", "PAUSED", "DONE", "FAILED"):
             raise DatabaseError("E_JOB_STATE", state)
         with self.tx():
-            cursor = self._conn.execute(
-                "UPDATE jobs SET state = ?, recovery_point = COALESCE(?, recovery_point),"
-                " updated_at = ? WHERE id = ?", (state, recovery_point, _now(), job_id))
+            if stage is None:
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET state = ?, recovery_point = COALESCE(?, recovery_point),"
+                    " updated_at = ? WHERE id = ?", (state, recovery_point, _now(), job_id))
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET state = ?, stage = ?,"
+                    " recovery_point = COALESCE(?, recovery_point), updated_at = ?"
+                    " WHERE id = ?", (state, stage, recovery_point, _now(), job_id))
             if cursor.rowcount != 1:
                 raise DatabaseError("E_JOB_MISSING", str(job_id))
-        return {"job_id": job_id, "state": state, "recovery_point": recovery_point}
+        return {"job_id": job_id, "state": state, "stage": stage,
+                "recovery_point": recovery_point}
 
     def list_job_items(self, job_id: int) -> list:
         rows = self._conn.execute(

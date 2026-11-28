@@ -12,6 +12,7 @@
 最容易被悄悄破坏的规则（`"River Valley"` 事故），值得一个独立、可单独测试的文件。
 """
 
+from .errors import explain_error_code, explain_error_code_with_action
 from .metadata import resolve_work_target
 from .orchestrator import (
     DiscoveryResult,
@@ -24,6 +25,8 @@ from .orchestrator import (
 
 __all__ = [
     "resolve_work_target",
+    "explain_error_code",
+    "explain_error_code_with_action",
     "DiscoveryResult",
     "PipelineResult",
     "classify_input",

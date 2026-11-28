@@ -25,6 +25,16 @@ CHUNK = 64 * 1024
 OP_PREFIX = "j%d-i%d-"
 RESUMABLE_INTERRUPTIONS = {"TRANSFER_INTERRUPTED"}
 
+# 明确是网页/纯文本的响应头：直接判 HTML_NOT_PDF，不写一个字节。
+HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
+# 首块正文的网页特征：Elsevier/Wiley 风控页、HAL 落地页都以这些开头。
+HTML_PREFIXES = (b"<!doctype", b"<html", b"<?xml")
+
+
+def _looks_like_html(chunk: bytes) -> bool:
+    head = bytes(chunk or b"").lstrip()[:16].lower()
+    return any(head.startswith(prefix) for prefix in HTML_PREFIXES)
+
 
 class DownloadError(RuntimeError):
     def __init__(self, code: str, detail: str = "") -> None:
@@ -101,6 +111,8 @@ class StreamDownloader:
         op_id = self._anchor(job_id, item_id, library_id, slot.path)
         attempt = 0
         last_code = "TRANSPORT_ERROR"
+        last_reason = ""
+        last_status = None
         while attempt < max_attempts:
             attempt += 1
             try:
@@ -117,6 +129,8 @@ class StreamDownloader:
                 self.db.update_item_stage(item_id, "DOWNLOADED", state="DOWNLOADED")
                 return outcome
             last_code = outcome.code
+            last_reason = outcome.reason
+            last_status = outcome.http_status
             self._record(item_id, source, url, outcome.http_status, code=outcome.code)
             if outcome.code in RESUMABLE_INTERRUPTIONS:
                 # Keep the PREPARED intent so a later resume() can pick it up.
@@ -126,7 +140,10 @@ class StreamDownloader:
             self.sleep(min(2.0 ** attempt, 8.0))
 
         self._abort(op_id)
-        return DownloadOutcome(False, last_code)
+        # 保留最后一次失败的原因：上层要据此判 HTML_NOT_PDF / INVALID_PDF，
+        # 一个空字符串会让"为什么失败"在日志里彻底消失。
+        return DownloadOutcome(False, last_code, reason=last_reason,
+                               http_status=last_status)
 
     # -- internals ---------------------------------------------------------
 
@@ -184,6 +201,13 @@ class StreamDownloader:
             status = getattr(response, "status", 200)
             if status not in (200, 206):
                 return self._http_failure(status)
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip()
+            if content_type.casefold() in HTML_CONTENT_TYPES:
+                # 落地页 / 风控页：立刻关掉响应，一个字节都不落盘。
+                if slot.size == 0:
+                    self.workspace.discard(slot)  # 别把空槽留在 temp/ 里当"可续传"
+                return DownloadOutcome(False, "HTML_NOT_PDF", http_status=status,
+                                       reason=content_type[:80])
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")
 
@@ -216,12 +240,19 @@ class StreamDownloader:
             meta.update({"etag": etag, "last_modified": last_modified, "active": True})
             slot.save_meta()
 
+            html_body = False
+            first_chunk = True
             try:
                 with open(slot.path, mode) as out:
                     while True:
                         chunk = response.read(CHUNK)
                         if not chunk:
                             break
+                        if first_chunk and existing == 0 and _looks_like_html(chunk):
+                            # 服务端声称是 PDF，正文却是网页：立刻停手，别写盘。
+                            html_body = True
+                            break
+                        first_chunk = False
                         self.workspace.check_growth(existing + written, len(chunk))
                         out.write(chunk)
                         digest.update(chunk)
@@ -233,6 +264,12 @@ class StreamDownloader:
             except (OSError, ConnectionError) as exc:
                 slot.save_meta()
                 return DownloadOutcome(False, "TRANSFER_INTERRUPTED", reason=type(exc).__name__)
+
+            if html_body:
+                slot.save_meta()
+                self.workspace.discard(slot)
+                return DownloadOutcome(False, "HTML_NOT_PDF", http_status=status,
+                                       reason="html body")
 
         total = written  # written already includes the resumed prefix
         expected_total = (existing + expected_length) if status == 206 and expected_length >= 0 else expected_length

@@ -12,12 +12,37 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 NS = {'tei': 'http://www.tei-c.org/ns/1.0'}
-DEFAULT_BASE = 'http://localhost:8070'
+# 127.0.0.1 而不是 localhost：Windows 上 localhost 可能先解析到 IPv6 ::1，
+# 连接失败还要回退到 IPv4，白白多出一次超时。
+DEFAULT_BASE = 'http://127.0.0.1:8070'
+
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1', '0:0:0:0:0:0:0:1', '[::1]'}
+# 空 ProxyHandler：回环请求绝不经过系统代理或 Mihomo TUN。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _target_url(target) -> str:
+    return target.full_url if isinstance(target, urllib.request.Request) else str(target)
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or '').strip().casefold()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
+
+
+def _open_grobid(target, timeout: float):
+    """本地回环走直连 opener；远端地址维持默认行为（含系统代理设置）。"""
+    if _is_loopback_url(_target_url(target)):
+        return _DIRECT_OPENER.open(target, timeout=timeout)
+    return urllib.request.urlopen(target, timeout=timeout)
 
 
 def is_alive(base: str = DEFAULT_BASE, timeout: float = 3.0) -> bool:
     try:
-        with urllib.request.urlopen(f'{base.rstrip("/")}/api/isalive', timeout=timeout) as r:
+        with _open_grobid(f'{base.rstrip("/")}/api/isalive', timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -166,7 +191,7 @@ def parse_citations(citations: list[str], base: str = DEFAULT_BASE,
     last_error = None
     for attempt in (0, 1):                 # 500 多为偶发的模型侧异常，重试一次即可
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _open_grobid(request, timeout) as response:
                 payload = response.read()
             last_error = None
             break

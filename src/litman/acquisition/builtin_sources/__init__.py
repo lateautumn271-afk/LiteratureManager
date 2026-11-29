@@ -15,17 +15,22 @@ from . import (
     bhl,
     core_oa,
     europepmc,
+    internet_archive,
     openaire,
     openalex,
+    openalex_content,
     semantic_scholar,
     unpaywall,
 )
 
-# 顺序即默认优先级：PMC/机构库 → 免 Key 聚合 → 元数据源 → 需 Key 的补充源。
-BUILTIN_NAMES = ("europepmc", "unpaywall", "openaire", "openalex",
-                 "semantic_scholar", "core", "bhl")
+# 顺序即默认优先级：OpenAlex 官方托管 → PMC/机构库 → 免 Key 聚合 → 元数据源 →
+# 需 Key 的补充源 → 公开档案。
+BUILTIN_NAMES = ("openalex_content", "europepmc", "unpaywall", "openaire", "openalex",
+                 "semantic_scholar", "core", "bhl", "internet_archive")
 
 BUILTIN_SPECS = (
+    {"name": "openalex_content", "module": openalex_content,
+     "adapter": openalex_content.OpenAlexContentAdapter},
     {"name": "europepmc", "module": europepmc,
      "adapter": europepmc.EuropePMCSourceAdapter},
     {"name": "unpaywall", "module": unpaywall,
@@ -40,6 +45,8 @@ BUILTIN_SPECS = (
      "adapter": core_oa.CoreOAAdapter},
     {"name": "bhl", "module": bhl,
      "adapter": bhl.BhlOAAdapter},
+    {"name": "internet_archive", "module": internet_archive,
+     "adapter": internet_archive.InternetArchiveOAAdapter},
 )
 
 _BY_NAME = {spec["name"]: spec for spec in BUILTIN_SPECS}

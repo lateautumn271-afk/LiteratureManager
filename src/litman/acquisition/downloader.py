@@ -11,11 +11,13 @@ Guarantees:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from ..portable import PortableConfig
 from .sources import USER_AGENT, sanitize_url
@@ -23,6 +25,13 @@ from .temp_workspace import TempBudgetExceeded, TempWorkspace
 
 CHUNK = 64 * 1024
 OP_PREFIX = "j%d-i%d-"
+# OpenAlex 官方全文托管：只对这个域名附加 Bearer 鉴权头（绝不发给第三方站点）。
+OPENALEX_CONTENT_HOSTS = ("content.openalex.org",)
+# 与 builtin_sources.openalex 里的常量同名同义；这里独立写一份，避免下载器为了
+# 一个字符串去触发整个 builtin_sources 包的导入。
+OPENALEX_KEY_ENV = "OPENALEX_API_KEY"
+# 落地页轻提取的大小上限（只读，不落盘）。
+PEEK_LIMIT = 256 * 1024
 RESUMABLE_INTERRUPTIONS = {"TRANSFER_INTERRUPTED"}
 
 # 明确是网页/纯文本的响应头：直接判 HTML_NOT_PDF，不写一个字节。
@@ -57,7 +66,8 @@ class DownloadOutcome:
 
 class StreamDownloader:
     def __init__(self, workspace: TempWorkspace, db, config: PortableConfig, *,
-                 transport=None, sleep=time.sleep) -> None:
+                 transport=None, sleep=time.sleep,
+                 openalex_content_hosts=None) -> None:
         self.workspace = workspace
         self.db = db
         self.config = config
@@ -66,6 +76,11 @@ class StreamDownloader:
         self._paused = False
         self._stopped = False
         self._in_flight = 0
+        # 只有这些域名会拿到 OpenAlex 的 Bearer 头；测试可注入 127.0.0.1 覆盖。
+        hosts = (OPENALEX_CONTENT_HOSTS if openalex_content_hosts is None
+                 else openalex_content_hosts)
+        self._openalex_content_hosts = tuple(
+            str(host).strip().casefold() for host in hosts or () if str(host).strip())
         # Q11：共享代理只作用于本下载器的 opener。transport 已注入时由它自己负责；
         # 不提供 proxy_url 就沿用系统默认（含系统代理 / Mihomo TUN），
         # TLS 校验保持默认级别，绝不改成 unverified。
@@ -179,10 +194,47 @@ class StreamDownloader:
         except Exception:  # noqa: BLE001 - the op may already be committed
             pass
 
+    def _content_authorization(self, url: str) -> str | None:
+        """只对 OpenAlex 官方全文域返回 Bearer 头；其它站点一律 None。
+
+        Key 只从环境变量读，返回值只进 HTTP 头——绝不进 URL、候选、meta 或日志。
+        """
+        try:
+            host = (urlsplit(url).hostname or "").casefold()
+        except ValueError:
+            return None
+        if not host or host not in self._openalex_content_hosts:
+            return None
+        key = (os.environ.get(OPENALEX_KEY_ENV) or "").strip()
+        return ("Bearer " + key) if key else None
+
+    def peek_text(self, url: str, *, limit: int = PEEK_LIMIT):
+        """只读取回一小段 HTML（落地页轻提取用）：不建槽、不写盘、不记账。"""
+        headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*"}
+        authorization = self._content_authorization(url)
+        if authorization:
+            headers["Authorization"] = authorization
+        try:
+            response = self._open(url, headers)
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+            return None
+        with response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                return None
+            try:
+                raw = response.read(max(1, int(limit)))
+            except (OSError, ConnectionError):
+                return None
+        return raw.decode("utf-8", "replace")
+
     def _attempt(self, slot, url: str, *, doi: str, force_full: bool = False) -> DownloadOutcome:
         existing = slot.size if slot.path.exists() else 0
         meta = slot.meta
         headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
+        authorization = self._content_authorization(url)
+        if authorization:
+            headers["Authorization"] = authorization
         resumable = (not force_full and existing > 0
                      and bool(meta.get("etag") or meta.get("last_modified")))
         if resumable:

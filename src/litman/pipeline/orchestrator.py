@@ -27,7 +27,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..acquisition.downloader import StreamDownloader
-from ..acquisition.sources import SourceChain, sanitize_url
+from ..acquisition.sources import (
+    PUBLISHER_HOSTS,
+    Candidate,
+    SourceChain,
+    _host_is,
+    _url_host,
+    extract_landing_pdf_urls,
+    sanitize_url,
+)
 from ..acquisition.temp_workspace import TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
@@ -681,8 +689,48 @@ def _lookup_error(exc) -> dict:
             "detail": "%s: %s" % (type(exc).__name__, exc)}
 
 
+def _landing_expansion_allowed(candidate, url: str, outcome) -> bool:
+    """只对"200 的公开 HTML 落地页"展开，且**只展开一跳**、绝不碰出版商站点。"""
+    if outcome.code != "HTML_NOT_PDF" or outcome.http_status != 200:
+        return False
+    if (getattr(candidate, "note", "") or "") == "landing_pdf":
+        return False      # 展开产物不再展开：杜绝递归
+    host = _url_host(url)
+    if not host:
+        return False
+    return not any(_host_is(host, domain) for domain in PUBLISHER_HOSTS)
+
+
+def _expand_landing(downloader, candidate, url: str, outcome, *,
+                    expanded: set, tried: set) -> list:
+    """读一次落地页 HTML，把里面的 PDF 直链变成新候选（读失败就安静放弃）。"""
+    if url in expanded or not _landing_expansion_allowed(candidate, url, outcome):
+        return []
+    expanded.add(url)
+    peek = getattr(downloader, "peek_text", None)
+    if not callable(peek):
+        return []
+    try:
+        html = peek(url)
+    except Exception:  # noqa: BLE001 - 落地页读不到不影响其它候选
+        return []
+    if not html:
+        return []
+    rows = []
+    for link in extract_landing_pdf_urls(html, url):
+        if link in tried:
+            continue
+        rows.append(Candidate(getattr(candidate, "source", "landing"), link,
+                              doi=getattr(candidate, "doi", None), note="landing_pdf"))
+    return rows
+
+
 def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend) -> dict:
-    """按候选顺序取第一个能下载且双重校验通过的 PDF（多源聚合，最多试 6 个镜像）。"""
+    """按候选顺序取第一个能下载且双重校验通过的 PDF。
+
+    候选队列可被**一次**落地页展开追加（``citation_pdf_url`` 等），但总尝试数
+    始终受 :data:`MAX_MIRRORS` 约束，且展开产物绝不会再被展开。
+    """
     if chain is None or downloader is None:
         return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
                 "detail": "未配置检索链或下载器"}
@@ -695,9 +743,18 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
                 "detail": "所有检索源都没有给出可下载的开放获取候选"}
 
     target, _bib = resolve_work_target(record)
+    pending = list(candidates[:MAX_MIRRORS])
+    tried = set()
+    expanded = set()
     worst = None
-    for candidate in candidates[:MAX_MIRRORS]:
+    index = 0
+    while index < len(pending) and index < MAX_MIRRORS:
+        candidate = pending[index]
+        index += 1
         url = getattr(candidate, "url", "") or ""
+        if not url or url in tried:
+            continue
+        tried.add(url)
         source = getattr(candidate, "source", "generic_open_pdf")
         try:
             outcome = downloader.download(job_id=_job_of(item_id), item_id=item_id,
@@ -711,6 +768,11 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
         if not outcome.ok or not outcome.path:
             worst = _pick_failure(worst, {"code": outcome.code,
                                           "detail": outcome.reason or outcome.code})
+            # 公开落地页返回 200 HTML：读一次，把里面的 PDF 直链排到队尾。
+            for extra in _expand_landing(downloader, candidate, url, outcome,
+                                         expanded=expanded, tried=tried):
+                if len(pending) < MAX_MIRRORS:
+                    pending.append(extra)
             continue
         validation = validate_candidate(outcome.path, target, db=db, job_item_id=item_id,
                                         backend=validator_backend)

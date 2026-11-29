@@ -76,8 +76,8 @@ PLUGIN_MANIFEST = {
 | `default_enabled` | bool | ❌ | 仅内置源使用；自定义模块导入后**永远默认停用** |
 
 **保留名**（不可占用）：`scihub`、`chain`、`unknown`、`generic_open_pdf`，
-以及七个内置源名 `europepmc / unpaywall / openaire / openalex /
-semantic_scholar / core / bhl`。
+以及九个内置源名 `openalex_content / europepmc / unpaywall / openaire / openalex /
+semantic_scholar / core / bhl / internet_archive`。
 
 环境变量名必须匹配 `^[A-Z][A-Z0-9_]*$`，且不能同时出现在 `required_env` 与
 `optional_env` 里。

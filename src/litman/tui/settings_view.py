@@ -86,9 +86,10 @@ class SettingsView(VerticalScroll):
         with Vertical(classes="card"):
             yield Label("DOFE 数据源开关（写入 config/dofe_settings.json，不含任何密钥）")
             yield Static(
-                "下载链同时询问的合法 OA 源（v2.3 已模块化，可在下方逐项拆装）：\n"
-                "Europe PMC、OpenAIRE（免 Key）、OpenAlex、Semantic Scholar、\n"
-                "Unpaywall（需 UNPAYWALL_EMAIL）、CORE（需 CORE_API_KEY）、BHL（需 BHL_API_KEY）。\n"
+                "下载链同时询问的合法 OA 源（v2.3.1 已模块化，可在下方逐项拆装）：\n"
+                "OpenAlex 官方全文托管（需 OPENALEX_API_KEY）、Europe PMC、OpenAIRE（免 Key）、\n"
+                "OpenAlex、Semantic Scholar、Unpaywall（需 UNPAYWALL_EMAIL）、\n"
+                "CORE（需 CORE_API_KEY）、BHL（需 BHL_API_KEY）、Internet Archive。\n"
                 "缺 Key 的来源自动跳过并记 SKIPPED_NO_KEY，不影响其它来源；\n"
                 "scihub 始终为政策占位、默认禁用。",
                 classes="note", id="oa-source-note")

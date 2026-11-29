@@ -1,26 +1,38 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-28（v2.3.0 重打包复跑）
+**执行日期：** 2026-11-28（v2.3.1 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.3.0）
+## 1. 产物（v2.3.1）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,796,378 字节（≈24.60 MiB）** |
-| EXE SHA-256 | `c7c29bb231cd61963f96007b6450cf50fc594e851f79be8a7a17ac6b523410fa` |
-| 整目录大小 | **213,712,498 字节（≈203.81 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,811,173 字节（≈24.62 MiB）** |
+| EXE SHA-256 | `4ec94476ad882e8fe51eb7b834dfb021387a00a241ac40675b2f12eadfef771e` |
+| 整目录大小 | **213,727,293 字节（≈203.83 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.3.0` |
-| 重打包原因 | v2.3.0：阶段二下载源模块化（7 个内置源可拆卸）、自定义来源插件框架（导入默认停用、未启用零执行）、`litman sources` CLI、TUI 页签 5 来源管理、插件开发规范与示例、ADR-0004 |
+| 版本 | `litman --version` → `litman 2.3.1` |
+| 重打包原因 | v2.3.1：新增 OpenAlex 官方全文托管（`content.openalex.org`，按域附加 Bearer 头）与 Internet Archive 两个内置源、公开 OA 落地页 `citation_pdf_url` 一次轻提取 |
 
-### 1.1 v2.3.0 相对 v2.2.0 的变化（本票）
+### 1.1 v2.3.1 相对 v2.3.0 的变化（本票）
+
+| # | 用户可见变化 | 落点 |
+|---|---|---|
+| 1 | 新增内置源 `openalex_content`：取 OpenAlex 官方托管的合法全文，绕开出版商 403 | `builtin_sources/openalex_content.py` |
+| 2 | `OPENALEX_API_KEY` 只按域名发给 `content.openalex.org`，绝不发给第三方站点、绝不进 URL/日志/DB | `acquisition/downloader.py` |
+| 3 | 新增内置源 `internet_archive`：按精确 DOI 找公开扫描 PDF（免 Key） | `builtin_sources/internet_archive.py` |
+| 4 | 公开 OA 落地页里的 `<meta name="citation_pdf_url">` 会被轻提取一次并重试（只一跳、不碰出版商、不递归） | `acquisition/sources.py`、`pipeline/orchestrator.py` |
+| 5 | 内置源从 7 个扩到 9 个，`content.openalex.org` 位于最高优先级 | `builtin_sources/__init__.py`、`sources.py` |
+
+回归测试：全量 **798 条**（777 基线 + 21 条 `tests/test_v231_openalex_content_and_landing.py`），纯离线、100% 通过。
+
+### 1.2 v2.3.0 相对 v2.2.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -33,7 +45,7 @@
 
 回归测试：全量 **777 条**（766 基线 + 11 条新增），纯离线、100% 通过。
 
-### 1.2 v2.2.0 相对 v2.1.0 的变化（历史，保留）
+### 1.3 v2.2.0 相对 v2.1.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -47,7 +59,7 @@
 
 回归测试：全量 **733 条**（702 基线 + 31 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
 
-### 1.3 v2.1.0 相对 v2.0.1 的变化（历史，保留）
+### 1.4 v2.1.0 相对 v2.0.1 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -60,9 +72,9 @@
 
 回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.2.0）与 `_vendor` 下的陈旧 `__pycache__` 被整体移入 `%TEMP%\lm-v220-final-archive-20261128-092325` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.3.0）与 `_vendor` 下的陈旧 `__pycache__` 被整体移入 `%TEMP%\lm-v230-archive-20261128-201953` 归档目录而非批量删除，避免触发安全删除拦截。
 
-### 1.4 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
+### 1.5 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 
 | # | 生产缺陷 | 根治手法 |
 |---|---|---|
@@ -77,7 +89,7 @@
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.3.0 是否变化 |
+| 资源 | 包内位置 | v2.3.1 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
@@ -183,11 +195,11 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.3.0）
+## 7. 冻结态便携根探测（v2.3.1）
 
 ```text
 > dist\LiteratureManager\LiteratureManager.exe --version
-litman 2.3.0
+litman 2.3.1
 
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {
@@ -204,7 +216,7 @@ litman 2.3.0
 
 补充实测（v2.0.0 时记录，v2.0.1 未变）：在无终端环境下直接启动 EXE（25 s 后被超时终止，无任何 traceback / `ModuleNotFoundError`），进程持续存活，说明 `textual 8.2.8` 与 `pymupdf` 在冻结包内可正常导入；同一次启动自动创建了 7 个便携子目录，**且未生成 `.doi_finder_data/`**。这不等于「TUI 可视化交互已在 EXE 内验证」，见下节。
 
-### 7.1 冻结 EXE 加载外部来源插件（v2.3 新增实证）
+### 7.1 冻结 EXE 加载外部来源插件（v2.3.0 实证，历史保留）
 
 用新打出的 EXE，在临时便携根（`%TEMP%\lm-v230-probe`）里跑通"外部 `.py` 来源模块"全链路：
 
@@ -224,6 +236,27 @@ litman 2.3.0
 第 5 步同时印证了审计修复：`unpaywall` / `core` / `bhl` 显示
 `enabled=true, effective=false`——配置里是启用的，但缺 `UNPAYWALL_EMAIL` /
 `CORE_API_KEY` / `BHL_API_KEY`，因此实际不参与下载链。
+
+### 7.2 冻结 EXE 的来源清单（v2.3.1 实证）
+
+`dist\LiteratureManager\LiteratureManager.exe sources list --portable-root <tmp> --json`
+在临时便携根上返回 `count=10`（`scihub` 策略占位 + 9 个内置源）：
+
+| 来源 | 类型 | 配置 | 实际生效 |
+|---|---|---|---|
+| `scihub` | policy_stub | 策略锁定 | 否 |
+| `openalex_content` | builtin | 启用 | 否（未配 `OPENALEX_API_KEY`） |
+| `europepmc` | builtin | 启用 | 是 |
+| `unpaywall` | builtin | 启用 | 否（缺邮箱） |
+| `openaire` | builtin | 启用 | 是 |
+| `openalex` | builtin | 启用 | 是 |
+| `semantic_scholar` | builtin | 启用 | 是 |
+| `core` | builtin | 启用 | 否（缺 `CORE_API_KEY`） |
+| `bhl` | builtin | 启用 | 否（缺 `BHL_API_KEY`） |
+| `internet_archive` | builtin | 启用 | 是 |
+
+结论：两个新增内置模块已随 EXE 正确打包，且"配置启用 / 实际生效"两列如实区分了
+"缺 Key 自动跳过"的状态（`openalex_content` 在无 Key 时 `effective=false`）。
 
 ## 8. 本次对比**没有**覆盖的
 

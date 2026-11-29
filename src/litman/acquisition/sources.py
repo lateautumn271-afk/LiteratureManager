@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
@@ -233,12 +234,16 @@ PUBLISHER_HOSTS = (
 )
 OPEN_REPOSITORY_HOSTS = ("hal.science", "zenodo.org", "biorxiv.org", "plos.org",
                          "peerj.com", "mdpi.com", "europepmc.org", "ncbi.nlm.nih.gov",
-                         "openaire.eu", "figshare.com", "datadryad.org")
+                         "openaire.eu", "figshare.com", "datadryad.org", "archive.org")
 # 子域名形态的机构库（eprints.soton.ac.uk / strathprints.strath.ac.uk …）：
 # 用"主机名包含 token"判断，不能用后缀匹配。
 OPEN_REPOSITORY_TOKENS = ("eprints", "strathprints", "research-repository", "ir.lib")
 # 抓取型聚合站：能下就用，但排在真正的机构库之后（它们自己也常被 Cloudflare 拦）。
 SECONDARY_HOSTS = ("core.ac.uk",)
+# OpenAlex 官方全文托管：与出版商完全无关的合法副本，排最高优先级。
+# 注意：这个域名要带 Authorization 才能取到 PDF，鉴权头由下载器按域名附加，
+# **绝不**出现在 URL / 候选 / 日志里。
+OPENALEX_CONTENT_HOST = "content.openalex.org"
 
 _PMC_PATH_RE = re.compile(r"/(?:articles|pmc/articles)/(?:PMC)?(\d+)", re.I)
 _HAL_ITEM_RE = re.compile(r"^/(hal-\d+(?:v\d+)?)/?$", re.I)
@@ -337,6 +342,94 @@ def _normalize_one(url: str) -> tuple:
     return url, None
 
 
+class _LandingPageParser(HTMLParser):
+    """只收三类线索：citation_pdf_url、alternate/application-pdf、正文里的 PDF 链接。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta_pdf = []
+        self.alternate_pdf = []
+        self.anchors = []
+
+    def handle_starttag(self, tag, attrs):
+        values = {str(key).lower(): (value or "") for key, value in attrs}
+        if tag == "meta":
+            name = (values.get("name") or values.get("property") or "").casefold()
+            content = values.get("content") or ""
+            if name == "citation_pdf_url" and content.strip():
+                self.meta_pdf.append(content.strip())
+        elif tag == "link":
+            rel = (values.get("rel") or "").casefold().split()
+            kind = (values.get("type") or "").casefold()
+            href = values.get("href") or ""
+            if href.strip() and "alternate" in rel and kind == "application/pdf":
+                self.alternate_pdf.append(href.strip())
+        elif tag == "a":
+            href = values.get("href") or ""
+            if href.strip():
+                self.anchors.append(href.strip())
+
+
+def extract_landing_pdf_urls(html: str, base_url: str, *, limit: int = 3) -> list:
+    """从公开 OA 落地页里轻提取 PDF 直链（纯标准库，绝不执行页面脚本）。
+
+    优先级：``<meta name="citation_pdf_url">`` → ``<link rel=alternate type=application/pdf>``
+    → 正文 ``<a href>`` 中像 PDF 的链接（同主机或已知开放仓储）。
+
+    只返回 ``http(s)`` 绝对地址，全部经 :func:`sanitize_url` 并按 ``limit`` 去重截断。
+    """
+    if not html or limit <= 0:
+        return []
+    parser = _LandingPageParser()
+    try:
+        parser.feed(str(html))
+        parser.close()
+    except Exception:  # noqa: BLE001 - 脏 HTML 不该让流水线炸掉
+        pass
+
+    base_host = _url_host(base_url)
+    found: list = []
+
+    def push(raw: str) -> None:
+        if len(found) >= limit:
+            return
+        try:
+            absolute = urllib.parse.urljoin(base_url, str(raw or "").strip())
+            parts = urllib.parse.urlsplit(absolute)
+        except ValueError:
+            return
+        if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
+            return
+        safe = sanitize_url(absolute)
+        if safe and safe not in found:
+            found.append(safe)
+
+    for raw in parser.meta_pdf:
+        push(raw)
+    for raw in parser.alternate_pdf:
+        push(raw)
+    for raw in parser.anchors:
+        if len(found) >= limit:
+            break
+        try:
+            absolute = urllib.parse.urljoin(base_url, raw)
+            parts = urllib.parse.urlsplit(absolute)
+        except ValueError:
+            continue
+        if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
+            continue
+        path = (parts.path or "").casefold()
+        if not (path.endswith(".pdf") or "/bitstream/" in path or "/download" in path):
+            continue
+        host = (parts.hostname or "").casefold()
+        same_host = host == base_host
+        known_repo = any(_host_is(host, domain) for domain in OPEN_REPOSITORY_HOSTS) \
+            or any(token in host for token in OPEN_REPOSITORY_TOKENS)
+        if same_host or known_repo:
+            push(absolute)
+    return found
+
+
 def _with_url(candidate: Candidate, url: str, note: str) -> Candidate:
     try:
         return replace(candidate, url=url, note=note)
@@ -379,12 +472,14 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
 def candidate_priority(candidate) -> int:
     """0=开放仓储直链，1=机构库/其它开放源，2=聚合站与高风控出版商。"""
     note = (getattr(candidate, "note", "") or "").casefold()
-    if note in ("pmc_pdf", "arxiv_pdf"):
+    if note in ("pmc_pdf", "arxiv_pdf", "openalex_content_pdf"):
         return 0
     host = _url_host(getattr(candidate, "url", "") or "")
     if _host_is(host, "europepmc.org") or _host_is(host, "arxiv.org"):
         return 0
     if _host_is(host, "ncbi.nlm.nih.gov"):
+        return 0
+    if _host_is(host, OPENALEX_CONTENT_HOST):
         return 0
     for domain in SECONDARY_HOSTS:
         if _host_is(host, domain):
@@ -703,6 +798,8 @@ _BUILTIN_EXPORTS = {
     "SemanticScholarOAAdapter": ("semantic_scholar", "SemanticScholarOAAdapter"),
     "CoreOAAdapter": ("core_oa", "CoreOAAdapter"),
     "BhlOAAdapter": ("bhl", "BhlOAAdapter"),
+    "OpenAlexContentAdapter": ("openalex_content", "OpenAlexContentAdapter"),
+    "InternetArchiveOAAdapter": ("internet_archive", "InternetArchiveOAAdapter"),
     "UNPAYWALL_EMAIL_ENV": ("unpaywall", "UNPAYWALL_EMAIL_ENV"),
     "unpaywall_email_from_env": ("unpaywall", "unpaywall_email_from_env"),
     "S2_KEY_ENV": ("semantic_scholar", "S2_KEY_ENV"),

@@ -7,7 +7,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 HELP_TEXT = """\
-LiteratureManager v2.3 使用说明（DOFE 引文检索 + 文献库全流程一体）
+LiteratureManager v2.3.1 使用说明（DOFE 引文检索 + 文献库全流程一体）
 ════════════════════════════════════════════════════════════════
 
 【一、这是什么】
@@ -70,15 +70,21 @@ LiteratureManager v2.3 使用说明（DOFE 引文检索 + 文献库全流程一�
 
 
 【四、合法开放获取（OA）多源与可选外挂】
-v2.3 的下载链会**同时**询问以下合法开放源，合并去重后按"先易后难"排序：
+v2.3.1 的下载链会**同时**询问以下合法开放源，合并去重后按"先易后难"排序：
+    OpenAlex 官方全文托管（需 OPENALEX_API_KEY，绕开出版商反爬）→
     Europe PMC（PMC 全文 + 备用直链）→ arXiv / 开放机构库 / 高校 eprints →
     OpenAIRE（免 Key）→ OpenAlex → Semantic Scholar →
     Unpaywall（需 UNPAYWALL_EMAIL）→ CORE（需 CORE_API_KEY，优先机构库直链）→
-    BHL（需 BHL_API_KEY）→ 最后才是聚合站与高风控出版商直链。
+    BHL（需 BHL_API_KEY）→ Internet Archive 公开档案 → 最后才是聚合站与高风控出版商直链。
 · 没配 Key 的来源会自动跳过并记 SKIPPED_NO_KEY，**不会**拖慢或阻断其它来源。
+· OPENALEX_API_KEY 只以 Authorization: Bearer 头发给 content.openalex.org 与
+  api.openalex.org，**绝不**发给任何第三方站点，也不进 URL / 日志 / 数据库。
 · 落地页自动换成直链：PMC 文章页、HAL 条目、arXiv /abs/、BMC 的 /counter/pdf/
   与 /track/pdf/ 都会先归一化成 PDF 直链；纯 HTML 落地页直接跳过
   （不会再把网页当 PDF 下载后报"文件损坏"）。
+· 公开 OA 落地页还支持一次"轻提取"：若页面里写着
+  <meta name="citation_pdf_url">（或 link/正文里的 PDF 链接），会自动取一次并
+  排到队尾重试——**只展开一跳**，出版商站点的 HTML 不展开。
 · 任一源超时/限流只跳过该源，不影响其它源；一条文献最多依次试 10 个镜像。
 · 某个镜像已经下到 PDF 但身份存疑时，结论会停在"待核实"，不会被后续镜像的
   403 覆盖成"失败"——已下载的候选路径会一并记在说明里。

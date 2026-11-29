@@ -190,6 +190,21 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
             window = " ".join(head_lines[start:start + size])
             if len(window) <= 400:
                 candidates.append(window)
+
+    # 逐词换行排版（Elsevier 首页常见：`Winners\n and\n losers\n in\n a\n long-term`）
+    # 会让上面 2–3 行窗口只凑到 3 个词，标题分数被稀释成 0.17。这里按**词**而非
+    # 按行滑窗：取首页前 1500 字符的词序列（上限 220 词），用目标标题的词数 n
+    # 与 n+2（容忍连字符/上标把词拆开）做局部连续窗口，取最大相似度。
+    target_word_count = len(_words(target.title or ""))
+    if target_word_count >= 4:
+        head_words = _words((text_sample or "")[:1500])[:220]
+        if head_words:
+            for size in (target_word_count, target_word_count + 2):
+                if size > len(head_words):
+                    continue
+                for start in range(0, len(head_words) - size + 1):
+                    candidates.append(" ".join(head_words[start:start + size]))
+
     title_score = max((title_similarity(target.title, c) for c in candidates), default=0.0)
     author_hit = bool(target.first_author_family) and \
         _fold(target.first_author_family) in _fold(corpus)

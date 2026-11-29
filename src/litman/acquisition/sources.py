@@ -109,7 +109,7 @@ class HttpTransport:
 
     mode = "HTTP"
 
-    def __init__(self, *, timeout: float = 10.0, proxy_url: str | None = None) -> None:
+    def __init__(self, *, timeout: float = 8.0, proxy_url: str | None = None) -> None:
         self.timeout = timeout
         # 代理只用本进程的 opener 装配：不动系统代理、不关 TLS 校验。
         self.proxy_url = _normalize_proxy(proxy_url)
@@ -746,32 +746,79 @@ class SourceChain:
                                   batch_id=batch_id or "0" * 64, item_id=item_id)
         return result
 
+    @staticmethod
+    def _safe_fetch(adapter, kwargs: dict) -> tuple:
+        """单个适配器的一次取候选：异常就地转成 ``(None, exc)``，绝不外溢。"""
+        try:
+            return adapter.fetch(**kwargs), None
+        except Exception as exc:  # noqa: BLE001 - 单源异常不得中断聚合
+            return None, exc
+
     def collect_candidates(self, doi: str, *, target: str = "A", batch_id: str | None = None,
-                           item_id: str = "0") -> tuple:
+                           item_id: str = "0", skip_sources=None) -> tuple:
         """问遍所有已启用源，合并、归一化、排序后返回 ``(candidates, trail)``。
 
         单源出错/超时/限流只写进 trail，绝不中断其它源——这正是"多给几条合法
         线索"的意义。``run()`` / ``lookup()`` 的行为保持不变（首个可用源即返回）。
+
+        V2.4 起两条提速路径：
+
+        * ``min_interval <= 0`` 且活跃源 > 1 时**并行**扇出（最多 6 个线程），
+          仍按 ``self.order`` 顺序确定性收集——串行 9 源 ~33s 就是这么省掉的；
+        * ``skip_sources`` 用于跳过已被批量预取覆盖的源（``openalex_content`` /
+          ``openalex``），避免同一条 DOI 重复往返。
+
+        有 ``min_interval > 0`` 时限流语义优先，仍走原串行路径。
         """
+        skip = {str(name).casefold() for name in (skip_sources or ())}
         trail = []
         merged = []
+        active = []
         for adapter in self.order:
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
                 continue
-            try:
-                self._throttle()
-                result = adapter.fetch(doi=doi, target=target,
-                                       batch_id=batch_id or "0" * 64, item_id=item_id)
-            except Exception as exc:  # noqa: BLE001 - 单源异常不得中断聚合
+            if str(adapter.name).casefold() in skip:
+                trail.append({"source": adapter.name, "code": "SKIPPED_PREFETCHED"})
+                continue
+            active.append(adapter)
+
+        kwargs = {"doi": doi, "target": target,
+                  "batch_id": batch_id or "0" * 64, "item_id": item_id}
+        rows = self._fetch_all(active, kwargs)
+        for adapter, (result, exc) in rows:
+            if exc is not None or result is None:
                 trail.append({"source": adapter.name, "code": "SOURCE_ERROR",
-                              "detail": type(exc).__name__})
+                              "detail": type(exc).__name__ if exc is not None else "None"})
                 continue
             trail.append({"source": adapter.name, "code": result.code,
                           "skipped": result.skipped, "http_status": result.http_status,
                           "detail": (result.detail or "")[:160]})
             merged.extend(list(result.candidates or ()))
         return rank_candidates(normalize_candidate_urls(merged)), trail
+
+    def _fetch_all(self, active: list, kwargs: dict) -> list:
+        """并行或串行执行；返回的 ``(adapter, (result, exc))`` 顺序恒等于 ``active``。"""
+        if len(active) <= 1 or self.min_interval > 0:
+            rows = []
+            for adapter in active:
+                self._throttle()
+                rows.append((adapter, self._safe_fetch(adapter, kwargs)))
+            return rows
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        rows = []
+        # 并行路径不做节流（min_interval <= 0 时本来也没有等待）。
+        with ThreadPoolExecutor(max_workers=min(len(active), 6)) as pool:
+            submitted = [(adapter, pool.submit(self._safe_fetch, adapter, kwargs))
+                         for adapter in active]
+            for adapter, future in submitted:
+                try:
+                    rows.append((adapter, future.result()))
+                except Exception as exc:  # noqa: BLE001 - 线程池自身异常也不外溢
+                    rows.append((adapter, (None, exc)))
+        return rows
 
     def _throttle(self) -> None:
         now = time.monotonic()

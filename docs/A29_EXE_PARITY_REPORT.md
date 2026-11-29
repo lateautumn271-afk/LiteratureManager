@@ -1,26 +1,38 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
-**执行日期：** 2026-11-28（v2.3.1 重打包复跑）
+**执行日期：** 2026-11-28（v2.4.0 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`
 
 ---
 
-## 1. 产物（v2.3.1）
+## 1. 产物（v2.4.0）
 
 | 项 | 值 |
 |---|---|
 | 路径 | `dist/LiteratureManager/LiteratureManager.exe` |
-| EXE 大小 | **25,811,173 字节（≈24.62 MiB）** |
-| EXE SHA-256 | `4ec94476ad882e8fe51eb7b834dfb021387a00a241ac40675b2f12eadfef771e` |
-| 整目录大小 | **213,727,293 字节（≈203.83 MiB）**，**895 个文件**（含 `_internal/`） |
+| EXE 大小 | **25,823,276 字节（≈24.63 MiB）** |
+| EXE SHA-256 | `6d356234aa3dcd1d3a10bb9b3409c8a1634f6331b0ba81eafd8e2f00a0198aab` |
+| 整目录大小 | **213,739,396 字节（≈203.84 MiB）**，**895 个文件**（含 `_internal/`） |
 | 形式 | `--onedir` 便携目录（`dist/LiteratureManager/` 整目录一起分发） |
 | 打包工具 | PyInstaller 6.22.3（本机 CPython 3.11.16） |
 | 入口 | 仓库根 `main.py` |
-| 版本 | `litman --version` → `litman 2.3.1` |
-| 重打包原因 | v2.3.1：新增 OpenAlex 官方全文托管（`content.openalex.org`，按域附加 Bearer 头）与 Internet Archive 两个内置源、公开 OA 落地页 `citation_pdf_url` 一次轻提取 |
+| 版本 | `litman --version` → `litman 2.4.0` |
+| 重打包原因 | v2.4.0：阶段二 10× 提速（OpenAlex 批量预取 + 快车道短路 + 多源并行扇出 + 滑窗预取）、Elsevier 逐词换行标题修复、HTTP 超时 10s→8s、`prefetch_concurrency` 设置项 |
 
-### 1.1 v2.3.1 相对 v2.3.0 的变化（本票）
+### 1.1 v2.4.0 相对 v2.3.1 的变化（本票）
+
+| # | 用户可见变化 | 落点 |
+|---|---|---|
+| 1 | 44 篇查源时间由 ~33 秒/篇降到秒级：OpenAlex 一次批量查 50 条 DOI | `builtin_sources/openalex_content.py` |
+| 2 | 快车道：命中 OpenAlex 官方托管 PDF 即下载归档，其余 8 个源一次不问 | `pipeline/orchestrator.py` |
+| 3 | 多源并行扇出（最多 6 线程）+ 滑窗预取（默认 4 条前瞻，可调 1–8） | `acquisition/sources.py`、`orchestrator.py` |
+| 4 | Elsevier 逐词换行 PDF 不再误判：按词滑窗比对标题（`sim 0.17 → 1.0`） | `validation/identity.py` |
+| 5 | HTTP 超时 10s → 8s；`prefetch_concurrency` 进设置页与 `settings.json` | `acquisition/sources.py`、`portable.py`、`tui/settings_view.py` |
+
+回归测试：全量 **820 条**（798 基线 + 22 条 `tests/test_v24_speed_and_wordwrap_validation.py`），纯离线、100% 通过。
+
+### 1.2 v2.3.1 相对 v2.3.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -32,7 +44,7 @@
 
 回归测试：全量 **798 条**（777 基线 + 21 条 `tests/test_v231_openalex_content_and_landing.py`），纯离线、100% 通过。
 
-### 1.2 v2.3.0 相对 v2.2.0 的变化（历史，保留）
+### 1.3 v2.3.0 相对 v2.2.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -45,7 +57,7 @@
 
 回归测试：全量 **777 条**（766 基线 + 11 条新增），纯离线、100% 通过。
 
-### 1.3 v2.2.0 相对 v2.1.0 的变化（历史，保留）
+### 1.4 v2.2.0 相对 v2.1.0 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -59,7 +71,7 @@
 
 回归测试：全量 **733 条**（702 基线 + 31 条 `tests/test_v22_validation_and_oa_sources.py`），纯离线、100% 通过。
 
-### 1.4 v2.1.0 相对 v2.0.1 的变化（历史，保留）
+### 1.5 v2.1.0 相对 v2.0.1 的变化（历史，保留）
 
 | # | 用户可见变化 | 落点 |
 |---|---|---|
@@ -72,9 +84,9 @@
 
 回归测试：全量 **702 条**（694 基线 + 8 条 `tests/test_v21_tui_ux_and_progress.py`），纯离线、100% 通过。
 
-`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.3.0）与 `_vendor` 下的陈旧 `__pycache__` 被整体移入 `%TEMP%\lm-v230-archive-20261128-201953` 归档目录而非批量删除，避免触发安全删除拦截。
+`dist/` 与 `build/` 均在 `.gitignore` 内，**未提交**。旧产物（v2.3.1）与 `_vendor` 下的陈旧 `__pycache__` 被整体移入 `%TEMP%\lm-v231-archive-20261128-223134` 归档目录而非批量删除，避免触发安全删除拦截。
 
-### 1.5 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
+### 1.6 v2.0.1 相对 v2.0.0 的四处根治（历史，保留）
 
 | # | 生产缺陷 | 根治手法 |
 |---|---|---|
@@ -89,7 +101,7 @@
 
 `package-data` 对冻结环境无效，以下资源靠 `--add-data` 进入包内：
 
-| 资源 | 包内位置 | v2.3.1 是否变化 |
+| 资源 | 包内位置 | v2.4.0 是否变化 |
 |---|---|---|
 | `src/litman/store/schema.sql` | `litman/store` | 否 |
 | `src/litman/db/schema_v1.sql` | `litman/db` | 否 |
@@ -195,11 +207,11 @@
 
 > 说明：`dist/LiteratureManager/` 在打包后被手工启动过一次（见第 7 节），`data/` 下因此留下过一份空库。该文件已在演练前移出到 `%TEMP%` 归档目录，保证分发目录干净；`/XD` 对 `data/` 的排除与演练结论一致。
 
-## 7. 冻结态便携根探测（v2.3.1）
+## 7. 冻结态便携根探测（v2.4.0）
 
 ```text
 > dist\LiteratureManager\LiteratureManager.exe --version
-litman 2.3.1
+litman 2.4.0
 
 > dist\LiteratureManager\LiteratureManager.exe where --json
 {

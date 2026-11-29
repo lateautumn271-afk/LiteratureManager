@@ -80,6 +80,8 @@ class SettingsView(VerticalScroll):
             yield Input(id="legacy-hours-input", placeholder="24")
             yield Label("来源顺序（逗号分隔）")
             yield Input(id="source-order-input", placeholder="scihub,openalex")
+            yield Label("查源并发度（1–8，默认 4）")
+            yield Input(id="prefetch-concurrency-input", placeholder="4")
             with Horizontal(classes="row"):
                 yield Button("保存设置", id="save-settings", variant="success")
 
@@ -155,6 +157,8 @@ class SettingsView(VerticalScroll):
             self.query_one("#legacy-hours-input", Input).value = str(
                 config.legacy_part_max_age_hours)
             self.query_one("#source-order-input", Input).value = ",".join(config.source_order)
+            self.query_one("#prefetch-concurrency-input", Input).value = str(
+                getattr(config, "prefetch_concurrency", 4))
             self.query_one("#proxy-url-input", Input).value = config.proxy_url or ""
             select = self.query_one("#workflow-mode-select", Select)
             mode = getattr(config, "workflow_mode", "two-stage")
@@ -415,6 +419,10 @@ class SettingsView(VerticalScroll):
                 disabled_sources=list(getattr(self.app.config, "disabled_sources", []) or []),
                 enabled_custom_sources=list(
                     getattr(self.app.config, "enabled_custom_sources", []) or []),
+                # V2.4：查源并发度（只影响"查源"，下载与归档仍是单线程）。
+                prefetch_concurrency=int(
+                    self.query_one("#prefetch-concurrency-input", Input).value.strip()
+                    or 4),
             )
         except (ValueError, PortableError) as exc:
             message = "配置无效：%s" % exc

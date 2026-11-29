@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import urllib.error
 import urllib.parse
 
 from ..sources import (
@@ -21,6 +23,8 @@ from ..sources import (
     SourceResult,
     _JsonSourceAdapter,
     _clean_doi_value,
+    normalize_candidate_urls,
+    rank_candidates,
     sanitize_url,
 )
 
@@ -95,3 +99,128 @@ def create_source(context):
     """标准工厂：Key 经白名单读取（未配置时传空串 → 整源禁用）。"""
     return OpenAlexContentAdapter(context.transport,
                                   api_key=context.env(OPENALEX_KEY_ENV))
+
+
+# --------------------------------------------------------------------------- #
+# 批量预取（V2.4-T1）：一次请求问 50 条 DOI
+#
+# 为什么值得单独写：44 条 DOI 逐条问 openalex_content + openalex 会产生 60–88 次
+# 独立往返（每次 0.5–3 秒），而 Works API 支持 `filter=doi:a|b|c` 一次拿 50 条。
+# 一次批量 ≈ 2 秒，把"查源"从分钟级压到秒级。
+#
+# 安全：Key 只走 ``Authorization`` 头；返回的候选 URL 经 ``sanitize_url`` 且不含
+# 任何凭证；批量失败（超时/断网/非 200）一律**安静返回空字典**，由单条回退链兜底。
+# --------------------------------------------------------------------------- #
+BATCH_SELECT = "id,doi,has_content,content_urls,best_oa_location,locations"
+BATCH_SIZE = 50
+_MAX_BODY = 4 * 1024 * 1024
+
+
+def _get_json(transport, url: str, headers: dict | None) -> dict | None:
+    """最小 JSON GET（只读、限长、异常返回 None）。"""
+    if transport is None:
+        return None
+    try:
+        response = transport.open_stream(
+            url, {"Accept": "application/json", **(headers or {})})
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        return None
+    with response:
+        if getattr(response, "status", 200) != 200:
+            return None
+        try:
+            body = response.read(_MAX_BODY)
+        except (OSError, ConnectionError):
+            return None
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _locations_to_candidates(doi: str, work: dict) -> list:
+    """``best_oa_location`` + ``locations`` → ``oa_pdf`` / ``oa_landing`` 候选。
+
+    与 :class:`OpenAlexSourceAdapter` 同口径（PDF 直链优先），再统一归一化排序。
+    """
+    rows = []
+    pools = [work.get("best_oa_location")] + list(work.get("locations") or ())
+    for location in pools:
+        if not isinstance(location, dict):
+            continue
+        pdf_url = str(location.get("pdf_url") or "").strip()
+        landing = str(location.get("landing_page_url") or "").strip()
+        if pdf_url.startswith(("http://", "https://")):
+            rows.append(Candidate("openalex", sanitize_url(pdf_url), doi=doi, note="oa_pdf"))
+        elif landing.startswith(("http://", "https://")):
+            rows.append(Candidate("openalex", sanitize_url(landing), doi=doi,
+                                  note="oa_landing"))
+    return rank_candidates(normalize_candidate_urls(rows))
+
+
+def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
+                            base_url: str = "https://api.openalex.org",
+                            batch_size: int = BATCH_SIZE,
+                            include_content: bool = True,
+                            include_locations: bool = True) -> dict:
+    """一次问一批 DOI，返回 ``{doi_lower: {"fast_candidates": [...], "fallback_candidates": [...]}}``。
+
+    ``fast_candidates`` 只在有 Key、OpenAlex 真的托管了 PDF 时非空——它就是
+    orchestrator 的"快车道"：命中即下载，其余 8 个源一个都不用问。
+    """
+    key = (api_key if api_key is not None
+           else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
+    unique, seen = [], set()
+    for raw in dois or ():
+        cleaned = _clean_doi_value(raw)
+        if not cleaned:
+            continue
+        folded = cleaned.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        unique.append(cleaned)
+    if not unique:
+        return {}
+
+    base = str(base_url or "https://api.openalex.org").rstrip("/")
+    step = max(1, int(batch_size or BATCH_SIZE))
+    cache: dict = {}
+    for start in range(0, len(unique), step):
+        chunk = unique[start:start + step]
+        values = "|".join("https://doi.org/" + urllib.parse.quote(doi, safe="/")
+                          for doi in chunk)
+        url = "%s/works?filter=doi:%s&per-page=%d&select=%s" % (
+            base, values, len(chunk), BATCH_SELECT)
+        headers = {"Authorization": "Bearer " + key} if key else None
+        payload = _get_json(transport, url, headers)
+        if payload is None:
+            # 优雅降级：单条回退链会重新问一遍，绝不中断整批作业。
+            return {}
+        for work in payload.get("results") or ():
+            if not isinstance(work, dict):
+                continue
+            returned = _clean_doi_value(work.get("doi"))
+            if not returned:
+                continue
+            folded = returned.casefold()
+            if folded not in seen:
+                continue      # 只收录本次请求集合里的精确 DOI（防错配）
+            entry = cache.setdefault(folded, {"fast_candidates": [],
+                                              "fallback_candidates": []})
+            if include_content and key:
+                has_content = work.get("has_content")
+                has_pdf = (bool(has_content.get("pdf"))
+                           if isinstance(has_content, dict) else False)
+                content_urls = work.get("content_urls")
+                pdf_url = ""
+                if isinstance(content_urls, dict):
+                    pdf_url = str(content_urls.get("pdf") or "").strip()
+                if has_pdf and pdf_url.startswith(("http://", "https://")):
+                    entry["fast_candidates"].append(
+                        Candidate("openalex_content", sanitize_url(pdf_url),
+                                  doi=returned, note=CONTENT_NOTE))
+            if include_locations:
+                entry["fallback_candidates"] = _locations_to_candidates(returned, work)
+    return cache

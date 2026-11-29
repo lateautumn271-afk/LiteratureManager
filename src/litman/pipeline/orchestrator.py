@@ -21,8 +21,10 @@
 
 from __future__ import annotations
 
+import collections
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -362,6 +364,89 @@ def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm
 # --------------------------------------------------------------------------- #
 # 阶段二：短路 → 下载 → 校验 → 归档
 # --------------------------------------------------------------------------- #
+def _enabled_adapter(chain, name: str):
+    for adapter in getattr(chain, "order", ()) or ():
+        if getattr(adapter, "name", "") == name and getattr(adapter, "enabled", False):
+            return adapter
+    return None
+
+
+def _network_needed_dois(db, records, library_id: str) -> list:
+    """只读筛出真正要联网的 DOI（本库已有登记文件的条目会短路，无需查源）。
+
+    只碰 DB 元数据、不读盘、不联网：这是主线程上的一次廉价预筛。
+    """
+    seen, rows = set(), []
+    for record in records:
+        if not getattr(record, "is_confirmed", False) or not record.doi:
+            continue
+        folded = record.doi.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        try:
+            work = db.get_work_by_doi(record.doi)
+            links = (db.list_work_files(work_id=work["id"], library_id=library_id)
+                     if work else [])
+        except Exception:  # noqa: BLE001 - 预筛失败只退化成"按需联网"
+            links = []
+        if links:
+            continue
+        rows.append(record.doi)
+    return rows
+
+
+def _prefetch_openalex_batch(chain, dois, *, explicit: bool) -> tuple:
+    """批量预取 OpenAlex（一次请求问 ≤50 条），返回 ``(cache, skip_sources)``。
+
+    只在 ``openalex_content`` 真的启用（即配了 Key）时值得做；条数少于 2 且不是
+    显式要求时直接跳过——单条的往返成本本来就不高。任何异常都安静退化成"没有
+    预取"，由单条回退链兜底。
+    """
+    adapter = _enabled_adapter(chain, "openalex_content")
+    if adapter is None or not dois:
+        return {}, None
+    if len(dois) < 2 and not explicit:
+        return {}, None
+    include_locations = _enabled_adapter(chain, "openalex") is not None
+    try:
+        from ..acquisition.builtin_sources.openalex_content import batch_prefetch_openalex
+
+        cache = batch_prefetch_openalex(
+            dois, getattr(adapter, "transport", None),
+            api_key=getattr(adapter, "api_key", None),
+            base_url=getattr(adapter, "base_url", None) or "https://api.openalex.org",
+            include_locations=include_locations)
+    except Exception:  # noqa: BLE001 - 预取失败绝不中断作业
+        return {}, None
+    if not cache:
+        return {}, None
+    skip = {"openalex_content"}
+    if include_locations:
+        skip.add("openalex")
+    return cache, skip
+
+
+def _window_fetch(chain, doi: str, skip_sources):
+    """滑窗预取的工作线程体：**纯只读 HTTP**，绝不碰 SQLite / 文献库。"""
+    collector = getattr(chain, "collect_candidates", None)
+    if not callable(collector):
+        return None
+    kwargs = {"item_id": "0"}
+    if skip_sources:
+        kwargs["skip_sources"] = skip_sources
+    try:
+        candidates, _trail = collector(doi, **kwargs)
+    except TypeError:
+        try:
+            candidates, _trail = collector(doi)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001 - 单条预取失败退化成主线程同步收集
+        return None
+    return list(candidates or ())
+
+
 def execute_bib_records(db, paths, config: PortableConfig, library_id: str, records,
                         *, source_chain=None, downloader=None, validator_backend=None,
                         allow_network: bool = True, mode: str = "two-stage",
@@ -404,46 +489,95 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
              else _default_source_chain(config, proxy_url, paths))
     proxy_used = proxy_url or config.proxy_url
 
+    # ---- V2.4-T1 提速：批量预取 + 快车道 + 滑窗预取 ------------------------
+    # 只读 HTTP 才能并发（工作线程绝不碰 SQLite）；配置与归档仍留在本线程。
+    explicit_prefetch = bool(getattr(chain, "allow_prefetch", False))
+    allow_parallel = allow_network and (
+        source_chain is None or explicit_prefetch)
+    prefetched: dict = {}
+    skip_sources = None
+    pending_dois: list = []
+    if allow_parallel:
+        pending_dois = _network_needed_dois(db, records, library_id)
+        prefetched, skip_sources = _prefetch_openalex_batch(
+            chain, pending_dois, explicit=explicit_prefetch)
+
+    concurrency = max(1, min(8, int(getattr(config, "prefetch_concurrency", 4) or 4)))
+    executor = None
+    inflight: dict = {}
+    window_queue = collections.deque()
+    if allow_parallel and concurrency > 1:
+        window_queue = collections.deque(
+            doi for doi in pending_dois
+            if not (prefetched.get(doi.casefold(), {}) or {}).get("fast_candidates"))
+        if window_queue:
+            executor = ThreadPoolExecutor(max_workers=concurrency)
+
+    def _pump_window() -> None:
+        while executor is not None and len(inflight) < concurrency and window_queue:
+            nxt = window_queue.popleft()
+            key = nxt.casefold()
+            if key in inflight:
+                continue
+            inflight[key] = executor.submit(_window_fetch, chain, nxt, skip_sources)
+
     seen = set()
     pending = list(records)
     total = len(pending)
     paused = False
-    for index, record in enumerate(pending):
-        if should_stop is not None and should_stop():
-            paused = True
-            counts["remaining"] = len(pending) - index
-            break
-        _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
-                       stage="RUNNING", counts=counts)
-        if not record.is_confirmed or not record.doi:
-            status = "not_found" if record.confirmation_status == "not_found" else "review"
-            counts[status] += 1
-            counts["total"] += 1
-            entry = {"doi": record.doi or "", "title": record.title,
-                     "status": status, "stage": status.upper(),
-                     "detail": "未确认条目：不进入下载链"}
-            items.append(entry)
+    try:
+        for index, record in enumerate(pending):
+            if should_stop is not None and should_stop():
+                paused = True
+                counts["remaining"] = len(pending) - index
+                break
+            _pump_window()
             _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
-                           stage=entry["stage"], counts=counts, detail=entry["detail"])
-            continue
-        if record.doi.casefold() in seen:
-            continue
-        seen.add(record.doi.casefold())
-        counts["confirmed"] += 1
-        counts["total"] += 1
-        item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
-        outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
-                              item_id=item_id, chain=chain, downloader=active_downloader,
-                              validator_backend=validator_backend,
-                              allow_network=allow_network, proxy_url=proxy_used)
-        counts[outcome["status"]] += 1
-        plan_entry = outcome.pop("plan", None)
-        items.append(outcome)
-        if plan_entry is not None:
-            plans.append(plan_entry)
-        _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
-                       stage=outcome.get("stage", ""), counts=counts,
-                       detail=outcome.get("detail", ""))
+                           stage="RUNNING", counts=counts)
+            if not record.is_confirmed or not record.doi:
+                status = "not_found" if record.confirmation_status == "not_found" else "review"
+                counts[status] += 1
+                counts["total"] += 1
+                entry = {"doi": record.doi or "", "title": record.title,
+                         "status": status, "stage": status.upper(),
+                         "detail": "未确认条目：不进入下载链"}
+                items.append(entry)
+                _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
+                               stage=entry["stage"], counts=counts, detail=entry["detail"])
+                continue
+            if record.doi.casefold() in seen:
+                continue
+            seen.add(record.doi.casefold())
+            counts["confirmed"] += 1
+            counts["total"] += 1
+            folded = record.doi.casefold()
+            entry_prefetch = prefetched.get(folded)
+            precollected = None
+            future = inflight.pop(folded, None) if executor is not None else None
+            if future is not None:
+                try:
+                    precollected = future.result()
+                except Exception:  # noqa: BLE001 - 预取失败退回同步收集
+                    precollected = None
+            item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
+            outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
+                                  item_id=item_id, chain=chain, downloader=active_downloader,
+                                  validator_backend=validator_backend,
+                                  allow_network=allow_network, proxy_url=proxy_used,
+                                  prefetched=entry_prefetch, precollected=precollected,
+                                  skip_sources=skip_sources)
+            counts[outcome["status"]] += 1
+            plan_entry = outcome.pop("plan", None)
+            items.append(outcome)
+            if plan_entry is not None:
+                plans.append(plan_entry)
+            _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
+                           stage=outcome.get("stage", ""), counts=counts,
+                           detail=outcome.get("detail", ""))
+    finally:
+        if executor is not None:
+            # 暂停/异常都不留悬挂线程：取消未开始的预取，已发出的自然超时收尾。
+            executor.shutdown(wait=False, cancel_futures=True)
 
     final_stage = "PAUSED" if paused else "COMPLETED"
     db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage)
@@ -499,7 +633,8 @@ def _log_job_summary(paths, job_id, library_id, counts, items) -> None:
 
 def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain,
                  downloader, validator_backend, allow_network: bool,
-                 proxy_url: str | None) -> dict:
+                 proxy_url: str | None, prefetched=None, precollected=None,
+                 skip_sources=None) -> dict:
     """单条记录的完整判定链。返回的是"条目结果"，不是异常。"""
     doi = record.doi
     base = {"doi": doi, "title": record.title, "rel_path": None, "detail": ""}
@@ -544,7 +679,9 @@ def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain
 
     fetched = _fetch_and_validate(record=record, item_id=item_id, chain=chain,
                                   downloader=downloader, db=db,
-                                  validator_backend=validator_backend)
+                                  validator_backend=validator_backend,
+                                  prefetched=prefetched, precollected=precollected,
+                                  skip_sources=skip_sources)
     if not fetched["ok"]:
         if fetched["kind"] == "review":
             return _mark_review(db, item_id, base, fetched["code"], fetched["detail"])
@@ -657,21 +794,34 @@ def _pick_failure(current, candidate) -> dict:
         else current
 
 
-def _collect_candidates(chain, doi: str, item_id) -> tuple:
-    """返回 ``(candidates, error)``；有 ``collect_candidates`` 就聚合，否则回退 lookup。"""
+def _collect_candidates(chain, doi: str, item_id, skip_sources=None) -> tuple:
+    """返回 ``(candidates, error)``；有 ``collect_candidates`` 就聚合，否则回退 lookup。
+
+    ``skip_sources`` 会传给链（V2.4）：批量预取已经覆盖的源不必再问一遍。
+    """
     collector = getattr(chain, "collect_candidates", None)
     if callable(collector):
-        try:
-            candidates, _trail = collector(doi, item_id=str(item_id))
-            return list(candidates or ()), None
-        except TypeError:  # 只接受 doi 的实现
+        attempts = [dict(item_id=str(item_id), skip_sources=skip_sources)] \
+            if skip_sources else [dict(item_id=str(item_id))]
+        if skip_sources:
+            # 老实现不接受 skip_sources：退化成不带该参数的一次调用。
+            attempts.append(dict(item_id=str(item_id)))
+        last_error = None
+        for kwargs in attempts:
+            try:
+                candidates, _trail = collector(doi, **kwargs)
+                return list(candidates or ()), None
+            except TypeError:  # 只接受 doi / 不接受 skip_sources 的实现
+                last_error = ("TypeError", None)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                return [], _lookup_error(exc)
+        if last_error is not None:
             try:
                 candidates, _trail = collector(doi)
                 return list(candidates or ()), None
             except Exception as exc:  # noqa: BLE001
                 return [], _lookup_error(exc)
-        except Exception as exc:  # noqa: BLE001
-            return [], _lookup_error(exc)
 
     try:
         result = chain.lookup(doi, item_id=str(item_id))
@@ -725,53 +875,45 @@ def _expand_landing(downloader, candidate, url: str, outcome, *,
     return rows
 
 
-def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend) -> dict:
-    """按候选顺序取第一个能下载且双重校验通过的 PDF。
+def _new_mirror_state() -> dict:
+    return {"tried": set(), "expanded": set(), "worst": None, "budget": MAX_MIRRORS}
 
-    候选队列可被**一次**落地页展开追加（``citation_pdf_url`` 等），但总尝试数
-    始终受 :data:`MAX_MIRRORS` 约束，且展开产物绝不会再被展开。
+
+def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
+                 validator_backend, target):
+    """按顺序尝试候选，成功即返回结果字典；全部失败返回 ``None``。
+
+    ``state`` 跨阶段共享 ``tried`` / ``expanded`` / ``worst`` / ``budget``，
+    因此"快车道 + 回退"两段加起来仍然只花 ``MAX_MIRRORS`` 次尝试。
     """
-    if chain is None or downloader is None:
-        return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
-                "detail": "未配置检索链或下载器"}
-
-    candidates, fetch_error = _collect_candidates(chain, record.doi, item_id)
-    if fetch_error is not None:
-        return fetch_error
-    if not candidates:
-        return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
-                "detail": "所有检索源都没有给出可下载的开放获取候选"}
-
-    target, _bib = resolve_work_target(record)
-    pending = list(candidates[:MAX_MIRRORS])
-    tried = set()
-    expanded = set()
-    worst = None
     index = 0
-    while index < len(pending) and index < MAX_MIRRORS:
+    while index < len(pending) and state["budget"] > 0:
         candidate = pending[index]
         index += 1
         url = getattr(candidate, "url", "") or ""
-        if not url or url in tried:
+        if not url or url in state["tried"]:
             continue
-        tried.add(url)
+        state["tried"].add(url)
+        state["budget"] -= 1
         source = getattr(candidate, "source", "generic_open_pdf")
         try:
             outcome = downloader.download(job_id=_job_of(item_id), item_id=item_id,
                                           library_id=_library_of(db, item_id),
                                           doi=record.doi, url=url, source=source)
         except Exception as exc:  # noqa: BLE001 - 单个镜像异常换下一个
-            worst = _pick_failure(worst, {"code": "E_DOWNLOAD",
-                                          "detail": "%s: %s" % (type(exc).__name__, exc)})
+            state["worst"] = _pick_failure(state["worst"],
+                                           {"code": "E_DOWNLOAD",
+                                            "detail": "%s: %s" % (type(exc).__name__, exc)})
             _record_failure(db, item_id, source, url, "E_DOWNLOAD")
             continue
         if not outcome.ok or not outcome.path:
-            worst = _pick_failure(worst, {"code": outcome.code,
-                                          "detail": outcome.reason or outcome.code})
+            state["worst"] = _pick_failure(state["worst"],
+                                           {"code": outcome.code,
+                                            "detail": outcome.reason or outcome.code})
             # 公开落地页返回 200 HTML：读一次，把里面的 PDF 直链排到队尾。
             for extra in _expand_landing(downloader, candidate, url, outcome,
-                                         expanded=expanded, tried=tried):
-                if len(pending) < MAX_MIRRORS:
+                                         expanded=state["expanded"], tried=state["tried"]):
+                if len(pending) < MAX_MIRRORS and state["budget"] > 0:
                     pending.append(extra)
             continue
         validation = validate_candidate(outcome.path, target, db=db, job_item_id=item_id,
@@ -780,10 +922,69 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
             return {"ok": True, "path": outcome.path, "validation": validation}
         # 保留"已下到文件但身份存疑"的现场：方法名 + 临时文件路径，
         # 让人工核实时不必从头重下。
-        worst = _pick_failure(worst, {
+        state["worst"] = _pick_failure(state["worst"], {
             "code": validation.decision,
             "detail": "%s；已下载候选：%s" % (validation.identity.method, outcome.path)})
-    last = worst or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
+    return None
+
+
+def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend,
+                        prefetched=None, precollected=None, skip_sources=None) -> dict:
+    """按候选顺序取第一个能下载且双重校验通过的 PDF。
+
+    V2.4 的**快车道**：若批量预取给出 ``fast_candidates``（OpenAlex 官方托管
+    全文），先只试它——命中就直接归档，其余源一个都不问（单篇 ~40s → ~1.5s）。
+    快车道落空时才回退到 ``fallback_candidates`` + 其余源（``precollected`` 是
+    滑窗预取已经取回的结果，省掉主线程的等待）。
+
+    候选队列可被**一次**落地页展开追加（``citation_pdf_url`` 等），但总尝试数
+    始终受 :data:`MAX_MIRRORS` 约束，且展开产物绝不会再被展开。
+    """
+    entry = prefetched if isinstance(prefetched, dict) else {}
+    fast = list(entry.get("fast_candidates") or ())
+    collected = None if precollected is None else list(precollected)
+    if downloader is None or (chain is None and not fast and collected is None):
+        return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
+                "detail": "未配置检索链或下载器"}
+
+    target, _bib = resolve_work_target(record)
+    state = _new_mirror_state()
+
+    if fast:
+        hit = _run_mirrors(fast, state=state, record=record, item_id=item_id,
+                           downloader=downloader, db=db,
+                           validator_backend=validator_backend, target=target)
+        if hit is not None:
+            return hit
+
+    pending = list(entry.get("fallback_candidates") or ())
+    fetch_error = None
+    if collected is not None:
+        pending.extend(collected)
+    elif chain is not None:
+        others, fetch_error = _collect_candidates(chain, record.doi, item_id,
+                                                  skip_sources=skip_sources)
+        pending.extend(others)
+    if fetch_error is not None and not pending:
+        return fetch_error
+
+    # 候选的顺序信任来源：链侧已经 ``rank_candidates(normalize_candidate_urls(...))``，
+    # 预取的 fallback 也一样。这里**不再二次归一化**——落地页候选（纯 HTML）正是
+    # 归一化会丢弃的形态，而落地页轻提取还需要它。
+    if not pending:
+        if state["worst"]:
+            last = state["worst"]
+            kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
+            return {"ok": False, "kind": kind, **last}
+        return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
+                "detail": "所有检索源都没有给出可下载的开放获取候选"}
+
+    hit = _run_mirrors(pending, state=state, record=record, item_id=item_id,
+                       downloader=downloader, db=db,
+                       validator_backend=validator_backend, target=target)
+    if hit is not None:
+        return hit
+    last = state["worst"] or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
     return {"ok": False, "kind": kind, **last}
 

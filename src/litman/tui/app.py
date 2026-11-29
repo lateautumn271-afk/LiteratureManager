@@ -117,10 +117,10 @@ def _register_exit_hooks(app) -> None:
 
 
 class LitmanApp(App):
-    """LiteratureManager v2.3 工作台：DOFE 发现 + LM 下载/校验/归档一体化。"""
+    """LiteratureManager v2.4 工作台：DOFE 发现 + LM 下载/校验/归档一体化。"""
 
     CSS_PATH = "workbench.tcss"
-    TITLE = "LiteratureManager v2.3 工作台"
+    TITLE = "LiteratureManager v2.4 工作台"
     SUB_TITLE = "引文 → 确认 DOI → 合法 OA 多源 → 全库短路/下载/双重校验/自动归类"
 
     # 数字键 1–6 只在「焦点不在输入框」时切页签：用户在 Input 里打 DOI 时，

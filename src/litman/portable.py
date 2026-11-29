@@ -27,6 +27,11 @@ SENSITIVE_KEY = re.compile(r"(api[_-]?key|apikey|token|secret|password|passwd|cr
 # ADR-0003: 两段式（人工在中间看一次）或无人值守（只跑受控自动段）。
 WORKFLOW_MODES = ("two-stage", "unattended")
 
+# V2.4-T1：查源滑窗预取并发度（1..8，默认 4）。
+PREFETCH_DEFAULT = 4
+PREFETCH_MIN = 1
+PREFETCH_MAX = 8
+
 _PROXY_SCHEME = re.compile(r"^https?://", re.I)
 
 # 来源名 / 目录名的形状。这里刻意复制一份而不是从 acquisition 导入：
@@ -140,6 +145,23 @@ def normalize_workflow_mode(value) -> str:
     return mode
 
 
+def normalize_prefetch_concurrency(value) -> int:
+    """校验查源并发度（1..8）；非法值直接报错，不悄悄改成默认值。"""
+    if isinstance(value, bool):
+        raise PortableError("E_CONFIG_PREFETCH_CONCURRENCY",
+                            "prefetch_concurrency must be an int in 1..8")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_PREFETCH_CONCURRENCY",
+                            "prefetch_concurrency must be an int in 1..8") from None
+    if not PREFETCH_MIN <= number <= PREFETCH_MAX:
+        raise PortableError("E_CONFIG_PREFETCH_CONCURRENCY",
+                            "prefetch_concurrency must be in %d..%d"
+                            % (PREFETCH_MIN, PREFETCH_MAX))
+    return number
+
+
 def normalize_proxy_url(value) -> str | None:
     """规范化共享代理地址；空值表示跟随系统代理。
 
@@ -177,11 +199,14 @@ class PortableConfig:
     # V2.3-T1：内置源的停用名单 + 已启用的自定义来源名单。默认空 → 旧配置平滑兼容。
     disabled_sources: list = field(default_factory=list)
     enabled_custom_sources: list = field(default_factory=list)
+    # V2.4-T1：滑窗预取并发度（只影响"查源"这一步，下载与归档仍是单线程）。
+    prefetch_concurrency: int = PREFETCH_DEFAULT
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
+        self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
         locked = [name for name in self.enabled_custom_sources
@@ -195,6 +220,7 @@ class PortableConfig:
         """落盘/使用前再验一次，防住构造后直接改字段的调用方。"""
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
+        self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
         locked = [name for name in self.enabled_custom_sources
@@ -218,6 +244,7 @@ class PortableConfig:
             "proxy_url": self.proxy_url,
             "disabled_sources": list(self.disabled_sources),
             "enabled_custom_sources": list(self.enabled_custom_sources),
+            "prefetch_concurrency": self.prefetch_concurrency,
         }
 
     @classmethod
@@ -236,6 +263,7 @@ class PortableConfig:
             proxy_url=data.get("proxy_url"),
             disabled_sources=list(data.get("disabled_sources") or []),
             enabled_custom_sources=list(data.get("enabled_custom_sources") or []),
+            prefetch_concurrency=data.get("prefetch_concurrency", PREFETCH_DEFAULT),
         )
 
 

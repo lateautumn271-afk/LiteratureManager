@@ -250,13 +250,17 @@ def validate_pdf_technical(pdf_path, *, backend=None, scale: float = RENDER_SCAL
                 suspicious = True
 
         status = "SUSPICIOUS_CONTENT" if suspicious else "OK"
-        sample_start = texts.get(0, "")[:1500]
-        sample_end = texts.get(pages - 1, "")[:800] if pages > 1 else ""
+        # 采样只取“可读正文区”：完整首页 + 第 2 页前部。
+        # 绝不能拼接末页（pages - 1），因为末页几乎总是参考文献区，
+        # 其中的被引 DOI 会被下游 identity 判定为“本文 DOI”从而误杀成 CONFLICT。
+        sample_parts = [texts.get(0, "")[:3500]]
+        if pages > 1:
+            sample_parts.append(texts.get(1, "")[:1500])
         return TechResult(
             status=status, page_count=pages, has_text_layer=has_text,
             is_image_scan=is_image_scan, anomalies=sorted(set(anomalies)),
             metadata={k: v for k, v in meta.items() if v},
-            text_sample=(sample_start + "\n" + sample_end).strip()[:4000],
+            text_sample="\n".join(sample_parts).strip()[:5000],
             sha256=digest, backend=backend.name, detail="rendered %d pages" % rendered,
         )
     finally:

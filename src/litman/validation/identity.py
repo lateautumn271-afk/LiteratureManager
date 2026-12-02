@@ -148,6 +148,41 @@ def has_chapter_marker(text: str) -> bool:
     return bool(CHAPTER.search(text or ""))
 
 
+# arXiv 预印本首页左侧的竖排水印不是 DOI 形式，而是 `arXiv:2103.12345v1 [cs.CL] 15 Mar 2021`。
+# 目标 DOI 为 `10.48550/arXiv.<id>` 时，这个侧栏编号是"就是这一篇"的直接证据，
+# 但 `extract_dois()` 只认 `10.x/y` 形式，抓不到它 —— 于是真论文被判成 CONFLICT。
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.I)
+_ARXIV_VERSION_RE = re.compile(r"v\d+$", re.I)
+
+
+def arxiv_id_of(doi: str | None) -> str | None:
+    """从 `10.48550/arXiv.2103.12345v2` 里取出裸编号（去版本号）。"""
+    match = _ARXIV_DOI_RE.match((doi or "").strip())
+    if not match:
+        return None
+    identifier = _ARXIV_VERSION_RE.sub("", match.group(1).strip())
+    return identifier or None
+
+
+def arxiv_sidebar_match(corpus: str, doi: str | None) -> str | None:
+    """在正文里找"**本目标**的 arXiv 编号"的侧栏/链接写法；命中则返回原文片段。
+
+    只匹配目标自己的编号，不做"抽出任意 arXiv id"——否则正文顺带提到别人的
+    预印本编号（`as shown in arXiv:2401.99999`）就会造成假阳性。
+    """
+    identifier = arxiv_id_of(doi)
+    if not identifier or not corpus:
+        return None
+    body = re.escape(identifier)
+    pattern = re.compile(
+        r"arxiv\s*:\s*" + body + r"(?:v\d+)?"                      # 左侧竖排水印
+        + r"|arxiv\.org/(?:abs|pdf)/" + body + r"(?:v\d+)?"        # 页脚 / 超链接
+        + r"|10\.48550/arxiv\." + body + r"(?:v\d+)?",             # 显式 DOI 写法
+        re.I)
+    match = pattern.search(corpus)
+    return match.group(0) if match else None
+
+
 def _corpus(metadata: dict, text_sample: str) -> str:
     parts = [str(value) for value in (metadata or {}).values() if value]
     parts.append(text_sample or "")
@@ -169,6 +204,9 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
         parsed = extract_editions(str(target.edition))
         target_edition = parsed[0] if parsed else None
 
+    # arXiv 侧栏编号：只在目标本身是 `10.48550/arXiv.<id>` 时才查，见 arxiv_sidebar_match。
+    arxiv_sidebar = arxiv_sidebar_match(corpus, target_doi) if target_doi else None
+
     # Compare the title against the metadata title and against each short line,
     # then keep the best score: comparing against the whole page would dilute it.
     candidates = []
@@ -184,7 +222,8 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
             candidates.append(line)
     # 长标题在首页常被折成 2–3 行；只比对单行会把分数砍半，因此再追加
     # 连续 2 行 / 3 行的空格拼接窗口（单窗 <= 400 字符，避免把整段正文拼进来）。
-    head_lines = page_lines[:40]
+    # V2.6.1：HAL / SSRN / 期刊封面页会把正标题挤到第 2 页，40 行不够，放宽到 80 行。
+    head_lines = page_lines[:80]
     for size in (2, 3):
         for start in range(0, len(head_lines) - size + 1):
             window = " ".join(head_lines[start:start + size])
@@ -193,11 +232,12 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
 
     # 逐词换行排版（Elsevier 首页常见：`Winners\n and\n losers\n in\n a\n long-term`）
     # 会让上面 2–3 行窗口只凑到 3 个词，标题分数被稀释成 0.17。这里按**词**而非
-    # 按行滑窗：取首页前 1500 字符的词序列（上限 220 词），用目标标题的词数 n
+    # 按行滑窗：取首页前 3500 字符的词序列（上限 350 词），用目标标题的词数 n
     # 与 n+2（容忍连字符/上标把词拆开）做局部连续窗口，取最大相似度。
+    # V2.6.1：1500 字符 / 220 词只能覆盖到封面页，第 2 页的正标题根本进不了窗口。
     target_word_count = len(_words(target.title or ""))
     if target_word_count >= 4:
-        head_words = _words((text_sample or "")[:1500])[:220]
+        head_words = _words((text_sample or "")[:3500])[:350]
         if head_words:
             for size in (target_word_count, target_word_count + 2):
                 if size > len(head_words):
@@ -228,7 +268,8 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                    "year": target.year, "first_author_family": target.first_author_family},
         "extracted": {"dois": dois, "isbns": isbns, "editions": editions,
                       "chapter_marker": chapter, "page_count": page_count,
-                      "has_text_layer": has_text_layer},
+                      "has_text_layer": has_text_layer,
+                      "arxiv_sidebar": arxiv_sidebar},
         "fields": {"title_similarity": round(title_score, 4),
                    "title_threshold": TITLE_MATCH_THRESHOLD,
                    "author_family_found": author_hit, "year_found": year_hit,
@@ -242,7 +283,9 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
         return IdentityResult("INSUFFICIENT_EVIDENCE", evidence)
 
     # --- conflicts first: a conflict is never downgraded to "match" -----------
-    if target_doi and dois and target_doi not in dois:
+    # 但 arXiv 侧栏编号命中时不存在"冲突"：PDF 首页明确写着本目标的编号，
+    # 其余抓到的 DOI 只可能是版后正式 DOI（同一篇）或页脚杂项。
+    if target_doi and dois and target_doi not in dois and not arxiv_sidebar:
         # 唯一例外：提取到的**全部**是数据集/软件仓储 DOI，而目标本身不是——
         # 封面页把"论文 DOI + 配套数据 DOI"都印上了，不能因此判成两篇论文。
         only_repositories = all(is_data_repository_doi(found) for found in dois)
@@ -281,6 +324,10 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
     # --- positive identification ---------------------------------------------
     if target_doi and target_doi in dois:
         evidence["reason"] = "doi_match"
+        return IdentityResult("MATCHED_BY_DOI", evidence)
+
+    if arxiv_sidebar:
+        evidence["reason"] = "arxiv_sidebar_match"
         return IdentityResult("MATCHED_BY_DOI", evidence)
 
     title_ok = title_score >= TITLE_MATCH_THRESHOLD

@@ -1420,6 +1420,14 @@ def _openalex_escape(text: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[,:"()]', ' ', text or '')).strip()
 
 
+# Crossref 的刊名里既有 HTML 实体也有排版用的不换行空格：`Journal of&nbsp;Ecology`。
+# `html.unescape` 只把 `&nbsp;` 换成 U+00A0，仍是"非 ASCII 空格"，直接进刊名键
+# 会让包含/缩写判定看到两个不同的字符串。
+def _clean_venue(value) -> str:
+    text = html.unescape(re.sub(r'<[^>]*>', ' ', str(value or '')))
+    return re.sub(r'\s+', ' ', text).strip()
+
+
 def crossref_to_candidate(item: dict) -> dict:
     years = []
     for field in ('published', 'published-print', 'published-online', 'issued'):
@@ -1431,12 +1439,17 @@ def crossref_to_candidate(item: dict) -> dict:
     short = item.get('short-container-title') or []
     if isinstance(short, str):
         short = [short]
+    # V2.6.1：Crossref 的刊名里带 HTML 实体（`Journal of&nbsp;Ecology`、
+    # `Geophysical Research Letters &amp; ...`）。不反转义的话，norm() 之后
+    # 会残留 `&amp;` 之类的噪声词，journal_matches 的包含/缩写判定直接失效。
+    venue = _clean_venue((item.get('container-title') or [''])[0])
+    short_venue = _clean_venue(short[0] if short else '')
     return dict(doi=tidy_doi(item.get('DOI', '')),
                 title=html.unescape(re.sub(r'<[^>]*>', ' ', title)),
                 year=years[0] if years else None, years=sorted(set(years)),
                 authors=authors, source='Crossref', kind=item.get('type', ''),
-                venue=(item.get('container-title') or [''])[0],
-                short_venue=(short[0] if short else ''),
+                venue=venue,
+                short_venue=short_venue,
                 publisher=item.get('publisher', ''),
                 volume=item.get('volume',''), issue=item.get('issue',''), page=item.get('page',''))
 
@@ -1469,12 +1482,23 @@ def openalex_to_candidate(item: dict) -> dict:
     authors = [((a.get('author') or {}).get('display_name') or '').strip()
                for a in (item.get('authorships') or []) if isinstance(a, dict)]
     venue = ((item.get('primary_location') or {}).get('source') or {}).get('display_name') or ''
+    # V2.6.1：OpenAlex 的卷/期/页在结构化字段 `biblio` 里（不是顶层），
+    # 不取出来的话无标题书目定位的 volume_page_match 永远返回 False。
+    biblio = item.get('biblio') if isinstance(item.get('biblio'), dict) else {}
+    volume = str(biblio.get('volume') or '').strip()
+    issue = str(biblio.get('issue') or '').strip()
+    first_page = str(biblio.get('first_page') or '').strip()
+    last_page = str(biblio.get('last_page') or '').strip()
+    if first_page and last_page and first_page != last_page:
+        page = f'{first_page}-{last_page}'
+    else:
+        page = first_page or last_page
     return dict(doi=tidy_doi(raw_doi),
                 title=html.unescape(re.sub(r'<[^>]*>', ' ', item.get('title') or '')).strip().rstrip('.'),
                 year=year, years=[year] if isinstance(year, int) else [],
                 authors=[a for a in authors if a], source='OpenAlex',
                 kind=item.get('type') or '', venue=venue, publisher='',
-                volume='', issue='', page='')
+                volume=volume, issue=issue, page=page)
 
 
 def semantic_scholar_to_candidate(item: dict) -> dict:
@@ -2068,11 +2092,37 @@ class ApiClient:
         if ref.year:
             filters.append(f'publication_year:{int(ref.year) - 1}|{int(ref.year)}|{int(ref.year) + 1}')
         params = {'filter': ','.join(filters), 'per-page': 10,
-                  'select': 'doi,title,publication_year,type,authorships,primary_location'}
+                  'select': 'doi,title,publication_year,type,authorships,primary_location,biblio'}
         if self.email:
             params['mailto'] = self.email
         data = self.get('https://api.openalex.org/works', params, timeout=self.search_timeout,
                         attempts=self.search_attempts,
+                        headers_extra=_openalex_headers())
+        return [openalex_to_candidate(x) for x in data.get('results') or [] if isinstance(x, dict)]
+
+    def openalex_bibliographic_locator(self, ref: Reference) -> list[dict]:
+        """无标题条目的 OpenAlex 结构化书目定位（卷 + 起始页 + 年份窗口）。
+
+        这条路径比 Crossref 的 `query.bibliographic` 自由文本检索精确得多：
+        `biblio.volume` / `biblio.first_page` 是**字段级过滤**，不是相关度打分，
+        卷 + 起始页在期刊内几乎唯一，配 ±1 年窗口后误召率极低，且不需要标题。
+        """
+        if not (ref.volume and ref.pages):
+            return []
+        volume = _openalex_escape(str(ref.volume))
+        page = _openalex_escape(str(first_page(ref.pages)))
+        if not volume or not page:
+            return []
+        filters = [f'biblio.volume:{volume}', f'biblio.first_page:{page}']
+        if ref.year:
+            year = int(ref.year)
+            filters.append(f'publication_year:{year - 1}|{year}|{year + 1}')
+        params = {'filter': ','.join(filters), 'per-page': 25,
+                  'select': 'doi,title,publication_year,type,authorships,primary_location,biblio'}
+        if self.email:
+            params['mailto'] = self.email
+        data = self.get('https://api.openalex.org/works', params,
+                        timeout=self.search_timeout, attempts=self.search_attempts,
                         headers_extra=_openalex_headers())
         return [openalex_to_candidate(x) for x in data.get('results') or [] if isinstance(x, dict)]
 
@@ -2234,13 +2284,16 @@ def _candidate_sources(ref: Reference, client: ApiClient, use_datacite: bool = T
 
 def _resolve_bibliographic(ref: Reference, client: ApiClient,
                            candidate_callback=None) -> Result:
-    """无标题条目：用"作者 + 期刊 + 卷 + 起始页 + 年"坐标查 Crossref / Europe PMC。
+    """无标题条目：用"作者 + 期刊 + 卷 + 起始页 + 年"坐标查 OpenAlex / Crossref / Europe PMC。
 
-    只做两次定向查询，不做模糊标题检索——没有标题就没有模糊检索的输入。
+    只做定向坐标查询，不做模糊标题检索——没有标题就没有模糊检索的输入。
+    OpenAlex 排第一：它对卷/首页是**字段级 filter**（不是相关度打分），
+    命中即高置信；Crossref / Europe PMC 作为回退。
     """
     errors: list[str] = []
     rated: list[dict] = []
     sources = (
+        ('OpenAlex 书目定位', getattr(client, 'openalex_bibliographic_locator', None)),
         ('Crossref 书目定位', getattr(client, 'crossref_bibliographic_locator', None)),
         ('Europe PMC 书目定位', getattr(client, 'europepmc_bibliographic_locator', None)),
     )

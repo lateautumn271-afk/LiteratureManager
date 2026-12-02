@@ -175,7 +175,12 @@ class KeepAlivePool:
                 response = conn.getresponse()
                 body = response.read(max_bytes) if max_bytes else response.read()
                 resp_headers = {k.casefold(): v for k, v in response.getheaders()}
-                if response.will_close or resp_headers.get("connection", "").casefold() == "close":
+                # `read(max_bytes)` 只取前 max_bytes：正文没读完就还池，剩余字节会
+                # 被下一次请求当成"响应头"读走，整条连接从此错位（假 BadStatusLine /
+                # 直接返回上一份 HTML）。所以"读完"是还池的必要条件，不只是 will_close。
+                drained = bool(getattr(response, "isclosed", lambda: True)())
+                if (not drained or response.will_close
+                        or resp_headers.get("connection", "").casefold() == "close"):
                     _safe_close(conn)
                 else:
                     self._put(key, conn)

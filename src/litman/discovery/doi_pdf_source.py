@@ -211,21 +211,41 @@ def _fill_with_grobid(pdf_grobid, entries, parsed: list[dict], base: str) -> boo
 def _build_ref(core_mod, pdf_grobid, pdf_title, idx: int, entry, fields: dict) -> PdfRef:
     """把一条切分结果 + GROBID 字段合成 PdfRef。"""
     raw = entry.text
+    fields = fields or {}
     title, source = pdf_title.pick_title(raw, fields.get('title') or '')
     if not title:
         title, source = '', 'none'
     kind = pdf_grobid.classify_kind(raw, fields.get('kind') or 'other')
     authors = fields.get('authors') or []
+    author = authors[0] if authors else ''
+    year, journal = fields.get('year'), fields.get('journal') or ''
+    volume, pages = fields.get('volume') or '', fields.get('pages') or ''
+    if not fields:
+        # 无 GROBID（未启动 / use_grobid=False）时的降级：用 DOFE 自己的解析器回填
+        # 作者/年份/刊名/卷/页。题名仍由 pick_title 决定、tier 口径不变，
+        # 这里只补"检索需要但 pick_title 不管"的字段。
+        try:
+            fallback = core_mod.make_reference(str(idx), raw)
+        except Exception:                      # noqa: BLE001 - 解析失败就保持空字段
+            fallback = None
+        if fallback is not None:
+            author = author or fallback.author or ''
+            year = year if year is not None else fallback.year
+            journal = journal or fallback.journal or ''
+            volume = volume or fallback.volume or ''
+            pages = pages or fallback.pages or ''
+    # 题名里的 arXiv 编号转官方 DOI：预印本条目因此能走 DOI 直查，而不是模糊检索。
+    embedded = core_mod.with_arxiv_dois(core_mod.extract_dois(raw), raw, limit=3)
     ref = core_mod.Reference(
         number=str(idx),
         raw=raw,
         title=title,
-        author=(authors[0] if authors else ''),
-        year=fields.get('year'),
-        embedded_dois=core_mod.extract_dois(raw)[:3],
-        journal=fields.get('journal') or '',
-        volume=fields.get('volume') or '',
-        pages=fields.get('pages') or '',
+        author=author,
+        year=year,
+        embedded_dois=embedded,
+        journal=journal,
+        volume=volume,
+        pages=pages,
         kind=kind,
     )
     return PdfRef(ref=ref, raw=raw, tier=_tier(title, source, raw),

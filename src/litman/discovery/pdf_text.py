@@ -99,27 +99,14 @@ def read_lines(pdf_path: str | pathlib.Path, *, max_pages: int | None = None,
     return out
 
 
-def _split_at_edges(spans: list[dict], edges: list[float]) -> list[list[dict]]:
-    """横跨栏边沿的行要在边沿处断开，否则左栏条目会和右栏正文粘成一句。"""
-    if not edges:
-        return [spans]
-    segments: list[list[dict]] = [[spans[0]]]
-    for prev, cur in zip(spans, spans[1:]):
-        crosses = any(prev["bbox"][0] < e <= cur["bbox"][0] for e in edges)
-        if crosses and cur["bbox"][0] - prev["bbox"][2] > 8:
-            segments.append([cur])
-        else:
-            segments[-1].append(cur)
-    return segments
-
-
-def _col_index(x0: float, edges: list[float]) -> int:
-    """按栏边沿判栏号：取最后一个「不超过 x0 一点」的边沿。"""
-    idx = 0
-    for i, edge in enumerate(edges):
-        if x0 + 6 >= edge:
-            idx = i
-    return idx
+# 栏间距下限（占页宽比例）。三栏排版实测窄到 17%：
+#   * Trends in Genetics：页宽 602.9pt、栏距 180.0pt（29.9%，刚好卡在旧的 30% 门槛外
+#     0.87pt，整页判成单栏）；
+#   * Science 三栏：页宽 593pt、栏距 114pt（19.2%，旧门槛 25%/30% 完全漏检）。
+# 17% 仍然远大于 8–25pt 的悬挂缩进（595pt 页面上约 1.3%–4.2%），不会把缩进当栏。
+_COL_GAP_RATIO = 0.17
+# 首栏到次栏的最小距离略宽一点，避免把「首行缩进」形成的第一个小峰当成新栏。
+_FIRST_GAP_RATIO = 0.18
 
 
 def _split_at_edges(spans: list[dict], edges: list[float]) -> list[list[dict]]:
@@ -129,7 +116,9 @@ def _split_at_edges(spans: list[dict], edges: list[float]) -> list[list[dict]]:
     segments: list[list[dict]] = [[spans[0]]]
     for prev, cur in zip(spans, spans[1:]):
         crosses = any(prev["bbox"][0] < e <= cur["bbox"][0] for e in edges)
-        if crosses and cur["bbox"][0] - prev["bbox"][2] > 8:
+        # 缝宽阈值 4.0pt：Trends in Genetics 的栏缝只有 7.8pt，旧的 8pt 门槛
+        # 会把跨栏的两段粘成一句；而同一行内的词间空格远小于 4pt。
+        if crosses and cur["bbox"][0] - prev["bbox"][2] > 4.0:
             segments.append([cur])
         else:
             segments[-1].append(cur)
@@ -148,29 +137,33 @@ def _col_index(x0: float, edges: list[float]) -> int:
 def _column_edges(block_x0, width: float, max_cols: int = 4) -> list[float]:
     """用 block 左端峰值求各栏起笔位置；单栏返回空列表。
 
-    不能只取「两个峰」——三栏版面（部分 Nature/Science 排版）需要多个边沿，
+    不能只取「两个峰」——三栏版面（部分 Nature/Science/Trends 排版）需要多个边沿，
     也不能用单链聚类（连续 x0 会被串成一类）。
     """
     xs = [x for x in block_x0 if x >= 15]          # <15pt 多是页码/水印
     if len(xs) < 6:
         return []
     peaks = Counter(round(x / 6) * 6 for x in xs)
-    floor = max(3, int(len(xs) * 0.15))
+    floor = max(2, int(len(xs) * 0.10))
     strong = sorted(x for x, n in peaks.items() if n >= floor)
     if not strong:
         return []
     edges = [strong[0]]
     for x in strong[1:]:
-        # 相邻缩进（8pt 级）不能当成新栏；真实栏间距至少 0.25 页宽
-        if x - edges[-1] > width * 0.25 and x - edges[0] > width * 0.3:
+        # 相邻缩进（8–25pt 级）不能当成新栏；真实栏间距至少 17% 页宽
+        if x - edges[-1] > width * _COL_GAP_RATIO and x - edges[0] > width * _FIRST_GAP_RATIO:
             edges.append(x)
         if len(edges) >= max_cols:
             break
     return edges if len(edges) >= 2 else []
 
 
-def _edges_from_spans(xs: list[float], width: float) -> list[float]:
-    """block 无法分栏时的兜底：直接在 span 左端直方图上找两个峰。"""
+def _edges_from_spans(xs: list[float], width: float, max_cols: int = 4) -> list[float]:
+    """block 无法分栏时的兜底：直接在 span 左端直方图上找最多 ``max_cols`` 个峰。
+
+    原实现只找 ``[left, right]`` 两栏，三栏页面上跨栏 block 会退化成"只有两栏"，
+    兜底等于失效；这里按同一 17% 步进找齐多栏。
+    """
     xs = [x for x in xs if x >= 15]
     if len(xs) < 40:
         return []
@@ -179,9 +172,13 @@ def _edges_from_spans(xs: list[float], width: float) -> list[float]:
     strong = sorted(x for x, n in peaks.items() if n >= floor)
     if len(strong) < 2:
         return []
-    left = strong[0]
-    right = next((x for x in strong[1:] if x - left > width * 0.3), None)
-    return [left, right] if right is not None else []
+    edges = [strong[0]]
+    for x in strong[1:]:
+        if x - edges[-1] > width * _COL_GAP_RATIO:
+            edges.append(x)
+        if len(edges) >= max_cols:
+            break
+    return edges if len(edges) >= 2 else []
 
 
 def column_split(lines: list[Line]) -> list[Line]:

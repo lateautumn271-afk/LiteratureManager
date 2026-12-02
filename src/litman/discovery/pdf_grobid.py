@@ -68,7 +68,12 @@ def _pages(bibl) -> str:
 
 def _authors(bibl) -> list[str]:
     out: list[str] = []
-    for author in bibl.findall('.//tei:analytic/tei:author', NS):
+    nodes = bibl.findall('.//tei:analytic/tei:author', NS)
+    if not nodes:
+        # ICML / ML 会议 / 图书 / 技术报告的引文把题名和作者全写在 <monogr> 下，
+        # <analytic> 为空。只看 analytic 会让这类条目整条丢作者（实测 72% 落到 C 档）。
+        nodes = bibl.findall('.//tei:monogr/tei:author', NS)
+    for author in nodes:
         surname = _text(author, 'tei:persName/tei:surname')
         forenames = [(_text(f, '.') or '') for f in author.findall('tei:persName/tei:forename', NS)]
         if surname:
@@ -135,6 +140,29 @@ def _tei_kind(bibl) -> str:
     return 'other'
 
 
+# 题名尾巴上粘连的预印本噪声：``. CoRR, abs/1409.0473`` / ``arXiv:1409.0473``。
+# 只认带标记的形式——光秃秃的 "1409.0473" 不足以判定是编号还是标题里的数字。
+_ARXIV_TAIL_RE = re.compile(
+    r'(?:\s*[.,;:]\s*)?(?:CoRR\s*,?\s*abs/|arXiv\s*:\s*|arxiv\.org/abs/)'
+    r'(\d{4}\.\d{4,5})(?:v\d+)?\s*$', re.I)
+
+
+def _clean_title_tail(title: str) -> str:
+    """去掉题名尾部粘连的 arXiv / CoRR 编号（最多清两层，防脏数据叠两遍）。"""
+    text = title or ''
+    for _ in range(2):
+        cleaned = _ARXIV_TAIL_RE.sub('', text).strip()
+        if cleaned == text:
+            break
+        text = cleaned
+    return text
+
+
+def _same_text(left: str, right: str) -> bool:
+    """两段文本是否只是大小写/空白差异（用来判断 journal 是不是题名的重复）。"""
+    return ' '.join((left or '').split()).casefold() == ' '.join((right or '').split()).casefold()
+
+
 def _bibl_to_ref(bibl) -> dict:
     date = bibl.find('.//tei:imprint/tei:date', NS)
     year = (date.get('when') if date is not None else '') or \
@@ -152,11 +180,26 @@ def _bibl_to_ref(bibl) -> dict:
             break
     if not raw:                      # 没有原始串时用标题拼一个，至少能判类型
         raw = _text(bibl, './/tei:analytic/tei:title') or _text(bibl, './/tei:monogr/tei:title')
+    # 题名：analytic 优先；为空时回退 monogr（会议论文/书/技术报告都把题名放这里）。
+    # 一旦题名取自 monogr，journal 就不能再填同一个书名——那会让下游把书名当刊名，
+    # 拼出"书名 + 书名"的检索式。
+    title = _text(bibl, './/tei:analytic/tei:title[@level="a"]') or \
+        _text(bibl, './/tei:analytic/tei:title')
+    journal = _text(bibl, './/tei:monogr/tei:title[@level="j"]')
+    if not title:
+        book_title = _text(bibl, './/tei:monogr/tei:title[@level="m"]')
+        title = _clean_title_tail(book_title or _text(bibl, './/tei:monogr/tei:title'))
+    if not journal:
+        # 兜底刊名同样要清 arXiv 尾巴，否则"题名已清、刊名还脏"会拼出重复检索式。
+        monogr_title = _clean_title_tail(_text(bibl, './/tei:monogr/tei:title'))
+        journal = '' if _same_text(monogr_title, title) else monogr_title
+    elif _same_text(journal, title):
+        journal = ''
     return dict(
         kind=classify_kind(raw, _tei_kind(bibl)),
         authors=_authors(bibl),
-        title=_text(bibl, './/tei:analytic/tei:title[@level="a"]') or _text(bibl, './/tei:analytic/tei:title'),
-        journal=_text(bibl, './/tei:monogr/tei:title[@level="j"]') or _text(bibl, './/tei:monogr/tei:title'),
+        title=title,
+        journal=journal,
         year=int(digits) if digits else None,
         volume=_text(bibl, './/tei:imprint/tei:biblScope[@unit="volume"]'),
         issue=_text(bibl, './/tei:imprint/tei:biblScope[@unit="issue"]'),

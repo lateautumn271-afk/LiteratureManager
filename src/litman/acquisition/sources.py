@@ -438,6 +438,28 @@ def _with_url(candidate: Candidate, url: str, note: str) -> Candidate:
                          doi=getattr(candidate, "doi", None), note=note)
 
 
+# 补充材料（supplementary / supporting information）不是正文：下下来只会
+# 换来 INVALID_PDF，甚至 HTTP_202。figshare 是这类附件最常见的托管地。
+_SUPPLEMENT_HOSTS = ("figshare.com",)
+_SUPPLEMENT_PATH_MARKERS = ("supplementary_data", "supplemental_material",
+                            "supporting_information")
+
+
+def _is_supplementary_asset(url: str) -> bool:
+    """URL 是否明显指向 figshare 上的补充材料（只看路径标记，不猜）。"""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return False
+    host = (parts.hostname or "").casefold()
+    if not host:
+        return False
+    if not any(host == domain or host.endswith("." + domain) for domain in _SUPPLEMENT_HOSTS):
+        return False
+    path = (parts.path or "").casefold()
+    return any(marker in path for marker in _SUPPLEMENT_PATH_MARKERS)
+
+
 def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LANDING_SKIP) -> list:
     """落地页 → PDF 直链；无法归一化的纯 HTML 落地页在多源聚合中直接丢弃。
 
@@ -448,6 +470,8 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
         url = sanitize_url(getattr(candidate, "url", "") or "")
         if not url:
             continue
+        if _is_supplementary_asset(url):
+            continue       # 附件不是正文，试了只会拿到 HTTP_202 / INVALID_PDF
         direct, note = _normalize_one(url)
         if direct != url:
             normalized.append(_with_url(candidate, direct, note or getattr(candidate, "note", "")))
@@ -470,16 +494,24 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
 
 
 def candidate_priority(candidate) -> int:
-    """0=开放仓储直链，1=机构库/其它开放源，2=聚合站与高风控出版商。"""
+    """-1=OpenAlex 官方托管全文，0=开放仓储直链，1=机构库/其它开放源，2=聚合站与高风控出版商。
+
+    V2.5 的唯一变更是把 ``content.openalex.org`` 单列到 ``-1``：它是"一次 GET
+    就出 PDF"的官方托管，必须严格高于欧洲 PMC / arXiv / PMC——这三者仍是 0，
+    保持既有排序契约（欧洲 PMC 的 ``ptpmcrender.fcgi`` 仍会被试，只是不再抢在
+    官方托管之前）。
+    """
     note = (getattr(candidate, "note", "") or "").casefold()
-    if note in ("pmc_pdf", "arxiv_pdf", "openalex_content_pdf"):
-        return 0
     host = _url_host(getattr(candidate, "url", "") or "")
-    if _host_is(host, "europepmc.org") or _host_is(host, "arxiv.org"):
+    if note == "openalex_content_pdf" or _host_is(host, OPENALEX_CONTENT_HOST):
+        return -1
+    if note in ("pmc_pdf", "arxiv_pdf"):
+        return 0
+    if _host_is(host, "europepmc.org"):
+        return 0
+    if _host_is(host, "arxiv.org"):
         return 0
     if _host_is(host, "ncbi.nlm.nih.gov"):
-        return 0
-    if _host_is(host, OPENALEX_CONTENT_HOST):
         return 0
     for domain in SECONDARY_HOSTS:
         if _host_is(host, domain):

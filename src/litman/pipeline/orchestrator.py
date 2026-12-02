@@ -230,12 +230,7 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
             warnings.append("GROBID 不可用，PDF 字段退回内置解析器（已优雅降级）")
         pdf_tiers = doi_pdf_source.tier_counts(import_result)
         session.replace([entry.ref for entry in import_result.entries])
-        # 只自动检索 A 档；B/C 档留在 review，不盲目打接口。
-        for entry in session.entries:
-            tier = _tier_of_pdf_entry(import_result, entry.ref.number)
-            if tier != "A":
-                entry.status = "REVIEW"
-                entry.decision_note = "%s 档：不自动检索，需人工核对" % (tier or "C")
+        _gate_pdf_entries(session, import_result)
     else:
         text = read_text(input_path)
         session.replace(_refs_from_text(text, settings))
@@ -280,11 +275,52 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                              warnings=warnings)
 
 
+# B 档题名进入自动检索的门槛：这是"值不值得花一次接口"的**入口闸**，
+# 与 DOFE 自身 assess() 的确认门槛无关——查回来不达标的仍然进 REVIEW。
+PDF_TITLE_GATE = 0.70
+
+
 def _tier_of_pdf_entry(import_result, number: str) -> str:
     for entry in import_result.entries:
         if str(entry.ref.number) == str(number):
             return entry.tier
     return "C"
+
+
+def _title_score(title: str) -> float:
+    """pdf_title 的题名质量分（延迟导入：没有 pymupdf 的环境也能用）。"""
+    from ..discovery.pdf_title import title_score
+
+    return title_score(title or "")
+
+
+def _pdf_entry_searchable(ref, tier: str, degraded: bool) -> bool:
+    """PDF 条目是否该进自动检索（A 档以外）。
+
+    V2.5 的三条放行口径，都来自 8 学科真实 PDF 的实测漏检：
+
+    * 原文里本来就带 DOI（含 arXiv 编号转出的 DOI）——直查最便宜，绝不跳过；
+    * GROBID 降级时字段来自 DOFE 解析器，B 档题名只要非空就值得一试；
+    * 未降级但题名落到 B 档时，用 ``title_score`` 卡 0.70，垃圾题名不占接口。
+    """
+    if tier == "A":
+        return True
+    if ref.embedded_dois:
+        return True
+    if degraded:
+        return tier == "B" and bool(ref.title)
+    return tier == "B" and _title_score(ref.title) >= PDF_TITLE_GATE
+
+
+def _gate_pdf_entries(session, import_result) -> None:
+    """把不该自动检索的 PDF 条目就地置为 REVIEW（其余保持 UNSEARCHED 待检索）。"""
+    degraded = bool(getattr(import_result, "degraded", False))
+    for entry in session.entries:
+        tier = _tier_of_pdf_entry(import_result, entry.ref.number) or "C"
+        if _pdf_entry_searchable(entry.ref, tier, degraded):
+            continue
+        entry.status = "REVIEW"
+        entry.decision_note = "%s 档：不自动检索，需人工核对" % tier
 
 
 def _refs_from_text(text: str, settings: Settings) -> list:
@@ -298,11 +334,15 @@ def _refs_from_text(text: str, settings: Settings) -> list:
     refs = []
     for number, raw in entries:
         ref = dofe.make_reference(number, raw)
-        if not ref.embedded_dois:
+        found = ref.embedded_dois
+        if not found:
             found = dofe.extract_dois(raw)
-            if found:
-                ref = dofe.Reference(ref.number, ref.raw, ref.title, ref.author, ref.year,
-                                     found, ref.journal, ref.volume, ref.pages, ref.kind)
+        # arXiv 编号（arXiv:xxxx / CoRR, abs/xxxx / arxiv.org/abs/xxxx / hep-th/xxxxxxx）
+        # 转成官方 DataCite DOI 后一并作为直查入口，总数仍限 3 条。
+        found = dofe.with_arxiv_dois(found, raw, limit=3)
+        if found != ref.embedded_dois:
+            ref = dofe.Reference(ref.number, ref.raw, ref.title, ref.author, ref.year,
+                                 found, ref.journal, ref.volume, ref.pages, ref.kind)
         refs.append(ref)
     if settings.limit:
         refs = refs[:int(settings.limit)]
@@ -315,21 +355,56 @@ def _make_client(settings: Settings, proxy_url: str | None):
                            settings.cache_days, proxy_url=(proxy_url or None))
 
 
+def _resolve_one(ref, client, settings: Settings) -> tuple:
+    """单条检索（可在工作线程里跑）：只做 HTTP + 纯计算，不碰 Session。
+
+    返回 ``(result, candidates)``；异常折算成与串行路径完全相同的 Result，
+    所以并发与串行对同一条输入产出逐字段一致。
+    """
+    candidates: list = []
+
+    def collect(_number, supplied, _sink=candidates):
+        _sink[:] = list(supplied or [])
+
+    try:
+        result = dofe.resolve(ref, client, settings.use_datacite, collect)
+    except Exception as exc:  # noqa: BLE001 - 单条异常不能中断整批
+        result = dofe.Result(ref.number, "查询失败", "", None, "", ref.title, "",
+                             "%s: %s" % (type(exc).__name__, exc), ref.raw)
+    return result, candidates
+
+
 def _search_session(session: Session, client, settings: Settings) -> None:
-    """同步逐条检索（顺序执行：结果可复现，缓存与限流也更可预期）。"""
+    """逐条检索。``workers > 1`` 且 ``delay == 0`` 时并发，结果仍严格按原序落库。
+
+    V2.5：阶段一从串行改为并发（8 学科实测：44 条 PDF 引文的检索占了绝大部分
+    等待时间）。两条安全边界：
+
+    * ``delay > 0`` 或只有一条时走原串行路径——限流语义优先于速度；
+    * 工作线程**只**调 ``dofe.resolve``（HTTP + 纯计算），``session.apply`` 全部
+      回到主线程按 ``session.start()`` 的原始顺序执行，因此结果 100% 确定、
+      且不会出现 Session 的并发写。
+    """
     items = session.start()
-    for reference_id, revision, job_id, ref in items:
-        candidates: list = []
+    workers = max(1, min(8, int(getattr(settings, "workers", 4) or 4)))
+    delay = float(getattr(settings, "delay", 0.0) or 0.0)
 
-        def collect(_number, supplied, _sink=candidates):
-            _sink[:] = list(supplied or [])
-
-        try:
-            result = dofe.resolve(ref, client, settings.use_datacite, collect)
-        except Exception as exc:  # noqa: BLE001 - 单条异常不能中断整批
-            result = dofe.Result(ref.number, "查询失败", "", None, "", ref.title, "",
-                                 "%s: %s" % (type(exc).__name__, exc), ref.raw)
-        session.apply(reference_id, revision, job_id, result, candidates)
+    if len(items) > 1 and workers > 1 and delay <= 0:
+        resolved: list = []
+        with ThreadPoolExecutor(max_workers=min(len(items), workers)) as pool:
+            futures = [pool.submit(_resolve_one, item[3], client, settings) for item in items]
+            for future in futures:
+                try:
+                    resolved.append(future.result())
+                except Exception as exc:  # noqa: BLE001 - 线程内异常也绝不能中断整批
+                    resolved.append((dofe.Result("", "查询失败", "", None, "", "", "",
+                                                 "%s: %s" % (type(exc).__name__, exc), ""), []))
+        for (reference_id, revision, job_id, _ref), (result, candidates) in zip(items, resolved):
+            session.apply(reference_id, revision, job_id, result, candidates)
+    else:
+        for reference_id, revision, job_id, ref in items:
+            result, candidates = _resolve_one(ref, client, settings)
+            session.apply(reference_id, revision, job_id, result, candidates)
     session.finish()
 
 
@@ -513,13 +588,24 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         if window_queue:
             executor = ThreadPoolExecutor(max_workers=concurrency)
 
+    def _skip_for(doi: str):
+        """按条判断能否跳过预取源。
+
+        V2.5 修复的漏条根因：批量预取只要**返回非空**，旧实现就给整批条目都传
+        ``skip_sources={"openalex_content","openalex"}``。批次里没命中的 DOI
+        （实测 ``10.1038/sj.bjc.6604199``）因此被跳过单条回退，错过
+        ``content.openalex.org/W2039139796.pdf``。现在只对**确实在 prefetched 里**
+        的 DOI 跳过，其余传 None 让单条查源兜底。
+        """
+        return skip_sources if (skip_sources and doi.casefold() in prefetched) else None
+
     def _pump_window() -> None:
         while executor is not None and len(inflight) < concurrency and window_queue:
             nxt = window_queue.popleft()
             key = nxt.casefold()
             if key in inflight:
                 continue
-            inflight[key] = executor.submit(_window_fetch, chain, nxt, skip_sources)
+            inflight[key] = executor.submit(_window_fetch, chain, nxt, _skip_for(nxt))
 
     seen = set()
     pending = list(records)
@@ -565,7 +651,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                                   validator_backend=validator_backend,
                                   allow_network=allow_network, proxy_url=proxy_used,
                                   prefetched=entry_prefetch, precollected=precollected,
-                                  skip_sources=skip_sources)
+                                  skip_sources=_skip_for(record.doi))
             counts[outcome["status"]] += 1
             plan_entry = outcome.pop("plan", None)
             items.append(outcome)

@@ -124,6 +124,62 @@ def extract_dois(text: str) -> list[str]:
     return result
 
 
+# arXiv 预印本有官方 DataCite DOI（10.48550/arXiv.<id>），但引文里几乎从不写，
+# 只写编号：``arXiv:1409.0473`` / ``CoRR, abs/1409.0473`` / ``arxiv.org/abs/1409.0473``，
+# 老论文还有 ``hep-th/9901001`` 这种。能转成 DOI 就能走直查，不必靠模糊检索。
+_ARXIV_NEW_ID_RE = re.compile(
+    r'(?:arxiv\s*:\s*|arxiv\.org/(?:abs|pdf)/|corr\s*,?\s*abs/|abs/)'
+    r'(\d{4}\.\d{4,5})(?:v\d+)?', re.I)
+_ARXIV_OLD_ID_RE = re.compile(
+    r'\b([a-z][a-z\-]*(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?\b', re.I)
+ARXIV_DOI_PREFIX = '10.48550/arXiv.'
+# 这些前缀长得像老式 arXiv 分类（hep-th / math.GT），但其实是 URL 路径。
+_ARXIV_FALSE_PREFIXES = {'doi', 'dx', 'www', 'http', 'https', 'url', 'link', 'abs', 'pdf'}
+
+
+def arxiv_doi(text: str) -> list[str]:
+    """从引文里找 arXiv 编号并转成官方 DOI；去版本号，按出现顺序去重。
+
+    只认带标记的写法（``arXiv:`` / ``abs/`` / ``arxiv.org/`` / ``CoRR``），
+    避免把标题里的 "2020.1234" 之类数字误当编号。
+    """
+    result: list[str] = []
+    seen: set[str] = set()
+    normalized = normalize_input(text)
+    for pattern in (_ARXIV_NEW_ID_RE, _ARXIV_OLD_ID_RE):
+        for m in pattern.finditer(normalized):
+            ident = m.group(1).strip()
+            if not ident:
+                continue
+            # 老格式形如 "hep-th/9901001"，但同一形状也能撞上 "doi/1234567"、
+            # "www/1234567" 这类路径片段——前缀是常见路径词就直接跳过。
+            if ident.split('/', 1)[0].casefold() in _ARXIV_FALSE_PREFIXES:
+                continue
+            doi = ARXIV_DOI_PREFIX + ident
+            if doi.casefold() in seen:
+                continue
+            seen.add(doi.casefold())
+            result.append(doi)
+    return result
+
+
+def with_arxiv_dois(dois, text: str, limit: int = 3) -> list[str]:
+    """在已有 ``embedded_dois`` 之后去重追加 arXiv 官方 DOI，总数不超过 ``limit``。
+
+    追加而不是替换：引文里真写了 DOI 的时候，那个 DOI 仍然优先直查。
+    """
+    merged = list(dois or [])
+    seen = {str(doi).casefold() for doi in merged}
+    for doi in arxiv_doi(text):
+        if len(merged) >= limit:
+            break
+        if doi.casefold() in seen:
+            continue
+        seen.add(doi.casefold())
+        merged.append(doi)
+    return merged[:limit]
+
+
 TAIL_WINDOW = 2048
 
 def flatten_ref(text: str) -> str:
@@ -1459,6 +1515,15 @@ class RateGate:
             self.next_call = max(self.next_call, time.monotonic() + seconds)
 
 
+def _openalex_headers() -> dict | None:
+    """OpenAlex 付费池凭据：只在有 ``OPENALEX_API_KEY`` 时加 Authorization 头。
+
+    Key 绝不拼进 URL（会进缓存键、日志、作业记录），也不写进任何落盘文件。
+    """
+    key = os.environ.get('OPENALEX_API_KEY', '').strip()
+    return {'Authorization': 'Bearer ' + key} if key else None
+
+
 class ApiClient:
     def __init__(self, email: str, delay: float, timeout: float, cache: Path,
                  max_mib: int = 50, ttl_days: int = 30, proxy_url: str | None = None):
@@ -1598,8 +1663,9 @@ class ApiClient:
                 last_error = f'{type(e).__name__}: {str(e)[:100]}'
                 # 网络层失败（超时/DNS/TLS）一次重试足够：再等 3 秒几乎不会自愈，
                 # 却会让"找不到的文献"把整批任务拖到几分钟。
-                if attempt < 1:
-                    if self.cancel.wait(1.5 * (2 ** attempt)):
+                # V2.5：首次重试只等 0.5s（SSL 抖动多为瞬时，1.5s 是纯粹的空等）。
+                if attempt < 1 and attempt < max_attempts - 1:
+                    if self.cancel.wait(0.5 * (2 ** attempt)):
                         raise RuntimeError('任务已停止')
         raise RuntimeError(last_error or '未知网络错误')
 
@@ -1677,7 +1743,9 @@ class ApiClient:
                   'select': 'doi,title,publication_year,type,authorships,primary_location'}
         if self.email:
             params['mailto'] = self.email
-        data = self.get('https://api.openalex.org/works', params, timeout=self.search_timeout, attempts=self.search_attempts)
+        data = self.get('https://api.openalex.org/works', params, timeout=self.search_timeout,
+                        attempts=self.search_attempts,
+                        headers_extra=_openalex_headers())
         return [openalex_to_candidate(x) for x in data.get('results') or [] if isinstance(x, dict)]
 
     @property

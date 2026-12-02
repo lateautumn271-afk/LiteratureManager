@@ -187,8 +187,16 @@ def _bibl_to_ref(bibl) -> dict:
         _text(bibl, './/tei:analytic/tei:title')
     journal = _text(bibl, './/tei:monogr/tei:title[@level="j"]')
     if not title:
-        book_title = _text(bibl, './/tei:monogr/tei:title[@level="m"]')
-        title = _clean_title_tail(book_title or _text(bibl, './/tei:monogr/tei:title'))
+        # 只认 @level="m"（书/会议/报告名）或不带 level 的 monogr 题名：
+        # 期刊名（@level="j"）绝不能当成题名，否则无标题体例的 Science/ACS/EMBO J
+        # 条目会把刊名当标题去检索，全部落 C 档。
+        for node in bibl.findall('.//tei:monogr/tei:title', NS):
+            if (node.get('level') or '').casefold() == 'j':
+                continue
+            candidate_title = _clean_title_tail(' '.join(''.join(node.itertext()).split()))
+            if candidate_title:
+                title = candidate_title
+                break
     if not journal:
         # 兜底刊名同样要清 arXiv 尾巴，否则"题名已清、刊名还脏"会拼出重复检索式。
         monogr_title = _clean_title_tail(_text(bibl, './/tei:monogr/tei:title'))

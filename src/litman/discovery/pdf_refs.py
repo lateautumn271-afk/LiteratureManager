@@ -24,12 +24,17 @@ HEADING_RE = re.compile(
     r'\s*[:.]?\s*$', re.I)
 
 # 下一个章节标题（用于截断）
+# 下一个章节标题（用于截断）。行尾必须是行尾空白或字符串结尾——旧版要求 `\s+`，
+# 导致独立成行的 ACKNOWLEDGMENTS / Appendix / Supporting Online Material 不被截断，
+# ICML 的 Appendix 数学证明与 Science 的致谢整段混进了参考文献。
 NEXT_SECTION_RE = re.compile(
     r'^\s*(?:author\s+contributions?|funding|conflicts?\s+of\s+interest|'
-    r'data\s+availability(?:\s+statement)?|acknowledg\w*|'
+    r'data\s+availability(?:\s+statement)?|acknowledg\w*|notes\s+and\s+acknowledg\w*|'
     r'institutional\s+review\s+board(?:\s+statement)?|informed\s+consent(?:\s+statement)?|'
-    r'abbreviations|supplementary\s+materials?|appendix|appendices|figure\s+legends?|tables?)\b'
-    r'\s*[:.]?\s+|'
+    r'abbreviations|supplementary\s+materials?|supporting\s+online\s+material|'
+    r'appendix|appendices|figure\s+legends?|tables?|'
+    r'received\s+on\s+\w+\s+\d{1,2},\s*\d{4})\b'
+    r'\s*[:.]?(?:\s+|$)|'
     r'^\s*(?:figure|table|fig\.)\s*\d+[.:)\s]', re.I)
 MARKER_RE = re.compile(r'^\s*(?:\[(\d{1,3})\]|\((\d{1,3})\)|(\d{1,3})[.)])(?=\s|$)')
 NOISE_RE = re.compile(

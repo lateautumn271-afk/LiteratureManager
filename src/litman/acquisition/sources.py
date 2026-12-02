@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from ..portable import PortableConfig, normalize_proxy_url
+from ..keepalive import KeepAliveError, KeepAlivePool
 from . import oa_discovery
 
 # ``email`` 与 ``mailto`` 并列：Unpaywall 的礼貌邮箱是个人身份信息，绝不能出现在
@@ -109,7 +110,7 @@ class HttpTransport:
 
     mode = "HTTP"
 
-    def __init__(self, *, timeout: float = 8.0, proxy_url: str | None = None) -> None:
+    def __init__(self, *, timeout: float = 12.0, proxy_url: str | None = None) -> None:
         self.timeout = timeout
         # 代理只用本进程的 opener 装配：不动系统代理、不关 TLS 校验。
         self.proxy_url = _normalize_proxy(proxy_url)
@@ -118,6 +119,9 @@ class HttpTransport:
             handler = urllib.request.ProxyHandler({"http": self.proxy_url,
                                                    "https": self.proxy_url})
             self._opener = urllib.request.build_opener(handler)
+        # 冷 TLS 握手实测 8–9 秒，Keep-Alive 复用同一连接只要 0.4–1.2 秒。
+        # 只给 JSON API 用；PDF 流仍走 open_stream（那里要流式落盘）。
+        self._keepalive = KeepAlivePool(proxy_url=self.proxy_url)
 
     def _send(self, request, timeout):
         if self._opener is not None:
@@ -145,15 +149,27 @@ class HttpTransport:
             raise RuntimeError("cancelled")
         started = time.monotonic()
         url = origin.rstrip("/") + path
+        # 只有"没有被子类化 / 没有在实例上打补丁"的 HttpTransport 才走连接池：
+        # 测试替换 open_stream 时（本地假服务、故障注入），行为必须与旧版一致。
+        pooled = (type(self).open_stream is HttpTransport.open_stream
+                  and "open_stream" not in self.__dict__)
         try:
-            with self.open_stream(url, {"Accept": "application/json",
-                                        **(headers or {})}) as response:
-                body = response.read(oa_discovery.MAX_BODY + 1)
-                status = getattr(response, "status", 200)
-                resp_headers = dict(response.headers.items())
+            if pooled:
+                status, resp_headers, body = self._keepalive.request(
+                    url, headers={"Accept": "application/json", **(headers or {})},
+                    timeout=self.timeout, max_bytes=oa_discovery.MAX_BODY + 1)
+            else:
+                with self.open_stream(url, {"Accept": "application/json",
+                                            **(headers or {})}) as response:
+                    body = response.read(oa_discovery.MAX_BODY + 1)
+                    status = getattr(response, "status", 200)
+                    resp_headers = dict(response.headers.items())
         except urllib.error.HTTPError as exc:
             return oa_discovery.Response(origin, path, exc.code, dict(exc.headers or {}), b"",
                                          self.ticks(started), "HTTP_ERROR")
+        except KeepAliveError as exc:
+            return oa_discovery.Response(origin, path, None, {}, b"",
+                                         self.ticks(started), type(exc).__name__)
         except (urllib.error.URLError, OSError) as exc:
             return oa_discovery.Response(origin, path, None, {}, b"",
                                          self.ticks(started), type(exc).__name__)
@@ -460,13 +476,47 @@ def _is_supplementary_asset(url: str) -> bool:
     return any(marker in path for marker in _SUPPLEMENT_PATH_MARKERS)
 
 
+_EUROPEPMC_ARTICLE_RE = re.compile(r"/articles/pmc(\d+)", re.I)
+
+
+def _europepmc_mirrors(candidates) -> list:
+    """Europe PMC 的 ``/articles/pmcXXXX`` 补一条 PMC 渲染直链候选。
+
+    这类落地页本身归一化不出 PDF 直链（``_normalize_one`` 只认 ptpmcrender），
+    于是整条候选被当成 HTML 落地页丢掉——补上 ``pmc_pdf_url`` 才能真的下到全文。
+    """
+    mirrors, seen = [], set()
+    for candidate in candidates or ():
+        url = sanitize_url(getattr(candidate, "url", "") or "")
+        if not url:
+            continue
+        try:
+            path = urllib.parse.urlsplit(url).path or ""
+        except ValueError:
+            continue
+        match = _EUROPEPMC_ARTICLE_RE.search(path)
+        if not match:
+            continue
+        mirror = pmc_pdf_url("PMC" + match.group(1))
+        key = mirror.casefold()
+        if key in seen or key == url.casefold():
+            continue
+        seen.add(key)
+        mirrors.append(Candidate("pmc", mirror,
+                                 doi=getattr(candidate, "doi", None), note="pmc_pdf"))
+    return mirrors
+
+
 def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LANDING_SKIP) -> list:
     """落地页 → PDF 直链；无法归一化的纯 HTML 落地页在多源聚合中直接丢弃。
 
     ``drop_html_landing=False`` 时保留原始行为（单源模式仍允许尝试落地页）。
     """
     normalized = []
-    for candidate in candidates or ():
+    pool = list(candidates or ())
+    # Europe PMC 的 /articles/pmcXXXX 额外补 PMC 直链与 NCBI 镜像（去重后追加）。
+    pool.extend(_europepmc_mirrors(pool))
+    for candidate in pool:
         url = sanitize_url(getattr(candidate, "url", "") or "")
         if not url:
             continue

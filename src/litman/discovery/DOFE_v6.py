@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import difflib
 import html
+import io
 from email.utils import parsedate_to_datetime
 import json
 import os
@@ -28,6 +29,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import ProxyHandler, Request, build_opener
+
+from ..keepalive import KeepAlivePool
 
 DOI_RE = re.compile(r'(?<![\w])10\.\d{4,9}/[A-Z0-9._;()/:+%\-]+', re.I)
 REF_MARKER = re.compile(r'^\s*\[(\d{1,4})\]\s*', re.M)
@@ -704,6 +707,138 @@ def initials_first_fields(body: str) -> dict | None:
     return None
 
 
+# ACS / MDPI 体例：作者用 "Surname, I. I.; Surname, I." 分号分隔，出处写成
+# "Journal Year, Volume, Pages."（年份后是逗号，不是分号）。
+#   Aryan, P.; Sampath, S.; Sohn, H. An overview of ... Sensors 2018, 18, 1981.
+#   Murray, B. E. N. Engl. J. Med. 2000, 342, 710.          ← 无标题
+_ACS_ONE_AUTHOR_RE = re.compile(
+    r"[A-Z][\w’'\-]+(?:\s+[A-Z][\w’'\-]+)?,\s*(?:[A-Z]\.)(?:\s*[A-Z]\.){0,3}")
+_ACS_TAIL_RE = re.compile(
+    r"(?P<year>(?:18|19|20)\d{2}),\s*(?P<volume>\d{1,5}),\s*"
+    r"(?P<pages>[A-Za-z]?\d{1,7}(?:\s*[-–]\s*[A-Za-z]?\d{1,7})?)\.?\s*$")
+
+
+def _acs_authors(text: str) -> tuple[str, int] | None:
+    """拆 ACS/MDPI 的分号作者块，返回 ``(作者串, 作者块结束位置)``。
+
+    ``Aryan, P.; Sampath, S.; Sohn, H. `` → 三作者；作者块以空格收尾，
+    后面才是题名（或直接是刊名，即无标题体例）。
+    """
+    lead = _ACS_ONE_AUTHOR_RE.match(text)
+    if not lead:
+        return None
+    authors = [lead.group(0).strip()]
+    pos = lead.end()
+    while text[pos:pos + 1] == ';':
+        rest = text[pos + 1:].lstrip()
+        nxt = _ACS_ONE_AUTHOR_RE.match(rest)
+        if not nxt:
+            return None
+        authors.append(nxt.group(0).strip())
+        pos = pos + 1 + (len(text[pos + 1:]) - len(rest)) + nxt.end()
+    if text[pos:pos + 1] != ' ':
+        return None
+    return '; '.join(authors), pos + 1
+
+
+def _split_acs_head(head: str) -> tuple[str, str]:
+    """把"年份锚点之前"的文本拆成 (题名, 刊名)。
+
+    全由缩写词构成的（``N. Engl. J. Med.``）说明本条是无标题体例，整段都是刊名；
+    否则按最后一个 ". " 切开——ACS 的题名总以句号收尾。
+    """
+    raw = head.strip()
+    text = raw.strip(" .,;")
+    if not text:
+        return '', ''
+    tokens = raw.split()
+    if tokens and all(tok.endswith('.') and len(tok.strip('.')) <= 6 for tok in tokens):
+        return '', raw          # 缩写链保留句点：'N. Engl. J. Med.' 才是正确刊名
+    if '. ' in text:
+        title, journal = text.rsplit('. ', 1)
+        return title.strip(' .,;'), journal.strip(' .,;')
+    if _looks_like_journal(text):
+        return '', text
+    return text, ''
+
+
+def _rebalance_no_title(authors: str, journal: str) -> tuple[str, str]:
+    """无标题体例里，作者末尾的缩写常常其实是刊名首词。
+
+    ``Murray, B. E. N. Engl. J. Med. 2000, 342, 710.`` 会被切成作者
+    ``Murray, B. E. N.`` + 刊名 ``Engl. J. Med.``；把那个孤立的 ``N.`` 还给刊名。
+    只在"刊名整段都是缩写词"时做，避免把 ``Murray, B. E. Sensors`` 也改坏。
+    """
+    parts = journal.split()
+    if not parts or not all(tok.endswith('.') and len(tok.strip('.')) <= 6 for tok in parts):
+        return authors, journal
+    tokens = authors.split()
+    if len(tokens) < 2 or not re.fullmatch(r'[A-Z]\.', tokens[-1]):
+        return authors, journal
+    moved = ' '.join(tokens[:-1]).strip()
+    if not moved or not moved.endswith('.'):
+        return authors, journal
+    return moved, tokens[-1] + ' ' + journal
+
+
+def acs_fields(body: str) -> dict | None:
+    """识别 ACS / MDPI 体例；不匹配返回 None（不影响既有分支）。"""
+    parsed = _acs_authors(body)
+    if not parsed:
+        return None
+    authors, start = parsed
+    tail = _ACS_TAIL_RE.search(body, start)
+    if not tail:
+        return None
+    title, journal = _split_acs_head(body[start:tail.start()])
+    if not journal:
+        return None
+    if not title:
+        authors, journal = _rebalance_no_title(authors, journal)
+    return dict(authors=authors.strip(' ,'), title=title[:320], journal=journal[:120],
+                year=int(tail.group('year')), volume=tail.group('volume') or '',
+                pages=(tail.group('pages') or '').rstrip('.'))
+
+
+_SCI_TAIL_RE = re.compile(
+    r"^(?P<head>.+?)\s+(?P<volume>\d{1,5})(?:\s*\(\s*[\w\-/]+\s*\))?,\s*"
+    r"(?P<pages>[A-Za-z]?\d{1,7}(?:\s*[-–]\s*[A-Za-z]?\d{1,7})?)\s*"
+    r"\(\s*(?P<year>(?:18|19|20)\d{2})\s*\)\s*\.?$")
+_SURNAME_FIRST_AUTHOR = re.compile(r"^[A-Z][\w’'\-]+(?:\s+(?:(?:[A-Z]\.?){1,4}|et\s+al\.?))?$")
+_INITIALS_FIRST_AUTHOR = re.compile(r"^(?:[A-Z]\.?\s*){1,4}[A-Z][\w’'\-]+$")
+
+
+def _looks_like_authors_block(text: str) -> bool:
+    parts = [part.strip() for part in (text or '').split(',') if part.strip()]
+    if not parts or len(parts) > 12:
+        return False
+    return all(_SURNAME_FIRST_AUTHOR.fullmatch(part) or _INITIALS_FIRST_AUTHOR.fullmatch(part)
+               for part in parts)
+
+
+def science_fields(body: str) -> dict | None:
+    """Science / PNAS 体例（作者, 刊名缩写 卷, 页 (年)），可能是无标题条目。
+
+    只有"年份锚点之前整段确实像作者块"才认——带标题的同体例条目会在这里返回
+    None，继续交给 NLM 等既有分支，绝不吞掉题名。
+    """
+    m = _SCI_TAIL_RE.match(body)
+    if not m:
+        return None
+    head = m.group('head').strip().rstrip(',')
+    tokens = head.split()
+    cut = len(tokens)
+    while cut > 1 and tokens[cut - 1].endswith('.') and len(tokens[cut - 1].strip('.')) <= 6:
+        cut -= 1
+    journal = ' '.join(tokens[cut:]).strip(' ,')
+    authors = ' '.join(tokens[:cut]).strip(' ,')
+    if not (journal and authors and _looks_like_authors_block(authors)):
+        return None
+    return dict(authors=authors, title='', journal=journal[:120],
+                year=int(m.group('year')), volume=m.group('volume'),
+                pages=(m.group('pages') or '').rstrip('.'))
+
+
 def make_reference(number: str, raw: str) -> Reference:
     clean = flatten_ref(raw)
     # 按"直接改写 raw"的口径：前端"原文"列与审计表都看到清理后的文本。
@@ -719,6 +854,17 @@ def make_reference(number: str, raw: str) -> Reference:
     author, year, title = '', None, ''
     journal, volume, pages = '', '', ''
     tail_source = ''
+    # ACS / MDPI 体例先行：分号作者 + "Year, Volume, Pages." 的出处。
+    # 放在 NLM 之前，是因为 NLM 的尾锚点要求"年份在最后"，对这类体例永远不匹配。
+    acs = acs_fields(body)
+    if acs:
+        return Reference(number, clean, acs['title'], acs['authors'], acs['year'], dois,
+                         acs['journal'], acs['volume'], acs['pages'])
+    # Science / PNAS 的 "作者, 刊名 卷, 页 (年)"：可能是无标题条目。
+    sci = science_fields(body)
+    if sci:
+        return Reference(number, clean, sci['title'], sci['authors'], sci['year'], dois,
+                         sci['journal'], sci['volume'], sci['pages'])
     # NLM/Nature 风格优先：年份在句尾、作者块以 "Surname, I.I." 逗号分隔。
     nlm = nlm_fields(body)
     if nlm:
@@ -1260,7 +1406,8 @@ def first_surname(authors: str) -> str:
 
 
 _CROSSREF_SELECT = ('DOI,title,author,published,published-print,published-online,'
-                    'issued,type,container-title,publisher,volume,issue,page')
+                    'issued,type,container-title,short-container-title,publisher,'
+                    'volume,issue,page')
 _CROSSREF_TYPE_FILTER = {'journal-article': 'journal-article',
                          'book-chapter': 'book-chapter',
                          'book': 'book'}
@@ -1281,11 +1428,16 @@ def crossref_to_candidate(item: dict) -> dict:
             years.append(parts[0][0])
     authors = [(x.get('name') or f"{x.get('given', '')} {x.get('family', '')}").strip() for x in item.get('author', [])]
     title = (item.get('title') or [''])[0]
+    short = item.get('short-container-title') or []
+    if isinstance(short, str):
+        short = [short]
     return dict(doi=tidy_doi(item.get('DOI', '')),
                 title=html.unescape(re.sub(r'<[^>]*>', ' ', title)),
                 year=years[0] if years else None, years=sorted(set(years)),
                 authors=authors, source='Crossref', kind=item.get('type', ''),
-                venue=(item.get('container-title') or [''])[0], publisher=item.get('publisher', ''),
+                venue=(item.get('container-title') or [''])[0],
+                short_venue=(short[0] if short else ''),
+                publisher=item.get('publisher', ''),
                 volume=item.get('volume',''), issue=item.get('issue',''), page=item.get('page',''))
 
 
@@ -1300,7 +1452,9 @@ def europepmc_to_candidate(item: dict) -> dict:
     return dict(doi=tidy_doi(item.get('doi') or ''), title=title,
                 year=year, years=[year] if year else [], authors=authors,
                 source='Europe PMC', kind='journal-article',
-                venue=item.get('journalTitle') or '', publisher=item.get('publisher') or '',
+                venue=item.get('journalTitle') or '',
+                short_venue=item.get('journalTitle') or '',
+                publisher=item.get('publisher') or '',
                 volume=item.get('journalVolume') or '', issue=item.get('issue') or '',
                 page=item.get('pageInfo') or '')
 
@@ -1368,6 +1522,108 @@ def corporate_authors(authors: list[str]) -> bool:
 def first_page(value: str) -> str:
     return re.split(r'[–\-]', str(value or '').strip())[0].strip()
 
+
+# 期刊名缩写比对时忽略的虚词：它们在全称里出现、在缩写里被吃掉是常态。
+_JOURNAL_STOPWORDS = {'of', 'the', 'and', 'in', 'for', 'on', 'a', 'an', 'de', 'la',
+                      'le', 'der', 'du', '&'}
+
+
+def _journal_tokens(text: str) -> list[str]:
+    return [tok for tok in re.split(r"[^0-9A-Za-zÀ-ÿ]+", norm(text))
+            if tok and tok.casefold() not in _JOURNAL_STOPWORDS]
+
+
+def _acronym(tokens: list[str]) -> str:
+    return ''.join(tok[0] for tok in tokens).upper()
+
+
+def journal_matches(ref_journal: str, candidate: dict) -> bool:
+    """引文刊名 ↔ 候选刊名（含缩写）：精确 / 包含 / 高相似 / 缩写词首匹配。
+
+    缩写匹配用"实词首字母串"判定：``Nat. Geosci.`` → ``NG``，
+    ``Nature Geoscience`` → ``NG``；``Proc. Natl. Acad. Sci. U.S.A.`` → ``PNASUSA``
+    以 ``PNAS`` 开头，也算命中。这是期刊缩写最常见的成形规则，比编辑距离稳。
+    """
+    left = norm(ref_journal)
+    if not left:
+        return False
+    for key in ('venue', 'short_venue'):
+        right = norm(candidate.get(key) or '')
+        if not right:
+            continue
+        if left == right or left in right or right in left:
+            return True
+        if title_similarity(left, right) >= 0.85:
+            return True
+        a, b = _journal_tokens(left), _journal_tokens(right)
+        if not a or not b:
+            continue
+        acr_a, acr_b = _acronym(a), _acronym(b)
+        if len(acr_a) >= 2 and len(acr_b) >= 2 and (
+                acr_a.startswith(acr_b) or acr_b.startswith(acr_a)):
+            return True
+        if len(a) == 1 and len(b) == 1:
+            short, full = (a[0].casefold(), b[0].casefold())
+            if short == full:
+                return True
+            if len(short) >= 4 and (full.startswith(short) or short.startswith(full)):
+                return True
+    return False
+
+
+def has_bib_locator(ref: Reference) -> bool:
+    """是否具备"无标题也能查"的书目坐标：作者 + 刊名 + 年 + 卷 + 起止页。"""
+    return bool(ref.author and ref.journal and ref.year and ref.volume and ref.pages)
+
+
+def _kind_matches(expected: str, kind: str) -> bool:
+    """文献类型是否相符（assess 与书目定位共用同一口径）。"""
+    kind = norm(kind).replace(' ', '-')
+    if expected == 'book':
+        return kind in {'book', 'monograph', 'edited-book', 'reference-book', 'book-series'}
+    if expected == 'book-chapter':
+        return kind in {'book-chapter', 'book-part', 'reference-entry'}
+    if expected == 'journal-article':
+        return kind in {'journal-article', 'article', 'journalarticle'}
+    return kind not in {'dataset', 'software', 'image', 'sound', 'audiovisual',
+                        'physicalobject', 'interactiveresource', 'workflow'}
+
+
+def _assess_no_title(ref: Reference, candidate: dict) -> dict:
+    """无标题条目的评估：只能靠书目坐标，四项硬证据缺一不可。
+
+    与有标题路径完全隔离——标题相似度在这里恒为 0，永远不会"凭相似度"确认。
+    """
+    aok = author_matches(ref.author, candidate.get('authors', []))
+    corporate = corporate_authors(candidate.get('authors') or [])
+    if corporate and aok is False:
+        aok = None
+    years = []
+    for yr in (candidate.get('years') or [candidate.get('year')]):
+        try:
+            years.append(int(yr))
+        except (TypeError, ValueError):
+            continue
+    year_gap = min((abs(ref.year - yr) for yr in years), default=None) if ref.year else None
+    year_val = 1 if year_gap == 0 else (0.5 if year_gap == 1 else 0)
+    author_val = 1 if aok is True else (0 if aok is False else 0.2)
+    expected = infer_reference_kind(ref.raw)
+    type_ok = _kind_matches(expected, candidate.get('kind', ''))
+    volume_ok = volume_page_match(ref, candidate)
+    journal_ok = journal_matches(ref.journal, candidate)
+    score = round(100 * (0.0 + 0.12 * author_val + 0.10 * year_val), 1)
+    confirmed = bool(is_doi(candidate.get('doi', '')) and aok is True
+                     and year_gap is not None and year_gap <= 1
+                     and volume_ok and journal_ok and type_ok)
+    if candidate.get('verified') is False:
+        confirmed = False
+    return {**candidate, 'score': score, 'title_score': 0.0, 'author_ok': aok,
+            'year_gap': year_gap, 'type_ok': type_ok, 'expected_type': expected,
+            'confirmed': confirmed, 'corporate_authors': corporate,
+            'publication_ok': journal_ok, 'volume_page_ok': volume_ok,
+            'journal_ok': journal_ok,
+            'match_note': '书目坐标（作者、期刊、卷页、年份）四项硬匹配' if confirmed else ''}
+
 def volume_page_match(ref: Reference, candidate: dict) -> bool:
     """卷号 + 起始页一致：对期刊论文来说等价于唯一键，比刊名缩写更可靠。"""
     volume = str(candidate.get('volume') or '').strip()
@@ -1425,6 +1681,10 @@ def publication_match(ref: Reference, candidate: dict) -> bool:
 
 
 def assess(ref: Reference, candidate: dict) -> dict:
+    # 无标题体例（Science / ACS / EMBO J / PNAS 的 "Author, Journal Vol, page (Year)"）
+    # 走独立分支：那里没有标题可比，只认书目坐标四项硬证据。
+    if not ref.title and has_bib_locator(ref):
+        return _assess_no_title(ref, candidate)
     sim = title_similarity(ref.title, candidate.get('title', ''))
     aok = author_matches(ref.author, candidate.get('authors', []))
     # 机构署名的论文（ENCODE、FANTOM 等）在注册库里没有个人作者，
@@ -1451,16 +1711,7 @@ def assess(ref: Reference, candidate: dict) -> dict:
     # Book-review DOIs are NOT the same as the reviewed books; similarly, a
     # chapter, preprint, thesis or dataset must not masquerade as its source article.
     expected = infer_reference_kind(ref.raw)
-    kind = norm(candidate.get('kind','')).replace(' ','-')
-    if expected == 'book':
-        type_ok = kind in {'book','monograph','edited-book','reference-book','book-series'}
-    elif expected == 'book-chapter':
-        type_ok = kind in {'book-chapter','book-part','reference-entry'}
-    elif expected == 'journal-article':
-        type_ok = kind in {'journal-article','article','journalarticle'}
-    else:
-        type_ok = kind not in {'dataset','software','image','sound','audiovisual','physicalobject',
-                               'interactiveresource','workflow'}
+    type_ok = _kind_matches(expected, candidate.get('kind', ''))
     pub_ok = publication_match(ref, candidate)
     # 作者证据可以是"个人作者命中"，也可以是"机构署名 + 卷号/起始页独立命中"。
     # 机构署名时只认卷页，不认刊名：刊名相同太容易撞。
@@ -1533,9 +1784,15 @@ class ApiClient:
         # 这里不装 ssl._create_unverified_context，也不改任何系统路由设置。
         self.proxy_url = proxy_url or None
         self.opener = self._build_opener(self.proxy_url)
+        # 记住默认 opener：只有它才允许走 Keep-Alive 池。测试/外部把 self.opener
+        # 换成 mock 或自定义 opener 时，行为必须与旧版逐字节一致。
+        self._default_opener = self.opener
+        self._keepalive = KeepAlivePool(proxy_url=self.proxy_url)
         # 模糊检索的响应体大、失败率也更集中：给它更短的超时和更少的重试，
         # 免得一条查不到的文献动用 3×12s + 退避。DOI 直查仍走完整超时。
-        self.search_timeout = min(float(timeout), 6.0)
+        # V2.6：冷 TLS 握手实测 7.8–9.0s，6s 的搜索超时等于每次都在握手中途判死；
+        # 建立连接后同一 Keep-Alive 连接只要 0.39–1.19s，放宽到 10s 才是正确取舍。
+        self.search_timeout = min(float(timeout), 10.0)
         self.search_attempts = 2
         # v7: only public, whitelisted bibliographic fields are persisted.
         from .doi_storage import MetadataCache
@@ -1602,7 +1859,11 @@ class ApiClient:
         timeout = self.timeout if timeout is None else timeout
         max_attempts = 3 if attempts is None else max(1, int(attempts))
         url = base + ('?' + urlencode(params) if params else '')
-        entry = self.cache.get(url)
+        # 缓存键去掉 mailto：UNPAYWALL_EMAIL 是个人身份信息，绝不能落进
+        # dofe_metadata.json（也避免"同一查询因邮箱不同而重复缓存"）。
+        cache_params = {k: v for k, v in (params or {}).items() if k.lower() != 'mailto'}
+        cache_url = base + ('?' + urlencode(cache_params) if cache_params else '')
+        entry = self.cache.get(cache_url)
         if entry is not None:
             with self.lock:
                 self.counts['cache'] += 1
@@ -1626,11 +1887,14 @@ class ApiClient:
                         raise RuntimeError('任务已停止')
                     with self.lock:
                         self.counts['network'] += 1
-                    with self.opener.open(Request(url, headers=headers), timeout=timeout) as resp:
-                        data = json.load(resp)
+                    if self.opener is self._default_opener:
+                        data = self._keepalive_json(url, headers, timeout)
+                    else:
+                        with self.opener.open(Request(url, headers=headers), timeout=timeout) as resp:
+                            data = json.load(resp)
                 # The cache has its own lock; serialising it under self.lock made
                 # every worker thread queue behind one full JSON encode.
-                self.cache.put(url, data)
+                self.cache.put(cache_url, data)
                 with self.lock:
                     self.counts['success'] += 1
                 return data
@@ -1638,7 +1902,7 @@ class ApiClient:
                 if e.code == 404:
                     # Negative entries get a one-day TTL, not the full cache TTL:
                     # a DOI registered tomorrow must not stay "not found" for 30 days.
-                    self.cache.put(url, {}, negative=True)
+                    self.cache.put(cache_url, {}, negative=True)
                     return {}
                 last_error = f'HTTP {e.code} ({base.split("/")[2]})'
                 if e.code not in (429, 500, 502, 503, 504):
@@ -1668,6 +1932,26 @@ class ApiClient:
                     if self.cancel.wait(0.5 * (2 ** attempt)):
                         raise RuntimeError('任务已停止')
         raise RuntimeError(last_error or '未知网络错误')
+
+    def _keepalive_json(self, url: str, headers: dict, timeout: float) -> dict:
+        """走 Keep-Alive 池取 JSON。
+
+        非 2xx 一律转成 ``HTTPError``，让 404 负缓存、429 退避、Retry-After
+        这些既有分支原样复用——池只负责"复用连接"，不负责"改判语义"。
+        """
+        status, resp_headers, raw = self._keepalive.request(url, headers=headers, timeout=timeout)
+        if not 200 <= status < 300:
+            raise HTTPError(url, status, 'HTTP %d' % status, resp_headers, io.BytesIO(raw))
+        try:
+            return json.loads(raw.decode('utf-8', 'replace') or '{}')
+        except ValueError as exc:
+            raise ValueError('响应不是合法 JSON：%s' % exc) from exc
+
+    def close(self) -> None:
+        """释放池里的空闲连接（作业结束时调用；重复调用无害）。"""
+        pool = getattr(self, '_keepalive', None)
+        if pool is not None:
+            pool.close()
 
     def crossref_search(self, ref: Reference, fallback: bool = False) -> list[dict]:
         # 旧的单串查询，保留原签名与语义：外部客户端与既有测试依赖它。
@@ -1711,6 +1995,50 @@ class ApiClient:
             params['mailto'] = self.email
         data = self.get('https://api.crossref.org/works', params, timeout=self.search_timeout, attempts=self.search_attempts)
         return [crossref_to_candidate(x) for x in data.get('message', {}).get('items', [])]
+
+    def crossref_bibliographic_locator(self, ref: Reference) -> list[dict]:
+        """无标题条目的 Crossref 书目定位：作者姓 + 刊名 + 卷 + 起始页 + 年。
+
+        这是"精确坐标查询"，不是标题模糊检索——查回来的候选还要过 assess 的
+        四项硬证据（作者/年份/卷页/刊名），不达标一律进人工核对。
+        """
+        surname = first_surname(ref.author)
+        pieces = [surname, ref.journal, ref.volume,
+                  first_page(ref.pages), str(ref.year) if ref.year else '']
+        query = ' '.join(piece for piece in pieces if piece).strip()
+        if not query:
+            return []
+        params = {'query.bibliographic': query[:300], 'rows': 15, 'select': _CROSSREF_SELECT}
+        if surname:
+            params['query.author'] = surname
+        if self.email:
+            params['mailto'] = self.email
+        data = self.get('https://api.crossref.org/works', params,
+                        timeout=self.search_timeout, attempts=self.search_attempts)
+        return [crossref_to_candidate(x) for x in data.get('message', {}).get('items', [])]
+
+    def europepmc_bibliographic_locator(self, ref: Reference) -> list[dict]:
+        """无标题条目的 Europe PMC 书目定位：卷 + 起始页 + 年 + 作者 + 刊名。"""
+        terms = []
+        if ref.volume:
+            terms.append(f'VOLUME:"{_lucene_escape(ref.volume)}"')
+        if ref.pages:
+            terms.append(f'PAGE_INFO:"{_lucene_escape(first_page(ref.pages))}"')
+        if ref.year:
+            terms.append(f'PUB_YEAR:{int(ref.year)}')
+        surname = first_surname(ref.author)
+        if surname:
+            terms.append(f'AUTH:"{_lucene_escape(surname)}"')
+        if ref.journal:
+            terms.append(f'JOURNAL:"{_lucene_escape(ref.journal[:60])}"')
+        if len(terms) < 3:                 # 证据太少时宁可不查，避免噪声候选
+            return []
+        params = {'query': ' AND '.join(terms), 'format': 'json', 'pageSize': 10,
+                  'resultType': 'lite'}
+        data = self.get('https://www.ebi.ac.uk/europepmc/webservices/rest/search', params,
+                        timeout=self.search_timeout, attempts=self.search_attempts)
+        items = (data.get('resultList') or {}).get('result') or []
+        return [europepmc_to_candidate(x) for x in items if isinstance(x, dict)]
 
     def europepmc_search(self, ref: Reference) -> list[dict]:
         """Europe PMC 字段级检索：TITLE / AUTH / JOURNAL / PUB_YEAR 各自独立。"""
@@ -1904,6 +2232,60 @@ def _candidate_sources(ref: Reference, client: ApiClient, use_datacite: bool = T
         yield 'LLM', lambda: client.llm_search(ref)
 
 
+def _resolve_bibliographic(ref: Reference, client: ApiClient,
+                           candidate_callback=None) -> Result:
+    """无标题条目：用"作者 + 期刊 + 卷 + 起始页 + 年"坐标查 Crossref / Europe PMC。
+
+    只做两次定向查询，不做模糊标题检索——没有标题就没有模糊检索的输入。
+    """
+    errors: list[str] = []
+    rated: list[dict] = []
+    sources = (
+        ('Crossref 书目定位', getattr(client, 'crossref_bibliographic_locator', None)),
+        ('Europe PMC 书目定位', getattr(client, 'europepmc_bibliographic_locator', None)),
+    )
+    for label, fetch in sources:
+        if not callable(fetch):
+            continue
+        if any(x['confirmed'] for x in rated):
+            break
+        try:
+            found = fetch(ref) or []
+        except Exception as exc:                       # noqa: BLE001 - 单源失败不放弃整条
+            errors.append(f'{label}：{type(exc).__name__}')
+            continue
+        rated.extend(assess(ref, cand) for cand in found if cand.get('doi'))
+    seen, unique = set(), []
+    for item in rated:
+        key = item['doi'].casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    rated = unique
+    if candidate_callback:
+        candidate_callback(ref.number, rated[:8])
+    confirmed = [x for x in rated if x['confirmed']]
+    if confirmed:
+        best = max(confirmed, key=lambda x: x['score'])
+        return Result(ref.number, '已确认', best['doi'], best['score'], best['source'],
+                      best['title'], best['title'],
+                      '书目坐标（作者、期刊、卷页、年份）四项硬匹配', ref.raw)
+    if rated:
+        best = max(rated, key=lambda x: (x['volume_page_ok'], x['journal_ok'], x['score']))
+        possible = best['doi'] if (best['volume_page_ok'] and best['journal_ok']) else ''
+        note = '无标题条目：书目坐标只命中部分证据，需人工核对'
+        if errors:
+            note += '；部分 API 请求失败：' + '; '.join(errors)
+        return Result(ref.number, '待核查', possible, best['score'] if possible else None,
+                      best['source'] if possible else '', best['title'] if possible else '',
+                      best['title'] if possible else '', note, ref.raw)
+    if errors:
+        return Result(ref.number, '查询失败', '', None, '', '', '', '; '.join(errors), ref.raw)
+    return Result(ref.number, '未找到', '', None, '', '', '',
+                  '所查数据库暂无可靠候选；不表示一定没有 DOI', ref.raw)
+
+
 def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
             candidate_callback=None, use_europepmc: bool = True,
             use_openalex: bool = True, use_llm: bool = False) -> Result:
@@ -1929,6 +2311,8 @@ def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
         except RuntimeError as e:
             errors.append(f'DOI 直查：{e}')
     if not ref.title:
+        if has_bib_locator(ref):
+            return _resolve_bibliographic(ref, client, candidate_callback)
         return Result(ref.number, '待核查', '', None, '', '', '', '缺少可识别的标题', ref.raw)
     if len(norm(ref.title)) < 8:
         return Result(ref.number, '待核查', '', None, '', ref.title, '', '标题太短，无法安全检索', ref.raw)

@@ -307,6 +307,10 @@ def _pdf_entry_searchable(ref, tier: str, degraded: bool) -> bool:
         return True
     if ref.embedded_dois:
         return True
+    if dofe.has_bib_locator(ref):
+        # 无标题体例（Science / ACS / EMBO J / PNAS 的 "Author, Journal Vol, page (Year)"）
+        # 靠作者+刊名+卷+页+年这套书目坐标就能直查，不该因为没标题被挡在门外。
+        return True
     if degraded:
         return tier == "B" and bool(ref.title)
     return tier == "B" and _title_score(ref.title) >= PDF_TITLE_GATE
@@ -350,7 +354,16 @@ def _refs_from_text(text: str, settings: Settings) -> list:
 
 
 def _make_client(settings: Settings, proxy_url: str | None):
-    return dofe.client_for(settings.email, settings.delay, settings.timeout,
+    """构造 DOFE 客户端。
+
+    ``settings.email`` 为空时，仅在**内存里**回退读 ``UNPAYWALL_EMAIL``：Crossref
+    礼貌池能不能给 3 并发 + 0.38s 间隔，只看请求里带不带 mailto。这个值绝不
+    写进配置文件 / DB / 日志 / 缓存键（``ApiClient.get`` 计算缓存键时还会再剥一层）。
+    """
+    email = (getattr(settings, 'email', '') or '').strip()
+    if not email:
+        email = os.environ.get('UNPAYWALL_EMAIL', '').strip()
+    return dofe.client_for(email, settings.delay, settings.timeout,
                            Path(settings.cache_path).expanduser(), settings.cache_mib,
                            settings.cache_days, proxy_url=(proxy_url or None))
 

@@ -391,27 +391,31 @@ class StreamDownloaderTests(unittest.TestCase):
 # 4. PMC 备用直链 + 镜像 max_attempts
 # --------------------------------------------------------------------------- #
 class PmcBackupTests(unittest.TestCase):
-    def test_render_url_gains_ncbi_backup(self):
+    def test_render_url_gains_no_waf_probe(self):
+        """V2.8：pmc.ncbi 的 200 HTML 是反爬等待页，绝不再作为备用候选探进去。"""
         rows = normalize_candidate_urls([
             Candidate("europepmc",
                       "https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC2095491&blobtype=pdf",
                       doi="10.1/x", note="oa_pdf")])
-        mirrors = [row for row in rows if row.note == "pmc_pdf_backup"]
-        self.assertEqual(len(mirrors), 1, rows)
-        self.assertEqual(mirrors[0].url,
-                         "https://pmc.ncbi.nlm.nih.gov/articles/PMC2095491/pdf/")
-        self.assertEqual(mirrors[0].source, "pmc")
+        self.assertEqual([row for row in rows
+                          if "pmc.ncbi.nlm.nih.gov" in row.url], [])
+        self.assertEqual([row.note for row in rows if row.note == "pmc_pdf_backup"], [])
 
-    def test_articles_landing_keeps_render_and_gains_backup(self):
+    def test_articles_landing_keeps_render_and_no_waf_probe(self):
         rows = normalize_candidate_urls([
             Candidate("europepmc", "https://europepmc.org/articles/pmc2095491",
                       doi="10.1/x", note="oa_pdf")])
         render = [row for row in rows if row.note == "pmc_pdf"]
-        backup = [row for row in rows if row.note == "pmc_pdf_backup"]
         self.assertEqual(len(render), 1)
         self.assertIn("ptpmcrender.fcgi?accid=PMC2095491", render[0].url)
-        self.assertEqual(len(backup), 1)
-        self.assertTrue(backup[0].url.startswith("https://pmc.ncbi.nlm.nih.gov/"))
+        self.assertEqual([row for row in rows
+                          if "pmc.ncbi.nlm.nih.gov" in row.url], [],
+                         "/articles/pmcXXXX 不再追加 NCBI WAF 探测链接")
+
+    def test_backup_url_helper_is_still_exported(self):
+        """函数本身保留导出（兼容外部导入），只是不再进候选队列。"""
+        self.assertEqual(sources_mod.pmc_backup_pdf_url("PMC2095491"),
+                         "https://pmc.ncbi.nlm.nih.gov/articles/PMC2095491/pdf/")
 
     def test_unrelated_urls_gain_no_backup(self):
         rows = normalize_candidate_urls([

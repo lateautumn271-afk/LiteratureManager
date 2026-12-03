@@ -38,7 +38,7 @@ from ..acquisition.sources import (
     extract_landing_pdf_urls,
     sanitize_url,
 )
-from ..acquisition.temp_workspace import TempWorkspace
+from ..acquisition.temp_workspace import TempBudgetExceeded, TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
 from ..discovery import DOFE_v6 as dofe
@@ -535,6 +535,22 @@ def _window_fetch(chain, doi: str, skip_sources):
     return list(candidates or ())
 
 
+def _needs_network(db, library_id: str, record) -> bool:
+    """主线程预判：这条记录是否真的要走「下载 → 校验」。
+
+    与 :func:`_execute_one` 的前三段短路条件逐一对应。返回 ``False`` 的条目仍由
+    主线程按旧逻辑处理（已有完好文件 / 损坏待审批 / 跨库 donor / 未确认 / 离线），
+    因此并发窗口里只有「确实需要联网」的条目。
+    """
+    if not record.is_confirmed or not record.doi:
+        return False
+    work = db.get_work_by_doi(record.doi)
+    links = db.list_work_files(work_id=work["id"], library_id=library_id) if work else []
+    if links:
+        return False
+    return _pick_donor(db, record.doi, library_id) is None
+
+
 def execute_bib_records(db, paths, config: PortableConfig, library_id: str, records,
                         *, source_chain=None, downloader=None, validator_backend=None,
                         allow_network: bool = True, mode: str = "two-stage",
@@ -594,7 +610,20 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     executor = None
     inflight: dict = {}
     window_queue = collections.deque()
-    if allow_parallel and concurrency > 1:
+    # ---- V2.8：Stage-2 有界 3 并发下载/校验 -------------------------------
+    # 只在纯生产路径启用：注入自定义 downloader / validator_backend 的都是测试
+    # 替身或特殊调用方，必须继续走既有同步路径（逐字节兼容）。
+    stage2_workers = max(1, min(3, concurrency))
+    stage2_executor = None
+    stage2_inflight: dict = {}
+    stage2_targets: dict = {}
+    submit_cursor = 0
+    if allow_parallel and downloader is None and validator_backend is None:
+        stage2_executor = ThreadPoolExecutor(max_workers=stage2_workers)
+
+    if allow_parallel and concurrency > 1 and stage2_executor is None:
+        # Stage-2 并发时不再开候选预取窗口：工作线程本来就各自收集候选，再预取一遍
+        # 会让同一条 DOI 被查两次（既浪费往返，也破坏"命中即短路"的遥测语义）。
         window_queue = collections.deque(
             doi for doi in pending_dois
             if not (prefetched.get(doi.casefold(), {}) or {}).get("fast_candidates"))
@@ -624,6 +653,36 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     pending = list(records)
     total = len(pending)
     paused = False
+
+    if stage2_executor is not None:
+        # 主线程预判：已登记（含损坏待审批）/ 有跨库 donor / 未确认 / 重复 DOI
+        # 的条目一律不下载，仍由主线程按旧逻辑短路处理。
+        _seen_pre: set = set()
+        for _idx, _rec in enumerate(pending):
+            _key = (_rec.doi or "").casefold()
+            if _key and _key in _seen_pre:
+                continue
+            if _key:
+                _seen_pre.add(_key)
+            stage2_targets[_idx] = _needs_network(db, library_id, _rec)
+
+    def _submit_stage2() -> None:
+        """把窗口内下一条「真需要下载」的记录提交给线程池（最多 stage2_workers 条）。"""
+        nonlocal submit_cursor
+        while (stage2_executor is not None
+               and len(stage2_inflight) < stage2_workers
+               and submit_cursor < len(pending)):
+            idx = submit_cursor
+            submit_cursor += 1
+            if not stage2_targets.get(idx):
+                continue
+            rec = pending[idx]
+            stage2_inflight[idx] = stage2_executor.submit(
+                _fetch_and_validate_isolated, record=rec, job_id=job_id,
+                slot_id=idx + 1, chain=chain, downloader=active_downloader,
+                prefetched=prefetched.get((rec.doi or "").casefold()),
+                precollected=None, skip_sources=None)
+
     try:
         for index, record in enumerate(pending):
             if should_stop is not None and should_stop():
@@ -631,6 +690,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 counts["remaining"] = len(pending) - index
                 break
             _pump_window()
+            _submit_stage2()
             _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
                            stage="RUNNING", counts=counts)
             if not record.is_confirmed or not record.doi:
@@ -659,12 +719,19 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 except Exception:  # noqa: BLE001 - 预取失败退回同步收集
                     precollected = None
             item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
-            outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
-                                  item_id=item_id, chain=chain, downloader=active_downloader,
-                                  validator_backend=validator_backend,
-                                  allow_network=allow_network, proxy_url=proxy_used,
-                                  prefetched=entry_prefetch, precollected=precollected,
-                                  skip_sources=_skip_for(record.doi))
+            stage2_future = stage2_inflight.pop(index, None)
+            if stage2_future is not None:
+                outcome = _finish_isolated_item(db=db, library_id=library_id,
+                                                record=record, item_id=item_id,
+                                                future=stage2_future)
+            else:
+                outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
+                                       item_id=item_id, chain=chain,
+                                       downloader=active_downloader,
+                                       validator_backend=validator_backend,
+                                       allow_network=allow_network, proxy_url=proxy_used,
+                                       prefetched=entry_prefetch, precollected=precollected,
+                                       skip_sources=_skip_for(record.doi))
             counts[outcome["status"]] += 1
             plan_entry = outcome.pop("plan", None)
             items.append(outcome)
@@ -677,6 +744,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         if executor is not None:
             # 暂停/异常都不留悬挂线程：取消未开始的预取，已发出的自然超时收尾。
             executor.shutdown(wait=False, cancel_futures=True)
+        if stage2_executor is not None:
+            stage2_executor.shutdown(wait=False, cancel_futures=True)
 
     final_stage = "PAUSED" if paused else "COMPLETED"
     db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage)
@@ -947,6 +1016,10 @@ def _landing_expansion_allowed(candidate, url: str, outcome) -> bool:
     host = _url_host(url)
     if not host:
         return False
+    # V2.8 止损：PMC 的 200 HTML 是 `<title>Preparing to download ...</title>` 反爬
+    # 等待页，里面根本没有 PDF 直链——再发一次 peek_text 纯属白耗往返。
+    if _host_is(host, "pmc.ncbi.nlm.nih.gov"):
+        return False
     return not any(_host_is(host, domain) for domain in PUBLISHER_HOSTS)
 
 
@@ -994,12 +1067,19 @@ def _call_download(downloader, *, max_attempts: int, **kwargs):
 
 
 def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
-                 validator_backend, target):
+                 validator_backend, target, library_id=None, download_fn=None,
+                 attempt_sink=None):
     """按顺序尝试候选，成功即返回结果字典；全部失败返回 ``None``。
 
     ``state`` 跨阶段共享 ``tried`` / ``expanded`` / ``worst`` / ``budget``，
     因此"快车道 + 回退"两段加起来仍然只花 ``MAX_MIRRORS`` 次尝试。
+
+    V2.8 并发路径注入 ``download_fn`` / ``attempt_sink`` 时，这里完全不碰 ``db``：
+    下载改由 ``StreamDownloader.download_isolated`` 完成并用 ``attempt_sink`` 收集
+    脱敏遥测，校验走 ``db=None`` 的只读模式。三个参数都不传时，行为与旧版一致。
     """
+    isolated = download_fn is not None
+    library = library_id if library_id is not None else _library_of(db, item_id)
     index = 0
     while index < len(pending) and state["budget"] > 0:
         candidate = pending[index]
@@ -1015,15 +1095,24 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
         # （以及 openalex_content 官方托管）仍保留 2 次，它们值得多等一轮。
         max_attempts = 1 if (source != "openalex_content" and index < len(pending)) else 2
         try:
-            outcome = _call_download(downloader, max_attempts=max_attempts,
-                                     job_id=_job_of(item_id), item_id=item_id,
-                                     library_id=_library_of(db, item_id),
-                                     doi=record.doi, url=url, source=source)
+            if isolated:
+                outcome, attempts = download_fn(url=url, source=source,
+                                                max_attempts=max_attempts)
+                if attempt_sink is not None and attempts:
+                    attempt_sink.extend(attempts)
+            else:
+                outcome = _call_download(downloader, max_attempts=max_attempts,
+                                         job_id=_job_of(item_id), item_id=item_id,
+                                         library_id=library,
+                                         doi=record.doi, url=url, source=source)
+        except TempBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001 - 单个镜像异常换下一个
             state["worst"] = _pick_failure(state["worst"],
                                            {"code": "E_DOWNLOAD",
                                             "detail": "%s: %s" % (type(exc).__name__, exc)})
-            _record_failure(db, item_id, source, url, "E_DOWNLOAD")
+            if not isolated:
+                _record_failure(db, item_id, source, url, "E_DOWNLOAD")
             continue
         if not outcome.ok or not outcome.path:
             state["worst"] = _pick_failure(state["worst"],
@@ -1035,7 +1124,9 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
                 if len(pending) < MAX_MIRRORS and state["budget"] > 0:
                     pending.append(extra)
             continue
-        validation = validate_candidate(outcome.path, target, db=db, job_item_id=item_id,
+        validation = validate_candidate(outcome.path, target,
+                                        db=None if isolated else db,
+                                        job_item_id=item_id,
                                         backend=validator_backend)
         if validation.passed and validation.decision == "VERIFIED":
             return {"ok": True, "path": outcome.path, "validation": validation}
@@ -1106,6 +1197,103 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
     last = state["worst"] or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
     return {"ok": False, "kind": kind, **last}
+
+
+def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
+                                 downloader, prefetched=None, precollected=None,
+                                 skip_sources=None) -> dict:
+    """**工作线程专用**：下载 + 只读校验，绝不触碰 ``db``。
+
+    与 :func:`_fetch_and_validate` 的分工：候选收集、镜像预算、落地页单跳展开全部
+    复用，但下载走 ``StreamDownloader.download_isolated``（零 DB 依赖），校验走
+    ``validate_candidate(..., db=None)``（不读不写校验缓存）。脱敏遥测原样带回，
+    由主线程统一写 ``source_attempts``——SQLite 连接严禁跨线程访问。
+    """
+    attempts: list[dict] = []
+    entry = prefetched if isinstance(prefetched, dict) else {}
+    fast = list(entry.get("fast_candidates") or ())
+    collected = None if precollected is None else list(precollected)
+    if downloader is None or (chain is None and not fast and collected is None):
+        return {"ok": False, "kind": "failed", "code": "E_NO_SOURCE_CHAIN",
+                "detail": "未配置检索链或下载器", "attempts": attempts}
+
+    target, _bib = resolve_work_target(record)
+    state = _new_mirror_state()
+
+    def _download(**kwargs):
+        return downloader.download_isolated(job_id=job_id, item_id=slot_id,
+                                            doi=record.doi, **kwargs)
+
+    def _mirrors(queue):
+        return _run_mirrors(queue, state=state, record=record, item_id=slot_id,
+                            downloader=downloader, db=None, validator_backend=None,
+                            target=target, library_id="", download_fn=_download,
+                            attempt_sink=attempts)
+
+    if fast:
+        hit = _mirrors(fast)
+        if hit is not None:
+            return {**hit, "attempts": attempts}
+
+    pending = list(entry.get("fallback_candidates") or ())
+    fetch_error = None
+    if collected is not None:
+        pending.extend(collected)
+    elif chain is not None:
+        others, fetch_error = _collect_candidates(chain, record.doi, slot_id, skip_sources=None)
+        pending.extend(others)
+    if fetch_error is not None and not pending:
+        return {**fetch_error, "attempts": attempts}
+    if not pending:
+        if state["worst"]:
+            last = state["worst"]
+            return {"ok": False, "kind": "review" if last["code"] == "NEED_REVIEW" else "failed",
+                    **last, "attempts": attempts}
+        return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
+                "detail": "所有检索源都没有给出可下载的开放获取候选",
+                "attempts": attempts}
+
+    hit = _mirrors(pending)
+    if hit is not None:
+        return {**hit, "attempts": attempts}
+    last = state["worst"] or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
+    return {"ok": False, "kind": "review" if last["code"] == "NEED_REVIEW" else "failed",
+            **last, "attempts": attempts}
+
+
+def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) -> dict:
+    """主线程收尾：重放遥测 → 归档 / 标记失败。所有 DB 写入都发生在这里。"""
+    base = {"doi": record.doi, "title": record.title, "rel_path": None, "detail": ""}
+    try:
+        fetched = future.result()
+    except TempBudgetExceeded:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 工作线程异常按失败条目处理
+        return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+
+    for attempt in fetched.get("attempts") or ():
+        try:
+            db.record_source_attempt(item_id, attempt.get("source", ""),
+                                     attempt.get("url", ""), attempt.get("http_status"),
+                                     attempt.get("code", ""))
+        except Exception:  # noqa: BLE001 - 遥测不得中断作业
+            pass
+
+    if not fetched.get("ok"):
+        if fetched.get("kind") == "review":
+            return _mark_review(db, item_id, base, fetched.get("code"), fetched.get("detail"))
+        return _mark_failed(db, item_id, base, fetched.get("code"), fetched.get("detail"))
+
+    target, bib = resolve_work_target(record, pdf_metadata=fetched["validation"].tech.metadata)
+    try:
+        archived = archive_verified(db, fetched["path"], fetched["validation"], target,
+                                    library_id, job_item_id=item_id, bib=bib)
+    except ArchiveError as exc:
+        return _mark_review(db, item_id, base, exc.code, exc.detail or str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+    return {**base, "status": "archived_new", "stage": "SUCCESS", "verified": True,
+            "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
 
 
 def _record_failure(db, item_id, source, url, code) -> None:

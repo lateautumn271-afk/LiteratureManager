@@ -497,54 +497,38 @@ def _is_supplementary_asset(url: str) -> bool:
 
 
 _EUROPEPMC_ARTICLE_RE = re.compile(r"/articles/pmc(\d+)", re.I)
-# `ptpmcrender.fcgi?accid=PMC1234567&blobtype=pdf` 是 Europe PMC 的渲染端点，
-# 实测频繁回 403 FORBIDDEN；它自带的 accid 同样能推出 NCBI 那条备用直链。
-_EUROPEPMC_RENDER_RE = re.compile(r"ptpmcrender\.fcgi", re.I)
-# `accid` 可能出现在查询串首位（此时前面没有 `?`，因为 urlsplit 已经把它剥掉了）。
-_EUROPEPMC_ACCID_RE = re.compile(r"(?:^|[?&])accid=(?:PMC)?(\d+)", re.I)
 
 
 def _europepmc_mirrors(candidates) -> list:
-    """Europe PMC 的落地页 / 渲染端点补 PMC 站内直链候选。
+    """Europe PMC 的 ``/articles/pmcXXXX`` 补一条渲染端点候选。
 
-    两条路径各自的问题：
+    这类落地页本身归一化不出 PDF 直链（``_normalize_one`` 只认 ptpmcrender），
+    于是整条候选被当成 HTML 落地页丢掉——补上 ``pmc_pdf_url`` 才能真的下到全文。
 
-    * ``/articles/pmcXXXX`` 落地页归一化不出 PDF 直链，v2.6 起补
-      ``ptpmcrender.fcgi`` 渲染端点（``note="pmc_pdf"``，既有契约）；
-    * ``ptpmcrender.fcgi`` 本身实测频繁回 ``403 FORBIDDEN``，所以两条路径都要再
-      追加一条 ``pmc.ncbi.nlm.nih.gov`` 直链兜底（``note="pmc_pdf_backup"``，
-      排在渲染端点之后，不影响既有 ``pmc_pdf`` 的排序与计数契约）。
+    V2.8 止损：不再追加 ``pmc.ncbi.nlm.nih.gov`` 的 ``pmc_pdf_backup`` 探测链接。
+    实测 37 次请求 37 次返回 200 的 ``<title>Preparing to download ...</title>``
+    反爬等待页，连带触发 37 次 ``peek_text``，白耗 74 次往返且 0 篇成功。
+    ``pmc_backup_pdf_url()`` 本身仍导出，供外部按需使用。
     """
     mirrors, seen = [], set()
-
-    def _append(candidate, url: str, note: str) -> None:
-        key = url.casefold()
-        if key in seen or key == str(getattr(candidate, "url", "") or "").casefold():
-            return
-        seen.add(key)
-        mirrors.append(Candidate("pmc", url, doi=getattr(candidate, "doi", None), note=note))
-
     for candidate in candidates or ():
         url = sanitize_url(getattr(candidate, "url", "") or "")
         if not url:
             continue
         try:
-            parts = urllib.parse.urlsplit(url)
+            path = urllib.parse.urlsplit(url).path or ""
         except ValueError:
             continue
-        path = parts.path or ""
-        digits = None
         match = _EUROPEPMC_ARTICLE_RE.search(path)
-        if match:
-            digits = match.group(1)
-            _append(candidate, pmc_pdf_url("PMC" + digits), "pmc_pdf")
-        elif _EUROPEPMC_RENDER_RE.search(path):
-            accid = _EUROPEPMC_ACCID_RE.search(parts.query or "")
-            if accid:
-                digits = accid.group(1)
-        if not digits:
+        if not match:
             continue
-        _append(candidate, pmc_backup_pdf_url("PMC" + digits), "pmc_pdf_backup")
+        mirror = pmc_pdf_url("PMC" + match.group(1))
+        key = mirror.casefold()
+        if key in seen or key == url.casefold():
+            continue
+        seen.add(key)
+        mirrors.append(Candidate("pmc", mirror,
+                                 doi=getattr(candidate, "doi", None), note="pmc_pdf"))
     return mirrors
 
 
@@ -563,11 +547,6 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
             continue
         if _is_supplementary_asset(url):
             continue       # 附件不是正文，试了只会拿到 HTTP_202 / INVALID_PDF
-        if (getattr(candidate, "note", "") or "") == "pmc_pdf_backup":
-            # 我们自己构造的 NCBI 直链。`_normalize_one` 会把 ncbi 的 PMC 路径改回
-            # `ptpmcrender.fcgi`——那正是会 403 的那条端点，改回去等于备用直链名存实亡。
-            normalized.append(_with_url(candidate, url, "pmc_pdf_backup"))
-            continue
         direct, note = _normalize_one(url)
         if direct != url:
             normalized.append(_with_url(candidate, direct, note or getattr(candidate, "note", "")))

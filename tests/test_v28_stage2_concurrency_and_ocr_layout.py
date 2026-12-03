@@ -1,0 +1,506 @@
+"""V2.8-T1：Stage-2 有界 3 并发、PMC WAF 止损、早期 OCR 同行碎词修复。
+
+五组覆盖：
+
+1. ``TempWorkspace`` 多线程 ``allocate``/``release``/``discard`` 无竞态、预算准确；
+2. ``StreamDownloader.download_isolated`` 零 DB 调用、脱敏 ``attempts``、
+   0 字节失败自动清理槽；
+3. ``execute_bib_records`` 并发 Stage-2：真实并发、输出顺序与输入一致、
+   遥测与归档都在主线程写库、``should_stop()`` 边界、自定义 ``downloader``
+   仍走同步路径；
+4. ``_landing_expansion_allowed`` 不再对 ``pmc.ncbi.nlm.nih.gov`` 的 WAF 等待页
+   发 ``peek_text``；
+5. ``pdf_text`` 的同行连段样本与同栏碎词合并（3 栏不交错、``find_section`` 命中）。
+
+全部离线：HTTP 只连测试自己起的 ``127.0.0.1`` 服务。
+"""
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+SOURCE = Path(__file__).resolve().parents[1]
+if str(SOURCE / "src") not in sys.path:
+    sys.path.insert(0, str(SOURCE / "src"))
+
+from litman.acquisition.downloader import StreamDownloader  # noqa: E402
+from litman.acquisition.sources import Candidate  # noqa: E402
+from litman.acquisition.temp_workspace import TempWorkspace  # noqa: E402
+from litman.db import Database  # noqa: E402
+from litman.discovery import pdf_refs, pdf_text  # noqa: E402
+from litman.discovery.bib_record import BibRecord  # noqa: E402
+from litman.pipeline import orchestrator  # noqa: E402
+from litman.portable import PortableConfig, init_portable_root  # noqa: E402
+
+try:                                    # 只在装了 extra 的环境里跑真实 PDF 用例
+    import pymupdf
+except Exception:                       # noqa: BLE001
+    pymupdf = None
+
+PDF_STUB = b"%PDF-1.7\n" + (b"payload-" * 200) + b"\n%%EOF\n"
+
+
+def _make_pdf(path: Path, lines) -> Path:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    y = 72
+    for line in lines:
+        page.insert_text((72, y), line, fontsize=12)
+        y += 18
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# 1. TempWorkspace 线程安全
+# --------------------------------------------------------------------------- #
+class TempWorkspaceThreadSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.paths = init_portable_root(base / "portable")
+        self.workspace = TempWorkspace(self.paths, PortableConfig())
+
+    def test_concurrent_allocate_release_discard_keeps_accounting_exact(self):
+        errors = []
+        released_bytes = []
+        keep = []
+
+        def worker(thread_index):
+            try:
+                for round_index in range(5):
+                    item_id = thread_index * 100 + round_index
+                    slot = self.workspace.allocate(job_id=1, item_id=item_id,
+                                                   source="generic")
+                    slot.path.write_bytes(b"x" * 32)
+                    if round_index % 2 == 0:
+                        self.workspace.release(slot)
+                        released_bytes.append(32)
+                    else:
+                        self.workspace.discard(slot)
+                        keep.append(slot)
+            except Exception as exc:                     # noqa: BLE001 - 收集后统一断言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(released_bytes), 8 * 3, "release 次数必须与偶数列一致")
+        self.assertEqual(len(list(Path(self.paths.temp).glob("*.part"))), 8 * 3,
+                         "discard 必须真的删掉槽位")
+        self.assertEqual(self.workspace.usage(), sum(released_bytes),
+                         "usage() 必须等于仍在盘的已 release 字节数")
+
+
+# --------------------------------------------------------------------------- #
+# 2. download_isolated
+# --------------------------------------------------------------------------- #
+class _NoDb:
+    """任何属性访问都视为"工作线程碰了 DB"，直接炸掉。"""
+
+    def __getattr__(self, name):
+        raise AssertionError("download_isolated 不得触碰 db（访问了 %s）" % name)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):                       # noqa: N802 - http.server 约定
+        cfg = self.server.cfg
+        cfg["paths"].append(self.path)
+        if self.path.startswith("/ok"):
+            body = cfg.get("body") or PDF_STUB
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = b"nope"
+        self.send_response(404)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _Server:
+    def __init__(self, **cfg):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.cfg = {"paths": [], **cfg}
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def base(self):
+        return "http://127.0.0.1:%d" % self.httpd.server_address[1]
+
+    @property
+    def cfg(self):
+        return self.httpd.cfg
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class DownloadIsolatedTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.paths = init_portable_root(Path(self._tmp.name) / "portable")
+        self.config = PortableConfig()
+        self.workspace = TempWorkspace(self.paths, self.config)
+
+    def _downloader(self):
+        downloader = StreamDownloader(self.workspace, _NoDb(), self.config,
+                                      sleep=lambda _s: None)
+        self.addCleanup(downloader._keepalive.close)
+        return downloader
+
+    def test_success_returns_sanitized_attempts_without_touching_db(self):
+        with _Server() as server:
+            outcome, attempts = self._downloader().download_isolated(
+                job_id=7, item_id=11, doi="10.1/x", url=server.base + "/ok.pdf")
+        self.assertTrue(outcome.ok, outcome)
+        self.assertEqual(outcome.code, "DOWNLOADED")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["code"], "DOWNLOADED")
+        self.assertEqual(attempts[0]["source"], "generic_open_pdf")
+        self.assertTrue(attempts[0]["url"].startswith("http://127.0.0.1:"))
+        self.assertEqual(attempts[0]["http_status"], 200)
+
+    def test_failure_leaves_no_zero_byte_slot(self):
+        with _Server() as server:
+            outcome, attempts = self._downloader().download_isolated(
+                job_id=7, item_id=12, doi="10.1/x", url=server.base + "/missing.pdf")
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.code, "NOT_FOUND")
+        self.assertEqual(attempts[-1]["code"], "NOT_FOUND")
+        self.assertEqual([p.name for p in Path(self.paths.temp).iterdir()], [],
+                         "0 字节 .part / .meta.json 必须清干净")
+
+    def test_attempts_carry_no_credentials(self):
+        with _Server() as server:
+            _outcome, attempts = self._downloader().download_isolated(
+                job_id=7, item_id=13, doi="10.1/x",
+                url=server.base + "/ok.pdf?mailto=someone@example.org")
+        self.assertTrue(attempts)
+        self.assertNotIn("someone@example.org", json.dumps(attempts))
+
+
+# --------------------------------------------------------------------------- #
+# 3. execute_bib_records 并发 Stage-2
+# --------------------------------------------------------------------------- #
+ALPHA = "10.1234/alpha"
+BETA = "10.1234/beta"
+GAMMA = "10.1234/gamma"
+
+
+def _record(doi, title, author, year):
+    return BibRecord(doi=doi, title=title, first_author_family=author, authors=(author,),
+                     year=year, confirmation_status="confirmed", decided_by="auto",
+                     source="crossref", tier="A")
+
+
+class _Chain:
+    """带 allow_prefetch 的聚合链替身：按 DOI 给出各自的本地 PDF 直链。"""
+
+    allow_prefetch = True
+    adapters = ()
+
+    def __init__(self, mapping):
+        self.mapping = {key.casefold(): value for key, value in mapping.items()}
+        self.calls = []
+
+    def collect_candidates(self, doi, *, item_id="0", **_kwargs):
+        self.calls.append((doi, item_id))
+        return list(self.mapping.get(doi.casefold(), ())), []
+
+
+class _SyncChain(_Chain):
+    """不带 allow_prefetch：既有同步路径（自定义链必须走这里）。"""
+
+    allow_prefetch = False
+
+
+class _PdfServer(_Handler):
+    def do_GET(self):                       # noqa: N802
+        cfg = self.server.cfg
+        cfg["paths"].append(self.path)
+        with cfg["lock"]:
+            cfg["inflight"] += 1
+            cfg["max_inflight"] = max(cfg["max_inflight"], cfg["inflight"])
+        try:
+            time.sleep(cfg.get("delay", 0.0))
+            body = cfg["bodies"].get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            with cfg["lock"]:
+                cfg["inflight"] -= 1
+
+
+class _PdfServerCtx(_Server):
+    def __init__(self, bodies, delay=0.0):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PdfServer)
+        self.httpd.cfg = {"paths": [], "bodies": bodies, "delay": delay,
+                          "inflight": 0, "max_inflight": 0, "lock": threading.Lock()}
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+
+@unittest.skipUnless(pymupdf is not None, "pymupdf extra is not installed")
+class ParallelStage2Tests(unittest.TestCase):
+    TITLES = {
+        ALPHA: "Chromatin assembly pathways in dividing cells",
+        BETA: "Ribosome profiling reveals paused translation",
+        GAMMA: "Membrane curvature sensing by BAR domains",
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.paths = init_portable_root(self.base / "portable")
+        self.config = PortableConfig()
+        self.db = Database(self.paths.root)
+        self.addCleanup(self.db.close)
+        self.lib = self.base / "lib"
+        self.lib.mkdir()
+        self.db.register_library("lib-a", "A", str(self.lib))
+        self.records = [
+            _record(ALPHA, self.TITLES[ALPHA], "Smith", 2020),
+            _record(BETA, self.TITLES[BETA], "Jones", 2019),
+            _record(GAMMA, self.TITLES[GAMMA], "Wei", 2021),
+        ]
+        self.bodies = {}
+        for index, record in enumerate(self.records):
+            pdf = _make_pdf(self.base / ("p%d.pdf" % index),
+                            ["doi:%s" % record.doi, record.title,
+                             "%s Wei" % record.first_author_family, str(record.year)])
+            self.bodies["/p%d.pdf" % index] = pdf.read_bytes()
+
+    def _chain(self, chain_cls=_Chain):
+        mapping = {record.doi: [Candidate("fake", "/p%d.pdf" % index, doi=record.doi,
+                                          note="oa_pdf")]
+                   for index, record in enumerate(self.records)}
+        return chain_cls(mapping)
+
+    def test_records_download_concurrently_and_keep_input_order(self):
+        with _PdfServerCtx(self.bodies, delay=0.35) as server:
+            mapping = {record.doi: [Candidate("fake", server.base + "/p%d.pdf" % index,
+                                              doi=record.doi, note="oa_pdf")]
+                       for index, record in enumerate(self.records)}
+            chain = _Chain(mapping)
+            started = time.monotonic()
+            result = orchestrator.execute_bib_records(
+                self.db, self.paths, self.config, "lib-a", self.records,
+                source_chain=chain, allow_network=True)
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(result.stage, "COMPLETED")
+        self.assertEqual(result.counts["archived_new"], 3, result.items)
+        self.assertGreaterEqual(server.cfg["max_inflight"], 2,
+                                "3 条记录必须出现真实并发重叠")
+        self.assertGreaterEqual(elapsed, 0.35)
+        self.assertLess(elapsed, 0.35 * 3, "串行会 >= 1.05s，并发必须明显更快")
+        self.assertEqual([item["doi"] for item in result.items],
+                         [record.doi for record in self.records],
+                         "输出顺序必须与 records 严格一致")
+        self.assertEqual(len(list(self.lib.rglob("*.pdf"))), 3)
+
+    def test_telemetry_and_archive_happen_on_the_main_thread(self):
+        main_thread = threading.current_thread().ident
+        recorded = []
+        original = self.db.record_source_attempt
+
+        def spy(*args, **kwargs):
+            recorded.append(threading.current_thread().ident)
+            return original(*args, **kwargs)
+
+        with _PdfServerCtx(self.bodies) as server:
+            mapping = {record.doi: [Candidate("fake", server.base + "/p%d.pdf" % index,
+                                              doi=record.doi, note="oa_pdf")]
+                       for index, record in enumerate(self.records)}
+            with mock.patch.object(self.db, "record_source_attempt", side_effect=spy):
+                result = orchestrator.execute_bib_records(
+                    self.db, self.paths, self.config, "lib-a", self.records,
+                    source_chain=_Chain(mapping), allow_network=True)
+        self.assertEqual(result.counts["archived_new"], 3, result.items)
+        self.assertTrue(recorded, "attempts 必须被回放到 source_attempts")
+        self.assertEqual(set(recorded), {main_thread}, "所有 DB 写入都必须在主线程")
+
+    def test_should_stop_pauses_with_exact_remaining(self):
+        with _PdfServerCtx(self.bodies) as server:
+            mapping = {record.doi: [Candidate("fake", server.base + "/p%d.pdf" % index,
+                                              doi=record.doi, note="oa_pdf")]
+                       for index, record in enumerate(self.records)}
+            seen = {"count": 0}
+
+            def should_stop():
+                seen["count"] += 1
+                return seen["count"] > 1          # 第 2 条开始前就叫停
+
+            result = orchestrator.execute_bib_records(
+                self.db, self.paths, self.config, "lib-a", self.records,
+                source_chain=_Chain(mapping), allow_network=True, should_stop=should_stop)
+        self.assertEqual(result.stage, "PAUSED")
+        self.assertEqual(result.counts["total"], 1)
+        self.assertEqual(result.counts["remaining"], len(self.records) - 1)
+
+    def test_custom_downloader_keeps_the_synchronous_path(self):
+        class _StubDownloader:
+            def __init__(self):
+                self.calls = []
+
+            def download(self, **kwargs):
+                self.calls.append(kwargs["url"])
+                from litman.acquisition.downloader import DownloadOutcome
+                return DownloadOutcome(False, "NOT_FOUND", http_status=404)
+
+        stub = _StubDownloader()
+        with mock.patch.object(orchestrator, "_fetch_and_validate_isolated",
+                               side_effect=AssertionError("替身必须走同步路径")):
+            result = orchestrator.execute_bib_records(
+                self.db, self.paths, self.config, "lib-a", self.records,
+                source_chain=_SyncChain(self._chain().mapping),
+                downloader=stub, allow_network=True)
+        self.assertEqual(result.stage, "COMPLETED")
+        self.assertTrue(stub.calls, "自定义 downloader 必须被调用")
+
+
+# --------------------------------------------------------------------------- #
+# 4. PMC WAF 止损
+# --------------------------------------------------------------------------- #
+class PmcWafTests(unittest.TestCase):
+    def _html_outcome(self):
+        from litman.acquisition.downloader import DownloadOutcome
+        return DownloadOutcome(False, "HTML_NOT_PDF", http_status=200)
+
+    def test_pmc_waiting_page_is_not_expanded(self):
+        candidate = Candidate("pmc", "https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/",
+                              note="pmc_pdf")
+        self.assertFalse(orchestrator._landing_expansion_allowed(
+            candidate, candidate.url, self._html_outcome()))
+
+    def test_other_open_hosts_still_expand(self):
+        candidate = Candidate("repo", "https://eprints.example.org/item/1", note="oa_landing")
+        self.assertTrue(orchestrator._landing_expansion_allowed(
+            candidate, candidate.url, self._html_outcome()))
+
+
+# --------------------------------------------------------------------------- #
+# 5. 早期 OCR 版式
+# --------------------------------------------------------------------------- #
+def _span(text, x0, x1, y0=100.0):
+    return {"text": text, "bbox": (x0, y0, x1, y0 + 10.0), "size": 9.0}
+
+
+def _word_spans(words, start_x, y0=100.0, step=42.0):
+    return [_span(word, start_x + index * step, start_x + index * step + 40.0, y0=y0)
+            for index, word in enumerate(words)]
+
+
+class OcrLayoutTests(unittest.TestCase):
+    def test_word_split_row_votes_once_per_column(self):
+        """同一视觉行被拆成每词一个 block 时，只按「连段起点」投票。"""
+        raw = []
+        for row in range(6):
+            for col_x in (48.0, 234.0, 414.0):
+                raw.append((0, _word_spans(["alpha", "beta", "gamma"], col_x,
+                                           y0=100.0 + row * 20.0)))
+        starts = pdf_text._row_segment_starts(raw)
+        self.assertEqual(sorted(set(round(x) for x in starts)), [48, 234, 414],
+                         "碎词中间起点不得进入栏样本")
+        edges = pdf_text._column_edges(starts, 600.0)
+        self.assertEqual(edges, [48, 234, 414], "三个真实栏峰必须全部浮现")
+        cols = {pdf_text._col_index(x, edges) for x in (48.0, 234.0, 414.0)}
+        self.assertEqual(len(cols), 3, "三栏必须切出三个不同栏号")
+
+    def test_real_column_gap_is_not_merged(self):
+        """真实栏缝 >12pt 必须保持断开，否则 3 栏会被连成 1 栏。"""
+        raw = [(0, [_span("left-column-text", 48.0, 200.0)]),
+               (0, [_span("right-column-text", 234.0, 380.0)])]
+        starts = pdf_text._row_segment_starts(raw)
+        self.assertEqual(sorted(round(x) for x in starts), [48, 234])
+
+    def test_same_row_fragments_merge_inside_one_column(self):
+        y = 300.0
+        fragments = [_span("1.", 48.0, 56.0, y), _span("Smith,", 60.0, 92.0, y),
+                     _span("J.", 95.0, 103.0, y), _span("(1975).", 106.0, 140.0, y)]
+        lines = [pdf_text.Line(page=0, block=index, x0=sp["bbox"][0], y0=sp["bbox"][1],
+                               x1=sp["bbox"][2], y1=sp["bbox"][3], size=9.0,
+                               text=sp["text"], col=0)
+                 for index, sp in enumerate(fragments)]
+        merged = pdf_text._merge_same_row_lines(lines)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].text, "1. Smith, J. (1975).")
+        self.assertEqual((merged[0].x0, merged[0].x1), (48.0, 140.0))
+
+    def test_merge_never_crosses_columns(self):
+        y = 300.0
+        lines = [pdf_text.Line(page=0, block=0, x0=48.0, y0=y, x1=200.0, y1=y + 10,
+                               size=9.0, text="left column", col=0),
+                 pdf_text.Line(page=0, block=1, x0=234.0, y0=y, x1=380.0, y1=y + 10,
+                               size=9.0, text="right column", col=1)]
+        merged = pdf_text._merge_same_row_lines(lines)
+        self.assertEqual([line.text for line in merged], ["left column", "right column"])
+
+    def test_reference_section_is_found_after_merging(self):
+        """Grigliatti 1972 形态：每行拆成 4 个碎词，合并后 find_section 才数得够。"""
+        y = 200.0
+        entries = [
+            "1. Smith, J. (1975). Chromosome structure. Genetics 80, 123-145.",
+            "2. Jones, A. (1976). Salivary gland chromosomes. J. Cell Sci. 20, 11-25.",
+            "3. Wei, L. (1977). Polytene mapping. Chromosoma 60, 45-60.",
+            "4. Brown, R. (1978). Banding patterns. Nature 271, 300-305.",
+            "5. Davis, M. (1979). Puffing activity. Dev. Biol. 70, 88-99.",
+            "6. Evans, K. (1980). Larval salivary glands. Cell 19, 200-210.",
+        ]
+        lines = [pdf_text.Line(page=0, block=0, x0=48.0, y0=y - 20, x1=120.0, y1=y - 10,
+                               size=10.0, text="REFERENCES", col=0)]
+        for index, entry in enumerate(entries):
+            words = entry.split()
+            fragments = []
+            for word_index, word in enumerate(words):
+                x0 = 48.0 + word_index * 14.0
+                fragments.append(pdf_text.Line(
+                    page=0, block=index + 1, x0=x0, y0=y + index * 20,
+                    x1=x0 + 12.0, y1=y + index * 20 + 10, size=9.0,
+                    text=word, col=0))
+            lines.extend(fragments)
+        merged = pdf_text._merge_same_row_lines(lines)
+        self.assertEqual(len(merged), len(entries) + 1)
+        section = pdf_refs.find_section(merged)
+        self.assertGreaterEqual(len(section), len(entries),
+                                "合并后 REFERENCES 区必须完整识别出 6 条引文")
+
+
+if __name__ == "__main__":
+    unittest.main()

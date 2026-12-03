@@ -75,11 +75,15 @@ def read_lines(pdf_path: str | pathlib.Path, *, max_pages: int | None = None,
                     block_x0[bi] = min(block_x0.get(bi, x0), x0)
                     span_x0.extend(starts)
             # block 左端最干净（缩进行不会自成 block）；只有当整页只有一个 block 峰时
-            # 才退回 span 直方图（跨栏 block 会把两栏并成一个峰）
-            edges = _column_edges(block_x0.values(), width)
+            # 才退回 span 直方图（跨栏 block 会把两栏并成一个峰）。
+            # V2.8：旧 OCR / 部分 Science 末页把同一视觉行拆成「每词一个 block」，
+            # 中间词的 x0 会把 10% 峰值阈值淹没（3 栏判成 2 栏）。这里改用
+            # 「同行横向连段的起点」做样本，碎词不再单独投票。
+            edges = _column_edges(_row_segment_starts(raw), width)
             if not edges:
                 edges = _edges_from_spans(span_x0, width)
 
+            page_lines: list[Line] = []
             for bi, spans in raw:
                 segments = _split_at_edges(spans, edges)
                 for seg in segments:
@@ -93,10 +97,88 @@ def read_lines(pdf_path: str | pathlib.Path, *, max_pages: int | None = None,
                     x1 = max(sp["bbox"][2] for sp in seg)
                     y1 = max(sp["bbox"][3] for sp in seg)
                     col = _col_index(x0, edges)
-                    out.append(Line(page=pno, block=bi, x0=x0, y0=y0, x1=x1, y1=y1,
-                                    size=max(float(sp.get("size", 0)) for sp in seg),
-                                    text=text, col=col))
+                    page_lines.append(Line(
+                        page=pno, block=bi, x0=x0, y0=y0, x1=x1, y1=y1,
+                        size=max(float(sp.get("size", 0)) for sp in seg),
+                        text=text, col=col))
+            # 切栏之后再合并：碎词已被 col 钉死在同一栏内，物理上不可能跨栏误合并。
+            out.extend(_merge_same_row_lines(page_lines))
     return out
+
+
+# 同一视觉行上相邻片段的水平间隙阈值（pt）。同栏词间空格实测 5–10pt，
+# 真实栏缝（Science 三栏）为 13.9–17.6pt，12pt 落在两者中间。
+_ROW_MERGE_GAP = 12.0
+# 基线分桶粒度：同一行的不同片段 y0 抖动远小于 2.5pt。
+_ROW_BASELINE_BUCKET = 2.5
+
+
+def _row_segment_starts(raw) -> list[float]:
+    """把每页原始行按基线分桶，同桶内按 x0 排序后把「水平连段」的最左 x0 返回。
+
+    连段判定用间隙 ``<= 12pt``：碎词之间是词距（5–10pt）会被连起来，真实栏缝
+    （>13pt）保持断开。这样三栏页面的三个真实栏峰（如 48 / 234 / 414）才浮得出来。
+    """
+    rows: dict[int, list[tuple[float, float]]] = {}
+    for _bi, spans in raw:
+        marks = [sp for sp in spans if sp["text"].strip()]
+        if not marks:
+            continue
+        y0 = min(sp["bbox"][1] for sp in marks)
+        rows.setdefault(int(round(y0 / _ROW_BASELINE_BUCKET)), []).append(
+            (min(sp["bbox"][0] for sp in marks), max(sp["bbox"][2] for sp in marks)))
+    starts: list[float] = []
+    for pieces in rows.values():
+        pieces.sort()
+        seg_start, seg_end = pieces[0]
+        for x0, x1 in pieces[1:]:
+            if x0 - seg_end <= _ROW_MERGE_GAP:
+                seg_end = max(seg_end, x1)
+                continue
+            starts.append(seg_start)
+            seg_start, seg_end = x0, x1
+        starts.append(seg_start)
+    return starts
+
+
+def _merge_same_row_lines(lines: list[Line]) -> list[Line]:
+    """把「同一 (page, col) 内、同一基线、水平相接」的碎片合并回完整一行。
+
+    旧 OCR 的 ``REFERENCES`` 区常出现每行拆成 4–5 个 text block 的情况，
+    ``find_section`` 的 ``_refish_count`` 因此数不够 6 条而整段漏判。合并严格
+    限定在同一 ``col`` 内——切栏已经完成，跨栏误合并在数学上不可能发生。
+    输出顺序按「合并组最左成员的原始位置」排序，保证既有阅读顺序不变。
+    """
+    if not lines:
+        return []
+    groups: dict[tuple[int, int], list[tuple[int, Line]]] = {}
+    order: list[tuple[int, int]] = []
+    for position, line in enumerate(lines):
+        key = (line.page, line.col)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append((position, line))
+
+    merged: list[tuple[int, Line]] = []
+    for key in order:
+        members = sorted(groups[key], key=lambda item: (int(round(item[1].y0 / _ROW_BASELINE_BUCKET)),
+                                                       item[1].x0, item[1].block))
+        first_pos, current = members[0]
+        for position, nxt in members[1:]:
+            if abs(nxt.y0 - current.y0) <= _ROW_BASELINE_BUCKET and nxt.x0 >= current.x1 - 2.0:
+                current = Line(page=current.page, block=current.block,
+                               x0=min(current.x0, nxt.x0), y0=min(current.y0, nxt.y0),
+                               x1=max(current.x1, nxt.x1), y1=max(current.y1, nxt.y1),
+                               size=max(current.size, nxt.size),
+                               text=(current.text + " " + nxt.text).strip(),
+                               col=current.col)
+                continue
+            merged.append((first_pos, current))
+            first_pos, current = position, nxt
+        merged.append((first_pos, current))
+    merged.sort(key=lambda item: item[0])
+    return [line for _position, line in merged]
 
 
 # 栏间距下限（占页宽比例）。三栏排版实测窄到 17%：

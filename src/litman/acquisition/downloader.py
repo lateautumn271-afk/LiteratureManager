@@ -173,6 +173,59 @@ class StreamDownloader:
 
     # -- internals ---------------------------------------------------------
 
+    def download_isolated(self, *, job_id: int, item_id: int, doi: str, url: str,
+                          source: str = "generic_open_pdf", max_attempts: int = 2):
+        """**零 DB 依赖**的单条下载，供 Stage-2 工作线程调用。
+
+        复用 ``allocate`` / ``_attempt`` / ``sleep`` / ``release`` / ``discard``，
+        但绝不触碰 ``self.db``：不 prepare/commit ``file_operations``、不写
+        ``source_attempts``、不走 ``_resume_slot`` / ``_anchor`` / ``_abort``。
+        SQLite 连接严禁跨线程，所以每次尝试的遥测以脱敏 ``attempts`` 列表返回，
+        由主线程统一落库。
+
+        返回 ``(DownloadOutcome, attempts)``；``attempts`` 每条含
+        ``source`` / ``url``（已脱敏）/ ``http_status`` / ``code``。
+        """
+        if self._stopped:
+            raise DownloadError("E_STOPPED", "downloader is stopped")
+        if self._paused:
+            raise DownloadError("E_PAUSED", "downloader is paused")
+
+        slot = self.workspace.allocate(job_id=job_id, item_id=item_id, source=source)
+        attempts: list[dict] = []
+        attempt = 0
+        last_code = "TRANSPORT_ERROR"
+        last_reason = ""
+        last_status = None
+        while attempt < max_attempts:
+            attempt += 1
+            try:
+                outcome = self._attempt(slot, url, doi=doi)
+            except TempBudgetExceeded:
+                self.workspace.discard(slot)
+                attempts.append({"source": source, "url": sanitize_url(url),
+                                 "http_status": None, "code": "TEMP_BUDGET_EXCEEDED"})
+                raise
+            attempts.append({"source": source, "url": sanitize_url(url),
+                             "http_status": outcome.http_status, "code": outcome.code})
+            if outcome.ok:
+                self.workspace.release(slot)
+                return outcome, attempts
+            last_code = outcome.code
+            last_reason = outcome.reason
+            last_status = outcome.http_status
+            if outcome.code in RESUMABLE_INTERRUPTIONS:
+                # 保留 PREPARED 现场，等上层 resume() 接手。
+                return outcome, attempts
+            if outcome.code not in {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT",
+                                    "TRANSPORT_ERROR"}:
+                break
+            self.sleep(min(2.0 ** attempt, 8.0))
+        if slot.size == 0:
+            self.workspace.discard(slot)
+        return DownloadOutcome(False, last_code, reason=last_reason,
+                               http_status=last_status), attempts
+
     def _resume_slot(self, job_id: int, item_id: int, source: str):
         prefix = OP_PREFIX % (job_id, item_id)
         for op in self.db.find_incomplete_operations():

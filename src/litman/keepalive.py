@@ -27,6 +27,15 @@ USER_AGENT = "LiteratureManager/1.0 (keep-alive; no credential storage)"
 
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 
+# 跨主机重定向时必须剥掉的请求头。Wiley TDM 的令牌只对 ``api.wiley.com`` 有效，
+# 而它常 302 跳到外部 PDF 存储域（如 ``onlinelibrary.wiley.com`` / CDN）；Elsevier
+# 也会跳到 ``pdf.sciencedirectassets.com``。不剥就等于把机构凭证交给第三方域。
+# 除 ``authorization`` 外的键都是 V2.9 新增的；``cookie`` 一并剥掉。
+SENSITIVE_REDIRECT_HEADERS = frozenset({
+    "authorization", "wiley-tdm-client-token", "x-els-apikey", "x-els-insttoken",
+    "x-api-key", "cookie",
+})
+
 
 class KeepAliveError(RuntimeError):
     """池层面的终态错误（重定向过多等）。"""
@@ -129,7 +138,8 @@ class KeepAlivePool:
                 max_bytes: int | None = None) -> tuple:
         """GET 一个 URL，返回 ``(status, headers, body)``；最多跟随 5 跳重定向。
 
-        跨主机重定向会**剥掉 Authorization**：凭据只发给它本来要去的那个主机。
+        跨主机重定向会**剥掉全部 :data:`SENSITIVE_REDIRECT_HEADERS`**：凭据只发给
+        它本来要去的那个主机（Wiley TDM 的 302 常常跳到外部存储域）。
         """
         merged = {"User-Agent": USER_AGENT, "Connection": "keep-alive",
                   "Accept-Encoding": "identity"}
@@ -143,7 +153,8 @@ class KeepAlivePool:
                 _, old_scheme, old_host, old_port = _split(current)
                 _, new_scheme, new_host, new_port = _split(target)
                 if (new_scheme, new_host, new_port) != (old_scheme, old_host, old_port):
-                    merged = {k: v for k, v in merged.items() if k.lower() != "authorization"}
+                    merged = {k: v for k, v in merged.items()
+                              if k.lower() not in SENSITIVE_REDIRECT_HEADERS}
                 current = target
                 continue
             return status, resp_headers, body
@@ -206,7 +217,7 @@ class KeepAlivePool:
 
         与 :meth:`request` 的区别是**不预读正文**：连接直到 ``close()`` 才决定
         是否还池，这对"下载中途发现是 HTML 就得立刻停手"的 PDF 路径是必须的。
-        跨主机重定向同样剥掉 ``Authorization``。
+        跨主机重定向同样剥掉 :data:`SENSITIVE_REDIRECT_HEADERS`。
         """
         merged = {"User-Agent": USER_AGENT, "Connection": "keep-alive",
                   "Accept-Encoding": "identity"}
@@ -222,7 +233,8 @@ class KeepAlivePool:
                 # 重定向响应体一个字节都没读：直接弃用这条连接，绝不还池。
                 stream.discard()
                 if (new_scheme, new_host, new_port) != (old_scheme, old_host, old_port):
-                    merged = {k: v for k, v in merged.items() if k.lower() != "authorization"}
+                    merged = {k: v for k, v in merged.items()
+                              if k.lower() not in SENSITIVE_REDIRECT_HEADERS}
                 current = target
                 continue
             return stream

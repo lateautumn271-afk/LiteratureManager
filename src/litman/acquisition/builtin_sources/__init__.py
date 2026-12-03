@@ -14,6 +14,7 @@ from __future__ import annotations
 from . import (
     bhl,
     core_oa,
+    elsevier_tdm,
     europepmc,
     internet_archive,
     openaire,
@@ -21,12 +22,14 @@ from . import (
     openalex_content,
     semantic_scholar,
     unpaywall,
+    wiley_tdm,
 )
 
 # 顺序即默认优先级：OpenAlex 官方托管 → PMC/机构库 → 免 Key 聚合 → 元数据源 →
-# 需 Key 的补充源 → 公开档案。
+# 需 Key 的补充源 → 公开档案 → 机构 TDM（V2.9，配额最贵，排最后）。
 BUILTIN_NAMES = ("openalex_content", "europepmc", "unpaywall", "openaire", "openalex",
-                 "semantic_scholar", "core", "bhl", "internet_archive")
+                 "semantic_scholar", "core", "bhl", "internet_archive",
+                 "wiley_tdm", "elsevier_tdm")
 
 BUILTIN_SPECS = (
     {"name": "openalex_content", "module": openalex_content,
@@ -47,6 +50,10 @@ BUILTIN_SPECS = (
      "adapter": bhl.BhlOAAdapter},
     {"name": "internet_archive", "module": internet_archive,
      "adapter": internet_archive.InternetArchiveOAAdapter},
+    {"name": "wiley_tdm", "module": wiley_tdm,
+     "adapter": wiley_tdm.WileyTDMAdapter},
+    {"name": "elsevier_tdm", "module": elsevier_tdm,
+     "adapter": elsevier_tdm.ElsevierTDMAdapter},
 )
 
 _BY_NAME = {spec["name"]: spec for spec in BUILTIN_SPECS}

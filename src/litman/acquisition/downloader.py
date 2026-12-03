@@ -13,13 +13,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from ..keepalive import KeepAliveError, KeepAlivePool
+from ..keepalive import SENSITIVE_REDIRECT_HEADERS, KeepAliveError, KeepAlivePool
 from ..portable import PortableConfig
 from .sources import USER_AGENT, sanitize_url
 from .temp_workspace import TempBudgetExceeded, TempWorkspace
@@ -31,14 +32,80 @@ OPENALEX_CONTENT_HOSTS = ("content.openalex.org",)
 # 与 builtin_sources.openalex 里的常量同名同义；这里独立写一份，避免下载器为了
 # 一个字符串去触发整个 builtin_sources 包的导入。
 OPENALEX_KEY_ENV = "OPENALEX_API_KEY"
+# V2.9 机构 TDM：凭证只发给这两个 API 域，且按域做礼貌限速。
+WILEY_TDM_HOSTS = ("api.wiley.com",)
+ELSEVIER_TDM_HOSTS = ("api.elsevier.com",)
+WILEY_TDM_TOKEN_ENVS = ("WILEY_TDM_TOKEN", "WILEY_TDM_CLIENT_TOKEN", "TDM_API_TOKEN")
+ELSEVIER_KEY_ENVS = ("ELSEVIER_API_KEY", "ELSEVIER_KEY")
+ELSEVIER_INSTTOKEN_ENVS = ("ELSEVIER_INSTTOKEN", "ELSEVIER_INST_TOKEN")
+# Wiley 文档写的是 3 req/s；0.5s 间隔在 3 个并发线程下稳守上限。
+WILEY_TDM_MIN_INTERVAL = 0.5
+# Elsevier 建议 <= 4 req/s。
+ELSEVIER_TDM_MIN_INTERVAL = 0.25
 # 落地页轻提取的大小上限（只读，不落盘）。
 PEEK_LIMIT = 256 * 1024
 RESUMABLE_INTERRUPTIONS = {"TRANSFER_INTERRUPTED"}
 
 # 明确是网页/纯文本的响应头：直接判 HTML_NOT_PDF，不写一个字节。
 HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
+# V2.9：Elsevier 的"XML TDM 合同"会回 XML，Elsevier/Wiley 的错误体常是 JSON。
+# 它们都不是 PDF，必须在落盘前拦下（0 字节、清空槽），否则会一路带到校验阶段
+# 变成看不懂的 INVALID_PDF。
+NON_PDF_CONTENT_TYPES = {"application/xml", "text/xml", "application/json"}
+_REJECT_CONTENT_TYPES = frozenset(HTML_CONTENT_TYPES | NON_PDF_CONTENT_TYPES)
 # 首块正文的网页特征：Elsevier/Wiley 风控页、HAL 落地页都以这些开头。
 HTML_PREFIXES = (b"<!doctype", b"<html", b"<?xml")
+
+
+def _first_env(names) -> str:
+    """按优先级取第一个非空环境变量；全空返回空串。"""
+    for name in names:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").casefold()
+    except ValueError:
+        return ""
+
+
+def _host_tuple(value, default) -> tuple:
+    hosts = default if value is None else value
+    return tuple(str(host).strip().casefold() for host in hosts or () if str(host).strip())
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """urllib 回退路径上的跨主机重定向守卫。
+
+    机构 TDM 的 302 常跳到外部 PDF 存储域。``urllib`` 默认会把原请求头原封不动
+    带到新地址——那等于把机构凭证交给第三方域。这里在跨主机时删掉
+    :data:`SENSITIVE_REDIRECT_HEADERS`（``urllib`` 把 header 名做了 capitalize，
+    所以必须按 casefold 比较）。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        try:
+            old_host = _host_of(getattr(req, "full_url", "") or "")
+            new_host = _host_of(newurl)
+        except ValueError:
+            return new
+        if not old_host or old_host == new_host:
+            return new
+        for store in (getattr(new, "headers", None),
+                      getattr(new, "unredirected_hdrs", None)):
+            if not isinstance(store, dict):
+                continue
+            for name in [key for key in list(store)
+                         if str(key).casefold() in SENSITIVE_REDIRECT_HEADERS]:
+                del store[name]
+        return new
 
 
 def _looks_like_html(chunk: bytes) -> bool:
@@ -68,7 +135,8 @@ class DownloadOutcome:
 class StreamDownloader:
     def __init__(self, workspace: TempWorkspace, db, config: PortableConfig, *,
                  transport=None, sleep=time.sleep,
-                 openalex_content_hosts=None) -> None:
+                 openalex_content_hosts=None, wiley_tdm_hosts=None,
+                 elsevier_tdm_hosts=None, host_min_intervals=None) -> None:
         self.workspace = workspace
         self.db = db
         self.config = config
@@ -78,19 +146,33 @@ class StreamDownloader:
         self._stopped = False
         self._in_flight = 0
         # 只有这些域名会拿到 OpenAlex 的 Bearer 头；测试可注入 127.0.0.1 覆盖。
-        hosts = (OPENALEX_CONTENT_HOSTS if openalex_content_hosts is None
-                 else openalex_content_hosts)
-        self._openalex_content_hosts = tuple(
-            str(host).strip().casefold() for host in hosts or () if str(host).strip())
+        self._openalex_content_hosts = _host_tuple(openalex_content_hosts,
+                                                   OPENALEX_CONTENT_HOSTS)
+        # V2.9：机构 TDM 域既决定"给谁发凭证"，也决定"对谁限速"。
+        self._wiley_tdm_hosts = _host_tuple(wiley_tdm_hosts, WILEY_TDM_HOSTS)
+        self._elsevier_tdm_hosts = _host_tuple(elsevier_tdm_hosts, ELSEVIER_TDM_HOSTS)
+        intervals: dict[str, float] = {}
+        for host in self._wiley_tdm_hosts:
+            intervals[host] = WILEY_TDM_MIN_INTERVAL
+        for host in self._elsevier_tdm_hosts:
+            intervals[host] = ELSEVIER_TDM_MIN_INTERVAL
+        for host, seconds in (host_min_intervals or {}).items():
+            intervals[str(host).strip().casefold()] = float(seconds)
+        self._host_min_intervals = intervals
+        # 按域预约下一个可用发送时刻：锁只保护字典读写，sleep 与网络 IO 都在锁外。
+        self._pace_lock = threading.Lock()
+        self._next_send_at: dict[str, float] = {}
         # Q11：共享代理只作用于本下载器的 opener。transport 已注入时由它自己负责；
         # 不提供 proxy_url 就沿用系统默认（含系统代理 / Mihomo TUN），
         # TLS 校验保持默认级别，绝不改成 unverified。
         self.proxy_url = getattr(config, "proxy_url", None) if transport is None else None
         self._opener = None
+        self._safe_opener = None
         if self.proxy_url:
             handler = urllib.request.ProxyHandler({"http": self.proxy_url,
                                                    "https": self.proxy_url})
-            self._opener = urllib.request.build_opener(handler)
+            # 代理 opener 也要守卫重定向：机构凭证不能跟着 302 跑到别的主机。
+            self._opener = urllib.request.build_opener(handler, _SafeRedirectHandler())
         # 记住"默认 opener"：只有它才允许接管到 Keep-Alive 池。测试/外部把
         # ``_opener`` 换成假 opener 时，行为必须与旧版逐字节一致。
         self._default_opener = self._opener
@@ -263,17 +345,73 @@ class StreamDownloader:
 
         Key 只从环境变量读，返回值只进 HTTP 头——绝不进 URL、候选、meta 或日志。
         """
-        try:
-            host = (urlsplit(url).hostname or "").casefold()
-        except ValueError:
+        return self._host_auth_headers(url).get("Authorization") or None
+
+    def _host_auth_headers(self, url: str) -> dict:
+        """按**目标域名**给出该带的鉴权头（V2.9）。
+
+        三条铁律：
+
+        * 凭证只发给它所属的那个主机，绝不做"全局默认头"；
+        * 返回的 dict 只进 HTTP 请求头，不落 URL / 候选 / meta / 日志；
+        * Elsevier 的 ``Accept`` 必须**精确**为 ``application/pdf``——带上
+          ``,*/*`` 会让服务端走默认协商返回 XML 全文而不是 PDF。
+        """
+        host = _host_of(url)
+        if not host:
+            return {}
+        if host in self._openalex_content_hosts:
+            key = _first_env((OPENALEX_KEY_ENV,))
+            return {"Authorization": "Bearer " + key} if key else {}
+        if host in self._wiley_tdm_hosts:
+            token = _first_env(WILEY_TDM_TOKEN_ENVS)
+            return {"Wiley-TDM-Client-Token": token} if token else {}
+        if host in self._elsevier_tdm_hosts:
+            key = _first_env(ELSEVIER_KEY_ENVS)
+            if not key:
+                return {}
+            headers = {"X-ELS-APIKey": key, "Accept": "application/pdf"}
+            inst_token = _first_env(ELSEVIER_INSTTOKEN_ENVS)
+            if inst_token:
+                headers["X-ELS-Insttoken"] = inst_token
+            return headers
+        return {}
+
+    def _throttle(self, url: str) -> None:
+        """按域礼貌限速：预约下一个发送时刻，**锁外**再 sleep。"""
+        interval = self._host_min_intervals.get(_host_of(url), 0.0)
+        if interval <= 0:
+            return
+        host = _host_of(url)
+        with self._pace_lock:
+            now = time.monotonic()
+            ready = max(now, self._next_send_at.get(host, 0.0))
+            self._next_send_at[host] = ready + interval
+            wait = ready - now
+        if wait > 0:
+            self.sleep(wait)
+
+    def _opener_for(self, headers):
+        """urllib 回退路径：带凭证的请求改用挂了 ``_SafeRedirectHandler`` 的 opener。
+
+        没有凭证的请求原样走 ``urlopen``——既有行为（含测试对 ``urlopen`` 的
+        monkeypatch）必须逐字节保持不变。
+        """
+        if self._opener is not None:
+            return self._opener
+        if not any(str(name).casefold() in SENSITIVE_REDIRECT_HEADERS
+                   for name in (headers or {})):
             return None
-        if not host or host not in self._openalex_content_hosts:
-            return None
-        key = (os.environ.get(OPENALEX_KEY_ENV) or "").strip()
-        return ("Bearer " + key) if key else None
+        if self._safe_opener is None:
+            self._safe_opener = urllib.request.build_opener(_SafeRedirectHandler())
+        return self._safe_opener
 
     def peek_text(self, url: str, *, limit: int = PEEK_LIMIT):
-        """只读取回一小段 HTML（落地页轻提取用）：不建槽、不写盘、不记账。"""
+        """只读取回一小段 HTML（落地页轻提取用）：不建槽、不写盘、不记账。
+
+        **绝不**附加机构 TDM 凭证：这是给"公开落地页"用的轻量读取，带上
+        ``Wiley-TDM-Client-Token`` / ``X-ELS-APIKey`` 只会白烧配额。
+        """
         headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*"}
         authorization = self._content_authorization(url)
         if authorization:
@@ -297,9 +435,8 @@ class StreamDownloader:
         existing = slot.size if slot.path.exists() else 0
         meta = slot.meta
         headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
-        authorization = self._content_authorization(url)
-        if authorization:
-            headers["Authorization"] = authorization
+        # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
+        headers.update(self._host_auth_headers(url))
         resumable = (not force_full and existing > 0
                      and bool(meta.get("etag") or meta.get("last_modified")))
         if resumable:
@@ -307,6 +444,7 @@ class StreamDownloader:
             if meta.get("etag"):
                 headers["If-Range"] = meta["etag"]
 
+        self._throttle(url)
         try:
             response = self._open(url, headers)
         except urllib.error.HTTPError as exc:
@@ -322,10 +460,11 @@ class StreamDownloader:
             if status not in (200, 206):
                 return self._http_failure(status)
             content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip()
-            if content_type.casefold() in HTML_CONTENT_TYPES:
-                # 落地页 / 风控页：立刻关掉响应，一个字节都不落盘。
+            if content_type.casefold() in _REJECT_CONTENT_TYPES:
+                # 落地页 / 风控页 / Elsevier 的 XML TDM 合同：立刻关掉响应，
+                # 一个字节都不落盘，空槽也顺手清掉（别留成"可续传"）。
                 if slot.size == 0:
-                    self.workspace.discard(slot)  # 别把空槽留在 temp/ 里当"可续传"
+                    self.workspace.discard(slot)
                 return DownloadOutcome(False, "HTML_NOT_PDF", http_status=status,
                                        reason=content_type[:80])
             etag = response.headers.get("ETag")
@@ -411,8 +550,9 @@ class StreamDownloader:
         if self._keepalive is not None and self._opener is self._default_opener:
             return self._keepalive.open_stream(url, headers=headers, timeout=15.0)
         request = urllib.request.Request(url, headers=headers)
-        if self._opener is not None:
-            return self._opener.open(request, timeout=15)
+        opener = self._opener_for(headers)
+        if opener is not None:
+            return opener.open(request, timeout=15)
         return urllib.request.urlopen(request, timeout=15)
 
     def _http_failure(self, status: int | None) -> DownloadOutcome:

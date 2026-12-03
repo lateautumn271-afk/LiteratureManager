@@ -25,7 +25,10 @@ from . import oa_discovery
 # ``email`` 与 ``mailto`` 并列：Unpaywall 的礼貌邮箱是个人身份信息，绝不能出现在
 # Candidate.url / 日志 / source_attempts 里。
 SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "mailto",
-                    "email", "e-mail", "access_token", "password", "secret")
+                    "email", "e-mail", "access_token", "password", "secret",
+                    # V2.9：机构 TDM 的凭证参数名（它们只该出现在请求头里）
+                    "insttoken", "x-els-apikey", "x-els-insttoken",
+                    "wiley-tdm-client-token")
 REDACTED = "REDACTED"
 RETRYABLE_CODES = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}
 USER_AGENT = "LiteratureManager/1.0 (+offline-first; no credential storage)"
@@ -582,6 +585,13 @@ def candidate_priority(candidate) -> int:
         return -1
     if note in ("pmc_pdf", "arxiv_pdf"):
         return 0
+    # V2.9 机构 TDM：一次 GET 就出 PDF，比出版商网页可靠得多，但配额最贵、
+    # 且是否真能出 PDF 取决于机构合同，所以严格排在免费 OA（-1/0）之后、
+    # 高风控出版商网页（2）之前。
+    if note in ("wiley_tdm_pdf", "elsevier_tdm_pdf"):
+        return 1
+    if _host_is(host, "api.wiley.com") or _host_is(host, "api.elsevier.com"):
+        return 1
     if _host_is(host, "europepmc.org"):
         return 0
     if _host_is(host, "arxiv.org"):
@@ -976,6 +986,13 @@ _BUILTIN_EXPORTS = {
     "BhlOAAdapter": ("bhl", "BhlOAAdapter"),
     "OpenAlexContentAdapter": ("openalex_content", "OpenAlexContentAdapter"),
     "InternetArchiveOAAdapter": ("internet_archive", "InternetArchiveOAAdapter"),
+    "WileyTDMAdapter": ("wiley_tdm", "WileyTDMAdapter"),
+    "ElsevierTDMAdapter": ("elsevier_tdm", "ElsevierTDMAdapter"),
+    "WILEY_TDM_TOKEN_ENVS": ("wiley_tdm", "WILEY_TDM_TOKEN_ENVS"),
+    "WILEY_DOI_PREFIXES": ("wiley_tdm", "WILEY_DOI_PREFIXES"),
+    "ELSEVIER_KEY_ENVS": ("elsevier_tdm", "ELSEVIER_KEY_ENVS"),
+    "ELSEVIER_INSTTOKEN_ENVS": ("elsevier_tdm", "ELSEVIER_INSTTOKEN_ENVS"),
+    "ELSEVIER_DOI_PREFIXES": ("elsevier_tdm", "ELSEVIER_DOI_PREFIXES"),
     "UNPAYWALL_EMAIL_ENV": ("unpaywall", "UNPAYWALL_EMAIL_ENV"),
     "unpaywall_email_from_env": ("unpaywall", "unpaywall_email_from_env"),
     "S2_KEY_ENV": ("semantic_scholar", "S2_KEY_ENV"),

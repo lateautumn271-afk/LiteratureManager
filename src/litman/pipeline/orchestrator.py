@@ -1036,6 +1036,10 @@ def _landing_expansion_allowed(candidate, url: str, outcome) -> bool:
     # 等待页，里面根本没有 PDF 直链——再发一次 peek_text 纯属白耗往返。
     if _host_is(host, "pmc.ncbi.nlm.nih.gov"):
         return False
+    # V2.9：机构 TDM 是直接返回 PDF/XML 的 API 端点，没有 HTML 落地页可抓；
+    # 对它做 peek_text 只会白烧一次配额。
+    if _host_is(host, "api.wiley.com") or _host_is(host, "api.elsevier.com"):
+        return False
     return not any(_host_is(host, domain) for domain in PUBLISHER_HOSTS)
 
 

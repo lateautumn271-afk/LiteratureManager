@@ -302,10 +302,31 @@ def _missing_env(names) -> list:
     return [name for name in names if not (os.environ.get(name) or "").strip()]
 
 
+def _builtin_missing(spec) -> list | None:
+    """内置模块若提供 ``missing_required_env``，用它算缺哪些环境变量。
+
+    V2.9：机构 TDM 的凭证有多个等价别名（``WILEY_TDM_TOKEN`` /
+    ``WILEY_TDM_CLIENT_TOKEN`` / ``TDM_API_TOKEN``，``ELSEVIER_API_KEY`` /
+    ``ELSEVIER_KEY``）。清单里只能声明一个 ``required_env``，直接按清单名检查会把
+    "配了别名"误判成"缺 Key"，于是 ``litman sources list`` 与 TUI 会显示错误的
+    ``missing_env`` 和 ``effective_enabled=False``。模块自己最清楚别名规则，
+    这里只负责调用；没有该钩子的模块维持旧行为（返回 ``None``）。
+    """
+    resolver = getattr(spec["module"], "missing_required_env", None)
+    if not callable(resolver):
+        return None
+    try:
+        return [str(name) for name in (resolver() or ())]
+    except Exception:  # noqa: BLE001 - 别名判定失败退回清单口径，绝不炸列表命令
+        return None
+
+
 def _builtin_entry(spec, config: PortableConfig, order_index: int) -> dict:
     manifest = parse_manifest(spec["module"].PLUGIN_MANIFEST, builtin=True)
     disabled = manifest.name in config.disabled_sources
-    missing = _missing_env(manifest.required_env)
+    missing = _builtin_missing(spec)
+    if missing is None:
+        missing = _missing_env(manifest.required_env)
     return {
         "name": manifest.name,
         "display_name": manifest.display_name,
@@ -448,6 +469,11 @@ def _effective(config: PortableConfig, name: str, required_env=()) -> bool:
     if _is_builtin(name):
         if name in config.disabled_sources:
             return False
+        # 别名感知：清单里的 required_env 只是"规范名"，模块的钩子更准。
+        spec = builtin_sources.spec_for(name)
+        missing = _builtin_missing(spec) if spec is not None else None
+        if missing is not None:
+            return not missing
     elif name not in config.enabled_custom_sources:
         return False
     return not _missing_env(required_env)

@@ -60,7 +60,7 @@ XML_STUB = b"<?xml version='1.0'?><article><ce:title/></article>"
 _CRED_KEYS = {
     "WILEY_TDM_TOKEN", "WILEY_TDM_CLIENT_TOKEN", "TDM_API_TOKEN",
     "ELSEVIER_API_KEY", "ELSEVIER_KEY", "ELSEVIER_INSTTOKEN", "ELSEVIER_INST_TOKEN",
-    "OPENALEX_API_KEY",
+    "ELSEVIER_PDF_OPT_IN", "OPENALEX_API_KEY",
 }
 
 
@@ -162,6 +162,25 @@ class _Ctx:
 
 
 class WileyAdapterTests(unittest.TestCase):
+    def test_official_window_interval_is_ten_seconds(self):
+        """Wiley 个人 Token 是「60 次/10 分钟」的持续窗口；10s/篇 = 6 篇/分。"""
+        from litman.acquisition import downloader as dl
+        self.assertEqual(dl.WILEY_TDM_MIN_INTERVAL, 10.0)
+        self.assertEqual(dl.ELSEVIER_TDM_MIN_INTERVAL, 0.25)
+        # 默认构造器必须真的用上这个间隔，且仍允许覆盖。
+        workspace = TempWorkspace(init_portable_root(
+            Path(tempfile.mkdtemp()) / "p"), PortableConfig())
+        default = StreamDownloader(workspace, _NoDb(), PortableConfig(),
+                                   sleep=lambda _s: None)
+        self.addCleanup(default._keepalive.close)
+        self.assertEqual(default._host_min_intervals["api.wiley.com"], 10.0)
+        overridden = StreamDownloader(workspace, _NoDb(), PortableConfig(),
+                                      sleep=lambda _s: None,
+                                      wiley_tdm_hosts=("127.0.0.1",),
+                                      host_min_intervals={"127.0.0.1": 0.01})
+        self.addCleanup(overridden._keepalive.close)
+        self.assertEqual(overridden._host_min_intervals["127.0.0.1"], 0.01)
+
     def test_token_aliases_follow_documented_priority(self):
         self.assertEqual(wiley_tdm.tdm_token({
             "WILEY_TDM_TOKEN": "a", "WILEY_TDM_CLIENT_TOKEN": "b",
@@ -219,8 +238,22 @@ class ElsevierAdapterTests(unittest.TestCase):
         self.assertEqual(elsevier_tdm.api_key({"ELSEVIER_API_KEY": "k1"}), "k1")
         self.assertEqual(elsevier_tdm.api_key({"ELSEVIER_KEY": "k2"}), "k2")
         self.assertEqual(elsevier_tdm.api_key({}), "")
-        self.assertEqual(elsevier_tdm.missing_required_env({"ELSEVIER_KEY": "k2"}), [])
+
+    def test_missing_env_reports_insttoken_when_only_personal_key(self):
+        # V2.9.1：只有个人 Key 时"缺 Insttoken"——否则 sources list 会撒谎说就绪。
         self.assertEqual(elsevier_tdm.missing_required_env({}), ["ELSEVIER_API_KEY"])
+        self.assertEqual(elsevier_tdm.missing_required_env({"ELSEVIER_KEY": "k2"}),
+                         ["ELSEVIER_INSTTOKEN"])
+        self.assertEqual(elsevier_tdm.missing_required_env(
+            {"ELSEVIER_KEY": "k2", "ELSEVIER_INSTTOKEN": "t"}), [])
+        self.assertEqual(elsevier_tdm.missing_required_env(
+            {"ELSEVIER_KEY": "k2", "ELSEVIER_PDF_OPT_IN": "1"}), [])
+
+    def test_pdf_opt_in_truthy_values(self):
+        for value in ("1", "true", "TRUE", "yes", "on", " On "):
+            self.assertTrue(elsevier_tdm.pdf_opt_in({"ELSEVIER_PDF_OPT_IN": value}), value)
+        for value in ("", "0", "false", "no", "off", "maybe"):
+            self.assertFalse(elsevier_tdm.pdf_opt_in({"ELSEVIER_PDF_OPT_IN": value}), value)
 
     def test_insttoken_aliases(self):
         self.assertEqual(elsevier_tdm.insttoken({"ELSEVIER_INSTTOKEN": "t1"}), "t1")
@@ -234,8 +267,28 @@ class ElsevierAdapterTests(unittest.TestCase):
         self.assertTrue(result.skipped)
         self.assertEqual(result.code, "SKIPPED_NO_KEY")
 
+    def test_personal_key_only_is_preview_risk(self):
+        """只持个人 Key：默认禁用，fetch 不发请求，返回 SKIPPED_PREVIEW_RISK。"""
+        adapter = elsevier_tdm.ElsevierTDMAdapter(None, key=ELSEVIER_KEY, opt_in=False)
+        self.assertTrue(adapter.preview_risk)
+        self.assertFalse(adapter.enabled)
+        result = adapter.fetch(doi="10.1016/j.gep.2007.10.009")
+        self.assertTrue(result.skipped)
+        self.assertEqual(result.code, "SKIPPED_PREVIEW_RISK")
+        self.assertEqual(result.candidates, [])
+
+    def test_insttoken_or_opt_in_unlocks_the_source(self):
+        with_inst = elsevier_tdm.ElsevierTDMAdapter(
+            None, key=ELSEVIER_KEY, inst_token=ELSEVIER_INST, opt_in=False)
+        self.assertTrue(with_inst.enabled)
+        self.assertFalse(with_inst.preview_risk)
+        opted_in = elsevier_tdm.ElsevierTDMAdapter(
+            None, key=ELSEVIER_KEY, inst_token="", opt_in=True)
+        self.assertTrue(opted_in.enabled)
+
     def test_prefix_gate_and_url_shape(self):
-        adapter = elsevier_tdm.ElsevierTDMAdapter(None, key=ELSEVIER_KEY)
+        adapter = elsevier_tdm.ElsevierTDMAdapter(
+            None, key=ELSEVIER_KEY, inst_token=ELSEVIER_INST)
         self.assertEqual(adapter.fetch(doi="10.1002/advs.1").code, "NO_OA_CANDIDATE")
         result = adapter.fetch(doi="10.1016/J.CELL.2020.01.001")
         candidate = result.candidates[0]
@@ -250,6 +303,12 @@ class ElsevierAdapterTests(unittest.TestCase):
         self.assertTrue(adapter.enabled)
         self.assertEqual(adapter.key, ELSEVIER_KEY)
         self.assertEqual(adapter.inst_token, ELSEVIER_INST)
+
+    def test_create_source_opt_in_alias(self):
+        adapter = elsevier_tdm.create_source(_Ctx({
+            "ELSEVIER_KEY": ELSEVIER_KEY, "ELSEVIER_PDF_OPT_IN": "yes"}))
+        self.assertTrue(adapter.enabled)
+        self.assertTrue(adapter.opt_in)
 
 
 # --------------------------------------------------------------------------- #
@@ -267,13 +326,27 @@ class RegistryAliasTests(unittest.TestCase):
                     if row["name"] == name)
 
     def test_alias_env_marks_source_ready(self):
-        with _env(TDM_API_TOKEN=WILEY_TOKEN, ELSEVIER_KEY=ELSEVIER_KEY):
+        with _env(TDM_API_TOKEN=WILEY_TOKEN, ELSEVIER_KEY=ELSEVIER_KEY,
+                  ELSEVIER_INSTTOKEN=ELSEVIER_INST):
             wiley_row = self._row("wiley_tdm")
             elsevier_row = self._row("elsevier_tdm")
         self.assertEqual(wiley_row["missing_env"], [])
         self.assertTrue(wiley_row["effective_enabled"])
         self.assertEqual(elsevier_row["missing_env"], [])
         self.assertTrue(elsevier_row["effective_enabled"])
+
+    def test_personal_elsevier_key_alone_is_not_effective(self):
+        """V2.9.1：只有个人 Key 时 sources list 必须诚实显示"缺 Insttoken"。"""
+        with _env(ELSEVIER_KEY=ELSEVIER_KEY):
+            row = self._row("elsevier_tdm")
+        self.assertEqual(row["missing_env"], ["ELSEVIER_INSTTOKEN"])
+        self.assertFalse(row["effective_enabled"])
+
+    def test_pdf_opt_in_makes_personal_key_effective(self):
+        with _env(ELSEVIER_KEY=ELSEVIER_KEY, ELSEVIER_PDF_OPT_IN="1"):
+            row = self._row("elsevier_tdm")
+        self.assertEqual(row["missing_env"], [])
+        self.assertTrue(row["effective_enabled"])
 
     def test_no_env_reports_canonical_missing_name(self):
         with _env():
@@ -285,7 +358,8 @@ class RegistryAliasTests(unittest.TestCase):
         self.assertFalse(elsevier_row["effective_enabled"])
 
     def test_build_source_chain_enables_tdm_with_alias_env(self):
-        with _env(TDM_API_TOKEN=WILEY_TOKEN, ELSEVIER_KEY=ELSEVIER_KEY):
+        with _env(TDM_API_TOKEN=WILEY_TOKEN, ELSEVIER_KEY=ELSEVIER_KEY,
+                  ELSEVIER_INSTTOKEN=ELSEVIER_INST):
             chain = reg.build_source_chain(self.paths, PortableConfig())
         order = {adapter.name: adapter for adapter in chain.order}
         self.assertTrue(order["wiley_tdm"].enabled)
@@ -295,6 +369,13 @@ class RegistryAliasTests(unittest.TestCase):
         order = {adapter.name: adapter for adapter in chain.order}
         self.assertFalse(order["wiley_tdm"].enabled)
         self.assertFalse(order["elsevier_tdm"].enabled)
+
+    def test_build_source_chain_keeps_preview_risk_source_disabled(self):
+        with _env(ELSEVIER_KEY=ELSEVIER_KEY):
+            chain = reg.build_source_chain(self.paths, PortableConfig())
+        order = {adapter.name: adapter for adapter in chain.order}
+        self.assertFalse(order["elsevier_tdm"].enabled,
+                         "只持个人 Key 时必须默认关闭，避免 24MB 单页预览空耗")
 
     def test_disabled_config_still_wins(self):
         with _env(TDM_API_TOKEN=WILEY_TOKEN):
@@ -503,9 +584,9 @@ class HostPacingTests(unittest.TestCase):
             arrived = len(server.requests)
         self.assertEqual(errors, [])
         self.assertEqual(arrived, 3, "三条并发请求必须都到达服务端")
-        throttled = [wait for wait in waits if wait >= 0.4]
+        throttled = [wait for wait in waits if wait >= 9.0]
         self.assertGreaterEqual(len(throttled), 2,
-                                "3 个并发线程必须触发按域间隔预约（Wiley 默认 0.5s）")
+                                "3 个并发线程必须触发按域间隔预约（Wiley 官方窗口 10s/篇）")
 
     def test_no_pacing_for_unrelated_hosts(self):
         waits = []
@@ -558,6 +639,74 @@ class PeekAndLandingTests(unittest.TestCase):
         open_url = "https://eprints.example.org/item/1"
         self.assertTrue(orchestrator._landing_expansion_allowed(
             Candidate("repo", open_url, note="oa_landing"), open_url, html))
+
+
+# --------------------------------------------------------------------------- #
+# 7. V2.9.1：`_run_mirrors` 对 Elsevier 单页预览兜底拒收
+# --------------------------------------------------------------------------- #
+class PreviewRejectionTests(unittest.TestCase):
+    """即使显式 opt-in，1 页 PDF 也绝不能当成功归档。"""
+
+    ELSEVIER_URL = "https://api.elsevier.com/content/article/doi/10.1016/j.gep.2007.10.009"
+    REPO_URL = "https://repo.example.org/full.pdf"
+
+    def _validation(self, pages):
+        validation = mock.Mock()
+        validation.passed = True
+        validation.decision = "VERIFIED"
+        validation.tech = mock.Mock()
+        validation.tech.page_count = pages
+        return validation
+
+    def _run(self, pages_by_url, candidates):
+        from litman.acquisition.downloader import DownloadOutcome
+
+        def download_fn(**kwargs):
+            return DownloadOutcome(True, "DOWNLOADED", path=kwargs["url"]), []
+
+        def fake_validate(path, target, **kwargs):
+            return self._validation(pages_by_url[path])
+
+        record = mock.Mock(doi="10.1016/j.gep.2007.10.009")
+        state = orchestrator._new_mirror_state()
+        with mock.patch.object(orchestrator, "validate_candidate",
+                               side_effect=fake_validate):
+            hit = orchestrator._run_mirrors(
+                list(candidates), state=state, record=record, item_id=1,
+                downloader=None, db=None, validator_backend=None, target=None,
+                library_id="", download_fn=download_fn, attempt_sink=[])
+        return hit, state
+
+    def _elsevier(self):
+        return Candidate("elsevier_tdm", self.ELSEVIER_URL, note="elsevier_tdm_pdf")
+
+    def _repo(self):
+        return Candidate("repo", self.REPO_URL, note="oa_pdf")
+
+    def test_single_page_preview_is_rejected_and_next_mirror_wins(self):
+        hit, state = self._run({self.ELSEVIER_URL: 1, self.REPO_URL: 2},
+                               [self._elsevier(), self._repo()])
+        self.assertIsNotNone(hit, "必须继续尝试后续镜像")
+        self.assertEqual(hit["path"], self.REPO_URL)
+        self.assertEqual(state["worst"]["code"], "PREVIEW_PDF_ONLY")
+
+    def test_single_page_preview_alone_ends_as_failure(self):
+        hit, state = self._run({self.ELSEVIER_URL: 1}, [self._elsevier()])
+        self.assertIsNone(hit, "唯一的候选是单页预览时必须判失败，不能归档")
+        self.assertEqual(state["worst"]["code"], "PREVIEW_PDF_ONLY")
+
+    def test_multi_page_elsevier_pdf_passes(self):
+        hit, state = self._run({self.ELSEVIER_URL: 18}, [self._elsevier()])
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["path"], self.ELSEVIER_URL)
+        self.assertIsNone(state["worst"])
+
+    def test_other_sources_are_not_page_filtered(self):
+        """一页的开放仓储 PDF 是合法的（短文/图录），只对 elsevier_tdm 设卡。"""
+        hit, state = self._run({self.REPO_URL: 1}, [self._repo()])
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["path"], self.REPO_URL)
+        self.assertIsNone(state["worst"])
 
 
 if __name__ == "__main__":

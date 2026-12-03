@@ -1149,6 +1149,15 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
                                         job_item_id=item_id,
                                         backend=validator_backend)
         if validation.passed and validation.decision == "VERIFIED":
+            if source == "elsevier_tdm" and _preview_only(validation):
+                # 兜底拒收：即使有人显式开了 ELSEVIER_PDF_OPT_IN，个人 Key 拿到的
+                # "200 application/pdf" 也可能只有首页（实网：24.1 MB / 145s / pages=1）。
+                # 这种文件绝不能当成功归档，继续试后面的镜像。
+                state["worst"] = _pick_failure(state["worst"], {
+                    "code": "PREVIEW_PDF_ONLY",
+                    "detail": "Elsevier 只返回单页预览（缺机构 Insttoken）；"
+                              "已下载候选：%s" % outcome.path})
+                continue
             return {"ok": True, "path": outcome.path, "validation": validation}
         # 保留"已下到文件但身份存疑"的现场：方法名 + 临时文件路径，
         # 让人工核实时不必从头重下。
@@ -1156,6 +1165,12 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
             "code": validation.decision,
             "detail": "%s；已下载候选：%s" % (validation.identity.method, outcome.path)})
     return None
+
+
+def _preview_only(validation) -> bool:
+    """校验通过但只有 1 页？Elsevier 个人 Key 的"单页预览"就是这个形态。"""
+    tech = getattr(validation, "tech", None)
+    return int(getattr(tech, "page_count", 0) or 0) == 1
 
 
 def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend,

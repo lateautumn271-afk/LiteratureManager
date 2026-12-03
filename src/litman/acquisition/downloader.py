@@ -38,8 +38,11 @@ ELSEVIER_TDM_HOSTS = ("api.elsevier.com",)
 WILEY_TDM_TOKEN_ENVS = ("WILEY_TDM_TOKEN", "WILEY_TDM_CLIENT_TOKEN", "TDM_API_TOKEN")
 ELSEVIER_KEY_ENVS = ("ELSEVIER_API_KEY", "ELSEVIER_KEY")
 ELSEVIER_INSTTOKEN_ENVS = ("ELSEVIER_INSTTOKEN", "ELSEVIER_INST_TOKEN")
-# Wiley 文档写的是 3 req/s；0.5s 间隔在 3 个并发线程下稳守上限。
-WILEY_TDM_MIN_INTERVAL = 0.5
+# Wiley 官方 ``tdm-client`` 推荐限速：**10s/篇**。个人 Token 的硬上限是
+# 「每 10 分钟最多 60 次」的**持续窗口**（= 6 篇/分），官方客户端强制最低 5s、
+# 推荐 10s。实网实测单篇 1s 就拿得到全文，但拿速度换封禁不值得——按 10s 排队时，
+# 十篇连下仍然是稳的（600s 窗口内 60 篇）。
+WILEY_TDM_MIN_INTERVAL = 10.0
 # Elsevier 建议 <= 4 req/s。
 ELSEVIER_TDM_MIN_INTERVAL = 0.25
 # 落地页轻提取的大小上限（只读，不落盘）。

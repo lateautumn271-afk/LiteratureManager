@@ -165,8 +165,16 @@ def _page_edges(raw, block_x0, span_x0, width: float) -> list[float]:
     多出一个小峰，被 10% 阈值判成 3 栏，右栏正文被切成两半。
     碎词排版（``Grigliatti 1972`` / ``Blackwood 1998`` 末页）会淹没 block 峰，
     这时才必须换成同行连段样本——判据是 ``_row_fragmented`` 或 block 完全无峰。
+
+    **按行加权**（V2.8.2）：早先按「每 block 1 票」统计，``Blackwood 1998`` 第 5 页
+    第 3 栏整整 70 行被 PyMuPDF 合并成**单个 block**（全页仅 10 个 block），第 3 栏
+    票数不足被漏检（只切出 ``[48, 222]``）。现在同一 block 内每行都给该 block 的
+    最左端投 1 票，70 行的整栏与 70 个独立 block 的整栏等价。
     """
-    edges = _column_edges(block_x0.values(), width)
+    # 按行加权：block 内每行投 1 票给该 block 的最左端（悬挂缩进不参与投票，
+    # 因为 block_x0 取的是 block 内的 min x0）。
+    weighted_blocks = [block_x0[bi] for bi, _ in raw if bi in block_x0]
+    edges = _column_edges(weighted_blocks, width)
     segments = _row_segment_starts(raw)
     if not edges or _row_fragmented(raw, segments=segments):
         edges = _column_edges(segments, width)

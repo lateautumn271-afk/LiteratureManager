@@ -655,5 +655,124 @@ class ColumnPriorityTests(unittest.TestCase):
                          "碎词页仍须切出 3 栏（Grigliatti 1972 / Blackwood 1998）")
 
 
+# --------------------------------------------------------------------------- #
+# 7. V2.8.2 按行加权 block_x0 + 紧凑悬挂缩进阈值
+# --------------------------------------------------------------------------- #
+class WeightedBlockSamplingTests(unittest.TestCase):
+    """`_page_edges` 必须按「行」投票，而不是按「block」投票。"""
+
+    WIDTH = 595.0
+
+    def _giant_third_column_page(self):
+        """``Blackwood 1998`` p5 形态：第 3 栏 70 行被 PyMuPDF 合并成**单个 block**。
+
+        全页只有 10 个 block，按「每 block 1 票」统计时第 3 栏仅 1 票，低于
+        ``floor = max(2, 10*0.10)`` 被直接丢弃，只切出 ``[48, 222]``。
+        """
+        raw, block_x0 = [], {}
+
+        def add(bi, x0, x1, count, top):
+            for row in range(count):
+                y0 = top + row * 11.0
+                raw.append((bi, [_span("body text %d" % row, x0, x1, y0)]))
+            block_x0[bi] = x0
+
+        add(0, 48.0, 200.0, 1, 30.0)                 # 题名
+        add(1, 48.0, 200.0, 1, 42.0)                 # 页眉
+        add(2, 48.0, 200.0, 8, 60.0)                 # 第 1 栏
+        add(3, 48.0, 200.0, 8, 148.0)
+        add(4, 222.0, 370.0, 10, 60.0)               # 第 2 栏
+        add(5, 222.0, 370.0, 10, 170.0)
+        add(6, 222.0, 370.0, 10, 280.0)
+        add(7, 402.0, 550.0, 70, 60.0)               # 第 3 栏：70 行 1 个 block
+        add(8, 48.0, 200.0, 1, 850.0)                # 页脚
+        add(9, 222.0, 370.0, 1, 850.0)
+        return raw, block_x0
+
+    def _hanging_indent_three_column_page(self):
+        """``Moore 2003`` 形态：每条 1 行齐边 + 3 行 8pt 悬挂缩进。"""
+        raw, block_x0 = [], {}
+        bi = 0
+        for start in (42.0, 216.0, 390.0):
+            for entry in range(5):
+                top = 60.0 + entry * 52.0
+                raw.append((bi, [_span("first line of entry %d" % entry,
+                                      start, start + 170.0, top)]))
+                for cont in range(3):
+                    raw.append((bi, [_span("continuation %d" % cont,
+                                          start + 8.0, start + 170.0,
+                                          top + 11.0 * (cont + 1))]))
+                block_x0[bi] = start
+                bi += 1
+        return raw, block_x0
+
+    @staticmethod
+    def _span_x0(raw):
+        return [span["bbox"][0] for _bi, spans in raw for span in spans]
+
+    def test_row_weighted_block_sampling(self):
+        # --- 单块 70 行的第 3 栏必须被检出 -------------------------------
+        raw, block_x0 = self._giant_third_column_page()
+        self.assertEqual(len(block_x0), 10, "该页必须只有 10 个 block")
+        self.assertEqual([round(x) for x in pdf_text._column_edges(block_x0.values(),
+                                                                  self.WIDTH)],
+                         [48, 222],
+                         "回归证明：按 block 投票时第 3 栏票数不足被漏检")
+        edges = pdf_text._page_edges(raw, block_x0, self._span_x0(raw), self.WIDTH)
+        self.assertEqual([round(x) for x in edges], [48, 222, 402],
+                         "按行加权后单块 70 行与 70 个独立 block 等价，第 3 栏必须切出")
+
+        # --- 悬挂缩进页不得漂移到缩进峰 ---------------------------------
+        raw, block_x0 = self._hanging_indent_three_column_page()
+        segments = pdf_text._row_segment_starts(raw)
+        flush = sum(1 for x in segments if abs(x - 42.0) < 3.0)
+        indented = sum(1 for x in segments if abs(x - 50.0) < 3.0)
+        self.assertGreater(indented, flush,
+                           "同行连段样本里缩进行本来就多于齐边行（这正是漂移诱因）")
+        edges = pdf_text._page_edges(raw, block_x0, self._span_x0(raw), self.WIDTH)
+        self.assertEqual([round(x) for x in edges], [42, 216, 390],
+                         "按行加权的 block_x0 必须锚在齐边（42/216/390），不得漂到缩进峰")
+
+
+class CompactIndentSplitTests(unittest.TestCase):
+    """`split_entries` 的悬挂缩进判据：限定带宽 + 0.20 门槛。"""
+
+    @staticmethod
+    def _line(index, x0, width=300.0, col=0):
+        return pdf_text.Line(page=0, block=index, x0=x0, y0=60.0 + index * 12.0,
+                             x1=x0 + width, y1=60.0 + index * 12.0 + 9.0,
+                             size=9.0, col=col,
+                             text="Author A%d. A cited reference title. J Test 12, 100-110 pp."
+                                  % index)
+
+    def test_compact_hanging_indent_without_far_right_noise_false_positive(self):
+        """31.9% 的 8pt 悬挂缩进要逐条切分；margin+120 的远右噪声不得误触发。"""
+        lines = []
+        for index in range(34):                      # 34 条单行引文
+            lines.append(self._line(index, 48.0))
+        for index in range(34, 64):                  # 30 条双行引文（首行齐边 + 续行缩进）
+            lines.append(self._line(index * 2, 48.0))
+            lines.append(self._line(index * 2 + 1, 56.0))
+        self.assertEqual(len(lines), 94)
+        indented = sum(1 for ln in lines if ln.x0 == 56.0)
+        self.assertAlmostEqual(indented / len(lines), 0.319, places=3,
+                               msg="必须复现 Hong 1995 的 30/94=31.9%（低于旧的 0.35 门槛）")
+        entries = pdf_refs.split_entries(lines)
+        self.assertEqual(len(entries), 64,
+                         "31.9% 的 8pt 悬挂缩进必须逐条切分；旧门槛会粘成 1 团")
+
+        # --- 齐左排版 + 25% 远右噪声（margin+120）不得误触发 ---------------
+        noisy = []
+        for index in range(100):
+            x0 = 168.0 if index % 4 == 3 else 48.0     # 每 4 行一处远右噪声
+            noisy.append(self._line(index, x0))
+        noise = sum(1 for ln in noisy if ln.x0 == 168.0)
+        self.assertEqual(noise, 25, "远右噪声必须占 25%（高于新门槛 0.20）")
+        entries = pdf_refs.split_entries(noisy)
+        self.assertEqual(len(entries), 1,
+                         "margin+120 落在 45pt 合理缩进带之外，不得计入 indented；"
+                         "一旦误触发 use_indent_only，75 行齐左正文会被切成 75 条")
+
+
 if __name__ == "__main__":
     unittest.main()

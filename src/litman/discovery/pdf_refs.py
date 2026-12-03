@@ -224,8 +224,17 @@ def split_entries(body: list[Line], *, indent_tol: float | None = None) -> list[
 
     # 版面风格判定：若相当一部分行的左端明显缩进，说明是「悬挂缩进」排版，
     # 此时首行贴边就是最可靠的条目边界；否则退回行距/短尾行规则。
-    indented = sum(1 for ln in body if ln.x0 > margin.get(ln.col, 0.0) + tol_map.get(ln.col, 2.0))
-    use_indent_only = indented > len(body) * 0.35
+    # V2.8.2：计数限定在「合理悬挂缩进带」``(margin+tol, margin+45pt]`` 内——更远的
+    # 右移是右对齐页码/表格残片，不是续行。门槛同时从 0.35 降到 0.20 并加绝对下限
+    # 4 行：8pt 标准悬挂缩进的真实占比常在 24–32%（Hong 1995 为 30/94=31.9%、
+    # Doll Jr 2012 为 26/105=24.8%），旧门槛把它们全判成非缩进排版，于是单行引文
+    # 被粘连成团（Hong 1995 只剩 18–23 条、Doll Jr 2012 只剩 29 条）。
+    indented = sum(
+        1 for ln in body
+        if (margin.get(ln.col, 0.0) + tol_map.get(ln.col, 2.0)
+            < ln.x0 <= margin.get(ln.col, 0.0) + 45.0)
+    )
+    use_indent_only = indented >= 4 and indented > len(body) * 0.20
 
     entries: list[Entry] = []
     cur: list[Line] = []

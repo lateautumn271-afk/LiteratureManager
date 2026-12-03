@@ -19,6 +19,7 @@ import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from ..keepalive import KeepAliveError, KeepAlivePool
 from ..portable import PortableConfig
 from .sources import USER_AGENT, sanitize_url
 from .temp_workspace import TempBudgetExceeded, TempWorkspace
@@ -90,6 +91,12 @@ class StreamDownloader:
             handler = urllib.request.ProxyHandler({"http": self.proxy_url,
                                                    "https": self.proxy_url})
             self._opener = urllib.request.build_opener(handler)
+        # 记住"默认 opener"：只有它才允许接管到 Keep-Alive 池。测试/外部把
+        # ``_opener`` 换成假 opener 时，行为必须与旧版逐字节一致。
+        self._default_opener = self._opener
+        # PDF 流同样吃冷 TLS 握手的亏（每条候选 8–9s）。transport 已注入时由它自己
+        # 负责连接复用，这里不再叠一层池。
+        self._keepalive = KeepAlivePool(proxy_url=self.proxy_url) if transport is None else None
 
     # -- control -----------------------------------------------------------
 
@@ -155,6 +162,10 @@ class StreamDownloader:
             self.sleep(min(2.0 ** attempt, 8.0))
 
         self._abort(op_id)
+        # 403 / 404 / TRANSPORT_ERROR 既没写正文也谈不上续传：把 0 字节的 .part
+        # 与 .meta.json 一起清掉，别让它们以"可续传槽"的身份堆在 temp/ 里。
+        if slot.size == 0:
+            self.workspace.discard(slot)
         # 保留最后一次失败的原因：上层要据此判 HTML_NOT_PDF / INVALID_PDF，
         # 一个空字符串会让"为什么失败"在日志里彻底消失。
         return DownloadOutcome(False, last_code, reason=last_reason,
@@ -216,7 +227,8 @@ class StreamDownloader:
             headers["Authorization"] = authorization
         try:
             response = self._open(url, headers)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError,
+                KeepAliveError):
             return None
         with response:
             status = getattr(response, "status", 200)
@@ -246,6 +258,9 @@ class StreamDownloader:
             response = self._open(url, headers)
         except urllib.error.HTTPError as exc:
             return self._http_failure(exc.code)
+        except KeepAliveError as exc:
+            # 池层面的终态错误（重定向过多等）：与非 2xx 一样按传输失败处理。
+            return DownloadOutcome(False, "TRANSPORT_ERROR", reason=type(exc).__name__)
         except (urllib.error.URLError, OSError) as exc:
             return DownloadOutcome(False, "TRANSPORT_ERROR", reason=type(exc).__name__)
 
@@ -339,6 +354,9 @@ class StreamDownloader:
     def _open(self, url: str, headers: dict):
         if self.transport is not None:
             return self.transport.open_stream(url, headers)
+        # 只有"没人碰过 _opener"时才走连接池：测试替换成假 opener 后必须走旧路径。
+        if self._keepalive is not None and self._opener is self._default_opener:
+            return self._keepalive.open_stream(url, headers=headers, timeout=15.0)
         request = urllib.request.Request(url, headers=headers)
         if self._opener is not None:
             return self._opener.open(request, timeout=15)

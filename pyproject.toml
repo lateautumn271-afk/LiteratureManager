@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "literature-manager"
-version = "2.6.1"
+version = "2.7.0"
 description = "LiteratureManager v2.6 本地优先一体化便携文献管理套件（DOFE 发现 + 下载校验归档 + 6 页签 TUI）"
 requires-python = ">=3.11"
 dependencies = []

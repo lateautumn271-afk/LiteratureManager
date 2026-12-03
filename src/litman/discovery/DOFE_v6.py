@@ -1420,12 +1420,20 @@ def _openalex_escape(text: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[,:"()]', ' ', text or '')).strip()
 
 
-# Crossref 的刊名里既有 HTML 实体也有排版用的不换行空格：`Journal of&nbsp;Ecology`。
-# `html.unescape` 只把 `&nbsp;` 换成 U+00A0，仍是"非 ASCII 空格"，直接进刊名键
-# 会让包含/缩写判定看到两个不同的字符串。
-def _clean_venue(value) -> str:
+# Crossref 的刊名/标题里既有 HTML 实体也有排版用的不换行空格：`Journal of&nbsp;Ecology`、
+# `Simurv\xa04.1`。`html.unescape` 只把 `&nbsp;` 换成 U+00A0，仍是"非 ASCII 空格"，
+# 直接进刊名键会让包含/缩写判定看到两个不同的字符串，进标题则会污染 _words()。
+_INVISIBLE_SPACES = {0x00a0: " ", 0x2007: " ", 0x2009: " ", 0x202f: " ", 0x200b: ""}
+
+
+def _clean_text(value) -> str:
+    """去标签 + HTML 反转义 + 不可断空格归一 + 折叠空白。"""
     text = html.unescape(re.sub(r'<[^>]*>', ' ', str(value or '')))
-    return re.sub(r'\s+', ' ', text).strip()
+    return re.sub(r'\s+', ' ', text.translate(_INVISIBLE_SPACES)).strip()
+
+
+def _clean_venue(value) -> str:
+    return _clean_text(value)
 
 
 def crossref_to_candidate(item: dict) -> dict:
@@ -1445,7 +1453,7 @@ def crossref_to_candidate(item: dict) -> dict:
     venue = _clean_venue((item.get('container-title') or [''])[0])
     short_venue = _clean_venue(short[0] if short else '')
     return dict(doi=tidy_doi(item.get('DOI', '')),
-                title=html.unescape(re.sub(r'<[^>]*>', ' ', title)),
+                title=_clean_text(title),
                 year=years[0] if years else None, years=sorted(set(years)),
                 authors=authors, source='Crossref', kind=item.get('type', ''),
                 venue=venue,
@@ -1461,7 +1469,7 @@ def europepmc_to_candidate(item: dict) -> dict:
     except (TypeError, ValueError):
         year = None
     authors = [a.strip() for a in (item.get('authorString') or '').split(',') if a.strip()]
-    title = html.unescape(re.sub(r'<[^>]*>', ' ', item.get('title') or '')).strip().rstrip('.')
+    title = _clean_text(item.get('title')).rstrip('.')
     return dict(doi=tidy_doi(item.get('doi') or ''), title=title,
                 year=year, years=[year] if year else [], authors=authors,
                 source='Europe PMC', kind='journal-article',
@@ -1494,7 +1502,7 @@ def openalex_to_candidate(item: dict) -> dict:
     else:
         page = first_page or last_page
     return dict(doi=tidy_doi(raw_doi),
-                title=html.unescape(re.sub(r'<[^>]*>', ' ', item.get('title') or '')).strip().rstrip('.'),
+                title=_clean_text(item.get('title')).rstrip('.'),
                 year=year, years=[year] if isinstance(year, int) else [],
                 authors=[a for a in authors if a], source='OpenAlex',
                 kind=item.get('type') or '', venue=venue, publisher='',
@@ -1511,7 +1519,7 @@ def semantic_scholar_to_candidate(item: dict) -> dict:
     authors = [(a.get('name') or '').strip()
                for a in (item.get('authors') or []) if isinstance(a, dict)]
     return dict(doi=tidy_doi(ext.get('DOI') or ''),
-                title=html.unescape(re.sub(r'<[^>]*>', ' ', item.get('title') or '')).strip().rstrip('.'),
+                title=_clean_text(item.get('title')).rstrip('.'),
                 year=year, years=[year] if isinstance(year, int) else [],
                 authors=[a for a in authors if a], source='Semantic Scholar',
                 kind=','.join(item.get('publicationTypes') or []), venue=item.get('venue') or '',

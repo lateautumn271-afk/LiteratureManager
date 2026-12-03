@@ -32,12 +32,52 @@ EXIT_USAGE = 2
 EXIT_INVALID = 3
 
 
+def _configure_stdio_utf8() -> None:
+    """把 stdout/stderr 切到 UTF-8，避免 Windows ``cp936`` 下的编码崩溃。
+
+    实测：题目里带 ``\\xa0``（``Simurv\\xa04.1``）时作业其实已在 DB 里
+    ``COMPLETED/DONE``，但 ``print(json.dumps(..., ensure_ascii=False))`` 在
+    ``cp936`` 控制台抛 ``UnicodeEncodeError``，进程以 ``rc=1`` 退出且 JSON 为空。
+    受限流（无 ``reconfigure``）时静默跳过——真正的兜底在 :func:`_print`。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            continue
+
+
+def _encode_safe(text: str, stream=None) -> str:
+    """把无法编码的字符就地替换掉，保证这一行一定能写出去。"""
+    stream = stream or sys.stdout
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    try:
+        return str(text).encode(encoding, "replace").decode(encoding, "replace")
+    except (LookupError, UnicodeError):
+        return str(text).encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _print(text: str, *, ascii_variant: str | None = None, stream=None) -> None:
+    """``print`` 的编码安全版本：失败时改写可编码版本，绝不向调用方抛异常。"""
+    target = stream or sys.stdout
+    try:
+        print(text, file=target)
+    except UnicodeEncodeError:
+        print(ascii_variant if ascii_variant is not None else _encode_safe(text, target),
+              file=target)
+
+
 def _emit(payload: dict, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2))
+        # JSON 必须**永远合法**：受限流里退回 ensure_ascii 转义，而不是替换字符。
+        _print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2),
+               ascii_variant=json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2))
         return
     for key, value in payload.items():
-        print("%s: %s" % (key, value))
+        _print("%s: %s" % (key, value))
 
 
 def cmd_init(args) -> int:
@@ -879,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -887,10 +928,11 @@ def main(argv=None) -> int:
         return EXIT_RUNTIME
     except Exception as exc:  # noqa: BLE001 - CLI must not traceback on users
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": str(exc)},
-                             ensure_ascii=False, sort_keys=True))
+            payload = {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
+            _print(json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                   ascii_variant=json.dumps(payload, ensure_ascii=True, sort_keys=True))
         else:
-            print("error: %s" % exc, file=sys.stderr)
+            _print("error: %s" % exc, stream=sys.stderr)
         return EXIT_RUNTIME
 
 

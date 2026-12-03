@@ -134,6 +134,26 @@ class HttpTransport:
             headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **(headers or {})})
         return self._send(request, self.timeout)
 
+    def fetch_bytes(self, url: str, *, headers: dict | None = None,
+                    max_bytes: int | None = None) -> tuple:
+        """GET 一个 URL，返回 ``(status, resp_headers, body)``。
+
+        能进 Keep-Alive 池就进（冷 TLS 握手 8–9s vs 复用 0.4–1.2s）；子类化或实例
+        级覆写了 ``open_stream`` 时必须绕开池，否则测试替身（本地假服务、故障注入）
+        的行为会与旧版不一致。判据与 :meth:`get` 完全一致。
+        """
+        merged = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+                  **(headers or {})}
+        pooled = (type(self).open_stream is HttpTransport.open_stream
+                  and "open_stream" not in self.__dict__)
+        if pooled:
+            return self._keepalive.request(url, headers=merged, timeout=self.timeout,
+                                           max_bytes=max_bytes)
+        with self.open_stream(url, merged) as response:
+            status = getattr(response, "status", 200)
+            body = response.read(max_bytes) if max_bytes else response.read()
+            return status, dict(response.headers.items()), body
+
     @staticmethod
     def ticks(started: float) -> int:
         """Seconds, rounded up and clamped to the frozen 1..512 contract."""
@@ -477,33 +497,54 @@ def _is_supplementary_asset(url: str) -> bool:
 
 
 _EUROPEPMC_ARTICLE_RE = re.compile(r"/articles/pmc(\d+)", re.I)
+# `ptpmcrender.fcgi?accid=PMC1234567&blobtype=pdf` 是 Europe PMC 的渲染端点，
+# 实测频繁回 403 FORBIDDEN；它自带的 accid 同样能推出 NCBI 那条备用直链。
+_EUROPEPMC_RENDER_RE = re.compile(r"ptpmcrender\.fcgi", re.I)
+# `accid` 可能出现在查询串首位（此时前面没有 `?`，因为 urlsplit 已经把它剥掉了）。
+_EUROPEPMC_ACCID_RE = re.compile(r"(?:^|[?&])accid=(?:PMC)?(\d+)", re.I)
 
 
 def _europepmc_mirrors(candidates) -> list:
-    """Europe PMC 的 ``/articles/pmcXXXX`` 补一条 PMC 渲染直链候选。
+    """Europe PMC 的落地页 / 渲染端点补 PMC 站内直链候选。
 
-    这类落地页本身归一化不出 PDF 直链（``_normalize_one`` 只认 ptpmcrender），
-    于是整条候选被当成 HTML 落地页丢掉——补上 ``pmc_pdf_url`` 才能真的下到全文。
+    两条路径各自的问题：
+
+    * ``/articles/pmcXXXX`` 落地页归一化不出 PDF 直链，v2.6 起补
+      ``ptpmcrender.fcgi`` 渲染端点（``note="pmc_pdf"``，既有契约）；
+    * ``ptpmcrender.fcgi`` 本身实测频繁回 ``403 FORBIDDEN``，所以两条路径都要再
+      追加一条 ``pmc.ncbi.nlm.nih.gov`` 直链兜底（``note="pmc_pdf_backup"``，
+      排在渲染端点之后，不影响既有 ``pmc_pdf`` 的排序与计数契约）。
     """
     mirrors, seen = [], set()
+
+    def _append(candidate, url: str, note: str) -> None:
+        key = url.casefold()
+        if key in seen or key == str(getattr(candidate, "url", "") or "").casefold():
+            return
+        seen.add(key)
+        mirrors.append(Candidate("pmc", url, doi=getattr(candidate, "doi", None), note=note))
+
     for candidate in candidates or ():
         url = sanitize_url(getattr(candidate, "url", "") or "")
         if not url:
             continue
         try:
-            path = urllib.parse.urlsplit(url).path or ""
+            parts = urllib.parse.urlsplit(url)
         except ValueError:
             continue
+        path = parts.path or ""
+        digits = None
         match = _EUROPEPMC_ARTICLE_RE.search(path)
-        if not match:
+        if match:
+            digits = match.group(1)
+            _append(candidate, pmc_pdf_url("PMC" + digits), "pmc_pdf")
+        elif _EUROPEPMC_RENDER_RE.search(path):
+            accid = _EUROPEPMC_ACCID_RE.search(parts.query or "")
+            if accid:
+                digits = accid.group(1)
+        if not digits:
             continue
-        mirror = pmc_pdf_url("PMC" + match.group(1))
-        key = mirror.casefold()
-        if key in seen or key == url.casefold():
-            continue
-        seen.add(key)
-        mirrors.append(Candidate("pmc", mirror,
-                                 doi=getattr(candidate, "doi", None), note="pmc_pdf"))
+        _append(candidate, pmc_backup_pdf_url("PMC" + digits), "pmc_pdf_backup")
     return mirrors
 
 
@@ -522,6 +563,11 @@ def normalize_candidate_urls(candidates, *, drop_html_landing: bool = _HTML_LAND
             continue
         if _is_supplementary_asset(url):
             continue       # 附件不是正文，试了只会拿到 HTTP_202 / INVALID_PDF
+        if (getattr(candidate, "note", "") or "") == "pmc_pdf_backup":
+            # 我们自己构造的 NCBI 直链。`_normalize_one` 会把 ncbi 的 PMC 路径改回
+            # `ptpmcrender.fcgi`——那正是会 403 的那条端点，改回去等于备用直链名存实亡。
+            normalized.append(_with_url(candidate, url, "pmc_pdf_backup"))
+            continue
         direct, note = _normalize_one(url)
         if direct != url:
             normalized.append(_with_url(candidate, direct, note or getattr(candidate, "note", "")))
@@ -622,10 +668,32 @@ class _JsonSourceAdapter:
         self.enabled = bool(enabled)
 
     def _get_json(self, url: str, *, headers: dict | None = None) -> tuple:
-        """返回 ``(payload, error_code, http_status)``；成功时 ``error_code`` 为 None。"""
+        """返回 ``(payload, error_code, http_status)``；成功时 ``error_code`` 为 None。
+
+        V2.7：7 个内置 JSON OA 源全部改走 ``transport.fetch_bytes``，从而共用同一条
+        Keep-Alive 连接（此前每个源、每次请求都要重付一次冷 TLS 握手）。极简测试
+        替身没有 ``fetch_bytes`` 时仍走 ``open_stream``，行为与旧版逐字节一致。
+        """
+        request_headers = {"Accept": "application/json", **(headers or {})}
+        fetch = getattr(self.transport, "fetch_bytes", None)
+        if callable(fetch):
+            try:
+                status, _resp_headers, body = fetch(url, headers=request_headers,
+                                                    max_bytes=self.max_body)
+            except KeepAliveError:
+                return None, "TRANSPORT_ERROR", None
+            except urllib.error.HTTPError as exc:
+                return None, _status_code(exc.code), exc.code
+            except (urllib.error.URLError, OSError, ValueError):
+                return None, "TRANSPORT_ERROR", None
+            if status != 200:
+                return None, _status_code(status), status
+            try:
+                return json.loads(body.decode("utf-8", "replace")), None, status
+            except ValueError:
+                return None, "INVALID_RESPONSE", status
         try:
-            response = self.transport.open_stream(
-                url, {"Accept": "application/json", **(headers or {})})
+            response = self.transport.open_stream(url, request_headers)
         except urllib.error.HTTPError as exc:
             return None, _status_code(exc.code), exc.code
         except (urllib.error.URLError, OSError, ValueError):

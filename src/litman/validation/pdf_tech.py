@@ -250,12 +250,23 @@ def validate_pdf_technical(pdf_path, *, backend=None, scale: float = RENDER_SCAL
                 suspicious = True
 
         status = "SUSPICIOUS_CONTENT" if suspicious else "OK"
-        # 采样只取“可读正文区”：完整首页 + 第 2 页前部。
+        # 采样只取"可读正文区"：第 0 页（必要时含其底栏）+ 第 1 页前部。
         # 绝不能拼接末页（pages - 1），因为末页几乎总是参考文献区，
-        # 其中的被引 DOI 会被下游 identity 判定为“本文 DOI”从而误杀成 CONFLICT。
-        sample_parts = [texts.get(0, "")[:3500]]
-        if pages > 1:
-            sample_parts.append(texts.get(1, "")[:1500])
+        # 其中的被引 DOI 会被下游 identity 判定为"本文 DOI"从而误杀成 CONFLICT。
+        # 但高密度双栏首页（Nature 单页 5600+ 字符）会把
+        # `Vol 437|15 September 2005|doi:10.1038/nature03959` 这种**底栏**挤到
+        # 3500 字符之后——只看头部等于把 DOI 与出版年一起丢掉，因此长首页必须
+        # 额外保留尾部 500–590 字符（仍严格只碰第 0 页、第 1 页）。
+        first = texts.get(0, "")
+        second = texts.get(1, "") if pages > 1 else ""
+        if len(first) <= 3500:
+            sample_parts = [first]
+            if second:
+                sample_parts.append(second[:1500])
+        elif pages > 1:
+            sample_parts = [first[:3500], first[-500:], second[:990]]
+        else:
+            sample_parts = [first[:2900], first[-590:]]
         return TechResult(
             status=status, page_count=pages, has_text_layer=has_text,
             is_image_scan=is_image_scan, anomalies=sorted(set(anomalies)),

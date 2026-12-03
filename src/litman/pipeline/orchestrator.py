@@ -978,6 +978,21 @@ def _new_mirror_state() -> dict:
     return {"tried": set(), "expanded": set(), "worst": None, "budget": MAX_MIRRORS}
 
 
+def _call_download(downloader, *, max_attempts: int, **kwargs):
+    """调用 ``downloader.download``，兼顾不接受 ``max_attempts`` 的测试替身。
+
+    自定义替身（例如只实现 ``download(**kwargs)`` 的极简桩）收到未知关键字会抛
+    ``TypeError``；此时按"不支持该参数"理解，退回不传参的旧调用方式。真实的
+    其它 ``TypeError`` 仍然照原样抛出，不能被这层吞掉。
+    """
+    try:
+        return downloader.download(max_attempts=max_attempts, **kwargs)
+    except TypeError as exc:
+        if "max_attempts" not in str(exc):
+            raise
+    return downloader.download(**kwargs)
+
+
 def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
                  validator_backend, target):
     """按顺序尝试候选，成功即返回结果字典；全部失败返回 ``None``。
@@ -995,10 +1010,15 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
         state["tried"].add(url)
         state["budget"] -= 1
         source = getattr(candidate, "source", "generic_open_pdf")
+        # 队列后面还有镜像时只给 1 次机会：genome.cshlp.org 这类死站要卡 30–50s
+        # 才超时，盲目重试两次等于把一个死镜像的成本乘二。最后一根稻草
+        # （以及 openalex_content 官方托管）仍保留 2 次，它们值得多等一轮。
+        max_attempts = 1 if (source != "openalex_content" and index < len(pending)) else 2
         try:
-            outcome = downloader.download(job_id=_job_of(item_id), item_id=item_id,
-                                          library_id=_library_of(db, item_id),
-                                          doi=record.doi, url=url, source=source)
+            outcome = _call_download(downloader, max_attempts=max_attempts,
+                                     job_id=_job_of(item_id), item_id=item_id,
+                                     library_id=_library_of(db, item_id),
+                                     doi=record.doi, url=url, source=source)
         except Exception as exc:  # noqa: BLE001 - 单个镜像异常换下一个
             state["worst"] = _pick_failure(state["worst"],
                                            {"code": "E_DOWNLOAD",

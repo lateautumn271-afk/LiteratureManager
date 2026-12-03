@@ -197,6 +197,153 @@ class KeepAlivePool:
                 raise
         raise KeepAliveError("连接重试后仍失败：%s" % url)
 
+    # ------------------------------------------------------------------ #
+    # 流式请求（PDF 落盘用：不能把整个响应体读进内存）
+    # ------------------------------------------------------------------ #
+    def open_stream(self, url: str, *, headers: dict | None = None,
+                    timeout: float = 15.0):
+        """GET 一个 URL 并返回可 ``with`` 的流式响应；最多跟随 5 跳重定向。
+
+        与 :meth:`request` 的区别是**不预读正文**：连接直到 ``close()`` 才决定
+        是否还池，这对"下载中途发现是 HTML 就得立刻停手"的 PDF 路径是必须的。
+        跨主机重定向同样剥掉 ``Authorization``。
+        """
+        merged = {"User-Agent": USER_AGENT, "Connection": "keep-alive",
+                  "Accept-Encoding": "identity"}
+        merged.update({str(k): str(v) for k, v in (headers or {}).items()})
+        current = url
+        for _hop in range(MAX_REDIRECTS + 1):
+            stream = self._stream_once(current, merged, timeout)
+            location = stream.headers.get("location") or ""
+            if stream.status in _REDIRECT_CODES and location:
+                target = urllib.parse.urljoin(current, location)
+                _, old_scheme, old_host, old_port = _split(current)
+                _, new_scheme, new_host, new_port = _split(target)
+                # 重定向响应体一个字节都没读：直接弃用这条连接，绝不还池。
+                stream.discard()
+                if (new_scheme, new_host, new_port) != (old_scheme, old_host, old_port):
+                    merged = {k: v for k, v in merged.items() if k.lower() != "authorization"}
+                current = target
+                continue
+            return stream
+        raise KeepAliveError("重定向超过 %d 次：%s" % (MAX_REDIRECTS, url))
+
+    def _stream_once(self, url: str, headers: dict, timeout: float):
+        parts, scheme, host, port = _split(url)
+        if scheme not in ("http", "https"):
+            raise KeepAliveError("只支持 http/https：%s" % url)
+        key = (scheme, host, port, self.proxy_url)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        request_target = path
+        if self.proxy_url and scheme == "http":
+            request_target = urllib.parse.urlunsplit((scheme, parts.netloc, parts.path or "/",
+                                                      parts.query, ""))
+        for attempt in (0, 1):
+            conn, reused = self._take(key)
+            try:
+                if conn is None:
+                    conn = self._connect(key)
+                conn.timeout = timeout
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request("GET", request_target, headers=headers)
+                response = conn.getresponse()
+                # 注意：这里**不**读正文，也不还池——连接的所有权交给 _PooledStream。
+                return _PooledStream(pool=self, key=key, conn=conn, response=response)
+            except _RECOVERABLE:                              # noqa: PERF203 - 只重试一次
+                _safe_close(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                _safe_close(conn)
+                raise
+        raise KeepAliveError("连接重试后仍失败：%s" % url)
+
+
+class _Headers(dict):
+    """大小写不敏感的响应头视图（``urllib`` 的 ``response.headers`` 语义）。"""
+
+    def __init__(self, items=()) -> None:
+        super().__init__((str(key).casefold(), str(value)) for key, value in items)
+
+    def get(self, key, default=None):                      # noqa: D102 - 与 dict 同义
+        return super().get(str(key).casefold(), default)
+
+    def __getitem__(self, key):
+        return super().__getitem__(str(key).casefold())
+
+    def __contains__(self, key):
+        return super().__contains__(str(key).casefold())
+
+
+class _PooledStream:
+    """``KeepAlivePool.open_stream`` 的返回值：``urllib`` 响应的最小兼容子集。
+
+    还池铁律：只有「正文已读完 + 服务端没说 close + 读的过程中没出错」三者同时成立，
+    连接才允许回到池里。任何一条不满足都必须真正关闭——半读的连接一旦被下一个请求
+    复用，残余字节会被当成响应头读走（403 未读正文、HTML 提前停手都属于这一类）。
+    """
+
+    def __init__(self, *, pool, key, conn, response) -> None:
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._response = response
+        self.status = getattr(response, "status", 200)
+        self.headers = _Headers(response.getheaders())
+        self._read_failed = False
+        self._closed = False
+
+    # -- 读取 ----------------------------------------------------------- #
+    def read(self, amt=None):
+        try:
+            if amt is None:
+                return self._response.read()
+            return self._response.read(amt)
+        except BaseException:
+            self._read_failed = True
+            raise
+
+    def discard(self) -> None:
+        """显式声明"这条连接的正文不要了"，关闭且绝不还池。"""
+        self._read_failed = True
+        self.close()
+
+    # -- 生命周期 ------------------------------------------------------- #
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        response = self._response
+        drained = bool(getattr(response, "isclosed", lambda: False)())
+        reusable = (drained and not self._read_failed
+                    and not getattr(response, "will_close", False)
+                    and (self.headers.get("connection") or "").casefold() != "close")
+        if reusable:
+            self._pool._put(self._key, conn)
+            return
+        try:
+            response.close()
+        except Exception:                                  # noqa: BLE001 - 关不上不影响结果
+            pass
+        _safe_close(conn)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            # 调用方在处理正文时抛异常：这条连接同样不可信。
+            self._read_failed = True
+        self.close()
+        return False
+
 
 def _safe_close(conn) -> None:
     if conn is None:

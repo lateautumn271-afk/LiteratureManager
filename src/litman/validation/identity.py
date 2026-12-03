@@ -61,8 +61,19 @@ class IdentityResult:
         return {"method": self.method, "evidence": self.evidence}
 
 
+# 旧 Type1 PDF 常把 "ü" 抽成 "u" + U+00A8（间隔分音符），而不是预组合字符。
+# NFKD 会把 U+00A8 拆成「空格 + U+0308」，于是 _fold("Lu\u00a8thi") == "lu thi"，
+# 与 "luthi" 完全对不上——姓氏一挂，整条文献就降级成 NEED_REVIEW。
+_SPACING_DIACRITICS_RE = re.compile(
+    r"(?<=[A-Za-z])[\u00a8\u00b4\u00b8\u02c6\u02da\u02dc](?=[A-Za-z])")
+
+
+def _strip_spacing_diacritics(text: str) -> str:
+    return _SPACING_DIACRITICS_RE.sub("", text or "")
+
+
 def _fold(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text or "")
+    decomposed = unicodedata.normalize("NFKD", _strip_spacing_diacritics(text))
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
 
 

@@ -74,14 +74,8 @@ def read_lines(pdf_path: str | pathlib.Path, *, max_pages: int | None = None,
                     x0 = min(starts)
                     block_x0[bi] = min(block_x0.get(bi, x0), x0)
                     span_x0.extend(starts)
-            # block 左端最干净（缩进行不会自成 block）；只有当整页只有一个 block 峰时
-            # 才退回 span 直方图（跨栏 block 会把两栏并成一个峰）。
-            # V2.8：旧 OCR / 部分 Science 末页把同一视觉行拆成「每词一个 block」，
-            # 中间词的 x0 会把 10% 峰值阈值淹没（3 栏判成 2 栏）。这里改用
-            # 「同行横向连段的起点」做样本，碎词不再单独投票。
-            edges = _column_edges(_row_segment_starts(raw), width)
-            if not edges:
-                edges = _edges_from_spans(span_x0, width)
+            # 分栏采样顺序见 _page_edges：**block 聚合优先**，碎词页才换同行连段样本。
+            edges = _page_edges(raw, block_x0, span_x0, width)
 
             page_lines: list[Line] = []
             for bi, spans in raw:
@@ -139,6 +133,46 @@ def _row_segment_starts(raw) -> list[float]:
             seg_start, seg_end = x0, x1
         starts.append(seg_start)
     return starts
+
+
+# 同一视觉行被拆成多块的判据：原始行数超过「同行连段数」的这么多倍，才算碎词排版。
+# 正常单/双栏页比例为 1.0（每行每栏恰好一个原始行）；旧 OCR 每词一块，比例能到 4–10。
+_ROW_FRAGMENT_RATIO = 1.35
+
+
+def _row_fragmented(raw, *, segments: list[float] | None = None,
+                    ratio: float = _ROW_FRAGMENT_RATIO) -> bool:
+    """本页是否存在「同一视觉行被拆成多个块」的碎词排版（旧 OCR / 部分 Science 末页）。
+
+    分母取 ``_row_segment_starts`` 的长度：它把同一栏内词距 ``<=12pt`` 的碎片连成
+    一段，长度 ≈ 行数 × 栏数。**不能用「基线桶数」当分母**——双栏页每个基线本来
+    就有左右两条独立行，用桶数会把所有双栏页都判成碎词排版，从而把本修复变成
+    空操作（``Hong 1995`` 就是这种正常双栏页）。
+    """
+    if segments is None:
+        segments = _row_segment_starts(raw)
+    if not segments:
+        return False
+    return len(raw) > len(segments) * ratio
+
+
+def _page_edges(raw, block_x0, span_x0, width: float) -> list[float]:
+    """本页栏边沿：**block 聚合优先**，只有碎词页才改用同行连段样本。
+
+    ``block_x0`` 是物理排版最可信的分栏证据（缩进行不会自成 block），v2.7.0 及以前
+    一直用它。v2.8.0 无条件换成 ``_row_segment_starts`` 造成实网回归：正常双栏页
+    （如 ``Hong 1995`` 第 7 页，64 行、仅两栏）里少量右移的短行会让同行连段样本
+    多出一个小峰，被 10% 阈值判成 3 栏，右栏正文被切成两半。
+    碎词排版（``Grigliatti 1972`` / ``Blackwood 1998`` 末页）会淹没 block 峰，
+    这时才必须换成同行连段样本——判据是 ``_row_fragmented`` 或 block 完全无峰。
+    """
+    edges = _column_edges(block_x0.values(), width)
+    segments = _row_segment_starts(raw)
+    if not edges or _row_fragmented(raw, segments=segments):
+        edges = _column_edges(segments, width)
+    if not edges:
+        edges = _edges_from_spans(span_x0, width)
+    return edges
 
 
 def _merge_same_row_lines(lines: list[Line]) -> list[Line]:

@@ -667,10 +667,16 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
             stage2_targets[_idx] = _needs_network(db, library_id, _rec)
 
     def _submit_stage2() -> None:
-        """把窗口内下一条「真需要下载」的记录提交给线程池（最多 stage2_workers 条）。"""
+        """把窗口内下一条「真需要下载」的记录提交给线程池。
+
+        提交窗口是 ``stage2_workers * 2``（而非 ``stage2_workers``）：**执行线程数
+        仍然恒等于 ``stage2_workers``**（池大小不变，不会额外吃带宽），但队列里多压
+        一到两条，队头阻塞就不会让整批停摆。V2.8.0 把窗口设成 3，实测 ``Amano 2013``
+        首条闭源 403 卡住 55s 时，另外 2 个工作线程空转 45s，提速仅 19%。
+        """
         nonlocal submit_cursor
         while (stage2_executor is not None
-               and len(stage2_inflight) < stage2_workers
+               and len(stage2_inflight) < stage2_workers * 2
                and submit_cursor < len(pending)):
             idx = submit_cursor
             submit_cursor += 1
@@ -681,7 +687,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 _fetch_and_validate_isolated, record=rec, job_id=job_id,
                 slot_id=idx + 1, chain=chain, downloader=active_downloader,
                 prefetched=prefetched.get((rec.doi or "").casefold()),
-                precollected=None, skip_sources=None)
+                precollected=None, skip_sources=_skip_for(rec.doi))
 
     try:
         for index, record in enumerate(pending):
@@ -746,6 +752,16 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
             executor.shutdown(wait=False, cancel_futures=True)
         if stage2_executor is not None:
             stage2_executor.shutdown(wait=False, cancel_futures=True)
+        if downloader is None and active_downloader is not None:
+            # 内部创建的 StreamDownloader 自带 Keep-Alive 连接池；不显式关闭会在
+            # 解释器收尾时留下 ResourceWarning: unclosed socket（单测里直接污染输出）。
+            # close() 只关空闲连接并停用回池，正在传输的连接不受影响。
+            pool = getattr(active_downloader, "_keepalive", None)
+            if pool is not None:
+                try:
+                    pool.close()
+                except Exception:  # noqa: BLE001 - 收尾失败不得影响作业结果
+                    pass
 
     final_stage = "PAUSED" if paused else "COMPLETED"
     db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage)
@@ -1240,7 +1256,11 @@ def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
     if collected is not None:
         pending.extend(collected)
     elif chain is not None:
-        others, fetch_error = _collect_candidates(chain, record.doi, slot_id, skip_sources=None)
+        # V2.8.1：必须把 ``skip_sources`` 透传下去。V2.8.0 这里写死 None，导致
+        # 批量预取已经覆盖过的 ``openalex_content`` / ``openalex`` 在每条非快车道
+        # DOI 上又被问了一遍，匀速浪费往返（也把"命中即短路"的遥测语义冲淡）。
+        others, fetch_error = _collect_candidates(
+            chain, record.doi, slot_id, skip_sources=skip_sources)
         pending.extend(others)
     if fetch_error is not None and not pending:
         return {**fetch_error, "attempts": attempts}

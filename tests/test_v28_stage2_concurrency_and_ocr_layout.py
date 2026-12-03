@@ -246,11 +246,13 @@ class _PdfServer(_Handler):
     def do_GET(self):                       # noqa: N802
         cfg = self.server.cfg
         cfg["paths"].append(self.path)
+        # V2.8.1：记录「请求到达时刻」，用来证明慢任务不会把后续条目堵在队列里。
+        cfg["arrivals"][self.path] = time.monotonic()
         with cfg["lock"]:
             cfg["inflight"] += 1
             cfg["max_inflight"] = max(cfg["max_inflight"], cfg["inflight"])
         try:
-            time.sleep(cfg.get("delay", 0.0))
+            time.sleep(cfg["delays"].get(self.path, cfg.get("delay", 0.0)))
             body = cfg["bodies"].get(self.path)
             if body is None:
                 self.send_response(404)
@@ -268,9 +270,10 @@ class _PdfServer(_Handler):
 
 
 class _PdfServerCtx(_Server):
-    def __init__(self, bodies, delay=0.0):
+    def __init__(self, bodies, delay=0.0, delays=None):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PdfServer)
         self.httpd.cfg = {"paths": [], "bodies": bodies, "delay": delay,
+                          "delays": dict(delays or {}), "arrivals": {},
                           "inflight": 0, "max_inflight": 0, "lock": threading.Lock()}
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
@@ -373,6 +376,89 @@ class ParallelStage2Tests(unittest.TestCase):
         self.assertEqual(result.stage, "PAUSED")
         self.assertEqual(result.counts["total"], 1)
         self.assertEqual(result.counts["remaining"], len(self.records) - 1)
+
+    def test_stage2_workers_forward_skip_sources(self):
+        """V2.8.1：工作线程必须把 ``skip_sources`` 透传给 ``collect_candidates``。
+
+        V2.8.0 在 ``_fetch_and_validate_isolated`` 里写死 ``skip_sources=None``，
+        预取已经覆盖的 ``openalex_content``/``openalex`` 会在每条非快车道 DOI 上
+        再问一遍。这里把预取缓存桩成只命中 ALPHA，断言 ALPHA 带跳过集、BETA 不带。
+        """
+        skip = {"openalex_content", "openalex"}
+        cached = {ALPHA.casefold(): {"query": ALPHA}}
+        seen: dict = {}
+        original = orchestrator._collect_candidates
+
+        def spy(chain, doi, item_id, skip_sources=None):
+            seen[doi.casefold()] = skip_sources
+            return original(chain, doi, item_id, skip_sources=skip_sources)
+
+        with _PdfServerCtx(self.bodies) as server:
+            mapping = {record.doi: [Candidate("fake", server.base + "/p%d.pdf" % index,
+                                              doi=record.doi, note="oa_pdf")]
+                       for index, record in enumerate(self.records)}
+            with mock.patch.object(orchestrator, "_prefetch_openalex_batch",
+                                   return_value=(cached, skip)), \
+                 mock.patch.object(orchestrator, "_collect_candidates", side_effect=spy):
+                result = orchestrator.execute_bib_records(
+                    self.db, self.paths, self.config, "lib-a", self.records,
+                    source_chain=_Chain(mapping), allow_network=True)
+        self.assertEqual(result.counts["archived_new"], 3, result.items)
+        self.assertEqual(seen.get(ALPHA.casefold()), skip,
+                         "预取命中过的 DOI 必须在工作线程里继续跳过已覆盖的源")
+        self.assertIsNone(seen.get(BETA.casefold()),
+                          "未命中预取的 DOI 不能带跳过集，否则会漏掉单条回退")
+
+    def test_slow_first_item_does_not_idle_the_pool_and_keepalive_is_closed(self):
+        """V2.8.1：队头阻塞 + 内部 downloader 的连接池收尾。
+
+        首条闭源 403 级等待会卡住主线程的 ``future.result()``；若提交窗口只有
+        ``stage2_workers``，其余条目根本还没进池，两个工作线程只能空转。窗口放宽到
+        ``stage2_workers * 2`` 后，慢条目等待期内所有后续条目都已发出。
+        """
+        records = [
+            _record("10.9999/slow.%d" % index, "Hotfix probe paper number %d" % index,
+                    "Tester", 2020 + index)
+            for index in range(6)
+        ]
+        bodies = {}
+        for index, record in enumerate(records):
+            pdf = _make_pdf(self.base / ("slow%d.pdf" % index),
+                            ["doi:%s" % record.doi, record.title,
+                             "%s Tester" % record.first_author_family, str(record.year)])
+            bodies["/slow%d.pdf" % index] = pdf.read_bytes()
+
+        created = []
+
+        class _Tracking(StreamDownloader):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        delay = 0.8
+        with _PdfServerCtx(bodies, delays={"/slow0.pdf": delay}) as server:
+            mapping = {record.doi: [Candidate("fake", server.base + "/slow%d.pdf" % index,
+                                              doi=record.doi, note="oa_pdf")]
+                       for index, record in enumerate(records)}
+            with mock.patch.object(orchestrator, "StreamDownloader", _Tracking):
+                result = orchestrator.execute_bib_records(
+                    self.db, self.paths, self.config, "lib-a", records,
+                    source_chain=_Chain(mapping), allow_network=True)
+            arrivals = dict(server.cfg["arrivals"])
+
+        self.assertEqual(result.counts["archived_new"], len(records), result.items)
+        self.assertEqual(len(created), 1, "内部只应创建一个 downloader")
+        slow_started = arrivals["/slow0.pdf"]
+        early = [path for path, at in arrivals.items()
+                 if path != "/slow0.pdf" and at < slow_started + delay * 0.75]
+        self.assertGreaterEqual(
+            len(early), 5,
+            "慢条目等待期内，后续条目必须已经进池（窗口 = stage2_workers*2）；"
+            "窗口只有 stage2_workers 时这里最多 2 条")
+        pool = created[0]._keepalive
+        self.assertIsNotNone(pool, "纯生产路径应启用 Keep-Alive 池")
+        self.assertTrue(pool._closed, "作业结束后必须关闭内部连接池，否则留 unclosed socket")
+        self.assertEqual(pool._idle, {}, "关闭后不得残留空闲连接")
 
     def test_custom_downloader_keeps_the_synchronous_path(self):
         class _StubDownloader:
@@ -500,6 +586,73 @@ class OcrLayoutTests(unittest.TestCase):
         section = pdf_refs.find_section(merged)
         self.assertGreaterEqual(len(section), len(entries),
                                 "合并后 REFERENCES 区必须完整识别出 6 条引文")
+
+
+# --------------------------------------------------------------------------- #
+# 6. V2.8.1 分栏采样优先级回归（Hong 1995 vs Grigliatti 1972 / Blackwood 1998）
+# --------------------------------------------------------------------------- #
+class ColumnPriorityTests(unittest.TestCase):
+    """正常双栏页必须继续走 ``block_x0`` 采样，只有碎词页才换同行连段样本。"""
+
+    WIDTH = 595.0
+
+    def _clean_two_column_page(self):
+        """``Hong 1995`` 第 7 页形态：32 个视觉行、64 条原始行、8 个 block。
+
+        其中 8 行右栏短行右移到 432pt（右对齐的页码/短尾行）。V2.8.0 无条件用
+        同行连段样本，这 8 票刚好压过 10% 阈值，被误判成第 3 栏，右栏正文被劈开。
+        """
+        raw, block_x0 = [], {}
+        for row in range(32):
+            y0 = 60.0 + row * 12.0
+            raw.append((row % 4, [_span("left column body text", 48.0, 280.0, y0)]))
+            right_x0 = 432.0 if row % 4 == 0 else 306.0
+            raw.append((4 + row % 4,
+                        [_span("short tail", right_x0, min(right_x0 + 80.0, self.WIDTH), y0)]))
+        for bi, x0 in enumerate([48.0] * 4 + [306.0] * 4):
+            block_x0[bi] = x0
+        return raw, block_x0
+
+    def _fragmented_three_column_page(self):
+        """``Blackwood 1998`` 形态：每词一个 block，block 直方图完全无峰。"""
+        raw, block_x0, col_starts = [], {}, [48.0, 234.0, 414.0]
+        index = 0
+        for start in col_starts:
+            for row in range(20):
+                y0 = 70.0 + row * 11.0
+                for word in range(5):
+                    x0 = start + word * 9.0
+                    raw.append((index, [_span("w%d" % word, x0, x0 + 8.0, y0)]))
+                    index += 1
+        for bi in range(index):
+            block_x0[bi] = raw[bi][1][0]["bbox"][0]
+        return raw, block_x0
+
+    @staticmethod
+    def _span_x0(raw):
+        return [span["bbox"][0] for _bi, spans in raw for span in spans]
+
+    def test_clean_two_column_page_is_not_mis_detected_as_three(self):
+        raw, block_x0 = self._clean_two_column_page()
+        span_x0 = self._span_x0(raw)
+        segments = pdf_text._row_segment_starts(raw)
+        self.assertFalse(pdf_text._row_fragmented(raw, segments=segments),
+                         "正常双栏页不得被判成碎词排版")
+        # 回归证明：同行连段样本确实会给出 3 个峰（这正是 V2.8.0 的病根）。
+        self.assertEqual([round(x) for x in pdf_text._column_edges(segments, self.WIDTH)],
+                         [48, 306, 432])
+        edges = pdf_text._page_edges(raw, block_x0, span_x0, self.WIDTH)
+        self.assertEqual([round(x) for x in edges], [48, 306],
+                         "block_x0 优先：右对齐短行不得催生第 3 栏")
+
+    def test_fragmented_page_still_resolves_three_columns(self):
+        raw, block_x0 = self._fragmented_three_column_page()
+        span_x0 = self._span_x0(raw)
+        self.assertEqual(pdf_text._column_edges(block_x0.values(), self.WIDTH), [],
+                         "碎词页的 block 直方图必须无峰，否则回退逻辑不会被触发")
+        edges = pdf_text._page_edges(raw, block_x0, span_x0, self.WIDTH)
+        self.assertEqual([round(x) for x in edges], [48, 234, 414],
+                         "碎词页仍须切出 3 栏（Grigliatti 1972 / Blackwood 1998）")
 
 
 if __name__ == "__main__":

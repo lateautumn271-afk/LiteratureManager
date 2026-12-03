@@ -9,11 +9,147 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 
 from ..acquisition.sources import sanitize_url
 
 FIELDS = ("doi", "library_id", "stage", "state", "source", "error_code", "archived_rel_path")
+
+#: 出口桥的清单格式标识。入口桥（``manual-import --dir --manifest``）只认这一个
+#: 字符串，改它等于改两家之间的契约。
+MANIFEST_SCHEMA = "lm.unresolved_manifest.v1"
+
+#: DOI 注册前缀 → 出版商短名。只做**提示**，绝不用于任何判定：同一出版商也可能
+#: 把闭源文献托管在别处，Stage-3 的浏览器仍然以 DOI 解析结果的落地页为准。
+PUBLISHER_PREFIXES = (
+    (("10.1016/", "10.1006/", "10.1053/", "10.1054/", "10.1067/", "10.1078/"), "elsevier"),
+    (("10.1002/", "10.1111/", "10.1029/", "10.1034/", "10.1046/", "10.1096/",
+      "10.1113/", "10.1155/", "10.15252/"), "wiley"),
+    (("10.1007/", "10.1023/", "10.1186/", "10.1057/"), "springer"),
+    (("10.1038/",), "nature"),
+    (("10.1126/",), "science"),
+    (("10.1021/",), "acs"),
+    (("10.1039/",), "rsc"),
+    (("10.1088/",), "iop"),
+    (("10.1080/", "10.4324/"), "taylor_francis"),
+    (("10.2307/",), "jstor"),
+    (("10.1093/",), "oup"),
+    (("10.1017/",), "cup"),
+    (("10.1109/",), "ieee"),
+    (("10.1103/",), "aps"),
+    (("10.1145/",), "acm"),
+    (("10.1177/",), "sage"),
+    (("10.1073/",), "pnas"),
+)
+
+# Windows 非法文件名字符：`\ / : * ? " < > |`。DOI 里的 `/` 是主要肇事者，
+# 统一替换成双下划线，且**可逆**（`10.1016/j.gep...` -> `10.1016__j.gep...`），
+# 入口桥因此可以靠文件名反推回 DOI 做第一优先匹配。
+_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|]+')
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+MAX_STAGING_FILENAME = 140
+
+
+def classify_publisher_hint(doi: str | None) -> str:
+    """按 DOI 前缀给一个出版商提示；未知前缀一律 ``"unknown"``。"""
+    key = (doi or "").strip().lower()
+    if not key:
+        return "unknown"
+    for prefixes, name in PUBLISHER_PREFIXES:
+        if key.startswith(prefixes):
+            return name
+    return "unknown"
+
+
+def suggested_staging_filename(doi: str) -> str:
+    """把 DOI 变成 Stage-3 浏览器可直接落盘的 Windows 安全文件名。
+
+    Stage-3 那边是外部 CLI + 浏览器插件，没法调用本项目的任何函数；文件名就是
+    它唯一能稳定遵循的约定。因此这里只做「DOI 小写 → 非法字符换 ``__`` → 加
+    ``.pdf``」，不掺标题、年份或任何会变的东西。
+    """
+    key = _CONTROL_CHARS.sub("", str(doi or "").strip().lower())
+    safe = _UNSAFE_FILENAME.sub("__", key).strip(" .")
+    if not safe:
+        return "untitled.pdf"
+    stem = safe[:MAX_STAGING_FILENAME - 4].rstrip(" .") or "untitled"
+    return stem + ".pdf"
+
+
+def _bib_of(row) -> dict:
+    raw = row.get("bib_json")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _bib_year(bib: dict) -> int | None:
+    year = bib.get("year")
+    if isinstance(year, bool) or not isinstance(year, int):
+        return None
+    return year
+
+
+def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
+    """导出作业里所有"尚未真正归档"的条目，供 Stage-3 浏览器兜底使用。
+
+    过滤方向刻意反过来：只有 ``state == "SUCCESS"`` **且**磁盘上确实存在归档文件
+    的条目才被排除。``FAILED`` / ``NEED_REVIEW`` / 停在 ``DOWNLOADED``/``VERIFIED``
+    的、以及状态写着 SUCCESS 但文件已经不在的条目，全部留在清单里——它们才是
+    用户真正还需要去浏览器里捞的那些。
+    """
+    job = _job(db, job_id)
+    library_id = job["library_id"]
+    rows = db.list_unresolved_job_items(job_id=job_id)
+
+    items = []
+    success_rows = 0
+    for row in rows:
+        doi = row.get("doi") or None
+        if row.get("state") == "SUCCESS" and _archived_path(db, library_id, doi) is not None:
+            success_rows += 1
+            continue
+        bib = _bib_of(row)
+        authors = bib.get("authors") or []
+        items.append({
+            "job_item_id": row.get("job_item_id"),
+            "doi": doi,
+            "landing_url": ("https://doi.org/%s" % doi) if doi else None,
+            "publisher_hint": classify_publisher_hint(doi),
+            "state": row.get("state"),
+            "stage": row.get("stage"),
+            "error_code": row.get("error_code"),
+            "title": row.get("title"),
+            "first_author_family": row.get("first_author_family"),
+            "year": _bib_year(bib),
+            "journal": bib.get("journal") or None,
+            "authors": list(authors) if isinstance(authors, (list, tuple)) else [],
+            "kind": row.get("kind"),
+            "isbn": row.get("isbn"),
+            "edition": row.get("edition"),
+            "suggested_filename": suggested_staging_filename(doi) if doi else None,
+        })
+
+    payload = {
+        "schema": MANIFEST_SCHEMA,
+        "generated_from": "db",
+        "job_id": job_id,
+        "library_id": library_id,
+        "total_items": len(rows),
+        "unresolved_count": len(items),
+        "items": items,
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"job_id": job_id, "library_id": library_id, "format": "unresolved",
+            "path": str(path), "total_items": len(rows),
+            "unresolved_count": len(items), "success_rows": success_rows}
 
 
 def _safe(value) -> str:

@@ -551,6 +551,37 @@ def _needs_network(db, library_id: str, record) -> bool:
     return _pick_donor(db, record.doi, library_id) is None
 
 
+def _persist_work_metadata(db, record) -> int | None:
+    """主线程：把已确认记录的**书目元数据**提前落进 ``works``（V2.10）。
+
+    存在理由：Stage-3 兜底（外部浏览器下载）只拿到 PDF，不再回头问 Crossref，
+    而 ``works`` 里若没有这条 DOI 的行，出口清单就带不出标题/作者/年份，入口
+    归档也无法判定「同一著作」。所以在 ``add_job_item`` 之后立刻补一行。
+
+    边界（故意收得很紧）：
+        * **只写 ``works``**，绝不碰 ``files`` / ``work_files`` —— 没有字节就没有
+          文件行，短路判定（``_needs_network`` / ``_execute_one`` 都只看 links）
+          因此完全不受影响；
+        * DOI 为空，或标题与第一作者同时缺失时**不写**，避免用空壳行污染库里
+          的著作表；
+        * 任何异常都吞掉并返回 ``None``：元数据补录是锦上添花，绝不能让一条记录
+          因为写库失败而掉出下载链。
+    """
+    doi = (getattr(record, "doi", "") or "").strip()
+    if not doi:
+        return None
+    try:
+        target, bib = resolve_work_target(record)
+        if not target.title and not target.first_author_family:
+            return None
+        return db.upsert_work(doi=target.doi, kind=target.kind, title=target.title,
+                              first_author_family=target.first_author_family,
+                              isbn=target.isbn, edition=target.edition,
+                              year=target.year, bib=bib)
+    except Exception:  # noqa: BLE001 - 补录失败不得中断作业
+        return None
+
+
 def execute_bib_records(db, paths, config: PortableConfig, library_id: str, records,
                         *, source_chain=None, downloader=None, validator_backend=None,
                         allow_network: bool = True, mode: str = "two-stage",
@@ -725,6 +756,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 except Exception:  # noqa: BLE001 - 预取失败退回同步收集
                     precollected = None
             item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
+            # V2.10：书目元数据独立于字节持久化，Stage-3 兜底导出/归档才有依据。
+            _persist_work_metadata(db, record)
             stage2_future = stage2_inflight.pop(index, None)
             if stage2_future is not None:
                 outcome = _finish_isolated_item(db=db, library_id=library_id,

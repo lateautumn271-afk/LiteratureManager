@@ -643,6 +643,49 @@ class Database:
             " WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
         return [dict(row) for row in rows]
 
+    def get_latest_job_id(self, library_id: str | None = None) -> int | None:
+        """最新一个作业的 id（可用 ``library_id`` 限定库）；没有任何作业返回 None。
+
+        ``export --job latest`` 与 ``manual-import --job latest`` 共用这一条查询，
+        避免两处各写一份"哪条算最新"的 SQL 而慢慢走偏。
+        """
+        if library_id:
+            row = self._conn.execute(
+                "SELECT id FROM jobs WHERE library_id = ? ORDER BY id DESC LIMIT 1",
+                (library_id,)).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT id FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
+        return int(row["id"]) if row is not None else None
+
+    def list_unresolved_job_items(self, job_id: int | None = None, *,
+                                  library_id: str | None = None) -> list:
+        """作业条目 + 对应 ``works`` 元数据（只读，供导出与批量导入共用）。
+
+        诚实的边界：SQLite 里没有"磁盘上确实存在这份 PDF"这一事实，所以这里**不替
+        调用方下结论**。返回的是候选行（含 ``SUCCESS``），真正的"未完成"判定交给
+        调用方按 ``_archived_path`` / 库根目录核对后完成——否则一个登记了 SUCCESS
+        但文件被手工删掉的条目会被悄悄当成已完成，永远不再出现在清单里。
+
+        ``works`` 用 DOI 左连接：Stage-2 只在主线程写过元数据行、没有 ``work_files``
+        的条目照样能拿到 title/author/year，这正是浏览器兜底清单需要的信息。
+        """
+        sql = ("SELECT i.id AS job_item_id, i.job_id, i.doi_key AS doi, i.source,"
+               " i.stage, i.state, i.error_code, j.library_id,"
+               " w.id AS work_id, w.title, w.first_author_family, w.kind,"
+               " w.isbn, w.edition, w.bib_json"
+               " FROM job_items i JOIN jobs j ON j.id = i.job_id"
+               " LEFT JOIN works w ON w.doi = lower(i.doi_key) WHERE 1 = 1")
+        params: list = []
+        if job_id is not None:
+            sql += " AND i.job_id = ?"
+            params.append(job_id)
+        if library_id:
+            sql += " AND j.library_id = ?"
+            params.append(library_id)
+        sql += " ORDER BY i.job_id, i.id"
+        return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
 
 
     # -- M3: validation cache and identity evidence ------------------------

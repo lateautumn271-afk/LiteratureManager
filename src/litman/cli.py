@@ -32,6 +32,19 @@ EXIT_USAGE = 2
 EXIT_INVALID = 3
 
 
+class UsageError(RuntimeError):
+    """命令行取值错误（选择器非法、参数组合冲突）。
+
+    走 :func:`_fail` 的统一出口，因此 ``--json`` 调用方拿到的仍是结构化
+    ``{"ok": false, "error": ..., "detail": ...}``，而不是裸 traceback。
+    """
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
 def _configure_stdio_utf8() -> None:
     """把 stdout/stderr 切到 UTF-8，避免 Windows ``cp936`` 下的编码崩溃。
 
@@ -429,16 +442,38 @@ def cmd_apply(args) -> int:
 
 
 def cmd_manual_import(args) -> int:
-    from litman.archive import import_manual_pdf
-    from litman.validation import WorkTarget
-
     db = None
     try:
         db = _open_db(args)
+        folder = getattr(args, "dir", None)
+        if folder:
+            from litman.archive import import_manual_directory
+
+            job_id = None
+            if str(getattr(args, "job", "") or "").strip():
+                job_id = _resolve_job_selector(db, args.job, None)
+            result = import_manual_directory(
+                db, Path(folder).expanduser(), args.library,
+                job_id=job_id,
+                manifest_path=(Path(args.manifest).expanduser()
+                               if getattr(args, "manifest", None) else None),
+                move_processed=bool(getattr(args, "move_processed", False)),
+                allow_single_page=bool(getattr(args, "allow_single_page", False)))
+            _emit({"ok": True, **result}, args.json)
+            # 只有"归档本身出错"（E_* 运行时失败）才算命令失败；UNMATCHED /
+            # NEED_APPROVAL / AMBIGUOUS 都是要人来判断的结果，已如实写进 items。
+            failed = any(item.get("status") == "ERROR" for item in result.get("items", []))
+            return EXIT_INVALID if failed else EXIT_OK
+
+        from litman.archive import import_manual_pdf
+        from litman.validation import WorkTarget
+
         target = WorkTarget(doi=args.doi, title=args.title, first_author_family=args.author,
                             year=args.year, kind=args.kind, isbn=args.isbn, edition=args.edition)
         result = import_manual_pdf(db, Path(args.file).expanduser(), target, args.library,
-                                   job_item_id=args.job_item)
+                                   job_item_id=args.job_item,
+                                   reject_single_page=bool(
+                                       getattr(args, "reject_single_page", False)))
     except Exception as exc:  # noqa: BLE001
         return _fail(args, exc)
     finally:
@@ -485,16 +520,37 @@ def cmd_migrate_legacy(args) -> int:
     return EXIT_OK
 
 
+def _resolve_job_selector(db, raw, library_id: str | None = None) -> int:
+    """把 ``--job`` 的两种写法统一成整数 id：``latest`` 或显式整数。"""
+    text = str(raw if raw is not None else "").strip()
+    if text.lower() in ("latest", "last"):
+        job_id = db.get_latest_job_id(library_id)
+        if job_id is None:
+            raise UsageError("E_JOB_MISSING", "库里还没有任何作业，无法使用 --job latest")
+        return job_id
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        raise UsageError("E_JOB_SELECTOR", "--job 只接受作业编号或 latest，收到 %r" % (raw,))
+
+
 def cmd_export(args) -> int:
-    from litman.reporting import export_doi_lists, export_job_report
+    from litman.reporting import (export_doi_lists, export_job_report,
+                                  export_unresolved_manifest)
 
     db = None
     try:
         db = _open_db(args)
-        if args.format == "txt":
-            result = export_doi_lists(db, args.job, args.output)
+        library_id = getattr(args, "library", None) or None
+        if args.format == "unresolved":
+            job_id = _resolve_job_selector(db, args.job, library_id)
+            result = export_unresolved_manifest(db, job_id, args.output)
         else:
-            result = export_job_report(db, args.job, fmt=args.format, output_path=args.output)
+            job_id = _resolve_job_selector(db, args.job, library_id)
+            if args.format == "txt":
+                result = export_doi_lists(db, job_id, args.output)
+            else:
+                result = export_job_report(db, job_id, fmt=args.format, output_path=args.output)
     except Exception as exc:  # noqa: BLE001
         return _fail(args, exc)
     finally:
@@ -814,10 +870,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--json", action="store_true")
     p_apply.set_defaults(func=cmd_apply)
 
-    p_manual = sub.add_parser("manual-import", help="archive a hand-supplied PDF")
+    p_manual = sub.add_parser(
+        "manual-import",
+        help="archive a hand-supplied PDF, or batch-claim a Stage-3 staging directory")
     p_manual.add_argument("--portable-root", required=True)
     p_manual.add_argument("--library", required=True)
-    p_manual.add_argument("--file", required=True)
+    source = p_manual.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", default=None, help="one PDF with explicit bibliographic flags")
+    source.add_argument("--dir", default=None,
+                        help="staging directory of PDFs claimed by filename/DOI/composite evidence")
     p_manual.add_argument("--doi", default=None)
     p_manual.add_argument("--title", default=None)
     p_manual.add_argument("--author", default=None)
@@ -826,6 +887,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_manual.add_argument("--isbn", default=None)
     p_manual.add_argument("--edition", default=None)
     p_manual.add_argument("--job-item", type=int, default=None)
+    p_manual.add_argument("--job", default=None,
+                          help="(--dir) job id or 'latest'; scopes the candidate catalogue")
+    p_manual.add_argument("--manifest", default=None,
+                          help="(--dir) lm.unresolved_manifest.v1 from 'export --format unresolved'")
+    p_manual.add_argument("--allow-single-page", action="store_true",
+                          help="(--dir) accept 1-page PDFs; preview pages are rejected by default")
+    p_manual.add_argument("--move-processed", action="store_true",
+                          help="(--dir) move successfully archived PDFs into <dir>/_imported")
+    p_manual.add_argument("--reject-single-page", action="store_true",
+                          help="(--file) refuse a 1-page PDF (likely a publisher preview)")
     p_manual.add_argument("--json", action="store_true")
     p_manual.set_defaults(func=cmd_manual_import)
 
@@ -846,9 +917,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_export = sub.add_parser("export", help="export job reports from the database")
     p_export.add_argument("--portable-root", required=True)
-    p_export.add_argument("--job", type=int, required=True)
-    p_export.add_argument("--format", choices=["txt", "csv", "json"], required=True)
+    p_export.add_argument("--job", required=True,
+                          help="job id, or 'latest' for the newest job (optionally scoped by --library)")
+    p_export.add_argument("--format", choices=["txt", "csv", "json", "unresolved"],
+                          required=True,
+                          help="'unresolved' emits lm.unresolved_manifest.v1 for the Stage-3 bridge")
     p_export.add_argument("--output", required=True)
+    p_export.add_argument("--library", default=None,
+                          help="only used to scope --job latest")
     p_export.add_argument("--json", action="store_true")
     p_export.set_defaults(func=cmd_export)
 

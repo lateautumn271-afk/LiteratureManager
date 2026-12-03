@@ -41,6 +41,21 @@ _SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 # 永久策略占位：任何启用尝试都必须被拒绝。
 POLICY_LOCKED_SOURCES = ("scihub",)
 
+# V3.0-M1：桌面壳的 UI 偏好（全部带默认值 → 旧 settings.json 原样可用）。
+# 主题 id 同时覆盖内置主题与 ``<便携根>/themes/<id>/`` 外部插件目录，因此
+# 只校验"文件名形状"，不校验"必须已存在"——主题插件可以稍后才放进来。
+UI_THEME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+UI_THEME_DEFAULT = "win11-system"
+UI_TERMINAL_DOCKS = ("bottom", "right")
+UI_TERMINAL_DOCK_DEFAULT = "bottom"
+UI_THEME_BUILTINS = ("win11-system", "win11-light", "win11-dark")
+
+# 便携包里 CodeBuddy 相关路径的默认值（用户可在"设置与帮助"里改）。
+DEFAULT_CODEBUDDY_CLI = r"E:\Softwares\CodeBuddyCLI\bin\codebuddy.ps1"
+DEFAULT_CODEBUDDY_CONFIG_DIR = r"E:\Softwares\CodeBuddyCLI\data"
+DEFAULT_CAMPUS_LIT_DIR = r"E:\Softwares\CodeBuddyCLI\campus-lit"
+DEFAULT_CAMPUS_CHROME_PORT = 9333
+
 
 def normalize_source_names(values) -> list:
     """小写、去空、保序去重；非法名字直接丢弃（配置不应因一行脏数据整份失效）。"""
@@ -184,6 +199,38 @@ def normalize_proxy_url(value) -> str | None:
     return text
 
 
+def normalize_ui_theme(value) -> str:
+    """校验主题 id 形状；未知 id 也放行（外部主题插件可以稍后放入）。"""
+    theme = str(value or "").strip()
+    if not theme:
+        return UI_THEME_DEFAULT
+    if not UI_THEME_ID.match(theme):
+        raise PortableError("E_CONFIG_UI_THEME",
+                            "ui_theme must match %s" % UI_THEME_ID.pattern)
+    return theme
+
+
+def normalize_ui_terminal_dock(value) -> str:
+    dock = str(value or "").strip().casefold() or UI_TERMINAL_DOCK_DEFAULT
+    if dock not in UI_TERMINAL_DOCKS:
+        raise PortableError("E_CONFIG_UI_DOCK",
+                            "ui_terminal_dock must be one of %s" % (UI_TERMINAL_DOCKS,))
+    return dock
+
+
+def normalize_chrome_port(value) -> int:
+    if isinstance(value, bool):
+        raise PortableError("E_CONFIG_CHROME_PORT", "campus_chrome_port must be 1024..65535")
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_CHROME_PORT",
+                            "campus_chrome_port must be 1024..65535") from None
+    if not 1024 <= port <= 65535:
+        raise PortableError("E_CONFIG_CHROME_PORT", "campus_chrome_port must be 1024..65535")
+    return port
+
+
 @dataclass
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
@@ -201,6 +248,13 @@ class PortableConfig:
     enabled_custom_sources: list = field(default_factory=list)
     # V2.4-T1：滑窗预取并发度（只影响"查源"这一步，下载与归档仍是单线程）。
     prefetch_concurrency: int = PREFETCH_DEFAULT
+    # V3.0-M1：桌面 GUI 偏好。全部带默认值，旧 settings.json 缺这些键也能读。
+    ui_theme: str = UI_THEME_DEFAULT
+    ui_terminal_dock: str = UI_TERMINAL_DOCK_DEFAULT
+    codebuddy_cli_path: str = DEFAULT_CODEBUDDY_CLI
+    codebuddy_config_dir: str = DEFAULT_CODEBUDDY_CONFIG_DIR
+    campus_lit_dir: str = DEFAULT_CAMPUS_LIT_DIR
+    campus_chrome_port: int = DEFAULT_CAMPUS_CHROME_PORT
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -209,12 +263,20 @@ class PortableConfig:
         self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        self._normalize_ui()
         locked = [name for name in self.enabled_custom_sources
                   if name in POLICY_LOCKED_SOURCES]
         if locked:
             raise PortableError(
                 "E_POLICY_LOCKED",
                 "%s 是永久禁用的策略占位，不能出现在 enabled_custom_sources" % locked[0])
+
+    def _normalize_ui(self) -> None:
+        self.ui_theme = normalize_ui_theme(self.ui_theme)
+        self.ui_terminal_dock = normalize_ui_terminal_dock(self.ui_terminal_dock)
+        self.campus_chrome_port = normalize_chrome_port(self.campus_chrome_port)
+        for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
+            setattr(self, name, str(getattr(self, name) or "").strip())
 
     def validate(self) -> "PortableConfig":
         """落盘/使用前再验一次，防住构造后直接改字段的调用方。"""
@@ -223,6 +285,7 @@ class PortableConfig:
         self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        self._normalize_ui()
         locked = [name for name in self.enabled_custom_sources
                   if name in POLICY_LOCKED_SOURCES]
         if locked:
@@ -245,6 +308,12 @@ class PortableConfig:
             "disabled_sources": list(self.disabled_sources),
             "enabled_custom_sources": list(self.enabled_custom_sources),
             "prefetch_concurrency": self.prefetch_concurrency,
+            "ui_theme": self.ui_theme,
+            "ui_terminal_dock": self.ui_terminal_dock,
+            "codebuddy_cli_path": self.codebuddy_cli_path,
+            "codebuddy_config_dir": self.codebuddy_config_dir,
+            "campus_lit_dir": self.campus_lit_dir,
+            "campus_chrome_port": self.campus_chrome_port,
         }
 
     @classmethod
@@ -264,6 +333,12 @@ class PortableConfig:
             disabled_sources=list(data.get("disabled_sources") or []),
             enabled_custom_sources=list(data.get("enabled_custom_sources") or []),
             prefetch_concurrency=data.get("prefetch_concurrency", PREFETCH_DEFAULT),
+            ui_theme=data.get("ui_theme", UI_THEME_DEFAULT),
+            ui_terminal_dock=data.get("ui_terminal_dock", UI_TERMINAL_DOCK_DEFAULT),
+            codebuddy_cli_path=data.get("codebuddy_cli_path", DEFAULT_CODEBUDDY_CLI),
+            codebuddy_config_dir=data.get("codebuddy_config_dir", DEFAULT_CODEBUDDY_CONFIG_DIR),
+            campus_lit_dir=data.get("campus_lit_dir", DEFAULT_CAMPUS_LIT_DIR),
+            campus_chrome_port=data.get("campus_chrome_port", DEFAULT_CAMPUS_CHROME_PORT),
         )
 
 

@@ -1,0 +1,127 @@
+/* Fluent 2 foundations: tokens, reset, typography.
+   Token values are injected by the theme engine; the ones below are the
+   light fallback so the shell still renders before /api/themes answers. */
+
+:root {
+  --lm-bg: #f3f3f3;
+  --lm-bg-layer: rgba(255, 255, 255, 0.72);
+  --lm-bg-card: rgba(255, 255, 255, 0.86);
+  --lm-bg-subtle: #e9e9e9;
+  --lm-fg: #1b1b1b;
+  --lm-fg-muted: #5c5c5c;
+  --lm-accent: #0067c0;
+  --lm-accent-fg: #ffffff;
+  --lm-border: rgba(0, 0, 0, 0.09);
+  --lm-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  --lm-terminal-bg: #f9f9f9;
+  --lm-terminal-fg: #1b1b1b;
+  --lm-terminal-cursor: #0067c0;
+
+  --lm-radius: 8px;
+  --lm-radius-sm: 4px;
+  --lm-nav-width: 248px;
+  --lm-nav-collapsed: 56px;
+  --lm-topbar: 48px;
+  --lm-speed: 120ms;
+
+  --lm-font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "PingFang SC", system-ui, -apple-system, sans-serif;
+  --lm-mono: "Cascadia Mono", "Consolas", "Sarasa Mono SC", monospace;
+
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--lm-font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--lm-fg);
+  background: var(--lm-bg);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* The Mica stand-in: two very soft radial washes over the base colour, so the
+   window reads as layered material rather than a flat sheet. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(1200px 620px at 12% -10%,
+      color-mix(in srgb, var(--lm-accent) 16%, transparent), transparent 60%),
+    radial-gradient(900px 520px at 100% 0%,
+      color-mix(in srgb, var(--lm-accent) 8%, transparent), transparent 55%);
+  opacity: 0.9;
+  z-index: 0;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+}
+
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--lm-accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--lm-accent) 30%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--lm-fg);
+  outline-offset: 2px;
+  border-radius: var(--lm-radius-sm);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--lm-fg) 22%, transparent);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--lm-fg) 38%, transparent);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}

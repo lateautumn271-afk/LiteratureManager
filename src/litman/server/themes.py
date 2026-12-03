@@ -1,0 +1,389 @@
+"""Declarative theme plugin engine (V3.0-M1).
+
+A theme is a directory under ``<portable_root>/themes/<theme-id>/`` containing
+
+* ``theme.json`` — schema ``lm.theme.v1``; metadata plus a flat token map;
+* ``theme.css`` — optional extra rules, scanned for injection vectors.
+
+The tokens are CSS custom properties. Their names must start with ``--lm-`` and
+their values are held to a tiny grammar: colours, gradients, shadows and font
+stacks. Anything that can fetch or execute (``url(http…)``, ``expression(``,
+``javascript:``, a stray ``;`` that would break out of the declaration) is
+rejected outright rather than sanitised — a theme pack is data, not code.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from litman.portable import (
+    PortableError,
+    init_portable_root,
+    load_config,
+    save_config,
+)
+
+SCHEMA = "lm.theme.v1"
+THEME_DIRNAME = "themes"
+DEFAULT_TEMPLATE_ID = "custom-win11-sample"
+
+BASES = ("light", "dark")
+BACKDROPS = ("mica", "acrylic", "solid")
+
+_TOKEN_KEY = re.compile(r"^--lm-[a-z0-9-]{1,48}$")
+# Anything able to reach the network, run script, or escape the declaration.
+_TOKEN_FORBIDDEN = ("url(http", "url(https", "url(//", "expression(", "javascript:",
+                    ";", "<", ">", "\\")
+_CSS_FORBIDDEN = ("@import", "url(http://", "url(https://", "url(//", "javascript:",
+                  "expression(", "<script", "</style")
+_THEME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+MAX_JSON_BYTES = 128 * 1024
+MAX_CSS_BYTES = 256 * 1024
+
+_LIGHT_TOKENS = {
+    "--lm-bg": "#f3f3f3",
+    "--lm-bg-layer": "rgba(255, 255, 255, 0.72)",
+    "--lm-bg-card": "rgba(255, 255, 255, 0.86)",
+    "--lm-bg-subtle": "#e9e9e9",
+    "--lm-fg": "#1b1b1b",
+    "--lm-fg-muted": "#5c5c5c",
+    "--lm-accent": "#0067c0",
+    "--lm-accent-fg": "#ffffff",
+    "--lm-border": "rgba(0, 0, 0, 0.09)",
+    "--lm-shadow": "0 2px 8px rgba(0, 0, 0, 0.10)",
+    "--lm-terminal-bg": "#f9f9f9",
+    "--lm-terminal-fg": "#1b1b1b",
+    "--lm-terminal-cursor": "#0067c0",
+}
+
+_DARK_TOKENS = {
+    "--lm-bg": "#202020",
+    "--lm-bg-layer": "rgba(32, 32, 32, 0.72)",
+    "--lm-bg-card": "rgba(45, 45, 45, 0.86)",
+    "--lm-bg-subtle": "#2c2c2c",
+    "--lm-fg": "#ffffff",
+    "--lm-fg-muted": "#b3b3b3",
+    "--lm-accent": "#4cc2ff",
+    "--lm-accent-fg": "#00243d",
+    "--lm-border": "rgba(255, 255, 255, 0.10)",
+    "--lm-shadow": "0 2px 10px rgba(0, 0, 0, 0.48)",
+    "--lm-terminal-bg": "#141414",
+    "--lm-terminal-fg": "#e6e6e6",
+    "--lm-terminal-cursor": "#4cc2ff",
+}
+
+BUILTIN_THEMES: tuple[dict, ...] = (
+    {
+        "id": "win11-system",
+        "name": "Win11 跟随系统",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "light",
+        "backdrop": "mica",
+        "system_auto": True,
+        "tokens": dict(_LIGHT_TOKENS),
+        "tokens_dark": dict(_DARK_TOKENS),
+    },
+    {
+        "id": "win11-light",
+        "name": "Win11 浅色",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "light",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": dict(_LIGHT_TOKENS),
+    },
+    {
+        "id": "win11-dark",
+        "name": "Win11 深色",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": dict(_DARK_TOKENS),
+    },
+)
+
+BUILTIN_IDS = tuple(theme["id"] for theme in BUILTIN_THEMES)
+
+
+class ThemeError(RuntimeError):
+    """Invalid theme pack or theme operation; ``code`` is stable."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def _check_token_map(tokens: Any, field: str) -> dict:
+    if not isinstance(tokens, dict) or not tokens:
+        raise ThemeError("E_THEME_TOKENS", "%s must be a non-empty object" % field)
+    clean: dict = {}
+    for key, value in tokens.items():
+        if not isinstance(key, str) or not _TOKEN_KEY.match(key):
+            raise ThemeError("E_THEME_TOKEN_NAME",
+                             "%s key %r must match --lm-<name>" % (field, key))
+        if not isinstance(value, str):
+            raise ThemeError("E_THEME_TOKEN_VALUE", "%s.%s must be a string" % (field, key))
+        text = value.strip()
+        if not text or len(text) > 400:
+            raise ThemeError("E_THEME_TOKEN_VALUE",
+                             "%s.%s must be 1..400 characters" % (field, key))
+        lowered = text.casefold().replace(" ", "")
+        for needle in _TOKEN_FORBIDDEN:
+            if needle in lowered:
+                raise ThemeError("E_THEME_TOKEN_INJECTION",
+                                 "%s.%s contains %r" % (field, key, needle))
+        clean[key] = text
+    return clean
+
+
+def validate_theme_payload(payload: Any, *, expected_id: str | None = None) -> dict:
+    if not isinstance(payload, dict):
+        raise ThemeError("E_THEME_SCHEMA", "theme.json must be a JSON object")
+    if payload.get("schema") != SCHEMA:
+        raise ThemeError("E_THEME_SCHEMA", "schema must be %r" % SCHEMA)
+
+    theme_id = str(payload.get("id") or "").strip()
+    if not _THEME_ID.match(theme_id):
+        raise ThemeError("E_THEME_ID", "id must match %s" % _THEME_ID.pattern)
+    if expected_id is not None and theme_id != expected_id:
+        raise ThemeError("E_THEME_ID_MISMATCH",
+                         "id %r does not match directory %r" % (theme_id, expected_id))
+
+    for field in ("name", "version", "author"):
+        value = str(payload.get(field) or "").strip()
+        if not value or len(value) > 120:
+            raise ThemeError("E_THEME_META", "%s must be 1..120 characters" % field)
+
+    base = str(payload.get("base") or "").strip().casefold()
+    if base not in BASES:
+        raise ThemeError("E_THEME_BASE", "base must be one of %s" % (BASES,))
+
+    backdrop = str(payload.get("backdrop") or "").strip().casefold()
+    if backdrop not in BACKDROPS:
+        raise ThemeError("E_THEME_BACKDROP", "backdrop must be one of %s" % (BACKDROPS,))
+
+    theme = {
+        "id": theme_id,
+        "name": str(payload.get("name")).strip(),
+        "version": str(payload.get("version")).strip(),
+        "author": str(payload.get("author")).strip(),
+        "base": base,
+        "backdrop": backdrop,
+        "system_auto": bool(payload.get("system_auto", False)),
+        "tokens": _check_token_map(payload.get("tokens"), "tokens"),
+    }
+    if payload.get("tokens_dark") is not None:
+        theme["tokens_dark"] = _check_token_map(payload["tokens_dark"], "tokens_dark")
+    if theme["base"] == "dark" and "tokens_dark" in theme:
+        raise ThemeError("E_THEME_TOKENS", "tokens_dark is only meaningful for light bases")
+    return theme
+
+
+def validate_theme_css(text: str) -> str:
+    lowered = text.casefold()
+    for needle in _CSS_FORBIDDEN:
+        if needle in lowered:
+            raise ThemeError("E_THEME_CSS_INJECTION", "theme.css contains %r" % needle)
+    return text
+
+
+def _read_limited(path: Path, limit: int) -> str:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ThemeError("E_THEME_IO", "cannot stat %s" % path.name) from exc
+    if size > limit:
+        raise ThemeError("E_THEME_TOO_LARGE", "%s exceeds %d bytes" % (path.name, limit))
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ThemeError("E_THEME_IO", "%s is not readable UTF-8" % path.name) from exc
+
+
+def load_theme_dir(directory: Path) -> dict:
+    """Parse one pack directory. Raises :class:`ThemeError` on any violation."""
+    if not directory.is_dir():
+        raise ThemeError("E_THEME_MISSING", "%s is not a directory" % directory.name)
+    manifest = directory / "theme.json"
+    if not manifest.is_file():
+        raise ThemeError("E_THEME_MISSING", "%s has no theme.json" % directory.name)
+    try:
+        payload = json.loads(_read_limited(manifest, MAX_JSON_BYTES))
+    except ValueError as exc:
+        raise ThemeError("E_THEME_JSON", "%s/theme.json is not valid JSON" % directory.name) from exc
+
+    theme = validate_theme_payload(payload, expected_id=directory.name)
+    theme["builtin"] = False
+    theme["path"] = str(directory)
+    css_path = directory / "theme.css"
+    theme["css"] = (validate_theme_css(_read_limited(css_path, MAX_CSS_BYTES))
+                    if css_path.is_file() else "")
+    return theme
+
+
+def themes_root(portable_root: Path | str) -> Path:
+    return Path(portable_root).expanduser().resolve() / THEME_DIRNAME
+
+
+def _builtin_theme(theme: dict) -> dict:
+    clone = {key: value for key, value in theme.items()}
+    clone["tokens"] = dict(theme["tokens"])
+    if "tokens_dark" in theme:
+        clone["tokens_dark"] = dict(theme["tokens_dark"])
+    clone["builtin"] = True
+    clone["path"] = ""
+    clone["css"] = ""
+    return clone
+
+
+def scan_themes(portable_root: Path | str) -> list:
+    """Built-ins first, then every external pack (invalid ones carry ``error``)."""
+    found = [_builtin_theme(theme) for theme in BUILTIN_THEMES]
+    root = themes_root(portable_root)
+    if not root.is_dir():
+        return found
+    try:
+        entries = sorted((item for item in root.iterdir() if item.is_dir()),
+                         key=lambda item: item.name.casefold())
+    except OSError:
+        return found
+
+    for entry in entries:
+        if entry.name in BUILTIN_IDS:
+            continue
+        try:
+            found.append(load_theme_dir(entry))
+        except ThemeError as exc:
+            found.append({
+                "id": entry.name, "name": entry.name, "version": "", "author": "",
+                "base": "light", "backdrop": "solid", "builtin": False,
+                "path": str(entry), "tokens": {}, "css": "",
+                "error": {"code": exc.code, "detail": exc.detail},
+            })
+    return found
+
+
+class ThemeRegistry:
+    """Themes on disk + the persisted selection in ``config/settings.json``."""
+
+    def __init__(self, portable_root: Path | str) -> None:
+        self.portable_root = Path(portable_root).expanduser().resolve()
+        self._themes: list = []
+        self.reload()
+
+    # -- read --------------------------------------------------------------
+
+    def reload(self) -> list:
+        self._themes = scan_themes(self.portable_root)
+        return self.summaries()
+
+    def summaries(self) -> list:
+        return [{key: theme.get(key) for key in
+                 ("id", "name", "version", "author", "base", "backdrop",
+                  "builtin", "system_auto", "error")}
+                for theme in self._themes]
+
+    def get(self, theme_id: str) -> dict | None:
+        for theme in self._themes:
+            if theme["id"] == theme_id:
+                return theme
+        return None
+
+    def configured(self) -> str:
+        try:
+            return load_config(init_portable_root(self.portable_root)).ui_theme
+        except (PortableError, OSError):
+            return "win11-system"
+
+    def active(self) -> dict:
+        """Configured theme, falling back to the default when it is gone."""
+        wanted = self.configured()
+        theme = self.get(wanted)
+        if theme is None or theme.get("error"):
+            theme = self.get("win11-system")
+        return theme or _builtin_theme(BUILTIN_THEMES[0])
+
+    # -- write -------------------------------------------------------------
+
+    def select(self, theme_id: str) -> dict:
+        theme = self.get(theme_id)
+        if theme is None:
+            raise ThemeError("E_THEME_UNKNOWN", "no theme named %r" % theme_id)
+        if theme.get("error"):
+            raise ThemeError("E_THEME_INVALID", str(theme["error"].get("code")))
+        paths = init_portable_root(self.portable_root)
+        config = load_config(paths)
+        config.ui_theme = theme_id
+        save_config(paths, config)
+        return theme
+
+    def export_template(self, theme_id: str = DEFAULT_TEMPLATE_ID) -> Path:
+        theme_id = str(theme_id or DEFAULT_TEMPLATE_ID).strip()
+        if not _THEME_ID.match(theme_id):
+            raise ThemeError("E_THEME_ID", "template id must match %s" % _THEME_ID.pattern)
+        if theme_id in BUILTIN_IDS:
+            raise ThemeError("E_THEME_EXISTS", "%s is a built-in id" % theme_id)
+        directory = themes_root(self.portable_root) / theme_id
+        if directory.exists():
+            raise ThemeError("E_THEME_EXISTS", "%s already exists" % theme_id)
+        directory.mkdir(parents=True)
+        (directory / "theme.json").write_text(
+            json.dumps(_template_manifest(theme_id), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8", newline="\n")
+        (directory / "theme.css").write_text(_template_css(theme_id), encoding="utf-8",
+                                             newline="\n")
+        return directory
+
+
+def _template_manifest(theme_id: str) -> dict:
+    return {
+        "_comment": [
+            "LiteratureManager 主题插件 v1（schema = lm.theme.v1）。",
+            "id 必须与本目录名一致；base 取 light/dark；backdrop 取 mica/acrylic/solid。",
+            "tokens 的键必须以 --lm- 开头；值只能是颜色/渐变/阴影/字体，禁止 url(http…) 与分号。",
+            "改完保存后，在 UI 的「外观与主题」里点「热重载」即可看到效果。",
+        ],
+        "schema": SCHEMA,
+        "id": theme_id,
+        "name": "自定义 Win11 示例",
+        "version": "1.0.0",
+        "author": "you",
+        "base": "dark",
+        "backdrop": "mica",
+        "tokens": {
+            "--lm-bg": "#1d1b26",
+            "--lm-bg-layer": "rgba(35, 32, 46, 0.74)",
+            "--lm-bg-card": "rgba(48, 44, 62, 0.86)",
+            "--lm-bg-subtle": "#2a2735",
+            "--lm-fg": "#f2eefb",
+            "--lm-fg-muted": "#b9b2c9",
+            "--lm-accent": "#b48cff",
+            "--lm-accent-fg": "#1a1030",
+            "--lm-border": "rgba(255, 255, 255, 0.12)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.50)",
+            "--lm-terminal-bg": "#15121d",
+            "--lm-terminal-fg": "#e9e2f7",
+            "--lm-terminal-cursor": "#b48cff",
+        },
+    }
+
+
+def _template_css(theme_id: str) -> str:
+    return (
+        "/* %s — 可选样式补充。\n"
+        " * 只允许本地规则：禁止 @import、禁止 url(http://...) 与 javascript:。\n"
+        " * 选中的主题会把 tokens 写成 :root 上的 CSS 变量，这里可直接引用。\n"
+        " */\n"
+        "/* 例：\n"
+        ".lm-card { border-radius: 10px; }\n"
+        "*/\n" % theme_id
+    )

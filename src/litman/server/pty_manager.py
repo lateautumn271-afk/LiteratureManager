@@ -1,0 +1,316 @@
+"""Multi-tab Windows ConPTY sessions for the GUI terminal (V3.0-M1).
+
+Each tab is a real pseudo-console (``pywinpty`` → ConPTY), so the embedded
+CodeBuddy CLI sees a genuine TTY: colours, resize, Ctrl-C and the interactive
+prompts all behave exactly as they do in ``Windows Terminal``.
+
+Lifecycle rules that matter here:
+
+* the reader runs on a daemon thread and hands chunks back to the event loop
+  with ``call_soon_threadsafe`` — pywinpty's ``read`` is blocking;
+* ``close_session`` terminates the child, joins the reader, and drops the entry,
+  so the app can exit with zero orphaned ``powershell.exe``;
+* ``close_all`` is wired to aiohttp ``on_cleanup`` *and* ``atexit`` for the case
+  where the window is killed instead of closed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import os
+import signal
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from litman.portable import PortableConfig
+
+PRESETS = ("codebuddy", "powershell")
+DEFAULT_PRESET = "codebuddy"
+SNAPSHOT_LIMIT = 200_000
+READ_CHUNK = 4096
+
+
+class TerminalError(RuntimeError):
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+class TerminalSession:
+    """One ConPTY child plus its fan-out queues."""
+
+    def __init__(self, sid: str, preset: str, title: str, process, loop) -> None:
+        self.id = sid
+        self.preset = preset
+        self.title = title
+        self.process = process
+        self._loop = loop
+        self._subscribers: set[asyncio.Queue] = set()
+        self._buffer: list[str] = []
+        self._buffered = 0
+        self.closed = False
+        self.exit_code: int | None = None
+        self._thread = threading.Thread(target=self._pump, name="pty-%s" % sid,
+                                        daemon=True)
+        self._thread.start()
+
+    # -- output ------------------------------------------------------------
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                chunk = self.process.read(READ_CHUNK)
+            except (EOFError, OSError, ValueError):
+                break
+            except Exception:  # noqa: BLE001 - a dying pseudoconsole must not kill the app
+                break
+            if not chunk:
+                break
+            try:
+                self._loop.call_soon_threadsafe(self._broadcast, chunk)
+            except RuntimeError:
+                break
+        try:
+            code = None if self.process.isalive() else self.process.exitstatus
+        except Exception:  # noqa: BLE001
+            code = None
+        try:
+            self._loop.call_soon_threadsafe(self._finish, code)
+        except RuntimeError:
+            pass
+
+    def _broadcast(self, chunk: str) -> None:
+        self._buffer.append(chunk)
+        self._buffered += len(chunk)
+        while self._buffered > SNAPSHOT_LIMIT and len(self._buffer) > 1:
+            self._buffered -= len(self._buffer.pop(0))
+        for queue in list(self._subscribers):
+            try:
+                queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                pass
+
+    def _finish(self, code) -> None:
+        self.closed = True
+        self.exit_code = code
+        for queue in list(self._subscribers):
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+    def snapshot(self) -> str:
+        return "".join(self._buffer)
+
+    def subscribe(self, maxsize: int = 256) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
+        self._subscribers.add(queue)
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        self._subscribers.discard(queue)
+
+    # -- input -------------------------------------------------------------
+
+    def write(self, data: str) -> None:
+        if self.closed or data is None:
+            return
+        try:
+            self.process.write(data)
+        except (EOFError, OSError, ValueError) as exc:
+            raise TerminalError("E_PTY_WRITE", str(exc)) from exc
+
+    def resize(self, cols: int, rows: int) -> None:
+        if self.closed:
+            return
+        try:
+            self.process.setwinsize(rows, cols)
+        except (EOFError, OSError, ValueError) as exc:
+            raise TerminalError("E_PTY_RESIZE", str(exc)) from exc
+
+    def describe(self) -> dict:
+        return {
+            "id": self.id,
+            "preset": self.preset,
+            "title": self.title,
+            "pid": getattr(self.process, "pid", None),
+            "closed": self.closed,
+            "exit_code": self.exit_code,
+        }
+
+    # -- teardown ----------------------------------------------------------
+
+    def terminate(self, timeout: float = 3.0) -> None:
+        process = self.process
+        try:
+            if process.isalive():
+                process.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+
+        if not self._wait_dead(process, timeout):
+            # pywinpty's SIGINT path can miss a console-less child; SIGTERM maps
+            # to TerminateProcess on Windows, so the tab never leaks a process.
+            try:
+                os.kill(int(process.pid), signal.SIGTERM)
+            except (OSError, TypeError, ValueError):
+                pass
+            self._wait_dead(process, timeout)
+
+        try:
+            process.close()
+        except Exception:  # noqa: BLE001
+            pass
+        # pywinpty's isalive() sets ``closed = True`` before close() runs, which
+        # makes close() skip its socket teardown. Close both ends explicitly so
+        # no ResourceWarning survives the tab.
+        for attribute in ("fileobj", "_server"):
+            handle = getattr(process, attribute, None)
+            closer = getattr(handle, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._thread.join(timeout=timeout)
+        self.closed = True
+
+    @staticmethod
+    def _wait_dead(process, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if not process.isalive():
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+            time.sleep(0.05)
+        return False
+
+
+def _which(command: str) -> str | None:
+    from shutil import which
+    return which(command)
+
+
+class TerminalManager:
+    """Owns every live tab for one server instance."""
+
+    def __init__(self, portable_root: Path | str, config: PortableConfig | None = None,
+                 *, spawn_factory=None) -> None:
+        self.portable_root = Path(portable_root).expanduser().resolve()
+        self.config = config or PortableConfig()
+        self._sessions: dict[str, TerminalSession] = {}
+        self._lock = threading.Lock()
+        self._spawn = spawn_factory or self._default_spawn
+        self._closed = False
+        atexit.register(self.close_all)
+
+    # -- presets -----------------------------------------------------------
+
+    def _resolve_cwd(self) -> Path:
+        candidate = Path(self.config.campus_lit_dir or "").expanduser()
+        try:
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            pass
+        return self.portable_root
+
+    def _environment(self) -> dict:
+        env = dict(os.environ)
+        config_dir = str(self.config.codebuddy_config_dir or "").strip()
+        if config_dir:
+            env["CODEBUDDY_CONFIG_DIR"] = config_dir
+        env.setdefault("TERM", "xterm-256color")
+        return env
+
+    def _plan(self, preset: str) -> tuple[list, Path, str | None]:
+        """Return ``(argv, cwd, notice)`` for a preset."""
+        if preset == "powershell":
+            return ["powershell.exe", "-NoLogo"], self.portable_root, None
+        cli = Path(str(self.config.codebuddy_cli_path or "").strip()).expanduser()
+        cwd = self._resolve_cwd()
+        if not cli.is_file():
+            return (["powershell.exe", "-NoLogo"], cwd,
+                    "[litman] 未找到 CodeBuddy CLI：%s，已回退到 PowerShell。\r\n" % cli)
+        command = "& '%s'" % str(cli).replace("'", "''")
+        return (["powershell.exe", "-NoLogo", "-NoExit", "-Command", command], cwd, None)
+
+    def _default_spawn(self, argv, cwd, env, cols, rows):
+        import winpty  # imported lazily: the rest of the app works without it
+        return winpty.PtyProcess.spawn(argv, cwd=str(cwd), env=env,
+                                       dimensions=(rows, cols))
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def create_session(self, preset: str = DEFAULT_PRESET, cols: int = 120,
+                       rows: int = 30) -> dict:
+        preset = str(preset or DEFAULT_PRESET).strip().casefold()
+        if preset not in PRESETS:
+            raise TerminalError("E_PTY_PRESET", "unknown preset %r" % preset)
+        cols = max(20, min(int(cols or 120), 500))
+        rows = max(5, min(int(rows or 30), 300))
+        if self._closed:
+            raise TerminalError("E_PTY_CLOSED", "terminal manager is shut down")
+
+        argv, cwd, notice = self._plan(preset)
+        try:
+            process = self._spawn(argv, cwd, self._environment(), cols, rows)
+        except Exception as exc:  # noqa: BLE001
+            raise TerminalError("E_PTY_SPAWN", "%s: %s" % (type(exc).__name__, exc)) from exc
+
+        sid = uuid.uuid4().hex[:12]
+        title = "CodeBuddy" if preset == "codebuddy" else "PowerShell"
+        loop = asyncio.get_event_loop()
+        session = TerminalSession(sid, preset, title, process, loop)
+        if notice:
+            session._buffer.append(notice)
+            session._buffered += len(notice)
+        with self._lock:
+            self._sessions[sid] = session
+        return session.describe()
+
+    def get(self, sid: str) -> TerminalSession | None:
+        return self._sessions.get(sid)
+
+    def list_sessions(self) -> list:
+        with self._lock:
+            return [session.describe() for session in self._sessions.values()]
+
+    def write(self, sid: str, data: str) -> None:
+        session = self._require(sid)
+        session.write(data)
+
+    def resize(self, sid: str, cols: int, rows: int) -> None:
+        session = self._require(sid)
+        session.resize(int(cols), int(rows))
+
+    def snapshot(self, sid: str) -> str:
+        return self._require(sid).snapshot()
+
+    def close_session(self, sid: str) -> bool:
+        with self._lock:
+            session = self._sessions.pop(sid, None)
+        if session is None:
+            return False
+        session.terminate()
+        return True
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._closed = True
+        for session in sessions:
+            session.terminate()
+
+    def _require(self, sid: str) -> TerminalSession:
+        session = self._sessions.get(sid)
+        if session is None:
+            raise TerminalError("E_PTY_UNKNOWN", "no terminal session %r" % sid)
+        return session

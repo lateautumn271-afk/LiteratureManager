@@ -279,6 +279,14 @@ def cmd_tui(args) -> int:
     return run(getattr(args, "portable_root", None))
 
 
+def cmd_ui(args) -> int:
+    """Launch the v3.0 Win11 desktop shell (local-only server + WebView2 window)."""
+    from litman.gui.launcher import run
+    return run(getattr(args, "portable_root", None),
+               browser=bool(getattr(args, "browser", False)),
+               web_dir=getattr(args, "web_dir", None))
+
+
 def _portable(args):
     from litman.portable import init_portable_root, load_config
     paths = init_portable_root(Path(args.portable_root).expanduser())
@@ -991,6 +999,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tui = sub.add_parser("tui", help="start the Textual workbench")
     p_tui.add_argument("--portable-root", default=None)
     p_tui.set_defaults(func=cmd_tui)
+
+    p_ui = sub.add_parser("ui", help="start the Win11 desktop GUI (local-only server)")
+    p_ui.add_argument("--portable-root", default=None)
+    p_ui.add_argument("--browser", action="store_true",
+                      help="open an app-mode Edge/Chrome window instead of WebView2")
+    p_ui.add_argument("--web-dir", default=None,
+                      help="directory holding the built frontend (default: ui/dist)")
+    p_ui.set_defaults(func=cmd_ui)
     return parser
 
 

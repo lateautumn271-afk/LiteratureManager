@@ -50,6 +50,31 @@ export const api = {
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
   remove: <T>(path: string) => request<T>("DELETE", path),
+  /** multipart upload: the browser sets Content-Type (with its boundary) itself. */
+  upload: async <T>(path: string, form: FormData): Promise<T> => {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { [TOKEN_HEADER]: getToken() },
+      body: form,
+      credentials: "omit",
+      cache: "no-store",
+    });
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const record = (payload ?? {}) as Record<string, unknown>;
+      throw new ApiError(
+        String(record.error ?? "E_HTTP"),
+        String(record.detail ?? record.error ?? `HTTP ${response.status}`),
+        response.status,
+      );
+    }
+    return payload as T;
+  },
 };
 
 export function wsUrl(path: string): string {

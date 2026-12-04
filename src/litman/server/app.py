@@ -28,7 +28,9 @@ from litman.portable import (
 )
 from . import db_access
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
+from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
 from .pty_manager import TerminalError, TerminalManager
+from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
 from .themes import ThemeError, ThemeRegistry, themes_root
 
 UI_SETTING_KEYS = (
@@ -115,8 +117,15 @@ class ServerHandle:
 def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                guard: AccessGuard | None = None,
                config: PortableConfig | None = None,
-               terminal_manager: TerminalManager | None = None) -> web.Application:
-    """Build the application. The caller binds it (see :func:`start_server`)."""
+               terminal_manager: TerminalManager | None = None,
+               pipeline_manager: PipelineManager | None = None,
+               stage3_bridge: Stage3Bridge | None = None) -> web.Application:
+    """Build the application. The caller binds it (see :func:`start_server`).
+
+    ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
+    discovery, a fake executor and a fake Chrome launcher: the whole Stage-1/2/3
+    surface stays offline and deterministic.
+    """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
     if config is None:
@@ -131,7 +140,10 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[PORTABLE_ROOT] = root
     app[WEB_DIR] = Path(web_dir).expanduser().resolve() if web_dir else None
     app[THEMES] = ThemeRegistry(root)
-    app[TERMINALS] = terminal_manager or TerminalManager(root, config)
+    terminals = terminal_manager or TerminalManager(root, config)
+    app[TERMINALS] = terminals
+    pipeline = pipeline_manager or PipelineManager(root, config=config)
+    bridge = stage3_bridge or Stage3Bridge(root, terminal_manager=terminals)
 
     r = app.router
     r.add_get("/api/health", _health)
@@ -147,10 +159,14 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     r.add_post("/api/terminal/sessions", _terminal_create)
     r.add_delete("/api/terminal/sessions/{sid}", _terminal_delete)
     r.add_get("/ws/terminal/{sid}", _ws_terminal)
+    # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
+    add_pipeline_routes(app, pipeline, guard)
+    add_stage3_routes(app, bridge)
     r.add_get("/{tail:.*}", _static_or_index)
 
     async def _cleanup(_app: web.Application) -> None:
         _app[TERMINALS].close_all()
+        await asyncio.to_thread(_app[PIPELINE].shutdown)
 
     app.on_cleanup.append(_cleanup)
     return app
@@ -283,6 +299,7 @@ async def _settings_patch(request: web.Request) -> web.Response:
     except PortableError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
     request.app[TERMINALS].config = config
+    request.app[PIPELINE].config = config
     registry: ThemeRegistry = request.app[THEMES]
     return _json({"ok": True,
                   "settings": {key: getattr(config, key) for key in UI_SETTING_KEYS},
@@ -440,10 +457,15 @@ def _file_response(path: Path) -> web.StreamResponse:
 
 async def start_server(portable_root: Path | str, web_dir: Path | str | None = None,
                        port: int = 0, *, token: str | None = None,
-                       config: PortableConfig | None = None) -> ServerHandle:
+                       config: PortableConfig | None = None,
+                       terminal_manager: TerminalManager | None = None,
+                       pipeline_manager: PipelineManager | None = None,
+                       stage3_bridge: Stage3Bridge | None = None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
-    app = create_app(portable_root, web_dir, guard=guard, config=config)
+    app = create_app(portable_root, web_dir, guard=guard, config=config,
+                     terminal_manager=terminal_manager,
+                     pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)

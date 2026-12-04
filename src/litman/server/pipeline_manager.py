@@ -1,0 +1,712 @@
+"""Stage-1/2 pipeline orchestration for the desktop shell (V3.0-M2).
+
+Three rules drive this module:
+
+* **Discovery never touches the database.** ``/api/discover`` only turns an input
+  (uploaded file, pasted text, or a local path) into ``BibRecord`` rows. Nothing
+  is written to a library and ``.litman.lock`` is never taken.
+* **Stage-2 holds the lock only while it runs.** A pipeline run genuinely needs
+  the database for its whole duration (job rows, item states, file operations),
+  so it opens ``Database`` in its own worker thread and closes it in ``finally``.
+  The lock is gone the instant the run finishes, pauses or fails — that is what
+  lets the embedded terminal call ``export`` / ``manual-import`` afterwards
+  without ``E_DB_LOCKED``.
+* **The worker thread never touches asyncio objects.** Progress is handed to the
+  loop with ``call_soon_threadsafe`` and fanned out to ``/ws/pipeline``
+  subscribers.
+
+One run at a time: a second ``/api/pipeline/start`` while one is live returns
+``409 E_PIPELINE_BUSY`` rather than queueing silently.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from aiohttp import WSMsgType, web
+
+from litman.discovery.bib_record import BibRecord
+from litman.portable import PortableConfig, PortableError, init_portable_root
+
+from . import db_access
+from .auth import AccessGuard
+
+PIPELINE = web.AppKey("pipeline", object)
+
+# ``app.py`` owns the AccessGuard; it is also stashed under this key so this
+# module can check a websocket handshake without importing ``app`` (which would
+# be a cycle).
+GUARD_KEY = web.AppKey("guard", object)
+
+DISCOVER_SUFFIXES = (".pdf", ".txt", ".json")
+DISCOVER_MAX_BYTES = 128 * 1024 * 1024
+UPLOAD_CHUNK = 64 * 1024
+
+IDLE = "IDLE"
+RUNNING = "RUNNING"
+STOPPING = "STOPPING"
+DONE = "DONE"
+PAUSED = "PAUSED"
+ERROR = "ERROR"
+
+TERMINAL_STATES = (DONE, PAUSED, ERROR)
+
+
+class PipelineBusy(RuntimeError):
+    """Raised when a second run is requested while one is still live."""
+
+    code = "E_PIPELINE_BUSY"
+
+
+class PipelineInputError(RuntimeError):
+    """A bad request that must surface as a 400 with a stable code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__("%s: %s" % (code, detail) if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+def _json(payload: dict, status: int = 200) -> web.Response:
+    return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
+
+
+async def _read_json(request: web.Request) -> dict:
+    if not request.can_read_body:
+        return {}
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        raise PipelineInputError("E_BAD_JSON") from None
+    if not isinstance(payload, dict):
+        raise PipelineInputError("E_BAD_JSON")
+    return payload
+
+
+# --------------------------------------------------------------------------- #
+# default collaborators (lazy imports: the shell must start without the extras)
+# --------------------------------------------------------------------------- #
+
+
+def _default_discover(input_path, *, paths, config, use_grobid, use_llm, offline):
+    from litman.pipeline.orchestrator import run_discovery
+
+    return run_discovery(input_path, paths=paths, config=config,
+                         use_grobid=use_grobid, use_llm=use_llm, offline=offline)
+
+
+def _default_execute(db, paths, config, library_id, records, **kwargs):
+    from litman.pipeline.orchestrator import execute_bib_records
+
+    return execute_bib_records(db, paths, config, library_id, records, **kwargs)
+
+
+def _default_open_db(portable_root: Path):
+    from litman.db import Database
+
+    return Database(portable_root)
+
+
+def _source_hits(database, job_id: int | None) -> dict:
+    """Per-source successful attempt counts for one job (read-only, best effort)."""
+    if job_id is None:
+        return {}
+    try:
+        rows = database._conn.execute(
+            "SELECT a.source AS source, COUNT(*) AS n FROM source_attempts a"
+            " JOIN job_items i ON i.id = a.job_item_id"
+            " WHERE i.job_id = ? AND a.error_type IS NULL"
+            " GROUP BY a.source ORDER BY n DESC, a.source", (int(job_id),)).fetchall()
+    except Exception:  # noqa: BLE001 - an older DB may lack the table
+        return {}
+    return {str(row["source"]): int(row["n"]) for row in rows}
+
+
+def _unresolved_count(database, job_id: int | None) -> int | None:
+    """Exact count of entries a Stage-3 browser run would still have to fetch."""
+    if job_id is None:
+        return None
+    try:
+        from litman.reporting.exporter import collect_unresolved
+
+        return int(collect_unresolved(database, int(job_id))["unresolved_count"])
+    except Exception:  # noqa: BLE001 - progress must not die on a reporting quirk
+        return None
+
+
+def _clean(value) -> Any:
+    """Best-effort JSON-safe copy: the snapshot crosses threads and processes."""
+    if isinstance(value, dict):
+        return {str(key): _clean(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+# --------------------------------------------------------------------------- #
+# the manager
+# --------------------------------------------------------------------------- #
+
+
+class PipelineManager:
+    """Owns the single in-flight Stage-2 run and its live progress snapshot."""
+
+    def __init__(self, portable_root: Path | str, *, config: PortableConfig | None = None,
+                 discover_fn=None, execute_fn=None, open_db_fn=None) -> None:
+        self.root = Path(portable_root).expanduser().resolve()
+        self.config = config or PortableConfig()
+        self._discover_fn = discover_fn or _default_discover
+        self._execute_fn = execute_fn or _default_execute
+        self._open_db_fn = open_db_fn or _default_open_db
+
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._subscribers: set[asyncio.Queue] = set()
+
+        self._state = IDLE
+        self._job_id: int | None = None
+        self._library_id: str | None = None
+        self._allow_network = True
+        self._progress: dict = {"index": 0, "total": 0, "doi": "", "stage": "", "percent": 0}
+        self._counts: dict = {}
+        self._items: list = []
+        self._source_hits: dict = {}
+        self._warnings: list = []
+        self._pending_plans: list = []
+        self._unresolved: int | None = None
+        self._error: dict | None = None
+        self._started_at: str | None = None
+        self._finished_at: str | None = None
+
+    # -- discovery (no DB, no lock) ---------------------------------------
+
+    def discover(self, input_path: Path | str, *, use_grobid: bool = True,
+                 use_llm: bool = False, offline: bool = False):
+        paths = init_portable_root(self.root)
+        return self._discover_fn(input_path, paths=paths, config=self.config,
+                                 use_grobid=bool(use_grobid), use_llm=bool(use_llm),
+                                 offline=bool(offline))
+
+    # -- lifecycle ---------------------------------------------------------
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def is_running(self) -> bool:
+        with self._state_lock:
+            return self._state in (RUNNING, STOPPING)
+
+    def start(self, library_id: str, records: list, *, allow_network: bool = True,
+              loop: asyncio.AbstractEventLoop | None = None) -> dict:
+        with self._state_lock:
+            if self._state in (RUNNING, STOPPING) or (
+                    self._thread is not None and self._thread.is_alive()):
+                raise PipelineBusy()
+            self._state = RUNNING
+            self._stop.clear()
+            self._job_id = None
+            self._library_id = library_id
+            self._allow_network = bool(allow_network)
+            self._progress = {"index": 0, "total": len(records), "doi": "",
+                              "stage": "QUEUED", "percent": 0}
+            self._counts = {}
+            self._items = []
+            self._source_hits = {}
+            self._warnings = []
+            self._pending_plans = []
+            self._unresolved = None
+            self._error = None
+            self._started_at = _now()
+            self._finished_at = None
+            self._loop = loop or asyncio.get_event_loop()
+            self._thread = threading.Thread(
+                target=self._run, args=(library_id, list(records), bool(allow_network)),
+                name="lm-pipeline", daemon=True)
+            self._thread.start()
+        return self.snapshot()
+
+    def request_stop(self) -> bool:
+        with self._state_lock:
+            if self._state != RUNNING:
+                return False
+            self._state = STOPPING
+        self._stop.set()
+        return True
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        """Best-effort stop for app teardown; never blocks longer than ``timeout``."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    # -- worker ------------------------------------------------------------
+
+    def _run(self, library_id: str, records: list, allow_network: bool) -> None:
+        result = None
+        failure = None
+        source_hits: dict = {}
+        unresolved = None
+        database = None
+        try:
+            database = self._open_database()
+            db_access.set_stage2_busy(True)
+            try:
+                result = self._execute_fn(
+                    database, init_portable_root(self.root), self.config, library_id,
+                    records, allow_network=allow_network,
+                    should_stop=self._stop.is_set, on_progress=self._on_progress)
+                job_id = getattr(result, "job_id", None)
+                source_hits = _source_hits(database, job_id)
+                unresolved = _unresolved_count(database, job_id)
+            finally:
+                database.close()
+                database = None
+                db_access.set_stage2_busy(False)
+        except BaseException as exc:  # noqa: BLE001 - a dead run must still report
+            failure = {"code": getattr(exc, "code", type(exc).__name__),
+                       "detail": str(exc)}
+        finally:
+            if database is not None:  # pragma: no cover - defensive
+                try:
+                    database.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                db_access.set_stage2_busy(False)
+            self._settle(result, failure, source_hits, unresolved)
+
+    def _open_database(self):
+        """Open the DB, tolerating a *brief* UI request that got there first.
+
+        A read-only request holds the lock for microseconds; losing the race to it
+        must not kill a batch, so retry for up to ~2s. A real Stage-2 peer keeps
+        the lock far longer than that and still fails fast.
+        """
+        from litman.db import DatabaseError
+
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                return self._open_db_fn(self.root)
+            except DatabaseError as exc:
+                if exc.code != "E_DB_LOCKED" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def _settle(self, result, failure, source_hits: dict, unresolved: int | None) -> None:
+        with self._state_lock:
+            if failure is not None:
+                self._state = ERROR
+                self._error = failure
+            else:
+                stage = str(getattr(result, "stage", "") or "").upper()
+                self._state = PAUSED if stage == "PAUSED" else DONE
+                counts = dict(getattr(result, "counts", {}) or {})
+                self._counts = counts
+                self._items = [dict(item) for item in getattr(result, "items", []) or []]
+                self._warnings = list(getattr(result, "warnings", []) or [])
+                self._pending_plans = list(
+                    getattr(result, "pending_approval_plans", []) or [])
+                self._job_id = getattr(result, "job_id", None)
+                total = int(counts.get("total") or len(self._items))
+                self._progress = {"index": len(self._items), "total": total, "doi": "",
+                                  "stage": "PAUSED" if self._state == PAUSED else "COMPLETED",
+                                  "percent": 100 if total else 0}
+                self._source_hits = dict(source_hits or {})
+                self._unresolved = unresolved
+            self._finished_at = _now()
+            snapshot = self._snapshot_locked()
+
+        event_type = {"DONE": "done", "PAUSED": "done", "ERROR": "error"}.get(
+            self._state, "done")
+        self._emit({"type": event_type, "snapshot": snapshot})
+        self._emit_final()
+
+    def _on_progress(self, event) -> None:
+        """Called from the worker thread on every item; never raises."""
+        if not isinstance(event, dict):
+            return
+        with self._state_lock:
+            total = int(event.get("total") or 0)
+            index = int(event.get("index") or 0)
+            self._counts = dict(event.get("counts") or {})
+            self._progress = {
+                "index": index,
+                "total": total,
+                "doi": str(event.get("doi") or ""),
+                "stage": str(event.get("stage") or ""),
+                "percent": int(round(100.0 * index / total)) if total else 0,
+            }
+            payload = {"type": "progress", "progress": dict(self._progress),
+                       "counts": dict(self._counts),
+                       "detail": str(event.get("detail") or ""),
+                       "state": self._state, "job_id": self._job_id}
+        self._emit(payload)
+
+    # -- snapshot / subscribers -------------------------------------------
+
+    def _snapshot_locked(self) -> dict:
+        return {
+            "ok": True,
+            "state": self._state,
+            "job_id": self._job_id,
+            "library_id": self._library_id,
+            "allow_network": self._allow_network,
+            "progress": dict(self._progress),
+            "counts": dict(self._counts),
+            "source_hits": dict(self._source_hits),
+            "items": [dict(item) for item in self._items],
+            "unresolved_count": self._unresolved,
+            "pending_approval_plans": [dict(plan) for plan in self._pending_plans],
+            "warnings": list(self._warnings),
+            "error": dict(self._error) if self._error else None,
+            "started_at": self._started_at,
+            "finished_at": self._finished_at,
+        }
+
+    def snapshot(self) -> dict:
+        with self._state_lock:
+            return _clean(self._snapshot_locked())
+
+    def subscribe(self) -> tuple[dict, asyncio.Queue]:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        with self._state_lock:
+            self._subscribers.add(queue)
+            snapshot = _clean(self._snapshot_locked())
+        return snapshot, queue
+
+    def unsubscribe(self, queue: asyncio.Queue) -> None:
+        with self._state_lock:
+            self._subscribers.discard(queue)
+
+    def _emit(self, event: dict) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._broadcast, event)
+        except RuntimeError:  # pragma: no cover - loop died mid-run
+            pass
+
+    def _broadcast(self, event: dict) -> None:
+        with self._state_lock:
+            queues = list(self._subscribers)
+        for queue in queues:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    def _emit_final(self) -> None:
+        """Close every live socket; a finished run has nothing else to say."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._broadcast_final)
+        except RuntimeError:  # pragma: no cover
+            pass
+
+    def _broadcast_final(self) -> None:
+        with self._state_lock:
+            queues = list(self._subscribers)
+        for queue in queues:
+            # The sentinel must arrive *after* the final event. Draining the queue
+            # would silently swallow that event, so only make room when it is full.
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:  # pragma: no cover - race with the pump
+                    pass
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:  # pragma: no cover
+                    pass
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# --------------------------------------------------------------------------- #
+# /api/discover input handling
+# --------------------------------------------------------------------------- #
+
+
+def _upload_dir(root: Path) -> Path:
+    directory = root / "temp" / "ui_discover"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _drop(path: Path | None, root: Path) -> None:
+    """Delete one staged upload and prune the (now possibly empty) staging dir."""
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    try:
+        (root / "temp" / "ui_discover").rmdir()
+    except OSError:
+        pass
+
+
+def _options(payload: dict) -> dict:
+    return {
+        "use_grobid": bool(payload.get("use_grobid", True)),
+        "use_llm": bool(payload.get("use_llm", False)),
+        "offline": bool(payload.get("offline", False)),
+    }
+
+
+async def _receive_upload(request: web.Request, root: Path) -> tuple[Path, str, dict]:
+    """Stream one multipart file to ``<root>/temp/ui_discover/`` (size-capped)."""
+    directory = _upload_dir(root)
+    options = {"use_grobid": True, "use_llm": False, "offline": False}
+    staged: Path | None = None
+    source_name = ""
+    try:
+        reader = await request.multipart()
+        async for field in reader:
+            if field.name == "file":
+                filename = Path(field.filename or "").name
+                suffix = Path(filename).suffix.lower()
+                if suffix not in DISCOVER_SUFFIXES:
+                    raise PipelineInputError(
+                        "E_DISCOVER_TYPE", "只接受 %s" % ", ".join(DISCOVER_SUFFIXES))
+                staged = directory / ("%s%s" % (uuid.uuid4().hex[:12], suffix))
+                written = 0
+                with staged.open("wb") as stream:
+                    while True:
+                        chunk = await field.read_chunk(UPLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > DISCOVER_MAX_BYTES:
+                            raise PipelineInputError("E_DISCOVER_TOO_LARGE")
+                        stream.write(chunk)
+                source_name = filename
+            elif field.name in ("use_grobid", "use_llm", "offline"):
+                raw = (await field.text()).strip().casefold()
+                options[field.name] = raw in ("1", "true", "yes", "on")
+            elif field.name == "file_path":
+                # A path supplied alongside a file is ignored on purpose: the
+                # uploaded bytes are the input the user just chose.
+                await field.read()
+        if staged is None:
+            raise PipelineInputError("E_DISCOVER_NO_FILE")
+    except BaseException:
+        _drop(staged, root)
+        raise
+    return staged, source_name or staged.name, options
+
+
+def _prepare_json_input(payload: dict, root: Path) -> tuple[Path, str, dict, bool]:
+    """Materialise pasted text (disposable) or validate an existing local path."""
+    options = _options(payload)
+    text = payload.get("text")
+    if isinstance(text, str) and text.strip():
+        staged = _upload_dir(root) / ("%s.txt" % uuid.uuid4().hex[:12])
+        staged.write_text(text, encoding="utf-8", newline="\n")
+        return staged, "粘贴文本", options, True
+
+    raw_path = str(payload.get("file_path") or "").strip()
+    if not raw_path:
+        raise PipelineInputError("E_DISCOVER_NO_INPUT")
+    candidate = Path(raw_path).expanduser()
+    try:
+        candidate = candidate.resolve()
+    except OSError:
+        raise PipelineInputError("E_DISCOVER_PATH", raw_path) from None
+    if not candidate.is_file():
+        raise PipelineInputError("E_DISCOVER_PATH", raw_path)
+    try:
+        if candidate.stat().st_size > DISCOVER_MAX_BYTES:
+            raise PipelineInputError("E_DISCOVER_TOO_LARGE")
+    except OSError:
+        raise PipelineInputError("E_DISCOVER_PATH", raw_path) from None
+    return candidate, candidate.name, options, False
+
+
+def _discover_payload(result, source_name: str) -> dict:
+    records = [record.to_dict() for record in getattr(result, "records", []) or []]
+    return {
+        "ok": True,
+        "input_kind": str(getattr(result, "input_kind", "")),
+        "source_name": source_name,
+        "records": records,
+        "counts": {
+            "total": len(records),
+            "confirmed": len(getattr(result, "confirmed", []) or []),
+            "review": len(getattr(result, "review", []) or []),
+            "not_found": len(getattr(result, "not_found", []) or []),
+        },
+        "tier_counts": dict(getattr(result, "tier_counts", {}) or {}),
+        "grobid_used": bool(getattr(result, "grobid_used", False)),
+        "llm_summary": dict(getattr(result, "llm_summary", {}) or {}),
+        "warnings": list(getattr(result, "warnings", []) or []),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# routes
+# --------------------------------------------------------------------------- #
+
+
+async def _discover(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    ctype = (request.headers.get("Content-Type") or "").casefold()
+    staged: Path | None = None
+    disposable = False
+    try:
+        if ctype.startswith("multipart/"):
+            staged, source_name, options = await _receive_upload(request, manager.root)
+            disposable = True
+        else:
+            payload = await _read_json(request)
+            staged, source_name, options, disposable = _prepare_json_input(
+                payload, manager.root)
+        try:
+            result = await asyncio.to_thread(manager.discover, staged, **options)
+        except PortableError as exc:
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+        except Exception as exc:  # noqa: BLE001 -面向前端只给稳定码
+            return _json({"ok": False, "error": "E_DISCOVER_FAILED",
+                          "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+        return _json(_discover_payload(result, source_name))
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    finally:
+        if staged is not None and (disposable or staged.is_relative_to(
+                manager.root / "temp" / "ui_discover")):
+            _drop(staged, manager.root)
+
+
+async def _libraries(request: web.Request) -> web.Response:
+    """Library list, released immediately; a busy DB degrades instead of hanging."""
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        with db_access.short_db(manager.root) as database:
+            rows = [dict(row) for row in database.list_libraries()]
+    except db_access.DatabaseError as exc:
+        status = 409 if exc.code == "E_DB_LOCKED" else 503
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail,
+                      "libraries": [], "busy": exc.code == "E_DB_LOCKED"}, status)
+    return _json({"ok": True, "libraries": rows, "busy": False})
+
+
+async def _pipeline_start(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    if manager.is_running():
+        return _json({"ok": False, "error": "E_PIPELINE_BUSY"}, 409)
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code}, 400)
+
+    library_id = str(payload.get("library_id") or "").strip()
+    if not library_id:
+        return _json({"ok": False, "error": "E_LIBRARY_REQUIRED"}, 400)
+
+    raw_records = payload.get("records")
+    if not isinstance(raw_records, list) or not raw_records:
+        return _json({"ok": False, "error": "E_BAD_RECORDS"}, 400)
+
+    records = []
+    for entry in raw_records:
+        try:
+            record = BibRecord.from_dict(entry)
+        except (TypeError, ValueError):
+            return _json({"ok": False, "error": "E_RECORD_INVALID",
+                          "detail": str(entry)[:160]}, 400)
+        if not record.is_confirmed or not record.doi:
+            return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
+                          "detail": record.doi or record.title}, 400)
+        records.append(record)
+
+    try:
+        with db_access.short_db(manager.root) as database:
+            if database.get_library(library_id) is None:
+                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
+                              "detail": library_id}, 400)
+    except db_access.DatabaseError as exc:
+        status = 409 if exc.code == "E_DB_LOCKED" else 503
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, status)
+
+    try:
+        snapshot = manager.start(library_id, records,
+                                 allow_network=bool(payload.get("allow_network", True)),
+                                 loop=asyncio.get_running_loop())
+    except PipelineBusy:
+        return _json({"ok": False, "error": "E_PIPELINE_BUSY"}, 409)
+    return _json({"ok": True, "state": snapshot["state"], "library_id": library_id,
+                  "total": len(records), "snapshot": snapshot}, 202)
+
+
+async def _pipeline_stop(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    if not manager.request_stop():
+        return _json({"ok": False, "error": "E_PIPELINE_IDLE"}, 409)
+    return _json({"ok": True, "state": manager.state})
+
+
+async def _pipeline_status(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    return _json(manager.snapshot())
+
+
+async def _ws_pipeline(request: web.Request) -> web.StreamResponse:
+    guard: AccessGuard = request.app[GUARD_KEY]
+    manager: PipelineManager = request.app[PIPELINE]
+    # Both checks happen before prepare(): a rejected handshake must not upgrade.
+    if not guard.token_ok(request.query.get("token")):
+        return _json({"ok": False, "error": "E_ACCESS_DENIED", "detail": "bad token"}, 403)
+    if not guard.origin_ok(request.headers.get("Origin")):
+        return _json({"ok": False, "error": "E_ACCESS_DENIED", "detail": "bad origin"}, 403)
+
+    ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=1 << 20)
+    await ws.prepare(request)
+    snapshot, queue = manager.subscribe()
+    try:
+        await ws.send_json({"type": "snapshot", "snapshot": snapshot})
+        while True:
+            event = await queue.get()
+            if event is None:
+                await ws.close()
+                return ws
+            await ws.send_json(event)
+    except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
+        return ws
+    finally:
+        manager.unsubscribe(queue)
+    return ws
+
+
+def add_routes(app: web.Application, manager: PipelineManager,
+               guard: AccessGuard) -> None:
+    """Mount the Stage-1/2 endpoints. ``guard`` is only needed by the websocket."""
+    app[PIPELINE] = manager
+    app[GUARD_KEY] = guard
+    router = app.router
+    router.add_post("/api/discover", _discover)
+    router.add_get("/api/libraries", _libraries)
+    router.add_post("/api/pipeline/start", _pipeline_start)
+    router.add_post("/api/pipeline/stop", _pipeline_stop)
+    router.add_get("/api/pipeline/status", _pipeline_status)
+    router.add_get("/ws/pipeline", _ws_pipeline)

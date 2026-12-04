@@ -1,0 +1,497 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Chrome,
+  ClipboardCopy,
+  Download,
+  FileDown,
+  Hammer,
+  Play,
+  RefreshCw,
+  Square,
+} from "lucide-react";
+import { api, wsUrl } from "../api";
+import type {
+  BibRecordDict,
+  LibraryEntry,
+  PipelineSnapshot,
+  Stage3ExportPayload,
+  Stage3ImportPayload,
+  Stage3Payload,
+} from "../types";
+
+interface Props {
+  queue: BibRecordDict[];
+  onConsumed: () => void;
+  onSendPrompt: (prompt: string) => Promise<void>;
+  onNotice: (text: string) => void;
+  onOverviewRefresh: () => void;
+}
+
+const COUNT_LABELS: Array<[string, string]> = [
+  ["archived_new", "新归档"],
+  ["short_circuited_existing", "本库复用"],
+  ["short_circuited_copied", "跨库复用"],
+  ["need_approval", "待审批"],
+  ["failed", "失败"],
+  ["remaining", "剩余"],
+];
+
+const STATUS_TEXT: Record<string, string> = {
+  archived_new: "归档",
+  short_circuited_existing: "复用",
+  short_circuited_copied: "跨库",
+  need_approval: "审批",
+  failed: "失败",
+  queued_offline: "离线",
+  not_found: "未找到",
+  review: "待核实",
+};
+
+export default function AcquirePage(props: Props) {
+  const { queue, onConsumed, onSendPrompt, onNotice, onOverviewRefresh } = props;
+  const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
+  const [libraryId, setLibraryId] = useState("");
+  const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null);
+  const [stage3, setStage3] = useState<Stage3Payload | null>(null);
+  const [exported, setExported] = useState<Stage3ExportPayload | null>(null);
+  const [imported, setImported] = useState<Stage3ImportPayload | null>(null);
+  const [allowSinglePage, setAllowSinglePage] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
+
+  const loadLibraries = useCallback(async () => {
+    try {
+      const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[]; busy?: boolean }>(
+        "/api/libraries",
+      );
+      setLibraries(payload.libraries);
+      setLibraryId((current) => current || payload.libraries[0]?.id || "");
+    } catch {
+      /* a Stage-2 run owns the DB; the websocket still shows progress */
+    }
+  }, []);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      setSnapshot(await api.get<PipelineSnapshot>("/api/pipeline/status"));
+    } catch {
+      /* ignore: the socket carries the authoritative stream */
+    }
+  }, []);
+
+  const loadStage3 = useCallback(async () => {
+    try {
+      setStage3(await api.get<Stage3Payload>("/api/stage3/unresolved?job_id=latest"));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "读取未完成清单失败");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLibraries();
+    void loadStatus();
+    void loadStage3();
+  }, [loadLibraries, loadStatus, loadStage3]);
+
+  useEffect(() => {
+    let alive = true;
+    let socket: WebSocket | null = null;
+    let timer: number | undefined;
+
+    const connect = () => {
+      if (!alive) return;
+      socket = new WebSocket(wsUrl("/ws/pipeline"));
+      socket.onmessage = (event) => {
+        try {
+          const message = JSON.parse(String(event.data)) as {
+            type: string;
+            snapshot?: PipelineSnapshot;
+            progress?: PipelineSnapshot["progress"];
+            counts?: Record<string, number>;
+            state?: string;
+            job_id?: number | null;
+          };
+          if (message.type === "snapshot" && message.snapshot) {
+            setSnapshot(message.snapshot);
+          } else if (message.type === "progress") {
+            setSnapshot((current) =>
+              current
+                ? {
+                    ...current,
+                    state: (message.state as PipelineSnapshot["state"]) ?? current.state,
+                    job_id: message.job_id ?? current.job_id,
+                    progress: message.progress ?? current.progress,
+                    counts: message.counts ?? current.counts,
+                  }
+                : current,
+            );
+          } else if ((message.type === "done" || message.type === "error") && message.snapshot) {
+            setSnapshot(message.snapshot);
+            void loadStage3();
+            void loadLibraries();
+            onOverviewRefresh();
+          }
+        } catch {
+          /* ignore malformed frames */
+        }
+      };
+      socket.onclose = () => {
+        if (alive) timer = window.setTimeout(connect, 400);
+      };
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+      socket?.close();
+    };
+  }, [loadLibraries, loadStage3, onOverviewRefresh]);
+
+  const start = useCallback(async () => {
+    if (!queue.length) {
+      setError("队列为空：先到「发现与导入」勾选已确认条目");
+      return;
+    }
+    if (!libraryId) {
+      setError("请选择目标库");
+      return;
+    }
+    setBusy("start");
+    setError("");
+    try {
+      await api.post("/api/pipeline/start", {
+        library_id: libraryId,
+        records: queue,
+        allow_network: true,
+      });
+      onConsumed();
+      await loadStatus();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "启动失败");
+    } finally {
+      setBusy("");
+    }
+  }, [queue, libraryId, onConsumed, loadStatus]);
+
+  const stop = useCallback(async () => {
+    setBusy("stop");
+    try {
+      await api.post("/api/pipeline/stop");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "暂停失败");
+    } finally {
+      setBusy("");
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setBusy("refresh");
+    try {
+      await Promise.all([loadLibraries(), loadStatus(), loadStage3()]);
+      onOverviewRefresh();
+    } finally {
+      setBusy("");
+    }
+  }, [loadLibraries, loadStatus, loadStage3, onOverviewRefresh]);
+
+  const launchChrome = useCallback(async () => {
+    setBusy("chrome");
+    try {
+      const payload = await api.post<{ ok: boolean; already_running: boolean; port: number }>(
+        "/api/stage3/launch-chrome",
+        {},
+      );
+      onNotice(payload.already_running ? `Chrome :${payload.port} 在线` : `已启动 Chrome :${payload.port}`);
+      await loadStage3();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "启动 Chrome 失败");
+    } finally {
+      setBusy("");
+    }
+  }, [loadStage3, onNotice]);
+
+  const exportManifest = useCallback(async (): Promise<Stage3ExportPayload | null> => {
+    setBusy("export");
+    try {
+      const payload = await api.post<Stage3ExportPayload>("/api/stage3/export", {});
+      setExported(payload);
+      await loadStage3();
+      return payload;
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "导出失败");
+      return null;
+    } finally {
+      setBusy("");
+    }
+  }, [loadStage3]);
+
+  const oneClick = useCallback(async () => {
+    setBusy("oneclick");
+    setError("");
+    try {
+      await launchChrome();
+      const payload = await exportManifest();
+      if (!payload) return;
+      await onSendPrompt(payload.prompt);
+      onNotice(`提示词已送入终端 · ${payload.unresolved_count} 条`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "一键补齐失败");
+    } finally {
+      setBusy("");
+    }
+  }, [launchChrome, exportManifest, onSendPrompt, onNotice]);
+
+  const copyPrompt = useCallback(async () => {
+    if (!exported?.prompt) return;
+    try {
+      await navigator.clipboard.writeText(exported.prompt);
+      onNotice("提示词已复制");
+    } catch {
+      setError("剪贴板不可用");
+    }
+  }, [exported, onNotice]);
+
+  const runImport = useCallback(async () => {
+    if (!libraryId) {
+      setError("请选择目标库");
+      return;
+    }
+    setBusy("import");
+    setError("");
+    try {
+      const payload = await api.post<Stage3ImportPayload>("/api/stage3/import", {
+        library_id: libraryId,
+        move_processed: true,
+        allow_single_page: allowSinglePage,
+      });
+      setImported(payload);
+      await Promise.all([loadStage3(), loadStatus()]);
+      onOverviewRefresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "批量归档失败");
+    } finally {
+      setBusy("");
+    }
+  }, [libraryId, allowSinglePage, loadStage3, loadStatus, onOverviewRefresh]);
+
+  const percent = snapshot?.progress.percent ?? 0;
+  const counts = snapshot?.counts ?? {};
+  const items = useMemo(() => (snapshot?.items ?? []).slice(-80).reverse(), [snapshot]);
+  const stage3Items = stage3?.items ?? [];
+
+  return (
+    <div className="page page-wide">
+      <div className="page-head">
+        <h2 className="page-title">下载与补齐</h2>
+        <span className="badge accent">{queue.length} 队列</span>
+        {snapshot ? <span className="badge">{snapshot.state}</span> : null}
+        {snapshot?.job_id ? <span className="badge">#{snapshot.job_id}</span> : null}
+      </div>
+
+      <div className="card">
+        <div className="toolbar">
+          <select
+            className="input select"
+            value={libraryId}
+            onChange={(event) => setLibraryId(event.target.value)}
+            title="目标库"
+          >
+            {libraries.length === 0 ? <option value="">（无库）</option> : null}
+            {libraries.map((library) => (
+              <option key={library.id} value={library.id}>
+                {library.name}
+              </option>
+            ))}
+          </select>
+          <span className="badge">{queue.length}</span>
+          <span className="spacer" />
+          {error ? <span className="hint-inline err">{error}</span> : null}
+          <button
+            className="btn primary"
+            disabled={running || busy === "start" || !queue.length}
+            onClick={() => void start()}
+          >
+            <Play size={13} /> 开始下载
+          </button>
+          <button className="btn" disabled={!running} onClick={() => void stop()}>
+            <Square size={13} /> 暂停
+          </button>
+          <button className="btn" disabled={busy === "refresh"} onClick={() => void refreshAll()}>
+            <RefreshCw size={13} /> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">Stage-2</span>
+          {snapshot?.progress.doi ? (
+            <span className="badge mono ellip" title={snapshot.progress.doi}>
+              {shortDoi(snapshot.progress.doi)}
+            </span>
+          ) : null}
+          <span className="badge">
+            {snapshot?.progress.index ?? 0}/{snapshot?.progress.total ?? 0}
+          </span>
+          <span className="spacer" />
+          <span className="muted mono">{percent}%</span>
+        </div>
+        <div className="progress">
+          <div className="progress-fill" style={{ width: `${Math.min(100, percent)}%` }} />
+        </div>
+
+        <div className="counts">
+          {COUNT_LABELS.map(([key, label]) => (
+            <span key={key} className="count">
+              <span className="count-n">{counts[key] ?? 0}</span>
+              <span className="count-l">{label}</span>
+            </span>
+          ))}
+        </div>
+
+        {Object.keys(snapshot?.source_hits ?? {}).length ? (
+          <div className="chips">
+            {Object.entries(snapshot?.source_hits ?? {}).map(([name, hit]) => (
+              <span key={name} className="chip static">
+                {name}
+                <span className="chip-n">{hit}</span>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {items.length ? (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>DOI</th>
+                  <th className="c-status">状态</th>
+                  <th className="c-status">阶段</th>
+                  <th>标题</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item, index) => (
+                  <tr key={`${item.doi}-${index}`}>
+                    <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
+                    <td className="c-status">
+                      <span className={item.status === "failed" ? "badge warn" : "badge"}>
+                        {STATUS_TEXT[item.status ?? ""] ?? item.status ?? "—"}
+                      </span>
+                    </td>
+                    <td className="c-status mono">{item.stage ?? "—"}</td>
+                    <td className="ellip" title={item.detail ?? item.title ?? ""}>
+                      {item.title || item.detail || "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="empty-note">
+            {running ? "正在处理首条…" : snapshot?.state === "IDLE" ? "尚未开始" : "无条目"}
+          </p>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">Stage-3 校园网补齐</span>
+          <span className="badge warn">{stage3?.unresolved_count ?? 0} 未完成</span>
+          <span className="badge">{stage3?.staging_pdf_count ?? 0} 暂存</span>
+          <span className={`badge ${stage3?.chrome_running ? "ok" : ""}`}>
+            <span className={`dot ${stage3?.chrome_running ? "ok" : "warn"}`} />
+            Chrome :{stage3?.chrome_port ?? 9333}
+          </span>
+          <span className="spacer" />
+          {exported?.prompt ? (
+            <button className="icon-btn" title="复制提示词" onClick={() => void copyPrompt()}>
+              <ClipboardCopy size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="toolbar">
+          <button className="btn" disabled={busy === "chrome"} onClick={() => void launchChrome()}>
+            <Chrome size={13} /> 启动 Chrome
+          </button>
+          <button className="btn" disabled={busy === "export"} onClick={() => void exportManifest()}>
+            <FileDown size={13} /> 导出清单
+          </button>
+          <button className="btn" disabled={busy === "oneclick"} onClick={() => void oneClick()}>
+            <Download size={13} /> 一键校园网补齐
+          </button>
+          <span className="spacer" />
+          <label className="toggle" title="允许单页 PDF 归档">
+            <input
+              type="checkbox"
+              checked={allowSinglePage}
+              onChange={(event) => setAllowSinglePage(event.target.checked)}
+            />
+            允许单页
+          </label>
+          <button className="btn primary" disabled={busy === "import"} onClick={() => void runImport()}>
+            <Hammer size={13} /> 批量校验归档
+          </button>
+        </div>
+
+        {imported ? (
+          <div className="chips">
+            <span className="badge ok">{imported.imported} 归档</span>
+            {Object.entries(imported.counts).map(([status, number]) => (
+              <span key={status} className="chip static">
+                {status}
+                <span className="chip-n">{number}</span>
+              </span>
+            ))}
+            <span className="badge">{imported.scanned} 扫描</span>
+          </div>
+        ) : null}
+
+        {stage3Items.length ? (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>DOI</th>
+                  <th className="c-status">来源</th>
+                  <th className="c-status">错误</th>
+                  <th>标题</th>
+                  <th>建议文件名</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stage3Items.slice(0, 60).map((item, index) => (
+                  <tr key={`${item.job_item_id}-${index}`}>
+                    <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
+                    <td className="c-status">
+                      <span className="badge">{item.publisher_hint ?? "unknown"}</span>
+                    </td>
+                    <td className="c-status mono ellip" title={item.error_code ?? ""}>
+                      {item.error_code ?? "—"}
+                    </td>
+                    <td className="ellip" title={item.title ?? ""}>{item.title || "—"}</td>
+                    <td className="mono ellip" title={item.suggested_filename ?? ""}>
+                      {item.suggested_filename ?? "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="empty-note">暂无未完成条目</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function shortDoi(doi: string): string {
+  return doi.length > 34 ? `${doi.slice(0, 32)}…` : doi;
+}

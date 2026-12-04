@@ -21,6 +21,23 @@ from litman.db.database import LOCK_FILENAME
 
 _OPEN_GUARD = threading.Lock()
 
+# V3.0-M2: Stage-2 runs in its own thread and legitimately holds the lock for the
+# whole batch. While it does, a read-only request must fail *instantly* instead of
+# queueing behind it — the UI has a live progress socket for that window.
+_STAGE2_BUSY = threading.Event()
+
+
+def set_stage2_busy(flag: bool) -> None:
+    """Called by :class:`PipelineManager` around its run; never by request handlers."""
+    if flag:
+        _STAGE2_BUSY.set()
+    else:
+        _STAGE2_BUSY.clear()
+
+
+def stage2_busy() -> bool:
+    return _STAGE2_BUSY.is_set()
+
 
 def lock_path(portable_root: Path | str) -> Path:
     return Path(portable_root).expanduser().resolve() / "data" / LOCK_FILENAME
@@ -38,9 +55,15 @@ def db_locked(portable_root: Path | str) -> bool:
 def short_db(portable_root: Path | str):
     """Open ``Database`` for one request and release it on exit.
 
+    Raises ``E_DB_LOCKED`` immediately when a Stage-2 batch owns the lock: waiting
+    would block a request thread until the batch ends, and the frontend already
+    streams progress over ``/ws/pipeline``.
+
     Do not nest: the inner open would see this process as the lock holder and
     raise ``E_DB_LOCKED``.
     """
+    if _STAGE2_BUSY.is_set():
+        raise DatabaseError("E_DB_LOCKED", "stage-2 batch is running")
     with _OPEN_GUARD:
         database = Database(portable_root)
         try:

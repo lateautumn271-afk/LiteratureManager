@@ -95,13 +95,16 @@ def _bib_year(bib: dict) -> int | None:
     return year
 
 
-def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
-    """导出作业里所有"尚未真正归档"的条目，供 Stage-3 浏览器兜底使用。
+def collect_unresolved(db, job_id: int) -> dict:
+    """作业里所有"尚未真正归档"的条目（内存版，不落盘）。
 
     过滤方向刻意反过来：只有 ``state == "SUCCESS"`` **且**磁盘上确实存在归档文件
     的条目才被排除。``FAILED`` / ``NEED_REVIEW`` / 停在 ``DOWNLOADED``/``VERIFIED``
     的、以及状态写着 SUCCESS 但文件已经不在的条目，全部留在清单里——它们才是
     用户真正还需要去浏览器里捞的那些。
+
+    导出（写 JSON）与 GUI 的 Stage-3 面板共用这一份判定，避免两处各写一遍而慢慢
+    走偏。
     """
     job = _job(db, job_id)
     library_id = job["library_id"]
@@ -135,21 +138,35 @@ def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
             "suggested_filename": suggested_staging_filename(doi) if doi else None,
         })
 
-    payload = {
-        "schema": MANIFEST_SCHEMA,
-        "generated_from": "db",
+    return {
         "job_id": job_id,
         "library_id": library_id,
         "total_items": len(rows),
         "unresolved_count": len(items),
+        "success_rows": success_rows,
         "items": items,
+    }
+
+
+def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
+    """导出作业里所有"尚未真正归档"的条目，供 Stage-3 浏览器兜底使用。"""
+    collected = collect_unresolved(db, job_id)
+    payload = {
+        "schema": MANIFEST_SCHEMA,
+        "generated_from": "db",
+        "job_id": job_id,
+        "library_id": collected["library_id"],
+        "total_items": collected["total_items"],
+        "unresolved_count": collected["unresolved_count"],
+        "items": collected["items"],
     }
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return {"job_id": job_id, "library_id": library_id, "format": "unresolved",
-            "path": str(path), "total_items": len(rows),
-            "unresolved_count": len(items), "success_rows": success_rows}
+    return {"job_id": job_id, "library_id": collected["library_id"], "format": "unresolved",
+            "path": str(path), "total_items": collected["total_items"],
+            "unresolved_count": collected["unresolved_count"],
+            "success_rows": collected["success_rows"]}
 
 
 def _safe(value) -> str:

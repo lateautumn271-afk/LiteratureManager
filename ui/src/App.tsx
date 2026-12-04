@@ -1,25 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
   Download,
   Library,
   PanelLeftClose,
   PanelLeftOpen,
-  Palette,
   Settings as SettingsIcon,
   ShieldCheck,
   SquareTerminal,
 } from "lucide-react";
 import { api } from "./api";
-import TerminalDock from "./components/TerminalDock";
+import TerminalDock, { type TerminalHandle } from "./components/TerminalDock";
+import AcquirePage from "./pages/AcquirePage";
+import DiscoverPage from "./pages/DiscoverPage";
 import PlaceholderPage from "./pages/PlaceholderPage";
-import SettingsPage from "./pages/SettingsPage";
-import ThemePage from "./pages/ThemePage";
+import SettingsShell from "./pages/SettingsShell";
 import { applyTheme, SYSTEM_QUERY, systemPrefersDark } from "./theme";
 import type {
+  BibRecordDict,
   Health,
   NavId,
   Overview,
+  SettingsSection,
   ThemesPayload,
   UiSettings,
 } from "./types";
@@ -29,8 +31,6 @@ const NAV = [
   { id: "download" as NavId, label: "下载与补齐", icon: Download },
   { id: "library" as NavId, label: "文献库", icon: Library },
   { id: "review" as NavId, label: "待核实与报告", icon: ShieldCheck },
-  { id: "theme" as NavId, label: "外观与主题", icon: Palette },
-  { id: "settings" as NavId, label: "设置与帮助", icon: SettingsIcon },
 ];
 
 const TITLES: Record<NavId, string> = {
@@ -38,8 +38,6 @@ const TITLES: Record<NavId, string> = {
   download: "下载与补齐",
   library: "文献库",
   review: "待核实与报告",
-  theme: "外观与主题",
-  settings: "设置与帮助",
 };
 
 function initialNav(): NavId {
@@ -57,13 +55,24 @@ export default function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [termOpen, setTermOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [section, setSection] = useState<SettingsSection>("appearance");
+  const [queue, setQueue] = useState<BibRecordDict[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [fatal, setFatal] = useState("");
+  const terminalRef = useRef<TerminalHandle>(null);
 
   const loadThemes = useCallback(async () => {
-    const payload = await api.get<ThemesPayload>("/api/themes");
-    setThemes(payload);
+    setThemes(await api.get<ThemesPayload>("/api/themes"));
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    try {
+      setOverview(await api.get<Overview>("/api/overview"));
+    } catch {
+      /* a Stage-2 run owns the DB; the acquire page streams progress instead */
+    }
   }, []);
 
   useEffect(() => {
@@ -187,31 +196,23 @@ export default function App() {
     }
   }, [loadThemes]);
 
+  const sendPromptToTerminal = useCallback(async (prompt: string) => {
+    setTermOpen(true);
+    const sessionId = await terminalRef.current?.openAndRunCodeBuddy(prompt);
+    if (!sessionId) throw new Error("终端不可用");
+  }, []);
+
+  const refreshOverview = useCallback(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  const openSettings = useCallback((next: SettingsSection) => {
+    setSection(next);
+    setSettingsOpen(true);
+  }, []);
+
   const page = useMemo(() => {
     switch (nav) {
-      case "theme":
-        return (
-          <ThemePage
-            payload={themes}
-            systemDark={systemDark}
-            busy={busy}
-            status={status}
-            onSelect={(id) => void selectTheme(id)}
-            onReload={() => void reloadThemes()}
-            onTemplate={() => void exportTemplate()}
-            onOpenDir={() => void openThemeDir()}
-          />
-        );
-      case "settings":
-        return (
-          <SettingsPage
-            settings={settings}
-            health={health}
-            busy={busy}
-            status={status}
-            onSave={(patch) => void saveSettings(patch)}
-          />
-        );
       case "library":
         return (
           <PlaceholderPage
@@ -242,40 +243,35 @@ export default function App() {
             note="报告导出与逐条核实将在 M3 接入。"
           />
         );
-      case "download":
-        return (
-          <PlaceholderPage
-            title="下载与补齐"
-            stage="M2"
-            rows={4}
-            note="来源选择、断点续传与校验归档将在 M2 接入。"
-          />
-        );
       default:
-        return (
-          <PlaceholderPage
-            title="发现与导入"
-            stage="M2"
-            rows={4}
-            note="DOI 解析、目录扫描与导入队列将在 M2 接入。"
-          />
-        );
+        return null;
     }
-  }, [
-    nav,
-    themes,
-    systemDark,
-    busy,
-    status,
-    settings,
-    health,
-    overview,
-    selectTheme,
-    reloadThemes,
-    exportTemplate,
-    openThemeDir,
-    saveSettings,
-  ]);
+  }, [nav, overview]);
+
+  // Both live pages stay mounted: switching tabs must not drop a parsed list or
+  // tear down the /ws/pipeline subscription that feeds the live progress card.
+  const panes = (
+    <>
+      <div className="pane" hidden={nav !== "discover"}>
+        <DiscoverPage
+          onQueue={(records) => {
+            setQueue(records);
+            setNav("download");
+            setStatus(`已入队 ${records.length} 条`);
+          }}
+        />
+      </div>
+      <div className="pane" hidden={nav !== "download"}>
+        <AcquirePage
+          queue={queue}
+          onConsumed={() => setQueue([])}
+          onSendPrompt={sendPromptToTerminal}
+          onNotice={setStatus}
+          onOverviewRefresh={refreshOverview}
+        />
+      </div>
+    </>
+  );
 
   if (fatal) {
     return (
@@ -287,71 +283,116 @@ export default function App() {
   }
 
   return (
-    <div className="app">
-      <aside className={`nav${collapsed ? " is-collapsed" : ""}`}>
-        <div className="nav-head">
-          <div className="nav-mark">LM</div>
-          <span className="nav-wordmark">LiteratureManager</span>
-          <button
-            className="nav-toggle"
-            title={collapsed ? "展开导航" : "收起导航"}
-            onClick={() => setCollapsed((current) => !current)}
-          >
-            {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-          </button>
-        </div>
-        <div className="nav-items">
-          {NAV.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                className={`nav-item${nav === item.id ? " is-active" : ""}`}
-                onClick={() => setNav(item.id)}
-                title={item.label}
-              >
-                <Icon size={16} />
-                <span className="nav-label">{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        <div className="nav-foot">
-          <span className={`dot ${health?.db_locked ? "warn" : "ok"}`} />
-          <span className="nav-foot-text">{health?.version ?? "—"}</span>
-        </div>
-      </aside>
-
-      <div className="shell">
-        <header className="topbar">
-          <span className="topbar-title">{TITLES[nav]}</span>
-          <span className="badge">{themes?.active ?? "—"}</span>
-          <span className="topbar-spacer" />
-          <div className="topbar-actions">
-            {status ? <span className="hint-inline">{status}</span> : null}
+    <>
+      <div className="app">
+        <aside className={`nav${collapsed ? " is-collapsed" : ""}`}>
+          <div className="nav-head">
             <button
-              className={`icon-btn${termOpen ? " is-on" : ""}`}
-              title="终端 (Ctrl+`)"
-              onClick={() => setTermOpen((current) => !current)}
+              type="button"
+              className="nav-mark"
+              title={collapsed ? "展开导航" : "LiteratureManager"}
+              onClick={() => {
+                if (collapsed) setCollapsed(false);
+              }}
             >
-              <SquareTerminal size={16} />
+              LM
+            </button>
+            <span className="nav-wordmark">LiteratureManager</span>
+            <button
+              className="nav-toggle"
+              title={collapsed ? "展开导航" : "收起导航"}
+              onClick={() => setCollapsed((current) => !current)}
+            >
+              {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             </button>
           </div>
-        </header>
+          <div className="nav-items">
+            {NAV.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  className={`nav-item${nav === item.id ? " is-active" : ""}`}
+                  onClick={() => setNav(item.id)}
+                  title={item.label}
+                >
+                  <Icon size={16} />
+                  <span className="nav-label">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="nav-settings">
+            <button
+              className="nav-item"
+              onClick={() => openSettings("appearance")}
+              title="设置"
+            >
+              <SettingsIcon size={16} />
+              <span className="nav-label">设置</span>
+            </button>
+          </div>
+          <div className="nav-foot">
+            <span className={`dot ${health?.db_locked ? "warn" : "ok"}`} />
+            <span className="nav-foot-text">{health?.version ?? "—"}</span>
+          </div>
+        </aside>
 
-        <div className="body">
-          <div className="content">{page}</div>
+        <div className="shell">
+          <header className="topbar">
+            <span className="topbar-title">{TITLES[nav]}</span>
+            <span className="badge">{themes?.active ?? "—"}</span>
+            <span className="topbar-spacer" />
+            <div className="topbar-actions">
+              {status ? <span className="hint-inline">{status}</span> : null}
+              <button
+                className={`icon-btn${termOpen ? " is-on" : ""}`}
+                title="终端 (Ctrl+`)"
+                onClick={() => setTermOpen((current) => !current)}
+              >
+                <SquareTerminal size={16} />
+              </button>
+            </div>
+          </header>
+
+          <div className="body">
+            <div className="content">
+              {panes}
+              {page}
+            </div>
+          </div>
+
+          <TerminalDock
+            ref={terminalRef}
+            open={termOpen}
+            dock={dock}
+            onDockChange={(next) => void saveSettings({ ui_terminal_dock: next })}
+            onClose={() => setTermOpen(false)}
+            onRequestOpen={() => setTermOpen(true)}
+            themeKey={themes?.active ?? "win11-system"}
+            onNotice={setStatus}
+          />
         </div>
-
-        <TerminalDock
-          open={termOpen}
-          dock={dock}
-          onDockChange={(next) => void saveSettings({ ui_terminal_dock: next })}
-          onClose={() => setTermOpen(false)}
-          themeKey={themes?.active ?? "win11-system"}
-          onNotice={setStatus}
-        />
       </div>
-    </div>
+
+      {settingsOpen ? (
+        <SettingsShell
+          section={section}
+          onSection={setSection}
+          onClose={() => setSettingsOpen(false)}
+          themes={themes}
+          systemDark={systemDark}
+          settings={settings}
+          health={health}
+          busy={busy}
+          status={status}
+          onSelectTheme={(id) => void selectTheme(id)}
+          onReloadThemes={() => void reloadThemes()}
+          onTemplate={() => void exportTemplate()}
+          onOpenDir={() => void openThemeDir()}
+          onSave={(patch) => void saveSettings(patch)}
+        />
+      ) : null}
+    </>
   );
 }

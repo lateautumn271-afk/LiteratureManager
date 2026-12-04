@@ -24,9 +24,12 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -338,11 +341,242 @@ def _pdf_count(directory: Path) -> int:
 
 
 def stage3_prompt(*, manifest: Path, staging: Path, port: int) -> str:
-    """The one-line instruction the terminal needs; no secrets, no URLs off-loopback."""
-    return ("使用 campus-literature-download 技能，"
-            "在校园网下用 Chrome 调试端口 127.0.0.1:%d 逐个打开 %s 里的 landing_url，"
-            "把 PDF 存到 %s，文件名用 suggested_filename，完成后我点『批量校验归档』。"
+    """The one-line instruction the terminal needs; no secrets, no URLs off-loopback.
+
+    Deliberately single-line: it is pasted into an Ink TUI, where a newline is
+    an Enter keypress. The ordering advice mirrors ``PUBLISHER_EXECUTION_ORDER``
+    — finish the publishers that rarely challenge a session, skip whatever asks
+    for a login/captcha/terms click, and report that residue once at the end
+    instead of stalling on the first hard one.
+    """
+    return ("使用 campus-literature-download 技能，先看清单里的 publisher_groups："
+            "按 tier 先做 low_friction（springer、nature、cup、rsc、ieee、aps、acm、oup、sage、iop、jstor），"
+            "再做 human_likely（wiley、elsevier、pnas、taylor_francis、acs、science、unknown）；"
+            "用校园网 Chrome 调试端口 127.0.0.1:%d 打开 %s 里每条的 landing_url，"
+            "PDF 存到 %s，文件名用 suggested_filename；"
+            "遇到登录、条款确认或人机验证时记录该条并跳过，继续处理其它出版商，不要反复重试或等待；"
+            "全部跑完后集中列出仍需人工处理的出版商与篇数，并在最后单独输出一行 "
+            "[LM_ATTENTION] publisher=<出版商> count=<篇数> reason=<login|terms|captcha|blocked> | <一句话说明>；"
+            "完成后我点『批量校验归档』。"
             % (port, manifest, staging))
+
+
+# --------------------------------------------------------------------------- #
+# attention: Stage-3 output -> desktop toast + in-app banner
+# --------------------------------------------------------------------------- #
+
+ATTENTION_MARKER = "[LM_ATTENTION]"
+ATTENTION_COOLDOWN = 15.0
+MAX_NOTIFY_TITLE = 120
+MAX_NOTIFY_MESSAGE = 400
+
+_ATTENTION_LINE = re.compile(r"\[LM_ATTENTION\](?P<body>[^\r\n]*)")
+_ATTENTION_KV = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s|]*)")
+
+
+def _clip(text, limit: int) -> str:
+    """Trim untrusted text and drop control characters (never strip to empty)."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    return cleaned[:limit]
+
+
+def parse_attention_line(line: str) -> dict | None:
+    """Parse ``[LM_ATTENTION] publisher=wiley count=3 reason=captcha | 说明``.
+
+    Missing keys are fine — the marker alone is enough to raise the banner, and
+    a partner script that only knows the marker still gets through.
+    """
+    match = _ATTENTION_LINE.search(line or "")
+    if match is None:
+        return None
+    head, _, tail = match.group("body").partition("|")
+    fields = {key.lower(): value.strip() for key, value in _ATTENTION_KV.findall(head)}
+    raw_count = fields.get("count", "")
+    try:
+        count = max(0, int(raw_count))
+    except (TypeError, ValueError):
+        count = 0
+    return {
+        "publisher": _clip(fields.get("publisher", ""), 40) or "unknown",
+        "count": count,
+        "reason": _clip(fields.get("reason", ""), 40) or "unknown",
+        "message": _clip(tail, MAX_NOTIFY_MESSAGE),
+    }
+
+
+# -- Win32: which process owns the campus debug port, and its main window ---- #
+
+
+def _tcp_listener_pid(port: int) -> int | None:
+    """Owning PID of the socket listening on ``127.0.0.1:port`` (stdlib ctypes).
+
+    Port-based on purpose: it identifies *our* Chrome (the one we launched with
+    ``--remote-debugging-port``) and can never latch onto the user's everyday
+    browser, which does not expose a debug port at all.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    af_inet = 2
+    table_owner_pid_listener = 3
+    iphlpapi = ctypes.WinDLL("iphlpapi.dll")
+    size = wintypes.DWORD(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af_inet,
+                                 table_owner_pid_listener, 0)
+    if size.value <= 0:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if iphlpapi.GetExtendedTcpTable(buffer, ctypes.byref(size), False, af_inet,
+                                    table_owner_pid_listener, 0) != 0:
+        return None
+    rows = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD))[0]
+    base = ctypes.addressof(buffer) + ctypes.sizeof(wintypes.DWORD)
+    row_type = wintypes.DWORD * 6          # MIB_TCPROW_OWNER_PID
+    stride = ctypes.sizeof(row_type)
+    for index in range(int(rows)):
+        row = row_type.from_address(base + index * stride)
+        # dwLocalPort keeps the 16-bit port in network byte order.
+        local_port = ((row[2] & 0xFF) << 8) | ((row[2] >> 8) & 0xFF)
+        if local_port == int(port):
+            return int(row[5])
+    return None
+
+
+def _main_window(pid: int) -> tuple[int, str] | None:
+    """First visible, titled top-level window owned by ``pid``."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    found: list = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _visit(hwnd, _lparam):  # noqa: ANN001 - Win32 callback signature
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid or not user32.IsWindowVisible(hwnd):
+            return True
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        if length <= 0:
+            return True
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title, length + 1)
+        found.append((int(hwnd), title.value))
+        return True
+
+    user32.EnumWindows(_visit, 0)
+    return found[0] if found else None
+
+
+def _force_foreground(hwnd: int) -> None:
+    """Restore + raise a window the way a user click would."""
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    sw_restore = 9
+    asfw_any = -1
+    user32.ShowWindow(hwnd, sw_restore)
+    user32.AllowSetForegroundWindow(asfw_any)
+    foreground = user32.GetForegroundWindow()
+    other_thread = int(user32.GetWindowThreadProcessId(foreground, None) or 0)
+    own_thread = int(kernel32.GetCurrentThreadId())
+    attached = False
+    if other_thread and other_thread != own_thread:
+        attached = bool(user32.AttachThreadInput(own_thread, other_thread, True))
+    try:
+        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(own_thread, other_thread, False)
+
+
+def _default_focus_chrome(port: int, profile_dir=None) -> dict:
+    """Bring the campus Chrome/Edge window forward; never the daily browser.
+
+    ``profile_dir`` is accepted for call-site symmetry and reporting only: the
+    lookup is strictly by debug port, so a wrong profile path can never make us
+    activate an unrelated window.
+    """
+    port = int(port)
+    if port in FORBIDDEN_CHROME_PORTS:
+        raise BridgeInputError("E_CHROME_PORT_FORBIDDEN",
+                               "拒绝操作日常浏览器端口 %d" % port)
+    if os.name != "nt":
+        raise BridgeInputError("E_CHROME_WINDOW_NOT_FOUND", "仅 Windows 支持窗口置顶")
+    pid = _tcp_listener_pid(port)
+    if pid is None:
+        raise BridgeInputError("E_CHROME_WINDOW_NOT_FOUND",
+                               "127.0.0.1:%d 没有监听进程，先点『启动 Chrome』" % port)
+    window = _main_window(pid)
+    if window is None:
+        raise BridgeInputError("E_CHROME_WINDOW_NOT_FOUND",
+                               "进程 %d 没有可见主窗口" % pid)
+    hwnd, title = window
+    _force_foreground(hwnd)
+    return {"focused": True, "hwnd": hwnd, "pid": pid, "title": title,
+            "port": port, "profile_dir": str(profile_dir or "")}
+
+
+# -- Win32: bottom-right toast (no third-party modules) --------------------- #
+
+_NOTIFY_SCRIPT = r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$notify = New-Object System.Windows.Forms.NotifyIcon
+$notify.Icon = [System.Drawing.SystemIcons]::Information
+$notify.BalloonTipTitle = $env:LM_NOTIFY_TITLE
+$notify.BalloonTipText = $env:LM_NOTIFY_MESSAGE
+$notify.Visible = $true
+$script:clicked = $false
+if ($env:LM_NOTIFY_PID) {
+  $notify.add_BalloonTipClicked({
+    $script:clicked = $true
+    try { [Microsoft.VisualBasic.Interaction]::AppActivate([int]$env:LM_NOTIFY_PID) } catch { }
+  })
+}
+$notify.ShowBalloonTip(8000)
+$deadline = (Get-Date).AddSeconds(12)
+while (-not $script:clicked -and (Get-Date) -lt $deadline) {
+  [System.Windows.Forms.Application]::DoEvents()
+  Start-Sleep -Milliseconds 200
+}
+$notify.Visible = $false
+$notify.Dispose()
+"""
+
+
+def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None,
+                    focus_chrome: bool = False):
+    """Fire-and-forget toast in the notification area; never blocks the caller.
+
+    The text travels as **environment variables**, never interpolated into the
+    PowerShell source: a publisher name is data, not code. The helper waits at
+    most 12 s and always disposes the tray icon, so a failed click cannot leave
+    a ghost icon behind.
+    """
+    if os.name != "nt":
+        return None
+    exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    env = dict(os.environ)
+    env["LM_NOTIFY_TITLE"] = _clip(title, MAX_NOTIFY_TITLE) or "LiteratureManager"
+    env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE)
+    env["LM_NOTIFY_PID"] = ""
+    if focus_chrome and port:
+        try:
+            pid = _tcp_listener_pid(int(port))
+        except Exception:  # noqa: BLE001 - a toast without a click target is still useful
+            pid = None
+        env["LM_NOTIFY_PID"] = str(pid or "")
+    return subprocess.Popen(
+        [exe, "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", _NOTIFY_SCRIPT],
+        env=env, creationflags=_windows_creation_flags(),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # --------------------------------------------------------------------------- #
@@ -399,6 +633,7 @@ class Stage3Bridge:
     def __init__(self, portable_root: Path | str, *,
                  terminal_manager: TerminalManager | None = None,
                  chrome_probe=None, chrome_launcher=None,
+                 chrome_focuser=None, notifier=None,
                  ready_timeout: float = CHROME_READY_TIMEOUT,
                  terminal_ready_timeout: float = TERMINAL_READY_TIMEOUT,
                  submit_delay: float = TERMINAL_SUBMIT_DELAY) -> None:
@@ -406,9 +641,15 @@ class Stage3Bridge:
         self.terminals = terminal_manager
         self.probe = chrome_probe or _port_open
         self.launch = chrome_launcher or _default_launch
+        # Injected in tests: zero real windows touched, zero real toasts fired.
+        self.focus = chrome_focuser or _default_focus_chrome
+        self.notifier = notifier or _default_notify
         self.ready_timeout = float(ready_timeout)
         self.terminal_ready_timeout = float(terminal_ready_timeout)
         self.submit_delay = float(submit_delay)
+        self._attention: dict | None = None
+        self._attention_seen: dict[tuple[str, str], float] = {}
+        self._attention_lock = threading.Lock()
 
     # -- shared state ------------------------------------------------------
 
@@ -460,6 +701,87 @@ class Stage3Bridge:
                                 family=family, profile_dir=campus / CHROME_PROFILE_DIRNAME,
                                 download_dir=staging)
 
+    # -- attention ---------------------------------------------------------
+
+    def attention_snapshot(self) -> dict:
+        with self._attention_lock:
+            state = dict(self._attention) if self._attention else None
+        if state is None:
+            return {"active": False, "publisher": "", "count": 0, "reason": "",
+                    "message": "", "at": "", "sid": ""}
+        return state
+
+    def clear_attention(self) -> dict:
+        with self._attention_lock:
+            self._attention = None
+        return self.attention_snapshot()
+
+    def observe_terminal_output(self, sid: str, chunk: str) -> None:
+        """Terminal hook: pick ``[LM_ATTENTION]`` lines out of a live Stage-3 run."""
+        if not chunk or ATTENTION_MARKER not in chunk:
+            return
+        for line in strip_ansi(chunk).splitlines():
+            parsed = parse_attention_line(line)
+            if parsed is not None:
+                self._note_attention(parsed, sid)
+
+    def _note_attention(self, parsed: dict, sid: str) -> bool:
+        key = (parsed["publisher"], parsed["reason"])
+        now = time.monotonic()
+        with self._attention_lock:
+            last = self._attention_seen.get(key)
+            if last is not None and now - last < ATTENTION_COOLDOWN:
+                return False
+            self._attention_seen[key] = now
+            state = dict(parsed)
+            state.update({
+                "active": True,
+                "sid": sid,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            })
+            self._attention = state
+        self._publish_attention(state)
+        if self._notifications_enabled():
+            self._notify_in_background(state)
+        return True
+
+    def _notifications_enabled(self) -> bool:
+        try:
+            return bool(_config_for(self.root).ui_stage3_notifications)
+        except Exception:  # noqa: BLE001 - a broken settings file must not mute the banner
+            return True
+
+    def _publish_attention(self, state: dict) -> None:
+        broadcast = getattr(self.terminals, "broadcast_event", None)
+        if callable(broadcast):
+            try:
+                broadcast(state)
+            except Exception:  # noqa: BLE001 - the banner is not worth a crash
+                pass
+
+    def _notify_in_background(self, state: dict) -> None:
+        try:
+            status = _status_safe(self)
+            port = int(status.get("chrome_port") or 0)
+            profile_dir = status.get("chrome_profile_dir") or ""
+        except Exception:  # noqa: BLE001
+            port, profile_dir = 0, ""
+        publisher = state.get("publisher") or "unknown"
+        count = int(state.get("count") or 0)
+        title = "需要人工处理 · %s" % publisher
+        message = ("%d 篇需要人工处理（%s）%s"
+                   % (count, state.get("reason") or "unknown",
+                      ("\n" + state["message"]) if state.get("message") else ""))
+
+        def _run() -> None:
+            try:
+                self.notifier(title, message, port=port, profile_dir=profile_dir,
+                              focus_chrome=True)
+            except Exception:  # noqa: BLE001 - a muted toast must never surface as an error
+                pass
+
+        threading.Thread(target=_run, name="stage3-notify", daemon=True).start()
+
     # -- handlers ----------------------------------------------------------
 
     async def unresolved(self, request: web.Request) -> web.Response:
@@ -479,7 +801,9 @@ class Stage3Bridge:
                       "library_id": collected["library_id"],
                       "unresolved_count": collected["unresolved_count"],
                       "total_items": collected["total_items"],
+                      "publisher_groups": collected.get("publisher_groups", []),
                       "items": collected["items"],
+                      "attention": self.attention_snapshot(),
                       **_status_safe(self)})
 
     async def export(self, request: web.Request) -> web.Response:
@@ -555,6 +879,52 @@ class Stage3Bridge:
                           "port": port, "waited_ms": waited, **plan.as_dict()}, 500)
         return _json({"ok": True, "already_running": False, "port": port,
                       "ready": ready, "waited_ms": waited, **plan.as_dict()})
+
+    async def focus_chrome(self, request: web.Request) -> web.Response:
+        status = _status_safe(self)
+        port = int(status["chrome_port"])
+        if port in FORBIDDEN_CHROME_PORTS:  # pragma: no cover - _chrome_port rewrites it
+            return _json({"ok": False, "error": "E_CHROME_PORT_FORBIDDEN", "port": port}, 400)
+        profile_dir = Path(status["chrome_profile_dir"] or self.root)
+        try:
+            info = await asyncio.to_thread(self.focus, port, profile_dir)
+        except BridgeInputError as exc:
+            code = 404 if exc.code == "E_CHROME_WINDOW_NOT_FOUND" else 400
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail,
+                          "port": port}, code)
+        except (OSError, RuntimeError) as exc:  # pragma: no cover - defensive
+            return _json({"ok": False, "error": "E_CHROME_FOCUS", "detail": str(exc),
+                          "port": port}, 500)
+        payload = {"ok": True, "port": port}
+        payload.update(info or {})
+        return _json(payload)
+
+    async def notify(self, request: web.Request) -> web.Response:
+        """Explicit toast (the settings-page test button). Text is clipped, never logged."""
+        try:
+            payload = await _read_json(request)
+        except BridgeInputError as exc:
+            return _json({"ok": False, "error": exc.code}, 400)
+        title = _clip(payload.get("title") or "LiteratureManager", MAX_NOTIFY_TITLE)
+        message = _clip(payload.get("message") or "", MAX_NOTIFY_MESSAGE)
+        kind = _clip(payload.get("kind") or "info", 20)
+        status = _status_safe(self)
+        port = int(status.get("chrome_port") or 0)
+        profile_dir = status.get("chrome_profile_dir") or ""
+        try:
+            await asyncio.to_thread(
+                self.notifier, title, message, port=port,
+                profile_dir=profile_dir, focus_chrome=False)
+        except Exception as exc:  # noqa: BLE001 - surface a stable code, not a traceback
+            return _json({"ok": False, "error": "E_NOTIFY_FAILED", "detail": str(exc)}, 500)
+        return _json({"ok": True, "sent": True, "kind": kind,
+                      "notifications_enabled": self._notifications_enabled()})
+
+    async def attention_get(self, request: web.Request) -> web.Response:
+        return _json({"ok": True, "attention": self.attention_snapshot()})
+
+    async def attention_clear(self, request: web.Request) -> web.Response:
+        return _json({"ok": True, "attention": self.clear_attention()})
 
     async def _await_ready(self, port: int, handle, timeout: float | None = None):
         """Poll the debug port until Chrome answers; never return before it does.
@@ -746,4 +1116,8 @@ def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     router.add_post("/api/stage3/export", bridge.export)
     router.add_post("/api/stage3/launch-chrome", bridge.launch_chrome)
     router.add_post("/api/stage3/import", bridge.import_staging)
+    router.add_post("/api/stage3/focus-chrome", bridge.focus_chrome)
+    router.add_post("/api/stage3/notify", bridge.notify)
+    router.add_get("/api/stage3/attention", bridge.attention_get)
+    router.add_post("/api/stage3/attention/clear", bridge.attention_clear)
     router.add_post("/api/terminal/sessions/{sid}/input", bridge.terminal_input)

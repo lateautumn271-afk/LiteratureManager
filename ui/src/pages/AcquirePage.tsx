@@ -5,8 +5,10 @@ import {
   Download,
   FileDown,
   Hammer,
+  Pin,
   Play,
   RefreshCw,
+  ShieldAlert,
   Square,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
@@ -83,6 +85,7 @@ export default function AcquirePage(props: Props) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [oneStep, setOneStep] = useState(0);
+  const [publisherFilter, setPublisherFilter] = useState("");
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
 
@@ -323,10 +326,44 @@ export default function AcquirePage(props: Props) {
     }
   }, [libraryId, allowSinglePage, loadStage3, loadStatus, onOverviewRefresh]);
 
+  const focusChrome = useCallback(async () => {
+    setBusy("focus");
+    setError("");
+    try {
+      const payload = await api.post<{ ok: boolean; pid?: number; title?: string }>(
+        "/api/stage3/focus-chrome",
+        {},
+      );
+      onNotice(payload.title ? `已置顶 · ${payload.title}` : "已置顶 Campus Chrome");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "置顶失败");
+    } finally {
+      setBusy("");
+    }
+  }, [onNotice]);
+
+  const clearAttention = useCallback(async () => {
+    try {
+      await api.post("/api/stage3/attention/clear", {});
+      await loadStage3();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "清除提醒失败");
+    }
+  }, [loadStage3]);
+
   const percent = snapshot?.progress.percent ?? 0;
   const counts = snapshot?.counts ?? {};
   const items = useMemo(() => (snapshot?.items ?? []).slice(-80).reverse(), [snapshot]);
   const stage3Items = stage3?.items ?? [];
+  const publisherGroups = stage3?.publisher_groups ?? [];
+  const attention = stage3?.attention ?? null;
+  const visibleItems = useMemo(
+    () =>
+      publisherFilter
+        ? stage3Items.filter((item) => (item.publisher_hint ?? "unknown") === publisherFilter)
+        : stage3Items,
+    [stage3Items, publisherFilter],
+  );
   const activityLabel =
     busy === "chrome"
       ? `${oneStep ? `${oneStep}/3 ` : ""}启动 Chrome :${stage3?.chrome_port ?? 9333} 并等待就绪…`
@@ -503,9 +540,45 @@ export default function AcquirePage(props: Props) {
           ) : null}
         </div>
 
+        {attention?.active ? (
+          <div className="attention-bar" role="status">
+            <ShieldAlert size={14} className="attention-icon" />
+            <span className="attention-text">
+              <b>{attention.publisher}</b>
+              <span className="attention-meta">
+                {attention.count} 篇 · {attention.reason}
+              </span>
+              {attention.message ? (
+                <span className="attention-msg ellip" title={attention.message}>
+                  {attention.message}
+                </span>
+              ) : null}
+            </span>
+            <span className="spacer" />
+            <button className="btn" onClick={() => void focusChrome()}>
+              <Pin size={12} /> 置顶 Chrome
+            </button>
+            <button className="btn" onClick={() => void clearAttention()}>
+              已处理
+            </button>
+          </div>
+        ) : null}
+
         <div className="toolbar">
           <button className="btn" disabled={busy === "chrome"} onClick={() => void launchChrome()}>
             <Chrome size={13} /> 启动 Chrome
+          </button>
+          <button
+            className="btn"
+            disabled={busy === "focus" || !stage3?.chrome_running}
+            title={
+              stage3?.chrome_running
+                ? "把 Campus Chrome 窗口拉到最前"
+                : "Chrome 还没启动"
+            }
+            onClick={() => void focusChrome()}
+          >
+            <Pin size={13} /> 置顶 Chrome
           </button>
           <button className="btn" disabled={busy === "export"} onClick={() => void exportManifest()}>
             <FileDown size={13} /> 导出清单
@@ -541,7 +614,32 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : null}
 
-        {stage3Items.length ? (
+        {publisherGroups.length ? (
+          <div className="chips publisher-chips">
+            <button
+              className={`chip${publisherFilter ? "" : " is-active"}`}
+              onClick={() => setPublisherFilter("")}
+            >
+              全部
+              <span className="chip-n">{stage3Items.length}</span>
+            </button>
+            {publisherGroups.map((group) => (
+              <button
+                key={group.publisher_hint}
+                className={`chip${publisherFilter === group.publisher_hint ? " is-active" : ""}${
+                  group.tier === "low_friction" ? " is-low" : ""
+                }`}
+                title={group.tier === "low_friction" ? "一般无需人工验证" : "常需要登录或验证"}
+                onClick={() => setPublisherFilter(group.publisher_hint)}
+              >
+                {group.publisher_hint}
+                <span className="chip-n">{group.count}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        {visibleItems.length ? (
           <div className="table-wrap">
             <table className="table">
               <thead>
@@ -554,7 +652,7 @@ export default function AcquirePage(props: Props) {
                 </tr>
               </thead>
               <tbody>
-                {stage3Items.slice(0, 60).map((item, index) => (
+                {visibleItems.slice(0, 60).map((item, index) => (
                   <tr key={`${item.job_item_id}-${index}`}>
                     <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
                     <td className="c-status">
@@ -573,7 +671,9 @@ export default function AcquirePage(props: Props) {
             </table>
           </div>
         ) : (
-          <p className="empty-note">暂无未完成条目</p>
+          <p className="empty-note">
+            {publisherFilter ? "该出版商下没有未完成条目" : "暂无未完成条目"}
+          </p>
         )}
       </div>
             ),

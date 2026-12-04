@@ -497,10 +497,21 @@ class FrontendContracts(unittest.TestCase):
         self.assertIn("@container (min-width: 1400px)", self.css)
         self.assertNotIn("@media (max-width: 1020px)", self.css)
 
-    def test_settings_forms_are_centred_and_capped(self):
-        self.assertIn(".settings-content > .page", self.css)
-        self.assertIn("max-width: 1200px", self.css)
-        self.assertIn("margin-inline: auto", self.css)
+    def test_settings_forms_fill_the_pane_then_cap_on_very_wide_screens(self):
+        # V3.0-P4：设置页不再有 1200px 刚性上限，改为「全宽铺展 + 超宽屏舒适上限」。
+        start = self.css.index(".settings-content > .page {")
+        block = self.css[start:self.css.index("}", start)]
+        self.assertIn("width: 100%", block)
+        self.assertNotIn("max-width", block)
+        self.assertNotIn("max-width: 1200px", self.css)
+
+        # 舒适上限只由 1900px 的容器查询给出，且仍然居中。
+        wide = "@container (min-width: 1900px) {"
+        self.assertIn(wide, self.css)
+        wide_block = self.css[self.css.index(wide):]
+        wide_block = wide_block[:wide_block.index("}")]
+        self.assertIn("max-width: 1760px", wide_block)
+        self.assertIn("margin-inline: auto", wide_block)
 
     def test_grow_cards_release_the_fixed_table_cap(self):
         self.assertIn(".card.grow", self.css)

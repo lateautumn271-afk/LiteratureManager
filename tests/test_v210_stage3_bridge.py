@@ -168,7 +168,11 @@ class UnresolvedManifest(Base):
         payload = json.loads(out.read_text(encoding="utf-8"))
 
         dois = [item["doi"] for item in payload["items"]]
-        self.assertEqual(dois, ["10.1016/ghost.2", "10.1002/failed.3"])
+        # V3.0-P4 起清单按 (执行顺序, 出版商, DOI) 稳定排序：wiley 排在 elsevier 之前。
+        self.assertEqual(dois, ["10.1002/failed.3", "10.1016/ghost.2"])
+        self.assertEqual(payload["publisher_groups"],
+                         [{"publisher_hint": "wiley", "count": 1, "tier": "human_likely"},
+                          {"publisher_hint": "elsevier", "count": 1, "tier": "human_likely"}])
         self.assertEqual(summary["success_rows"], 1)
         self.assertEqual(summary["unresolved_count"], 2)
         self.assertEqual(payload["schema"], MANIFEST_SCHEMA)

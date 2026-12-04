@@ -43,6 +43,45 @@ PUBLISHER_PREFIXES = (
     (("10.1073/",), "pnas"),
 )
 
+#: Stage-3 的执行顺序：低摩擦出版商先跑，需要人工验证的置后。
+# 依据是"这一家会不会在下载中途弹登录/条款/人机验证"，不是学术声望——先让能自动
+# 完成的量跑满，再把人要介入的集中到最后，否则一次验证就能把整批卡死。
+PUBLISHER_FRICTION_TIER = {
+    "springer": "low_friction",
+    "nature": "low_friction",
+    "cup": "low_friction",
+    "rsc": "low_friction",
+    "ieee": "low_friction",
+    "aps": "low_friction",
+    "acm": "low_friction",
+    "oup": "low_friction",
+    "sage": "low_friction",
+    "iop": "low_friction",
+    "jstor": "low_friction",
+    "wiley": "human_likely",
+    "elsevier": "human_likely",
+    "pnas": "human_likely",
+    "taylor_francis": "human_likely",
+    "acs": "human_likely",
+    "science": "human_likely",
+    "unknown": "human_likely",
+}
+
+#: 稳定排序键：索引即优先级。不在表里的出版商排在已知项之后、``unknown`` 之前。
+PUBLISHER_EXECUTION_ORDER = tuple(PUBLISHER_FRICTION_TIER)
+
+
+def publisher_tier(hint: str | None) -> str:
+    return PUBLISHER_FRICTION_TIER.get(str(hint or "unknown"), "human_likely")
+
+
+def _execution_rank(hint: str) -> int:
+    try:
+        return PUBLISHER_EXECUTION_ORDER.index(hint)
+    except ValueError:
+        return PUBLISHER_EXECUTION_ORDER.index("unknown")
+
+
 # Windows 非法文件名字符：`\ / : * ? " < > |`。DOI 里的 `/` 是主要肇事者，
 # 统一替换成双下划线，且**可逆**（`10.1016/j.gep...` -> `10.1016__j.gep...`），
 # 入口桥因此可以靠文件名反推回 DOI 做第一优先匹配。
@@ -95,6 +134,31 @@ def _bib_year(bib: dict) -> int | None:
     return year
 
 
+def sort_unresolved(items: list) -> list:
+    """稳定排序：同一出版商聚在一起，低摩擦的排在前面。
+
+    三个键都参与比较，所以同一批数据每次导出的顺序完全一致（清单要能当证据核对）。
+    """
+    return sorted(items, key=lambda item: (
+        _execution_rank(item.get("publisher_hint") or "unknown"),
+        item.get("publisher_hint") or "unknown",
+        (item.get("doi") or "").lower(),
+        item.get("job_item_id") if item.get("job_item_id") is not None else 0,
+    ))
+
+
+def group_publishers(items: list) -> list:
+    """按已排序的清单产出 ``publisher_groups``（相邻同出版商合并）。"""
+    groups: list = []
+    for item in items:
+        hint = item.get("publisher_hint") or "unknown"
+        if groups and groups[-1]["publisher_hint"] == hint:
+            groups[-1]["count"] += 1
+            continue
+        groups.append({"publisher_hint": hint, "count": 1, "tier": publisher_tier(hint)})
+    return groups
+
+
 def collect_unresolved(db, job_id: int) -> dict:
     """作业里所有"尚未真正归档"的条目（内存版，不落盘）。
 
@@ -138,6 +202,9 @@ def collect_unresolved(db, job_id: int) -> dict:
             "suggested_filename": suggested_staging_filename(doi) if doi else None,
         })
 
+    items = sort_unresolved(items)
+    groups = group_publishers(items)
+
     return {
         "job_id": job_id,
         "library_id": library_id,
@@ -145,6 +212,7 @@ def collect_unresolved(db, job_id: int) -> dict:
         "unresolved_count": len(items),
         "success_rows": success_rows,
         "items": items,
+        "publisher_groups": groups,
     }
 
 
@@ -158,6 +226,7 @@ def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
         "library_id": collected["library_id"],
         "total_items": collected["total_items"],
         "unresolved_count": collected["unresolved_count"],
+        "publisher_groups": collected.get("publisher_groups", []),
         "items": collected["items"],
     }
     path = Path(output_path)
@@ -166,7 +235,8 @@ def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
     return {"job_id": job_id, "library_id": collected["library_id"], "format": "unresolved",
             "path": str(path), "total_items": collected["total_items"],
             "unresolved_count": collected["unresolved_count"],
-            "success_rows": collected["success_rows"]}
+            "success_rows": collected["success_rows"],
+            "publisher_groups": collected.get("publisher_groups", [])}
 
 
 def _safe(value) -> str:

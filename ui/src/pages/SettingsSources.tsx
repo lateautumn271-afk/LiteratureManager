@@ -123,6 +123,7 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
     <div className="page">
       {error ? <p className="hint-inline err">{error}</p> : null}
 
+      <div className="settings-sources-layout">
       <div className="card">
         <div className="card-head">
           <span className="card-title">来源</span>
@@ -201,7 +202,7 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
         </p>
       </div>
 
-      <div className="card">
+      <div className="card settings-sources-aside">
         <div className="card-head">
           <span className="card-title">运行配置</span>
           <span className="spacer" />
@@ -263,6 +264,7 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
             </span>
           </label>
         </div>
+      </div>
       </div>
     </div>
   );

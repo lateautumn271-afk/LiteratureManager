@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Bell,
   Compass,
   Download,
   Library,
@@ -21,6 +22,7 @@ import type {
   NavId,
   Overview,
   SettingsSection,
+  Stage3Attention,
   ThemesPayload,
   UiSettings,
 } from "./types";
@@ -47,6 +49,7 @@ function initialNav(): NavId {
 
 export default function App() {
   const [nav, setNav] = useState<NavId>(initialNav);
+  const [attention, setAttention] = useState<Stage3Attention | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [themes, setThemes] = useState<ThemesPayload | null>(null);
   const [settings, setSettings] = useState<UiSettings | null>(null);
@@ -212,6 +215,26 @@ export default function App() {
 
   // Live pages stay mounted: switching tabs must not drop a parsed list, a
   // selected work, or tear down the /ws/pipeline subscription.
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const payload = await api.get<{ ok: boolean; attention: Stage3Attention }>(
+          "/api/stage3/attention",
+        );
+        if (!cancelled) setAttention(payload.attention);
+      } catch {
+        /* the badge is cosmetic: never surface a poll failure */
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [nav]);
+
   const panes = (
     <>
       <div className="pane" hidden={nav !== "discover"}>
@@ -304,6 +327,16 @@ export default function App() {
             <span className="badge">{overview?.works ?? 0} 文献</span>
             <span className="badge">{overview?.files ?? 0} 文件</span>
             <span className="topbar-spacer" />
+            {attention?.active && nav !== "download" ? (
+              <button
+                className="attention-badge"
+                title={`${attention.publisher} 有 ${attention.count} 篇需要人工处理，点击前往`}
+                onClick={() => setNav("download")}
+              >
+                <Bell size={12} />
+                {attention.count ? `${attention.count} 篇待处理` : "需要人工处理"}
+              </button>
+            ) : null}
             <div className="topbar-actions">
               {status ? <span className="hint-inline">{status}</span> : null}
               <button
@@ -331,6 +364,7 @@ export default function App() {
             onRequestOpen={() => setTermOpen(true)}
             themeKey={themes?.active ?? "win11-system"}
             onNotice={setStatus}
+            onAttention={(next) => setAttention(next as Stage3Attention)}
           />
         </div>
       </div>

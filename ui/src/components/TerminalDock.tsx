@@ -19,6 +19,8 @@ interface DockProps {
   onRequestOpen: () => void;
   themeKey: string;
   onNotice: (text: string) => void;
+  /** Stage-3 的 [LM_ATTENTION] 事件：WebSocket 直推，无需轮询。 */
+  onAttention?: (attention: unknown) => void;
 }
 
 interface Tab {
@@ -56,7 +58,8 @@ function clampSize(dock: Dock, value: number): number {
 }
 
 const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock(props, ref) {
-  const { open, dock, onDockChange, onClose, onRequestOpen, themeKey, onNotice } = props;
+  const { open, dock, onDockChange, onClose, onRequestOpen, themeKey, onNotice,
+    onAttention } = props;
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -366,6 +369,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
             sessionId={tab.id}
             visible={open && tab.id === activeId}
             themeKey={themeKey}
+            onAttention={onAttention}
           />
         ))}
       </div>
@@ -420,6 +424,7 @@ interface ViewProps {
   sessionId: string;
   visible: boolean;
   themeKey: string;
+  onAttention?: (attention: unknown) => void;
 }
 
 function terminalTheme(): Record<string, string> {
@@ -435,7 +440,7 @@ function terminalTheme(): Record<string, string> {
   };
 }
 
-function TerminalView({ sessionId, visible, themeKey }: ViewProps) {
+function TerminalView({ sessionId, visible, themeKey, onAttention }: ViewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -486,7 +491,12 @@ function TerminalView({ sessionId, visible, themeKey }: ViewProps) {
           type: string;
           data?: string;
           code?: number | null;
+          attention?: unknown;
         };
+        if (message.type === "attention" && message.attention) {
+          onAttention?.(message.attention);
+          return;
+        }
         if (message.type === "output" && message.data) term.write(message.data);
         if (message.type === "exit") {
           term.write("\r\n\x1b[2m[进程已退出]\x1b[0m\r\n");

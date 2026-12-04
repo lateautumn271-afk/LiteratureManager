@@ -55,7 +55,8 @@ class TerminalError(RuntimeError):
 class TerminalSession:
     """One ConPTY child plus its fan-out queues."""
 
-    def __init__(self, sid: str, preset: str, title: str, process, loop) -> None:
+    def __init__(self, sid: str, preset: str, title: str, process, loop,
+                 on_output=None) -> None:
         self.id = sid
         self.preset = preset
         self.title = title
@@ -64,6 +65,7 @@ class TerminalSession:
         self._subscribers: set[asyncio.Queue] = set()
         self._buffer: list[str] = []
         self._buffered = 0
+        self._on_output = on_output
         self.closed = False
         self.exit_code: int | None = None
         self._thread = threading.Thread(target=self._pump, name="pty-%s" % sid,
@@ -118,6 +120,28 @@ class TerminalSession:
         for queue in list(self._subscribers):
             try:
                 queue.put_nowait(chunk)
+            except asyncio.QueueFull:
+                pass
+        # An observer must never break the stream: a watcher that raises is a
+        # missing notification, not a dead terminal.
+        if self._on_output is not None:
+            try:
+                self._on_output(self.id, chunk)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def publish_event(self, event: dict) -> None:
+        """Push an out-of-band JSON event to this tab's WebSocket subscribers."""
+        try:
+            self._loop.call_soon_threadsafe(self._deliver_event, event)
+        except RuntimeError:
+            pass
+
+    def _deliver_event(self, event: dict) -> None:
+        payload = {"type": "attention", "attention": event}
+        for queue in list(self._subscribers):
+            try:
+                queue.put_nowait(payload)
             except asyncio.QueueFull:
                 pass
 
@@ -232,14 +256,35 @@ class TerminalManager:
     """Owns every live tab for one server instance."""
 
     def __init__(self, portable_root: Path | str, config: PortableConfig | None = None,
-                 *, spawn_factory=None) -> None:
+                 *, spawn_factory=None, output_observer=None) -> None:
         self.portable_root = Path(portable_root).expanduser().resolve()
         self.config = config or PortableConfig()
         self._sessions: dict[str, TerminalSession] = {}
         self._lock = threading.Lock()
         self._spawn = spawn_factory or self._default_spawn
+        self._observer = output_observer
         self._closed = False
         atexit.register(self.close_all)
+
+    def set_output_observer(self, observer) -> None:
+        """Watch every tab's output in-process (used by the Stage-3 attention detector)."""
+        self._observer = observer
+
+    def _observe_output(self, sid: str, chunk: str) -> None:
+        observer = self._observer
+        if observer is None:
+            return
+        try:
+            observer(sid, chunk)
+        except Exception:  # noqa: BLE001 - a watcher must never break the terminal
+            pass
+
+    def broadcast_event(self, event: dict) -> None:
+        """Push an out-of-band event (e.g. Stage-3 attention) to every open tab."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.publish_event(event)
 
     # -- presets -----------------------------------------------------------
 
@@ -258,6 +303,9 @@ class TerminalManager:
         if config_dir:
             env["CODEBUDDY_CONFIG_DIR"] = config_dir
         env.setdefault("TERM", "xterm-256color")
+        # Tells the in-terminal skill it is running under the GUI: the desktop
+        # toast is our job, so it must not raise a second system notification.
+        env["LITMAN_GUI_MANAGED"] = "1"
         return env
 
     def _plan(self, preset: str) -> tuple[list, Path, str | None]:
@@ -298,7 +346,8 @@ class TerminalManager:
         sid = uuid.uuid4().hex[:12]
         title = "CodeBuddy" if preset == "codebuddy" else "PowerShell"
         loop = asyncio.get_event_loop()
-        session = TerminalSession(sid, preset, title, process, loop)
+        session = TerminalSession(sid, preset, title, process, loop,
+                                  on_output=self._observe_output)
         if notice:
             session._buffer.append(notice)
             session._buffered += len(notice)

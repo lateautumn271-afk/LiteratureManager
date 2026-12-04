@@ -37,6 +37,7 @@ export interface UiSettings {
   codebuddy_config_dir: string;
   campus_lit_dir: string;
   campus_chrome_port: number;
+  ui_stage3_notifications: boolean;
 }
 
 export interface Health {
@@ -369,6 +370,23 @@ export interface Stage3Item {
   year?: number | null;
 }
 
+/** Stage-3 需要人工介入时的状态（浏览器下载回调 / 终端标记）。 */
+export interface Stage3Attention {
+  active: boolean;
+  publisher: string;
+  count: number;
+  reason: string;
+  message: string;
+  at: string;
+  sid: string;
+}
+
+export interface PublisherGroup {
+  publisher_hint: string;
+  count: number;
+  tier: string;
+}
+
 export interface Stage3Payload {
   ok: boolean;
   job_id: number | null;
@@ -376,6 +394,8 @@ export interface Stage3Payload {
   unresolved_count: number;
   total_items: number;
   items: Stage3Item[];
+  publisher_groups?: PublisherGroup[];
+  attention?: Stage3Attention;
   chrome_port: number;
   chrome_running: boolean;
   campus_lit_dir: string;

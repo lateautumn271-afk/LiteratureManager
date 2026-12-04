@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowLeft,
+  Bell,
   ChevronRight,
   CircleHelp,
   KeyRound,
@@ -9,6 +10,7 @@ import {
   Save,
   SlidersHorizontal,
 } from "lucide-react";
+import { api } from "../api";
 import SettingsSources from "./SettingsSources";
 import ThemePage from "./ThemePage";
 import type {
@@ -69,10 +71,16 @@ const HELP: Array<{ q: string; a: ReactNode }> = [
     q: "免费渠道下不到怎么办？",
     a: (
       <>
-        没下到的条目会进入「未完成清单」。点「启动 Chrome」打开专属浏览器，用校园网登录出版商网站；
-        再点「导出清单」拿到待补清单，点「一键补齐」把提示发到底部终端，或手动把 PDF 存进
-        <code>staging_browser</code> 文件夹（文件名照清单里的建议名）；最后点「批量校验归档」。
-        只有 1 页的残缺预览会被自动拦下，不算完成。
+        没下到的条目会按<b>出版商分组</b>整理好：Springer、Nature、IEEE 这类一般不会拦人的排在前面，
+        Wiley、Elsevier 这类常要登录的排在后面。点「启动 Chrome」打开专属浏览器，用校园网登录后
+        点「一键补齐」，剩下的交给终端自动跑。
+        <br />
+        <br />
+        跑到需要登录、同意条款或人机验证的条目时，它会<b>自动跳过</b>这一家、继续处理其它出版商，
+        并在 Windows 右下角弹一条提醒（也可以从「待核实与报告」的琥珀色提示条看到）。
+        想接着手工处理就点<b>「置顶 Chrome」</b>，把专属浏览器窗口拉到最前面自己点两下，
+        处理完回来点「已处理」即可。全部跑完点「批量校验归档」。只有 1 页的残缺预览会被自动拦下，
+        不算完成。
       </>
     ),
   },
@@ -139,6 +147,8 @@ export default function SettingsShell(props: Props) {
 
   const [draft, setDraft] = useState<Partial<UiSettings>>({});
   const [openHelp, setOpenHelp] = useState<string | null>(HELP[0].q);
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyStatus, setNotifyStatus] = useState("");
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -156,6 +166,24 @@ export default function SettingsShell(props: Props) {
 
   const set = <K extends keyof UiSettings>(key: K, next: UiSettings[K]) =>
     setDraft((current) => ({ ...current, [key]: next }));
+
+  const testNotify = async () => {
+    setNotifyBusy(true);
+    setNotifyStatus("");
+    try {
+      await api.post("/api/stage3/notify", {
+        title: "LiteratureManager",
+        message: "需要人工处理时，会像这样在右下角提醒你；点一下可置顶 Chrome。",
+        kind: "info",
+      });
+      setNotifyStatus("已发送，请看右下角");
+    } catch {
+      setNotifyStatus("发送失败");
+    } finally {
+      setNotifyBusy(false);
+      window.setTimeout(() => setNotifyStatus(""), 5000);
+    }
+  };
 
   const dirty = Object.keys(draft).length > 0;
   const title = useMemo(
@@ -237,7 +265,7 @@ export default function SettingsShell(props: Props) {
 
           {section === "general" ? (
             <div className="page">
-              <div className="grid-2">
+              <div className="settings-grid">
                 <div className="card">
                   <div className="card-head">
                     <span className="card-title">CodeBuddy</span>
@@ -304,6 +332,45 @@ export default function SettingsShell(props: Props) {
                     />
                     <span className="field-hint">1024 – 65535 · 仅本机</span>
                   </label>
+
+                  <div className="field">
+                    <span className="field-label">Stage-3 桌面提醒</span>
+                    <div className="field-row">
+                      <button
+                        className={`switch${
+                          value("ui_stage3_notifications") !== false ? " is-on" : ""
+                        }`}
+                        role="switch"
+                        aria-checked={value("ui_stage3_notifications") !== false}
+                        title="需要人工处理时在 Windows 右下角弹提醒"
+                        onClick={() =>
+                          set(
+                            "ui_stage3_notifications",
+                            value("ui_stage3_notifications") === false,
+                          )
+                        }
+                      >
+                        <span className="knob" />
+                      </button>
+                      <span className="hint-inline">
+                        {value("ui_stage3_notifications") !== false ? "已开启" : "已关闭"}
+                      </span>
+                      <span className="spacer" />
+                      <button
+                        className="btn"
+                        disabled={notifyBusy}
+                        onClick={() => void testNotify()}
+                      >
+                        <Bell size={13} /> 测试提醒
+                      </button>
+                      {notifyStatus ? (
+                        <span className="hint-inline">{notifyStatus}</span>
+                      ) : null}
+                    </div>
+                    <span className="field-hint">
+                      需要登录或人机验证时会自动跳过该出版商，并在右下角提醒（不会抢焦点）
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>

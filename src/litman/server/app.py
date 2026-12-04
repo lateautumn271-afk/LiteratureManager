@@ -42,6 +42,7 @@ UI_SETTING_KEYS = (
     "codebuddy_config_dir",
     "campus_lit_dir",
     "campus_chrome_port",
+    "ui_stage3_notifications",
 )
 
 GUARD = web.AppKey("guard", AccessGuard)
@@ -152,6 +153,12 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[TERMINALS] = terminals
     pipeline = pipeline_manager or PipelineManager(root, config=config)
     bridge = stage3_bridge or Stage3Bridge(root, terminal_manager=terminals)
+    # The bridge watches terminal output for [LM_ATTENTION] markers; wiring it
+    # here keeps the PTY layer free of any Stage-3 knowledge.
+    observer = getattr(bridge, "observe_terminal_output", None)
+    setter = getattr(terminals, "set_output_observer", None)
+    if callable(observer) and callable(setter):
+        setter(observer)
 
     r = app.router
     r.add_get("/api/health", _health)
@@ -386,6 +393,10 @@ async def _ws_terminal(request: web.Request) -> web.StreamResponse:
                     await ws.send_json({"type": "exit", "code": session.exit_code})
                     await ws.close()
                     return
+                if isinstance(chunk, dict):
+                    # Out-of-band event queued by TerminalSession.publish_event.
+                    await ws.send_json(chunk)
+                    continue
                 await ws.send_json({"type": "output", "data": chunk})
         except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
             return

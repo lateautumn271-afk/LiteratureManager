@@ -231,6 +231,26 @@ def normalize_chrome_port(value) -> int:
     return port
 
 
+def _truthy_bool(value, default: bool) -> bool:
+    """Lenient on purpose: settings.json is hand-editable.
+
+    Only a recognised "off" turns the feature off — a typo must not silently
+    disable the notification the user is relying on.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().casefold()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 @dataclass
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
@@ -255,6 +275,8 @@ class PortableConfig:
     codebuddy_config_dir: str = DEFAULT_CODEBUDDY_CONFIG_DIR
     campus_lit_dir: str = DEFAULT_CAMPUS_LIT_DIR
     campus_chrome_port: int = DEFAULT_CAMPUS_CHROME_PORT
+    # V3.0-P4：Stage-3 需要人工处理时弹 Windows 通知。默认开，可随时关掉。
+    ui_stage3_notifications: bool = True
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -275,6 +297,9 @@ class PortableConfig:
         self.ui_theme = normalize_ui_theme(self.ui_theme)
         self.ui_terminal_dock = normalize_ui_terminal_dock(self.ui_terminal_dock)
         self.campus_chrome_port = normalize_chrome_port(self.campus_chrome_port)
+        # A JSON true/"true"/1 all mean the same thing; anything unrecognisable
+        # falls back to the default (on) rather than silently disabling alerts.
+        self.ui_stage3_notifications = _truthy_bool(self.ui_stage3_notifications, True)
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
 
@@ -314,6 +339,7 @@ class PortableConfig:
             "codebuddy_config_dir": self.codebuddy_config_dir,
             "campus_lit_dir": self.campus_lit_dir,
             "campus_chrome_port": self.campus_chrome_port,
+            "ui_stage3_notifications": bool(self.ui_stage3_notifications),
         }
 
     @classmethod
@@ -339,6 +365,7 @@ class PortableConfig:
             codebuddy_config_dir=data.get("codebuddy_config_dir", DEFAULT_CODEBUDDY_CONFIG_DIR),
             campus_lit_dir=data.get("campus_lit_dir", DEFAULT_CAMPUS_LIT_DIR),
             campus_chrome_port=data.get("campus_chrome_port", DEFAULT_CAMPUS_CHROME_PORT),
+            ui_stage3_notifications=data.get("ui_stage3_notifications", True),
         )
 
 

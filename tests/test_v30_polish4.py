@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
@@ -36,6 +37,7 @@ from litman.portable import (  # noqa: E402
 from litman.reporting import exporter  # noqa: E402
 from litman.server import app as server_app  # noqa: E402
 from litman.server.pty_manager import TerminalManager, TerminalSession  # noqa: E402
+from litman.server import stage3_bridge  # noqa: E402
 from litman.server.stage3_bridge import (  # noqa: E402
     ATTENTION_COOLDOWN,
     BridgeInputError,
@@ -260,6 +262,118 @@ class AttentionParsing(unittest.TestCase):
         parsed = parse_attention_line("[LM_ATTENTION] publisher=wiley\x07 count=2 | a\x00b")
         self.assertEqual(parsed["publisher"], "wiley")
         self.assertNotIn("\x00", parsed["message"])
+
+    def test_a_multi_publisher_list_is_not_chopped_at_forty(self):
+        # 真实场景：一次提醒同时点名 5 家出版商，40 字符会切成半个名字。
+        line = ("[LM_ATTENTION] publisher=elsevier,science,taylor_francis,wiley,acs "
+                "count=5 reason=captcha | 5 篇卡在验证")
+        parsed = parse_attention_line(line)
+        self.assertEqual(parsed["publisher"],
+                         "elsevier,science,taylor_francis,wiley,acs")
+        self.assertEqual(parsed["count"], 5)
+
+    def test_the_publisher_ceiling_is_now_eighty(self):
+        parsed = parse_attention_line("[LM_ATTENTION] publisher=%s count=1" % ("p" * 200))
+        self.assertEqual(len(parsed["publisher"]), 80)
+        # reason 没动，仍然是 40。
+        parsed = parse_attention_line("[LM_ATTENTION] reason=%s count=1" % ("r" * 200))
+        self.assertEqual(len(parsed["reason"]), 40)
+
+
+class TrayNotification(unittest.TestCase):
+    """右下角提醒的三个桌面边界：空白文案、点击目标、脚本里的 P/Invoke。
+
+    全程不创建进程、不显示托盘图标：``subprocess.Popen`` 与两个 Win32 查询
+    都被替换掉，只检查真正会交给 PowerShell 的那份 env 与脚本正文。
+    """
+
+    PORT = 9333
+    PID = 4242
+    HWND = 0x1A2B
+
+    def _spawn(self, *, port=None, focus_chrome=False, message="有 3 篇要处理",
+               pid="default", window="default"):
+        captured: dict = {}
+
+        class _FakeProc:
+            pid = 0
+
+        def _fake_popen(args, **kwargs):
+            captured["args"] = list(args)
+            captured["env"] = dict(kwargs.get("env") or {})
+            return _FakeProc()
+
+        resolved_pid = self.PID if pid == "default" else pid
+        resolved_window = (self.HWND, "Campus Chrome") if window == "default" else window
+        with mock.patch.object(stage3_bridge.subprocess, "Popen", _fake_popen), \
+                mock.patch.object(stage3_bridge, "_tcp_listener_pid",
+                                  lambda p: resolved_pid), \
+                mock.patch.object(stage3_bridge, "_main_window",
+                                  lambda p: resolved_window):
+            stage3_bridge._default_notify(
+                "LanguageManager", message,
+                port=self.PORT if port is None else port,
+                focus_chrome=focus_chrome)
+        return captured
+
+    def test_an_empty_message_never_reaches_showballoontip(self):
+        # BalloonTipText 为空字符串时 WinForms 直接抛异常，提醒会彻底消失。
+        for blank in ("", "   ", "\x00\x07"):
+            captured = self._spawn(focus_chrome=False, message=blank)
+            self.assertEqual(captured["env"]["LM_NOTIFY_MESSAGE"],
+                             "请查看 LiteratureManager", repr(blank))
+
+    def test_a_long_message_is_still_clipped(self):
+        captured = self._spawn(focus_chrome=False, message="问" * 900)
+        self.assertEqual(len(captured["env"]["LM_NOTIFY_MESSAGE"]), 400)
+
+    def test_clicking_the_toast_targets_the_window_handle(self):
+        captured = self._spawn(focus_chrome=True)
+        self.assertEqual(captured["env"]["LM_NOTIFY_PID"], str(self.PID))
+        self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], str(self.HWND))
+
+    def test_a_plain_toast_has_no_window_target(self):
+        captured = self._spawn(focus_chrome=False)
+        self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], "")
+
+    def test_a_missing_window_still_shows_the_toast(self):
+        captured = self._spawn(focus_chrome=True, window=None)
+        self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], "")
+        self.assertTrue(captured["args"], "没有窗口也照样要弹提醒")
+        self.assertEqual(captured["env"]["LM_NOTIFY_MESSAGE"], "有 3 篇要处理")
+
+    def test_a_missing_port_never_crashes(self):
+        captured = self._spawn(port=0, focus_chrome=True)
+        self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], "")
+
+    def test_unresolvable_port_still_shows_the_toast(self):
+        captured = self._spawn(focus_chrome=True, pid=None)
+        self.assertEqual(captured["env"]["LM_NOTIFY_PID"], "")
+        self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], "")
+        self.assertTrue(captured["args"])
+
+    def test_the_script_restores_a_minimised_window_with_win32(self):
+        script = stage3_bridge._NOTIFY_SCRIPT
+        # 目标窗口经环境变量传入，绝不拼进脚本正文。
+        self.assertIn("$env:LM_NOTIFY_HWND", script)
+        self.assertIn("Add-Type -TypeDefinition", script)
+        # 点击后先用 SW_RESTORE(9) 还原，再抬到最前。
+        self.assertIn("ShowWindow($h, 9)", script)
+        self.assertIn("AllowSetForegroundWindow(-1)", script)
+        self.assertIn("BringWindowToTop($h)", script)
+        self.assertIn("SetForegroundWindow($h)", script)
+        # Microsoft.VisualBasic 的 AppActivate 需要额外程序集、也还原不了最小化窗口。
+        self.assertNotIn("Interaction]::AppActivate", script)
+        self.assertNotIn("Add-Type -AssemblyName Microsoft.VisualBasic", script)
+
+    def test_the_script_still_disposes_the_tray_icon(self):
+        script = stage3_bridge._NOTIFY_SCRIPT
+        self.assertIn("$notify.Dispose()", script)
+        self.assertIn("$notify.Visible = $false", script)
+
+    def test_the_hwnd_is_passed_as_a_64_bit_handle(self):
+        # 64 位 HWND 不保证落在 Int32 范围内，脚本侧必须按 int64 解析。
+        self.assertIn("[IntPtr][int64]$env:LM_NOTIFY_HWND", stage3_bridge._NOTIFY_SCRIPT)
 
 
 class _Recorder:

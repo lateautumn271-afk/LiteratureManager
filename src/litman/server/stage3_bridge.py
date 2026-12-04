@@ -397,7 +397,9 @@ def parse_attention_line(line: str) -> dict | None:
     except (TypeError, ValueError):
         count = 0
     return {
-        "publisher": _clip(fields.get("publisher", ""), 40) or "unknown",
+        # 80 而不是 40：多出版商列表（elsevier,science,taylor_francis,wiley,acs）
+        # 会被 40 一刀截断，剩下半个出版商名字比不显示更糟。
+        "publisher": _clip(fields.get("publisher", ""), 80) or "unknown",
         "count": count,
         "reason": _clip(fields.get("reason", ""), 40) or "unknown",
         "message": _clip(tail, MAX_NOTIFY_MESSAGE),
@@ -528,18 +530,45 @@ def _default_focus_chrome(port: int, profile_dir=None) -> dict:
 _NOTIFY_SCRIPT = r"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+$script:hwnd = [IntPtr]::Zero
+if ($env:LM_NOTIFY_HWND) {
+  # int64：HWND 在 64 位上不保证落在 Int32 范围里。
+  try { $script:hwnd = [IntPtr][int64]$env:LM_NOTIFY_HWND } catch { $script:hwnd = [IntPtr]::Zero }
+}
+# 只有真的存在目标窗口时才编译 P/Invoke，避免每次弹提醒都白付一次编译成本。
+# 不用 Microsoft.VisualBasic 的 AppActivate：它无法还原最小化的窗口。
+if ($script:hwnd -ne [IntPtr]::Zero) {
+  try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LmNotifyWin {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+'@
+  } catch { }
+}
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Information
 $notify.BalloonTipTitle = $env:LM_NOTIFY_TITLE
 $notify.BalloonTipText = $env:LM_NOTIFY_MESSAGE
 $notify.Visible = $true
 $script:clicked = $false
-if ($env:LM_NOTIFY_PID) {
-  $notify.add_BalloonTipClicked({
-    $script:clicked = $true
-    try { [Microsoft.VisualBasic.Interaction]::AppActivate([int]$env:LM_NOTIFY_PID) } catch { }
-  })
-}
+$notify.add_BalloonTipClicked({
+  $script:clicked = $true
+  $h = $script:hwnd
+  if ($h -ne [IntPtr]::Zero -and ('LmNotifyWin' -as [type])) {
+    try {
+      [LmNotifyWin]::ShowWindow($h, 9) | Out-Null
+      [LmNotifyWin]::AllowSetForegroundWindow(-1) | Out-Null
+      [LmNotifyWin]::BringWindowToTop($h) | Out-Null
+      [LmNotifyWin]::SetForegroundWindow($h) | Out-Null
+    } catch { }
+  }
+})
 $notify.ShowBalloonTip(8000)
 $deadline = (Get-Date).AddSeconds(12)
 while (-not $script:clicked -and (Get-Date) -lt $deadline) {
@@ -559,20 +588,34 @@ def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None
     PowerShell source: a publisher name is data, not code. The helper waits at
     most 12 s and always disposes the tray icon, so a failed click cannot leave
     a ghost icon behind.
+
+    When ``focus_chrome`` is set we resolve the *window handle* up front (same
+    port -> PID -> main window chain the explicit "bring Chrome forward" button
+    uses) and hand it over as ``LM_NOTIFY_HWND``. Clicking then restores and
+    raises that exact window, including a minimised one.
     """
     if os.name != "nt":
         return None
     exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     env = dict(os.environ)
     env["LM_NOTIFY_TITLE"] = _clip(title, MAX_NOTIFY_TITLE) or "LiteratureManager"
-    env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE)
+    # 空字符串会让 ShowBalloonTip 直接抛异常，必须兜底成一句人话。
+    env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE) or "请查看 LiteratureManager"
     env["LM_NOTIFY_PID"] = ""
+    env["LM_NOTIFY_HWND"] = ""
     if focus_chrome and port:
         try:
             pid = _tcp_listener_pid(int(port))
         except Exception:  # noqa: BLE001 - a toast without a click target is still useful
             pid = None
-        env["LM_NOTIFY_PID"] = str(pid or "")
+        if pid is not None:
+            env["LM_NOTIFY_PID"] = str(pid)
+            try:
+                window = _main_window(pid)
+            except Exception:  # noqa: BLE001
+                window = None
+            if window is not None:
+                env["LM_NOTIFY_HWND"] = str(int(window[0]))
     return subprocess.Popen(
         [exe, "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", _NOTIFY_SCRIPT],
         env=env, creationflags=_windows_creation_flags(),

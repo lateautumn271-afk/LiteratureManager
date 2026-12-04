@@ -1,0 +1,514 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  FileSearch,
+  FolderOpen,
+  ListChecks,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
+import { api } from "../api";
+import type {
+  LibraryEntry,
+  LibraryWork,
+  LibraryWorksPayload,
+  PlanPayload,
+} from "../types";
+
+interface Props {
+  onChanged: () => void;
+  onNotice: (text: string) => void;
+}
+
+const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
+
+function sha12(value: string): string {
+  return value.slice(0, 12);
+}
+
+export default function LibraryPage({ onChanged, onNotice }: Props) {
+  const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
+  const [libId, setLibId] = useState("");
+  const [data, setData] = useState<LibraryWorksPayload | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [query, setQuery] = useState("");
+  const [debounced, setDebounced] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [register, setRegister] = useState(false);
+  const [regName, setRegName] = useState("");
+  const [regPath, setRegPath] = useState("");
+  const [recursive, setRecursive] = useState(false);
+  const [plan, setPlan] = useState<PlanPayload | null>(null);
+  const [planBusy, setPlanBusy] = useState(false);
+  const [applyOpen, setApplyOpen] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+
+  const loadLibraries = useCallback(async (select?: string) => {
+    const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>("/api/libraries");
+    const list = payload.libraries ?? [];
+    setLibraries(list);
+    setLibId((current) => {
+      const wanted = select ?? current;
+      if (list.some((item) => item.id === wanted)) return wanted;
+      return list[0]?.id ?? "";
+    });
+  }, []);
+
+  const loadWorks = useCallback(async () => {
+    if (!libId) {
+      setData(null);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ limit: "300" });
+      if (debounced) params.set("q", debounced);
+      const payload = await api.get<LibraryWorksPayload>(
+        `/api/libraries/${encodeURIComponent(libId)}/works?${params.toString()}`,
+      );
+      setData(payload);
+      setSelectedId((current) =>
+        payload.items.some((item) => item.work_id === current)
+          ? current
+          : payload.items[0]?.work_id ?? null,
+      );
+    } catch (caught) {
+      setData(null);
+      setError(caught instanceof Error ? caught.message : "读取失败");
+    } finally {
+      setBusy(false);
+    }
+  }, [libId, debounced]);
+
+  useEffect(() => {
+    void loadLibraries().catch((caught) =>
+      setError(caught instanceof Error ? caught.message : "读取库失败"),
+    );
+  }, [loadLibraries]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(query.trim()), 260);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    void loadWorks();
+  }, [loadWorks]);
+
+  const selected: LibraryWork | null = useMemo(
+    () => data?.items.find((item) => item.work_id === selectedId) ?? null,
+    [data, selectedId],
+  );
+
+  const registerLibrary = useCallback(async () => {
+    if (!regName.trim() || !regPath.trim()) {
+      setError("名称与路径必填");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const payload = await api.post<{ ok: boolean; library: LibraryEntry }>("/api/libraries", {
+        name: regName.trim(),
+        path: regPath.trim(),
+      });
+      setRegName("");
+      setRegPath("");
+      setRegister(false);
+      await loadLibraries(payload.library.id);
+      onChanged();
+      onNotice(`已登记 · ${payload.library.name}`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "登记失败");
+    } finally {
+      setBusy(false);
+    }
+  }, [regName, regPath, loadLibraries, onChanged, onNotice]);
+
+  const openFile = useCallback(
+    async (relPath: string) => {
+      try {
+        await api.post(`/api/libraries/${encodeURIComponent(libId)}/open-file`, {
+          rel_path: relPath,
+        });
+        onNotice("已打开");
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "打开失败");
+      }
+    },
+    [libId, onNotice],
+  );
+
+  const makePlan = useCallback(
+    async (kind: "dedup" | "organize") => {
+      if (!libId) return;
+      setPlanBusy(true);
+      setError("");
+      try {
+        const payload = await api.post<PlanPayload>(
+          `/api/libraries/${encodeURIComponent(libId)}/plan`,
+          { kind, recursive },
+        );
+        setPlan(payload);
+        setApplyOpen(false);
+        setConfirmed(false);
+        onNotice(payload.summary.total ? `${KIND_LABEL[kind]} · ${payload.summary.total} 项` : "无动作");
+      } catch (caught) {
+        setPlan(null);
+        setError(caught instanceof Error ? caught.message : "生成计划失败");
+      } finally {
+        setPlanBusy(false);
+      }
+    },
+    [libId, recursive, onNotice],
+  );
+
+  const applyPlan = useCallback(async () => {
+    if (!plan || !confirmed) return;
+    setBusy(true);
+    setError("");
+    try {
+      const summary = `${KIND_LABEL[plan.kind] ?? plan.kind} · ${plan.summary.total} 项 · ${sha12(plan.plan_sha256)}`;
+      const payload = await api.post<{ ok: boolean; count: number }>(
+        `/api/libraries/${encodeURIComponent(libId)}/apply`,
+        { plan_sha256: plan.plan_sha256, confirm_summary: summary },
+      );
+      setPlan(null);
+      setApplyOpen(false);
+      setConfirmed(false);
+      onNotice(`已执行 · ${payload.count} 项`);
+      await loadWorks();
+      onChanged();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "执行失败");
+    } finally {
+      setBusy(false);
+    }
+  }, [plan, confirmed, libId, loadWorks, onChanged, onNotice]);
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h2 className="page-title">文献库</h2>
+        <span className="badge accent">{libraries.length} 库</span>
+        <span className="badge">{data?.counts.works ?? 0} 文献</span>
+        <span className="badge">{data?.counts.files ?? 0} 文件</span>
+        {data?.counts.missing ? (
+          <span className="badge warn">{data.counts.missing} 缺文件</span>
+        ) : null}
+        <span className="spacer" />
+        {error ? <span className="hint-inline err">{error}</span> : null}
+      </div>
+
+      <div className="card tight">
+        <div className="toolbar">
+          <select
+            className="input select"
+            value={libId}
+            onChange={(event) => {
+              setLibId(event.target.value);
+              setPlan(null);
+            }}
+            title="选择库"
+          >
+            {libraries.length === 0 ? <option value="">未登记</option> : null}
+            {libraries.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}
+              </option>
+            ))}
+          </select>
+          <label className="search">
+            <Search size={13} />
+            <input
+              className="input bare"
+              placeholder="DOI / 标题 / 作者 / 年份 / 文件名"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <button className="icon-btn" title="刷新" onClick={() => void loadWorks()} disabled={busy}>
+            <RefreshCw size={15} />
+          </button>
+          <span className="spacer" />
+          <button
+            className={`btn${register ? " subtle" : ""}`}
+            onClick={() => setRegister((current) => !current)}
+          >
+            <Plus size={13} /> 登记库
+          </button>
+        </div>
+        {register ? (
+          <div className="toolbar">
+            <input
+              className="input"
+              placeholder="名称"
+              value={regName}
+              onChange={(event) => setRegName(event.target.value)}
+            />
+            <input
+              className="input wide"
+              placeholder="本地路径"
+              value={regPath}
+              spellCheck={false}
+              onChange={(event) => setRegPath(event.target.value)}
+            />
+            <button className="btn primary" disabled={busy} onClick={() => void registerLibrary()}>
+              登记
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="split">
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">文献</span>
+            <span className="badge">{data?.total ?? 0}</span>
+            <span className="spacer" />
+            {planBusy ? <span className="hint-inline">生成中</span> : null}
+          </div>
+          <div className="table-wrap tall">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>DOI</th>
+                  <th>标题</th>
+                  <th className="c-author">作者</th>
+                  <th className="c-year">年</th>
+                  <th className="c-files">文件</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data?.items ?? []).map((item) => {
+                  const present = item.files.filter((file) => file.exists).length;
+                  return (
+                    <tr
+                      key={item.work_id}
+                      className={`is-clickable${item.work_id === selectedId ? " is-selected" : ""}`}
+                      onClick={() => setSelectedId(item.work_id)}
+                    >
+                      <td className="mono ellip" title={item.doi ?? ""}>
+                        {item.doi ?? "—"}
+                      </td>
+                      <td className="ellip" title={item.title ?? ""}>
+                        {item.title || "—"}
+                      </td>
+                      <td className="ellip c-author">{item.first_author_family || "—"}</td>
+                      <td className="c-year">{item.year ?? ""}</td>
+                      <td className="c-files">
+                        <span className={`badge${present ? " ok" : " warn"}`}>
+                          {present}/{item.files.length}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {libId && (data?.items.length ?? 0) === 0 ? (
+              <p className="empty-note">{busy ? "读取中" : "无匹配文献"}</p>
+            ) : null}
+            {!libId ? <p className="empty-note">先登记一个库</p> : null}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">详情</span>
+            <span className="spacer" />
+            {selected?.files[0]?.exists ? (
+              <button
+                className="btn subtle"
+                onClick={() => void openFile(selected.files[0].rel_path)}
+              >
+                <FolderOpen size={13} /> 打开 PDF
+              </button>
+            ) : null}
+          </div>
+          {selected ? (
+            <>
+              <dl className="detail">
+                <dt>标题</dt>
+                <dd>{selected.title || "—"}</dd>
+                <dt>作者</dt>
+                <dd>{selected.authors.length ? selected.authors.join(", ") : "—"}</dd>
+                <dt>年份</dt>
+                <dd className="mono">{selected.year ?? "—"}</dd>
+                <dt>期刊</dt>
+                <dd>{selected.journal || "—"}</dd>
+                <dt>DOI</dt>
+                <dd className="mono">{selected.doi ?? "—"}</dd>
+                <dt>类型</dt>
+                <dd>{selected.kind}</dd>
+              </dl>
+              <div className="files">
+                {selected.files.map((file) => (
+                  <div key={file.file_id} className="file-row">
+                    <span className={`dot ${file.exists ? "ok" : "err"}`} />
+                    <span className="mono ellip" title={file.rel_path}>
+                      {file.rel_path}
+                    </span>
+                    <span className="spacer" />
+                    <span className="badge">{file.validation_status}</span>
+                    {file.is_primary ? <span className="badge accent">主</span> : null}
+                    <button
+                      className="icon-btn"
+                      title="打开"
+                      disabled={!file.exists}
+                      onClick={() => void openFile(file.rel_path)}
+                    >
+                      <FolderOpen size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <p className="empty-note">选择一行</p>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">维护</span>
+          <span className="spacer" />
+          <label className="toggle" title="整理时包含子目录">
+            <input
+              type="checkbox"
+              checked={recursive}
+              onChange={(event) => setRecursive(event.target.checked)}
+            />
+            递归
+          </label>
+          <button
+            className="btn"
+            disabled={!libId || planBusy}
+            onClick={() => void makePlan("dedup")}
+          >
+            <Trash2 size={13} /> 去重计划
+          </button>
+          <button
+            className="btn"
+            disabled={!libId || planBusy}
+            onClick={() => void makePlan("organize")}
+          >
+            <ListChecks size={13} /> 整理计划
+          </button>
+        </div>
+
+        {plan ? (
+          <>
+            <div className="toolbar">
+              <span className="badge accent">{KIND_LABEL[plan.kind] ?? plan.kind}</span>
+              <span className="badge">{plan.summary.total} 动作</span>
+              <span className="badge mono" title={plan.plan_sha256}>
+                {sha12(plan.plan_sha256)}
+              </span>
+              {plan.summary.bytes ? (
+                <span className="badge">{(plan.summary.bytes / 1048576).toFixed(1)} MiB</span>
+              ) : null}
+              {plan.review_required.length ? (
+                <span className="badge warn">{plan.review_required.length} 需人工</span>
+              ) : null}
+              <span className="spacer" />
+              <button className="btn" onClick={() => setPlan(null)}>
+                放弃
+              </button>
+              <button
+                className="btn primary"
+                disabled={!plan.summary.total}
+                onClick={() => setApplyOpen(true)}
+              >
+                <FileSearch size={13} /> 审批并执行
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th className="c-op">动作</th>
+                    <th>源</th>
+                    <th>目标</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plan.actions.map((action, index) => (
+                    <tr key={`${action.source_path}-${index}`}>
+                      <td className="c-op">
+                        <span className={`badge${action.op_type === "DELETE" ? " warn" : ""}`}>
+                          {action.op_type}
+                        </span>
+                      </td>
+                      <td className="mono ellip" title={action.source_path}>
+                        {action.source_path}
+                      </td>
+                      <td className="mono ellip" title={action.target_path ?? ""}>
+                        {action.target_path ?? "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {plan.actions.length === 0 ? <p className="empty-note">无动作</p> : null}
+            </div>
+          </>
+        ) : (
+          <p className="empty-note">生成计划只读，不改动文件</p>
+        )}
+      </div>
+
+      {applyOpen && plan ? (
+        <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>
+          <div className="modal" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="card-head">
+              <span className="card-title">审批执行</span>
+              <span className="badge warn">ADR-0003</span>
+              <span className="spacer" />
+              <span className="badge mono">{sha12(plan.plan_sha256)}</span>
+            </div>
+            <dl className="detail">
+              <dt>类型</dt>
+              <dd>{KIND_LABEL[plan.kind] ?? plan.kind}</dd>
+              <dt>动作</dt>
+              <dd className="mono">{plan.summary.total}</dd>
+              <dt>分布</dt>
+              <dd className="mono">
+                {Object.entries(plan.summary.by_type ?? {})
+                  .filter(([, count]) => count)
+                  .map(([name, count]) => `${name} ${count}`)
+                  .join(" · ") || "—"}
+              </dd>
+              <dt>影响</dt>
+              <dd>
+                {plan.kind === "dedup" ? "删除重复副本" : "移动并重命名"}
+                {plan.summary.bytes ? ` · ${(plan.summary.bytes / 1048576).toFixed(1)} MiB` : ""}
+              </dd>
+            </dl>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+              />
+              已核对动作列表
+            </label>
+            <div className="toolbar">
+              <span className="spacer" />
+              <button className="btn" onClick={() => setApplyOpen(false)}>
+                取消
+              </button>
+              <button className="btn primary" disabled={!confirmed || busy} onClick={() => void applyPlan()}>
+                确认审批并执行
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

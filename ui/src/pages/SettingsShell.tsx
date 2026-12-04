@@ -9,6 +9,7 @@ import {
   Save,
   SlidersHorizontal,
 } from "lucide-react";
+import SettingsSources from "./SettingsSources";
 import ThemePage from "./ThemePage";
 import type {
   Health,
@@ -32,6 +33,8 @@ interface Props {
   onTemplate: () => void;
   onOpenDir: () => void;
   onSave: (patch: Partial<UiSettings>) => void;
+  onNotice: (text: string) => void;
+  onBusy: (busy: boolean) => void;
 }
 
 const SECTIONS: Array<{ id: SettingsSection; label: string; icon: typeof Palette }> = [
@@ -94,6 +97,36 @@ const HELP: Array<{ q: string; a: ReactNode }> = [
     ),
   },
   {
+    q: "文献库两阶段审批（ADR-0003）",
+    a: (
+      <>
+        「文献库」里的「去重计划 / 整理计划」只生成只读计划，不动任何文件；核对动作
+        列表并勾选确认后，才记录一次性审批并执行。计划文件单次有效，执行后立即删除，
+        没有 <code>--yes</code> 式的一键直删。
+      </>
+    ),
+  },
+  {
+    q: "双重校验报告",
+    a: (
+      <>
+        「待核实与报告」右侧面板是<b>技术校验</b>（页数、文本层、扫描版、异常、哈希）
+        与<b>身份校验</b>（匹配层、标题相似度、作者/年份命中）的双重证据；还没跑过
+        校验的条目显示占位，不编造结论。
+      </>
+    ),
+  },
+  {
+    q: "数据源与密钥",
+    a: (
+      <>
+        来源页只显示环境变量<b>名称</b>与「已配置 / 缺失」，<b>不显示任何密钥原值</b>，
+        也不写进 <code>settings.json</code>。启用条件 = 开关打开且必需变量齐全；
+        <code>scihub</code> 是策略占位，永久锁定；代理地址不允许内嵌账号密码。
+      </>
+    ),
+  },
+  {
     q: "主题插件",
     a: (
       <>
@@ -119,6 +152,7 @@ export default function SettingsShell(props: Props) {
   const {
     section, onSection, onClose, themes, systemDark, settings, health,
     busy, status, onSelectTheme, onReloadThemes, onTemplate, onOpenDir, onSave,
+    onNotice, onBusy,
   } = props;
 
   const [draft, setDraft] = useState<Partial<UiSettings>>({});
@@ -294,21 +328,7 @@ export default function SettingsShell(props: Props) {
           ) : null}
 
           {section === "sources" ? (
-            <div className="page">
-              <div className="card">
-                <div className="card-head">
-                  <span className="card-title">数据源</span>
-                  <span className="badge">M3</span>
-                  <span className="spacer" />
-                  <span className="badge">密钥仅存环境变量</span>
-                </div>
-                <div className="skeleton-block">
-                  <div className="skeleton-row" />
-                  <div className="skeleton-row short" />
-                  <div className="skeleton-row" />
-                </div>
-              </div>
-            </div>
+            <SettingsSources onNotice={onNotice} onBusy={onBusy} />
           ) : null}
 
           {section === "help" ? (

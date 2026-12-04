@@ -209,23 +209,23 @@ export default function DiscoverPage({ onQueue }: Props) {
         <div className="toolbar">
           <div className="seg">
             <button
-              className={`seg-item${useGrobid ? " is-active" : ""}`}
+              className={`seg-item${useGrobid ? " is-on" : ""}`}
               onClick={() => setUseGrobid((value) => !value)}
-              title="PDF 走 GROBID 解析"
+              title={`PDF走GROBID解析：${useGrobid ? "开启" : "关闭"}`}
             >
               GROBID
             </button>
             <button
-              className={`seg-item${useLlm ? " is-active" : ""}`}
+              className={`seg-item${useLlm ? " is-on" : ""}`}
               onClick={() => setUseLlm((value) => !value)}
-              title="LLM 兜底裁决"
+              title={`LLM兜底裁决：${useLlm ? "开启" : "关闭"}`}
             >
               LLM
             </button>
             <button
-              className={`seg-item${offline ? " is-active" : ""}`}
+              className={`seg-item${offline ? " is-on" : ""}`}
               onClick={() => setOffline((value) => !value)}
-              title="不联网，仅本地解析"
+              title={`离线仅本地解析：${offline ? "开启" : "关闭"}`}
             >
               离线
             </button>

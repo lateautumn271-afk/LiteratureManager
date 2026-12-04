@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Compass,
   Download,
   Library,
-  PanelLeftClose,
-  PanelLeftOpen,
   Settings as SettingsIcon,
   ShieldCheck,
   SquareTerminal,
@@ -13,7 +11,8 @@ import { api } from "./api";
 import TerminalDock, { type TerminalHandle } from "./components/TerminalDock";
 import AcquirePage from "./pages/AcquirePage";
 import DiscoverPage from "./pages/DiscoverPage";
-import PlaceholderPage from "./pages/PlaceholderPage";
+import LibraryPage from "./pages/LibraryPage";
+import ReviewReportsPage from "./pages/ReviewReportsPage";
 import SettingsShell from "./pages/SettingsShell";
 import { applyTheme, SYSTEM_QUERY, systemPrefersDark } from "./theme";
 import type {
@@ -211,45 +210,8 @@ export default function App() {
     setSettingsOpen(true);
   }, []);
 
-  const page = useMemo(() => {
-    switch (nav) {
-      case "library":
-        return (
-          <PlaceholderPage
-            title="文献库"
-            stage="M3"
-            badge={
-              <>
-                <span className="badge accent">{overview?.libraries ?? 0} 库</span>
-                <span className="badge">{overview?.works ?? 0} 文献</span>
-                <span className="badge">{overview?.files ?? 0} 文件</span>
-              </>
-            }
-            rows={5}
-            note={
-              overview?.latest_job
-                ? `最近任务 #${overview.latest_job.id} · ${overview.latest_job.state}`
-                : "暂无任务"
-            }
-          />
-        );
-      case "review":
-        return (
-          <PlaceholderPage
-            title="待核实与报告"
-            stage="M3"
-            badge={<span className="badge">{overview?.job_items ?? 0} 条目</span>}
-            rows={4}
-            note="报告导出与逐条核实将在 M3 接入。"
-          />
-        );
-      default:
-        return null;
-    }
-  }, [nav, overview]);
-
-  // Both live pages stay mounted: switching tabs must not drop a parsed list or
-  // tear down the /ws/pipeline subscription that feeds the live progress card.
+  // Live pages stay mounted: switching tabs must not drop a parsed list, a
+  // selected work, or tear down the /ws/pipeline subscription.
   const panes = (
     <>
       <div className="pane" hidden={nav !== "discover"}>
@@ -269,6 +231,12 @@ export default function App() {
           onNotice={setStatus}
           onOverviewRefresh={refreshOverview}
         />
+      </div>
+      <div className="pane" hidden={nav !== "library"}>
+        <LibraryPage onChanged={refreshOverview} onNotice={setStatus} />
+      </div>
+      <div className="pane" hidden={nav !== "review"}>
+        <ReviewReportsPage onNotice={setStatus} onOpenSettings={openSettings} />
       </div>
     </>
   );
@@ -290,21 +258,12 @@ export default function App() {
             <button
               type="button"
               className="nav-mark"
-              title={collapsed ? "展开导航" : "LiteratureManager"}
-              onClick={() => {
-                if (collapsed) setCollapsed(false);
-              }}
+              title={collapsed ? "展开导航" : "收起导航"}
+              onClick={() => setCollapsed((current) => !current)}
             >
               LM
             </button>
             <span className="nav-wordmark">LiteratureManager</span>
-            <button
-              className="nav-toggle"
-              title={collapsed ? "展开导航" : "收起导航"}
-              onClick={() => setCollapsed((current) => !current)}
-            >
-              {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-            </button>
           </div>
           <div className="nav-items">
             {NAV.map((item) => {
@@ -342,6 +301,8 @@ export default function App() {
           <header className="topbar">
             <span className="topbar-title">{TITLES[nav]}</span>
             <span className="badge">{themes?.active ?? "—"}</span>
+            <span className="badge">{overview?.works ?? 0} 文献</span>
+            <span className="badge">{overview?.files ?? 0} 文件</span>
             <span className="topbar-spacer" />
             <div className="topbar-actions">
               {status ? <span className="hint-inline">{status}</span> : null}
@@ -358,7 +319,6 @@ export default function App() {
           <div className="body">
             <div className="content">
               {panes}
-              {page}
             </div>
           </div>
 
@@ -391,6 +351,8 @@ export default function App() {
           onTemplate={() => void exportTemplate()}
           onOpenDir={() => void openThemeDir()}
           onSave={(patch) => void saveSettings(patch)}
+          onNotice={setStatus}
+          onBusy={setBusy}
         />
       ) : null}
     </>

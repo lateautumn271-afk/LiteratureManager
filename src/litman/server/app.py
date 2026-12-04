@@ -28,8 +28,10 @@ from litman.portable import (
 )
 from . import db_access
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
+from .library_api import add_routes as add_library_routes
 from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
 from .pty_manager import TerminalError, TerminalManager
+from .review_sources_api import add_routes as add_review_source_routes
 from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
 from .themes import ThemeError, ThemeRegistry, themes_root
 
@@ -119,12 +121,14 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                config: PortableConfig | None = None,
                terminal_manager: TerminalManager | None = None,
                pipeline_manager: PipelineManager | None = None,
-               stage3_bridge: Stage3Bridge | None = None) -> web.Application:
+               stage3_bridge: Stage3Bridge | None = None,
+               opener=None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
     discovery, a fake executor and a fake Chrome launcher: the whole Stage-1/2/3
-    surface stays offline and deterministic.
+    surface stays offline and deterministic. ``opener`` does the same for the two
+    "open with the OS" buttons — an offline test must never spawn a PDF reader.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -162,6 +166,15 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
+
+    def _sync_config(next_config: PortableConfig) -> None:
+        """A settings save must reach the live managers, not just settings.json."""
+        terminals.config = next_config
+        pipeline.config = next_config
+
+    # Stage-4 shell: library browsing / two-phase plans, review desk, sources.
+    add_library_routes(app, root, opener=opener)
+    add_review_source_routes(app, root, opener=opener, on_config=_sync_config)
     r.add_get("/{tail:.*}", _static_or_index)
 
     async def _cleanup(_app: web.Application) -> None:
@@ -460,12 +473,14 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                        config: PortableConfig | None = None,
                        terminal_manager: TerminalManager | None = None,
                        pipeline_manager: PipelineManager | None = None,
-                       stage3_bridge: Stage3Bridge | None = None) -> ServerHandle:
+                       stage3_bridge: Stage3Bridge | None = None,
+                       opener=None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
     app = create_app(portable_root, web_dir, guard=guard, config=config,
                      terminal_manager=terminal_manager,
-                     pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge)
+                     pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge,
+                     opener=opener)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)

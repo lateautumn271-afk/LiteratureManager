@@ -125,6 +125,163 @@ export interface LibraryEntry {
   relocatable?: number;
 }
 
+/* ------------------------------------------------------------ V3.0-M3 ---- */
+
+export interface LibraryWorkFile {
+  file_id: number;
+  rel_path: string;
+  exists: boolean;
+  size_bytes: number;
+  sha256: string | null;
+  is_primary: boolean;
+  validation_status: string;
+}
+
+export interface LibraryWork {
+  work_id: number;
+  doi: string | null;
+  title: string | null;
+  first_author_family: string | null;
+  year: number | null;
+  journal: string | null;
+  authors: string[];
+  kind: string;
+  files: LibraryWorkFile[];
+}
+
+export interface LibraryWorksPayload {
+  ok: boolean;
+  library: LibraryEntry;
+  total: number;
+  counts: { works: number; files: number; missing: number };
+  limit: number;
+  offset: number;
+  items: LibraryWork[];
+}
+
+export interface PlanAction {
+  op_type: "MOVE" | "DELETE" | "REPLACE";
+  source_path: string;
+  target_path: string | null;
+  expected_source_sha256: string | null;
+  work_doi: string | null;
+}
+
+export interface PlanPayload {
+  ok: boolean;
+  kind: "dedup" | "organize";
+  library_id: string;
+  plan_sha256: string;
+  plan_path: string;
+  summary: { total: number; by_type: Record<string, number>; bytes: number };
+  review_required: Array<{ path?: string; work_id?: number; reason: string }>;
+  actions: PlanAction[];
+  recursive: boolean;
+}
+
+export interface JobEntry {
+  id: number;
+  library_id: string;
+  kind: string;
+  stage: string;
+  state: string;
+  updated_at: string;
+  total: number;
+  by_state: Record<string, number>;
+}
+
+export interface ReviewValidation {
+  tech: {
+    status: string;
+    page_count: number;
+    has_text_layer: boolean;
+    is_image_scan: boolean;
+    anomalies: string[];
+    sha256: string;
+    checked_at: string;
+  } | null;
+  identity: {
+    method: string;
+    title_similarity: number | null;
+    author_family_found: boolean | null;
+    year_found: boolean | null;
+    created_at: string;
+  } | null;
+}
+
+export interface ReviewItem {
+  job_item_id: number;
+  doi: string | null;
+  stage: string;
+  state: string;
+  source: string | null;
+  error_code: string | null;
+  title: string | null;
+  first_author_family: string | null;
+  year: number | null;
+  journal: string | null;
+  archived_rel_path: string | null;
+  validation: ReviewValidation | null;
+}
+
+export interface ReviewPayload {
+  ok: boolean;
+  job_id: number;
+  library_id: string;
+  job: { kind: string; stage: string; state: string };
+  state: string;
+  counts: {
+    total: number;
+    by_state: Record<string, number>;
+    by_stage: Record<string, number>;
+    shown: number;
+  };
+  items: ReviewItem[];
+}
+
+export interface SourceEnv {
+  name: string;
+  present: boolean;
+}
+
+export interface SourceEntry {
+  name: string;
+  display_name: string;
+  version: string;
+  description: string;
+  kind: "builtin" | "custom" | "policy_stub";
+  enabled: boolean;
+  effective_enabled: boolean;
+  policy_locked: boolean;
+  required_env: string[];
+  optional_env: string[];
+  missing_env: string[];
+  order_index: number;
+  plugin_path: string;
+  load_error: string;
+  needs_validation: boolean;
+  env: SourceEnv[];
+}
+
+export interface RuntimeConfig {
+  workflow_mode: "two-stage" | "unattended";
+  proxy_url: string | null;
+  proxy_has_credentials: boolean;
+  prefetch_concurrency: number;
+  prefetch_min: number;
+  prefetch_max: number;
+  temp_max_bytes: number;
+}
+
+export interface SourcesPayload {
+  ok: boolean;
+  sources: SourceEntry[];
+  policy_locked: string[];
+  runtime: RuntimeConfig;
+  config_path: string;
+}
+
+
 export interface PipelineItem {
   doi?: string;
   title?: string;

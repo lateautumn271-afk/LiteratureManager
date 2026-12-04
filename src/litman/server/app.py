@@ -122,13 +122,17 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                terminal_manager: TerminalManager | None = None,
                pipeline_manager: PipelineManager | None = None,
                stage3_bridge: Stage3Bridge | None = None,
-               opener=None) -> web.Application:
+               opener=None,
+               env_refresher=None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
     discovery, a fake executor and a fake Chrome launcher: the whole Stage-1/2/3
     surface stays offline and deterministic. ``opener`` does the same for the two
     "open with the OS" buttons — an offline test must never spawn a PDF reader.
+    ``env_refresher`` replaces the Windows registry reader used by
+    ``GET /api/sources?refresh_env=1``; it must be injected here rather than
+    written onto a frozen ``web.Application``.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -174,7 +178,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 
     # Stage-4 shell: library browsing / two-phase plans, review desk, sources.
     add_library_routes(app, root, opener=opener)
-    add_review_source_routes(app, root, opener=opener, on_config=_sync_config)
+    add_review_source_routes(app, root, opener=opener, on_config=_sync_config,
+                             env_refresher=env_refresher)
     r.add_get("/{tail:.*}", _static_or_index)
 
     async def _cleanup(_app: web.Application) -> None:
@@ -474,13 +479,13 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                        terminal_manager: TerminalManager | None = None,
                        pipeline_manager: PipelineManager | None = None,
                        stage3_bridge: Stage3Bridge | None = None,
-                       opener=None) -> ServerHandle:
+                       opener=None, env_refresher=None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
     app = create_app(portable_root, web_dir, guard=guard, config=config,
                      terminal_manager=terminal_manager,
                      pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge,
-                     opener=opener)
+                     opener=opener, env_refresher=env_refresher)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)

@@ -1,4 +1,13 @@
-"""Portable entry point: `python main.py ...` forwards to the litman CLI."""
+"""Portable entry point for ``LiteratureManager.exe``.
+
+Three doors, one binary:
+
+* **no arguments** — the Win11 WebView2 desktop window (V3.0 default);
+* **``--tui``** — the original Textual workbench, kept for muscle memory and for
+  machines without WebView2 (``--portable-root`` still selects the data root);
+* **anything else** — forwarded verbatim to :func:`litman.cli.main`, so every
+  existing subcommand, flag and exit code behaves exactly as it did in v2.x.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +31,12 @@ def _root_from(args: list) -> str | None:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] == "--tui":
+    if not argv:
+        from litman.gui.launcher import run
+        from litman.portable import default_portable_root
+
+        return run(str(default_portable_root()))
+    if argv[0] == "--tui":
         from litman.portable import default_portable_root
         from litman.tui.launcher import run
 

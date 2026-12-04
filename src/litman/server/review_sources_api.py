@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
@@ -51,6 +52,9 @@ from .library_api import default_opener
 ROOT = web.AppKey("review_root", Path)
 OPENER = web.AppKey("review_opener", object)
 CONFIG_HOOK = web.AppKey("review_config_hook", object)
+#: Reads environment variables from the registry (Windows only). Tests replace it
+#: with a pure-Python double so ``refresh_env`` never touches the real registry.
+ENV_REFRESHER = web.AppKey("review_env_refresher", object)
 
 REPORT_FORMATS = ("csv", "json", "txt", "unresolved", "doi")
 ATTENTION_STAGES = ("NEED_REVIEW", "NEED_APPROVAL")
@@ -99,14 +103,115 @@ def _sanitize_proxy(url: str | None) -> tuple:
 
 
 def _env_diagnostics(entry: dict) -> list:
-    """Declared variable names plus ``present`` — the value never leaves the box."""
+    """Declared variable names plus three booleans — the value never leaves the box.
+
+    ``missing`` answers a narrower question than "is it empty": it is true only
+    when this exact name is the reason the source cannot run (i.e. it appears in
+    the registry's ``missing_env``). Equivalent aliases and truly optional knobs
+    therefore stay neutral instead of screaming "missing" next to a healthy
+    source — ``UNPAYWALL_EMAIL ✓`` must not be accompanied by a yellow
+    ``LM_UNPAYWALL_EMAIL 缺失``.
+    """
+    required = [str(name) for name in (entry.get("required_env") or [])]
+    optional = [str(name) for name in (entry.get("optional_env") or [])]
+    blocking = {str(name) for name in (entry.get("missing_env") or [])}
     seen, out = set(), []
-    for name in list(entry.get("required_env") or []) + list(entry.get("optional_env") or []):
+    for name in required + optional:
         if name in seen:
             continue
         seen.add(name)
-        out.append({"name": name, "present": bool((os.environ.get(name) or "").strip())})
+        present = bool((os.environ.get(name) or "").strip())
+        out.append({
+            "name": name,
+            "present": present,
+            "required": name in required,
+            "missing": (not present) and name in blocking,
+        })
     return out
+
+
+#: Registry locations that hold the persisted (non-session) environment on Windows.
+#: Names must match ``winreg`` attribute names — ``HKCU``/``HKLM`` are aliases used
+#: by the docs, not attributes of the module.
+_REGISTRY_LOCATIONS = (
+    ("HKEY_CURRENT_USER", "Environment"),
+    ("HKEY_LOCAL_MACHINE",
+     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+)
+
+
+def _registry_env(names) -> dict:
+    """Read ``names`` from the Windows registry; ``{}`` everywhere else.
+
+    Many users set a key in "系统属性 → 环境变量" and then launch the GUI from a
+    shell that started before the change, so ``os.environ`` is stale. Reading the
+    registry on demand (only when the UI asks) closes that gap without paying the
+    cost on every poll, and without ever writing anything back.
+    """
+    if sys.platform != "win32":
+        return {}
+    # Windows env names are case-insensitive, so ``PATH`` must still match the
+    # registry's ``Path``; the declared spelling is what we hand back.
+    wanted = {str(name).casefold(): str(name) for name in names if name}
+    if not wanted:
+        return {}
+    try:
+        import winreg  # noqa: PLC0415 - Windows only, imported lazily
+    except ImportError:  # pragma: no cover - non-Windows interpreter
+        return {}
+
+    found: dict = {}
+    for hive_name, subkey in _REGISTRY_LOCATIONS:
+        hive = getattr(winreg, hive_name, None)
+        if hive is None:
+            continue
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                for index in range(winreg.QueryInfoKey(key)[1]):
+                    try:
+                        name, value, _kind = winreg.EnumValue(key, index)
+                    except OSError:  # pragma: no cover - key changed under us
+                        continue
+                    if isinstance(value, str) and value.strip():
+                        declared = wanted.get(name.casefold())
+                        if declared is not None:
+                            found.setdefault(declared, value)
+        except OSError:
+            continue
+    return found
+
+
+def _refresh_env(request: web.Request, names) -> list:
+    """Fill *empty* ``os.environ`` entries from the registry; never overwrite.
+
+    A value the process already holds wins unconditionally — the user may have
+    launched ``litman`` with a temporary override, and silently replacing it
+    would be both surprising and a security smell. Nothing is logged: the values
+    are secret by definition. Returns the names that were actually filled, so the
+    response can tell "found in the registry" apart from "already set".
+    """
+    applied: list = []
+    if not names:
+        return applied
+    reader = request.app[ENV_REFRESHER]
+    if not callable(reader):
+        return applied
+    try:
+        values = reader(names)
+    except Exception:  # noqa: BLE001 - registry trouble must not break the list
+        return applied
+    if not isinstance(values, dict):
+        return applied
+    for name, value in values.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if not value.strip():
+            continue
+        if (os.environ.get(name) or "").strip():
+            continue  # explicit process value always wins
+        os.environ[name] = value
+        applied.append(name)
+    return applied
 
 
 def _resolve_job_id(database, raw) -> int | None:
@@ -379,6 +484,20 @@ def _paths_and_config(root: Path):
     return paths, config
 
 
+def _truthy(raw) -> bool:
+    return str(raw or "").strip().casefold() in ("1", "true", "yes", "on")
+
+
+def _declared_env_names(entries) -> list:
+    names, seen = [], set()
+    for entry in entries:
+        for name in list(entry.get("required_env") or []) + list(entry.get("optional_env") or []):
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
 async def _sources(request: web.Request) -> web.Response:
     root_key: Path = request.app[ROOT]
     try:
@@ -387,6 +506,15 @@ async def _sources(request: web.Request) -> web.Response:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 500)
 
     entries = source_registry.list_sources(paths, config)
+    refreshed_env: list = []
+    if _truthy(request.query.get("refresh_env")):
+        # Two passes on purpose: the first tells us which names matter, the second
+        # recomputes ``missing_env`` after the refresh. Only the explicit refresh
+        # pays for this, so the default poll stays a single cheap listing.
+        names = _declared_env_names(entries)
+        refreshed_env = _refresh_env(request, names)
+        entries = source_registry.list_sources(paths, config)
+
     sources = []
     for entry in entries:
         item = dict(entry)
@@ -400,7 +528,11 @@ async def _sources(request: web.Request) -> web.Response:
         "policy_locked": list(POLICY_LOCKED_SOURCES),
         "runtime": _runtime_view(config),
         "config_path": str(paths.settings),
+        "env_refreshed": bool(refreshed_env),
+        "env_refreshed_names": refreshed_env,
     })
+
+
 async def _source_toggle(request: web.Request) -> web.Response:
     payload = await _read_json(request)
     name = str(payload.get("name") or "").strip()
@@ -483,15 +615,18 @@ async def _runtime_patch(request: web.Request) -> web.Response:
 
 def add_routes(app: web.Application, portable_root: Path | str, *,
                opener: Callable[[str], None] | None = None,
-               on_config: Callable[[PortableConfig], None] | None = None) -> None:
+               on_config: Callable[[PortableConfig], None] | None = None,
+               env_refresher: Callable[[list], dict] | None = None) -> None:
     """Mount the review/report/source endpoints.
 
-    ``opener`` and ``on_config`` are injected so offline tests never launch a
-    file manager and the pipeline manager still sees a saved config.
+    ``opener``, ``on_config`` and ``env_refresher`` are injected so offline tests
+    never launch a file manager, the pipeline manager still sees a saved config,
+    and ``refresh_env`` never reads the real registry.
     """
     app[ROOT] = Path(portable_root).expanduser().resolve()
     app[OPENER] = opener or default_opener
     app[CONFIG_HOOK] = on_config
+    app[ENV_REFRESHER] = env_refresher or _registry_env
     router = app.router
     router.add_get("/api/jobs", _jobs)
     router.add_get("/api/review/items", _review_items)

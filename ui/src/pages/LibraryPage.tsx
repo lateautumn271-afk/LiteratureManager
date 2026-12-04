@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ChevronRight,
   FileSearch,
+  FileText,
   FolderOpen,
+  FolderTree,
   ListChecks,
   Plus,
   RefreshCw,
@@ -10,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  LibraryBrowsePayload,
   LibraryEntry,
   LibraryWork,
   LibraryWorksPayload,
@@ -25,6 +29,19 @@ const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理"
 
 function sha12(value: string): string {
   return value.slice(0, 12);
+}
+
+function dirname(relPath: string): string {
+  const index = relPath.lastIndexOf("/");
+  return index < 0 ? "" : relPath.slice(0, index);
+}
+
+function humanSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
 }
 
 export default function LibraryPage({ onChanged, onNotice }: Props) {
@@ -44,6 +61,10 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const [planBusy, setPlanBusy] = useState(false);
   const [applyOpen, setApplyOpen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
+  const [mode, setMode] = useState<"works" | "browse">("works");
+  const [browsePath, setBrowsePath] = useState("");
+  const [browse, setBrowse] = useState<LibraryBrowsePayload | null>(null);
+  const [browseBusy, setBrowseBusy] = useState(false);
 
   const loadLibraries = useCallback(async (select?: string) => {
     const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>("/api/libraries");
@@ -98,6 +119,40 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     void loadWorks();
   }, [loadWorks]);
 
+  const loadBrowse = useCallback(async () => {
+    if (!libId) {
+      setBrowse(null);
+      return;
+    }
+    setBrowseBusy(true);
+    setError("");
+    try {
+      const params = new URLSearchParams();
+      if (browsePath) params.set("path", browsePath);
+      const suffix = params.toString() ? `?${params.toString()}` : "";
+      const payload = await api.get<LibraryBrowsePayload>(
+        `/api/libraries/${encodeURIComponent(libId)}/browse${suffix}`,
+      );
+      setBrowse(payload);
+    } catch (caught) {
+      setBrowse(null);
+      setError(caught instanceof Error ? caught.message : "读取目录失败");
+    } finally {
+      setBrowseBusy(false);
+    }
+  }, [libId, browsePath]);
+
+  useEffect(() => {
+    if (mode === "browse") void loadBrowse();
+  }, [mode, loadBrowse]);
+
+  // Switching libraries always restarts browsing at that library's root — a
+  // subdirectory of the previous library has no meaning in the new one.
+  useEffect(() => {
+    setBrowsePath("");
+    setBrowse(null);
+  }, [libId]);
+
   const selected: LibraryWork | null = useMemo(
     () => data?.items.find((item) => item.work_id === selectedId) ?? null,
     [data, selectedId],
@@ -137,6 +192,21 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         onNotice("已打开");
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : "打开失败");
+      }
+    },
+    [libId, onNotice],
+  );
+
+  const openDir = useCallback(
+    async (relPath = "") => {
+      if (!libId) return;
+      try {
+        await api.post(`/api/libraries/${encodeURIComponent(libId)}/open-dir`, {
+          rel_path: relPath,
+        });
+        onNotice("已打开目录");
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "打开目录失败");
       }
     },
     [libId, onNotice],
@@ -211,6 +281,8 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             onChange={(event) => {
               setLibId(event.target.value);
               setPlan(null);
+              setBrowsePath("");
+              setBrowse(null);
             }}
             title="选择库"
           >
@@ -221,19 +293,54 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               </option>
             ))}
           </select>
-          <label className="search">
-            <Search size={13} />
-            <input
-              className="input bare"
-              placeholder="DOI / 标题 / 作者 / 年份 / 文件名"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-          <button className="icon-btn" title="刷新" onClick={() => void loadWorks()} disabled={busy}>
+          <div className="seg" role="tablist">
+            <button
+              className={`seg-item${mode === "works" ? " is-active" : ""}`}
+              title="按已入库文献浏览"
+              onClick={() => setMode("works")}
+            >
+              已入库
+            </button>
+            <button
+              className={`seg-item${mode === "browse" ? " is-active" : ""}`}
+              title="按磁盘目录逐层浏览"
+              onClick={() => setMode("browse")}
+            >
+              目录浏览
+            </button>
+          </div>
+          {mode === "works" ? (
+            <label className="search">
+              <Search size={13} />
+              <input
+                className="input bare"
+                placeholder="DOI / 标题 / 作者 / 年份 / 文件名"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+          ) : null}
+          <button
+            className="icon-btn"
+            title="刷新"
+            onClick={() => void (mode === "browse" ? loadBrowse() : loadWorks())}
+            disabled={busy || browseBusy}
+          >
             <RefreshCw size={15} />
           </button>
           <span className="spacer" />
+          <button
+            className="btn"
+            disabled={!libId}
+            title={
+              mode === "browse"
+                ? "在资源管理器中打开当前目录"
+                : "在资源管理器中打开库根目录"
+            }
+            onClick={() => void openDir(mode === "browse" ? browsePath : "")}
+          >
+            <FolderTree size={13} /> 打开目录
+          </button>
           <button
             className={`btn${register ? " subtle" : ""}`}
             onClick={() => setRegister((current) => !current)}
@@ -263,6 +370,8 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         ) : null}
       </div>
 
+      {mode === "works" ? (
+      <>
       <div className="split">
         <div className="card">
           <div className="card-head">
@@ -355,6 +464,13 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     <span className="spacer" />
                     <span className="badge">{file.validation_status}</span>
                     {file.is_primary ? <span className="badge accent">主</span> : null}
+                    <button
+                      className="icon-btn"
+                      title="打开所在文件夹"
+                      onClick={() => void openDir(dirname(file.rel_path))}
+                    >
+                      <FolderTree size={13} />
+                    </button>
                     <button
                       className="icon-btn"
                       title="打开"
@@ -461,6 +577,112 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           <p className="empty-note">生成计划只读，不改动文件</p>
         )}
       </div>
+      </>
+      ) : (
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">目录</span>
+            <span className="spacer" />
+            {browseBusy ? <span className="hint-inline">读取中</span> : null}
+            <span className="badge">{browse?.dirs.length ?? 0} 文件夹</span>
+            <span className="badge">{browse?.files.length ?? 0} PDF</span>
+            <button
+              className="icon-btn"
+              title="在资源管理器打开当前目录"
+              disabled={!libId}
+              onClick={() => void openDir(browsePath)}
+            >
+              <FolderOpen size={14} />
+            </button>
+          </div>
+
+          <div className="crumbs">
+            {(browse?.breadcrumbs ?? [{ name: "库根", rel_path: "" }]).map((crumb, index, all) => (
+              <span key={crumb.rel_path || "root"} className="crumb-item">
+                {index ? <ChevronRight size={12} className="crumb-sep" /> : null}
+                <button
+                  className={`crumb${index === all.length - 1 ? " is-current" : ""}`}
+                  onClick={() => setBrowsePath(crumb.rel_path)}
+                >
+                  {crumb.name}
+                </button>
+              </span>
+            ))}
+          </div>
+
+          <div className="table-wrap tall">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th className="c-year">类型</th>
+                  <th className="c-files">大小</th>
+                  <th className="c-op" />
+                </tr>
+              </thead>
+              <tbody>
+                {(browse?.dirs ?? []).map((dir) => (
+                  <tr
+                    key={dir.rel_path}
+                    className="is-clickable"
+                    onClick={() => setBrowsePath(dir.rel_path)}
+                  >
+                    <td className="ellip" title={dir.rel_path}>
+                      <FolderOpen size={13} className="row-icon" /> {dir.name}
+                    </td>
+                    <td className="c-year">文件夹</td>
+                    <td className="c-files">—</td>
+                    <td className="c-op">
+                      <button
+                        className="icon-btn"
+                        title="在资源管理器打开"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void openDir(dir.rel_path);
+                        }}
+                      >
+                        <FolderTree size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {(browse?.files ?? []).map((file) => (
+                  <tr
+                    key={file.rel_path}
+                    className="is-clickable"
+                    onClick={() => void openFile(file.rel_path)}
+                  >
+                    <td className="ellip" title={file.rel_path}>
+                      <FileText size={13} className="row-icon" /> {file.name}
+                    </td>
+                    <td className="c-year">
+                      {file.indexed ? <span className="badge ok">已入库</span> : "PDF"}
+                    </td>
+                    <td className="c-files mono">{humanSize(file.size_bytes)}</td>
+                    <td className="c-op">
+                      <button
+                        className="icon-btn"
+                        title="打开 PDF"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void openFile(file.rel_path);
+                        }}
+                      >
+                        <FolderOpen size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {libId && !browseBusy && browse
+              && browse.dirs.length === 0 && browse.files.length === 0 ? (
+              <p className="empty-note">这一层没有子文件夹或 PDF</p>
+            ) : null}
+            {!libId ? <p className="empty-note">先登记一个库</p> : null}
+          </div>
+        </div>
+      )}
 
       {applyOpen && plan ? (
         <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>

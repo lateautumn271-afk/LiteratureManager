@@ -7,7 +7,7 @@
   用 Windows 内置 robocopy 做镜像同步（/MIR），解决 _internal/ 逐个文件拷贝慢的问题：
   只复制有变化的文件，并删除目标中源已不存在的程序文件（旧版本残留、改名后的旧 DLL）。
 
-  同时把 7 个便携子目录（config / data / cache / logs / reports / backups / temp）
+  同时把 8 个便携子目录（config / data / cache / logs / reports / backups / temp / themes）
   与运行锁文件 .litman.lock 排除在镜像范围外——这些是用户数据与运行态，绝不能被
   "删旧文件" 的逻辑波及。脚本在同步前后各取一次快照，逐目录核对，发现变化即报错退出。
 
@@ -41,7 +41,7 @@ $ErrorActionPreference = 'Stop'
 # robocopy 是原生命令，按系统 ANSI 代码页解码其输出，避免中文摘要行乱码
 try { [Console]::OutputEncoding = [System.Text.Encoding]::Default } catch { }
 
-$ProtectedDirs  = @('config', 'data', 'cache', 'logs', 'reports', 'backups', 'temp')
+$ProtectedDirs  = @('config', 'data', 'cache', 'logs', 'reports', 'backups', 'temp', 'themes')
 $ProtectedFiles = @('.litman.lock')
 $ExeName        = 'LiteratureManager.exe'
 

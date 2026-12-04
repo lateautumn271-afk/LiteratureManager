@@ -32,9 +32,15 @@ MIN_SIZE = (960, 640)
 
 
 def default_web_dir() -> Path:
-    """``<repo>/ui/dist`` — the Vite build output (frozen layout lands in M4)."""
+    """Static frontend directory.
+
+    Frozen builds keep ``web/`` next to the executables (``dist/LiteratureManager/
+    web``), because PyInstaller's ``_internal`` is for code and data the app reads,
+    not for a tree the user may replace. A source checkout keeps ``<repo>/ui/dist``
+    so ``npm run build`` is the only step between editing React and seeing it.
+    """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "ui" / "dist"
+        return Path(sys.executable).resolve().parent / "web"
     return Path(__file__).resolve().parents[3] / "ui" / "dist"
 
 

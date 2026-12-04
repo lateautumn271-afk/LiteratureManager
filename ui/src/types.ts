@@ -242,6 +242,10 @@ export interface ReviewPayload {
 export interface SourceEnv {
   name: string;
   present: boolean;
+  /** Declared as required (as opposed to an equivalent alias or a knob). */
+  required: boolean;
+  /** This exact name is why the source cannot run — the only case worth warning. */
+  missing: boolean;
 }
 
 export interface SourceEntry {
@@ -279,6 +283,41 @@ export interface SourcesPayload {
   policy_locked: string[];
   runtime: RuntimeConfig;
   config_path: string;
+  env_refreshed?: boolean;
+  env_refreshed_names?: string[];
+}
+
+/* ---------------------------------------------------------- V3.0-M4 ------ */
+
+export interface BrowseCrumb {
+  name: string;
+  rel_path: string;
+}
+
+export interface BrowseDir {
+  name: string;
+  rel_path: string;
+}
+
+export interface BrowseFile {
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+  indexed: boolean;
+  work_id: number | null;
+  doi: string | null;
+  title: string | null;
+  year: number | null;
+}
+
+export interface LibraryBrowsePayload {
+  ok: boolean;
+  library_id: string;
+  root_path: string;
+  rel_path: string;
+  breadcrumbs: BrowseCrumb[];
+  dirs: BrowseDir[];
+  files: BrowseFile[];
 }
 
 

@@ -318,6 +318,164 @@ async def _open_file(request: web.Request) -> web.Response:
     return _json({"ok": True, "path": str(target), "rel_path": rel_path})
 
 
+def _resolve_relative_dir(library_root: Path, raw: str) -> tuple:
+    """``(rel_path, target, error_code)`` — one layer, always inside the library.
+
+    Both browse and open-dir take a user-supplied relative path. ``..``, absolute
+    paths and symlinks that resolve outside ``root_path`` are refused with
+    ``E_PATH_ESCAPE`` *before* anything touches the disk, so a crafted request
+    cannot even learn whether the outside path exists.
+    """
+    text = str(raw or "").strip().replace("\\", "/")
+    # Absolute paths are refused before normalisation, otherwise "/etc" would
+    # silently become the harmless-looking relative "etc".
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None, None, "E_PATH_ESCAPE"
+    text = text.strip("/")
+    if text in ("", "."):
+        return "", library_root, None
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if any(part == ".." for part in parts):
+        return None, None, "E_PATH_ESCAPE"
+    try:
+        target = library_root.joinpath(*parts).resolve()
+    except (OSError, RuntimeError):
+        return None, None, "E_PATH_INVALID"
+    if target != library_root and library_root not in target.parents:
+        return None, None, "E_PATH_ESCAPE"
+    return "/".join(parts), target, None
+
+
+def _file_index(database, library_id: str) -> dict:
+    """``rel_path`` -> bibliographic hint, used to mark already-archived PDFs."""
+    rows = database._conn.execute(
+        "SELECT f.rel_path, wf.work_id, w.doi, w.title, w.bib_json"
+        " FROM work_files wf JOIN works w ON w.id = wf.work_id"
+        " JOIN files f ON f.id = wf.file_id"
+        " WHERE wf.library_id = ?", (library_id,)).fetchall()
+    index: dict = {}
+    for row in rows:
+        rel = str(row["rel_path"] or "").replace("\\", "/")
+        if not rel or rel in index:
+            continue
+        bib = _bib(dict(row))
+        index[rel] = {
+            "work_id": row["work_id"],
+            "doi": row["doi"],
+            "title": row["title"],
+            "year": bib.get("year"),
+        }
+    return index
+
+
+def _dir_error(code: str, detail: str) -> web.Response:
+    status = 403 if code == "E_PATH_ESCAPE" else 400
+    return _json({"ok": False, "error": code, "detail": detail}, status)
+
+
+async def _browse(request: web.Request) -> web.Response:
+    """Single-level listing. Never recursive: one ``os.scandir`` per request."""
+    library_id = request.match_info["lib_id"]
+    root_key: Path = request.app[ROOT]
+    try:
+        with db_access.short_db(root_key) as database:
+            library = database.get_library(library_id)
+            if library is None:
+                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
+                              "detail": library_id}, 404)
+            index = _file_index(database, library_id)
+    except DatabaseError as exc:
+        return _db_failure(exc)
+
+    library_root = Path(library["root_path"]).resolve()
+    rel_path, target, error = _resolve_relative_dir(library_root, request.query.get("path"))
+    if error:
+        return _dir_error(error, request.query.get("path") or "")
+    if not target.is_dir():
+        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}, 404)
+
+    dirs, files = [], []
+    try:
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue  # .staging and friends are internal, never browsable
+                child_rel = "%s/%s" % (rel_path, entry.name) if rel_path else entry.name
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append({"name": entry.name, "rel_path": child_rel})
+                        continue
+                    # A symlink could point anywhere; its target is not this
+                    # library's business, so it is simply not listed.
+                    if entry.is_symlink():
+                        continue
+                    if not entry.name.casefold().endswith(".pdf") or not entry.is_file():
+                        continue
+                    size = entry.stat().st_size
+                except OSError:
+                    continue
+                hint = index.get(child_rel, {})
+                files.append({
+                    "name": entry.name,
+                    "rel_path": child_rel,
+                    "size_bytes": size,
+                    "indexed": bool(hint),
+                    "work_id": hint.get("work_id"),
+                    "doi": hint.get("doi"),
+                    "title": hint.get("title"),
+                    "year": hint.get("year"),
+                })
+    except OSError as exc:
+        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": str(exc)}, 404)
+
+    dirs.sort(key=lambda item: item["name"].casefold())
+    files.sort(key=lambda item: item["name"].casefold())
+
+    breadcrumbs = [{"name": "库根", "rel_path": ""}]
+    walked = []
+    for part in [part for part in rel_path.split("/") if part]:
+        walked.append(part)
+        breadcrumbs.append({"name": part, "rel_path": "/".join(walked)})
+
+    return _json({
+        "ok": True,
+        "library_id": library_id,
+        "root_path": str(library_root),
+        "rel_path": rel_path,
+        "breadcrumbs": breadcrumbs,
+        "dirs": dirs,
+        "files": files,
+    })
+
+
+async def _open_dir(request: web.Request) -> web.Response:
+    """Open the library root (or a subdirectory) in the OS file manager."""
+    payload = await _read_json(request)
+    root_key: Path = request.app[ROOT]
+    try:
+        with db_access.short_db(root_key) as database:
+            library = database.get_library(request.match_info["lib_id"])
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    if library is None:
+        return _json({"ok": False, "error": "E_LIBRARY_MISSING"}, 404)
+
+    library_root = Path(library["root_path"]).resolve()
+    rel_path, target, error = _resolve_relative_dir(library_root, payload.get("rel_path"))
+    if error:
+        return _dir_error(error, str(payload.get("rel_path") or ""))
+    if not target.is_dir():
+        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}, 404)
+
+    opener: Callable[[str], None] = request.app[OPENER]
+    try:
+        opener(str(target))
+    except (OSError, RuntimeError) as exc:
+        return _json({"ok": False, "error": "E_OPEN_DIR", "detail": str(exc),
+                      "path": str(target)}, 500)
+    return _json({"ok": True, "path": str(target), "rel_path": rel_path})
+
+
 async def _plan(request: web.Request) -> web.Response:
     payload = await _read_json(request)
     kind = str(payload.get("kind") or "").strip().casefold()
@@ -422,7 +580,9 @@ def add_routes(app: web.Application, portable_root: Path | str, *,
     router = app.router
     router.add_post("/api/libraries", _create_library)
     router.add_get("/api/libraries/{lib_id}/works", _library_works)
+    router.add_get("/api/libraries/{lib_id}/browse", _browse)
     router.add_post("/api/libraries/{lib_id}/open-file", _open_file)
+    router.add_post("/api/libraries/{lib_id}/open-dir", _open_dir)
     router.add_post("/api/libraries/{lib_id}/plan", _plan)
     router.add_post("/api/libraries/{lib_id}/apply", _apply)
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Lock, RefreshCw, Save, ShieldAlert } from "lucide-react";
 import { api } from "../api";
-import type { RuntimeConfig, SourceEntry, SourcesPayload } from "../types";
+import type { RuntimeConfig, SourceEntry, SourceEnv, SourcesPayload } from "../types";
 
 interface Props {
   onNotice: (text: string) => void;
@@ -21,15 +21,39 @@ const MODES: Array<{ id: "two-stage" | "unattended"; label: string }> = [
   { id: "unattended", label: "无人值守" },
 ];
 
+/** Elsevier personal keys — present, but not enough to leave single-page preview. */
+const ELSEVIER_PERSONAL_KEYS = ["ELSEVIER_KEY", "ELSEVIER_API_KEY"];
+const INSTTOKEN_HINT =
+  "仅有个人 Key 时 Elsevier 只返回单页预览，需机构 ELSEVIER_INSTTOKEN 或设置 ELSEVIER_PDF_OPT_IN=1";
+
+function envTitle(item: SourceEnv): string {
+  if (item.present) return "已配置";
+  if (item.missing) return "缺少该变量，来源无法生效";
+  if (item.required) return "未配置";
+  return "未配置（可选或等价别名，不影响该源启用）";
+}
+
+function needsInstitutionToken(entry: SourceEntry): boolean {
+  if (entry.name !== "elsevier_tdm") return false;
+  if (entry.missing_env.length !== 1 || entry.missing_env[0] !== "ELSEVIER_INSTTOKEN") {
+    return false;
+  }
+  return entry.env.some(
+    (item) => item.present && ELSEVIER_PERSONAL_KEYS.includes(item.name),
+  );
+}
+
 export default function SettingsSources({ onNotice, onBusy }: Props) {
   const [payload, setPayload] = useState<SourcesPayload | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refreshEnv = false) => {
     try {
-      const next = await api.get<SourcesPayload>("/api/sources");
+      const next = await api.get<SourcesPayload>(
+        refreshEnv ? "/api/sources?refresh_env=1" : "/api/sources",
+      );
       setPayload(next);
       setError("");
     } catch (caught) {
@@ -105,7 +129,11 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
           <span className="badge">{sources.length}</span>
           <span className="spacer" />
           <span className="badge">密钥仅存环境变量</span>
-          <button className="icon-btn" title="刷新" onClick={() => void load()}>
+          <button
+            className="icon-btn"
+            title="刷新（含读取最新系统环境变量）"
+            onClick={() => void load(true)}
+          >
             <RefreshCw size={14} />
           </button>
         </div>
@@ -136,24 +164,34 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
                 </span>
               ) : null}
               {!entry.policy_locked && entry.enabled && !entry.effective_enabled ? (
-                <span className="badge warn">
-                  <ShieldAlert size={10} /> 缺密钥
-                </span>
+                needsInstitutionToken(entry) ? (
+                  <span className="badge warn" title={INSTTOKEN_HINT}>
+                    <ShieldAlert size={10} /> 需机构 Token
+                  </span>
+                ) : (
+                  <span className="badge warn">
+                    <ShieldAlert size={10} /> 缺密钥
+                  </span>
+                )
               ) : null}
               {entry.load_error ? (
                 <span className="badge warn mono">{entry.load_error}</span>
               ) : null}
               <span className="spacer" />
               <span className="env-chips">
-                {entry.env.map((item) => (
-                  <span
-                    key={item.name}
-                    className={`badge mono${item.present ? " ok" : " warn"}`}
-                    title={item.present ? "已配置" : "缺失"}
-                  >
-                    {item.name} {item.present ? "✓" : "缺失"}
-                  </span>
-                ))}
+                {entry.env.map((item) => {
+                  const tone = item.present ? " ok" : item.missing ? " warn" : "";
+                  return (
+                    <span
+                      key={item.name}
+                      className={`badge mono${tone}`}
+                      title={envTitle(item)}
+                    >
+                      {item.name}
+                      {item.present ? " ✓" : item.missing ? " 缺失" : ""}
+                    </span>
+                  );
+                })}
               </span>
             </div>
           ))}

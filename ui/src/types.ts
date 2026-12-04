@@ -385,6 +385,9 @@ export interface Stage3Payload {
   manifest_path: string;
   chrome_script: string;
   chrome_script_exists: boolean;
+  chrome_browser?: string;
+  chrome_browser_family?: string;
+  chrome_profile_dir?: string;
 }
 
 export interface Stage3ExportPayload {

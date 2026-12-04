@@ -1,7 +1,8 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { Plus, SquareTerminal, X } from "lucide-react";
+import { Check, ChevronDown, Plus, SquareTerminal, X } from "lucide-react";
 import { api, wsUrl } from "../api";
 import type { TerminalSession } from "../types";
 
@@ -28,6 +29,11 @@ interface Tab {
 }
 
 type Dock = "bottom" | "right";
+type Preset = "codebuddy" | "powershell";
+
+const PRESETS: Preset[] = ["codebuddy", "powershell"];
+const PRESET_LABEL: Record<Preset, string> = { codebuddy: "CodeBuddy", powershell: "PowerShell" };
+const PRESET_KEY = "lm.terminal.preset";
 
 const SIZE_KEYS: Record<Dock, string> = {
   bottom: "lm.terminal.size.bottom",
@@ -59,6 +65,13 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
     right: loadSize("right"),
   }));
   const [dragging, setDragging] = useState(false);
+  const [preset, setPreset] = useState<Preset>(() => {
+    const stored = localStorage.getItem(PRESET_KEY);
+    return stored === "powershell" ? "powershell" : "codebuddy";
+  });
+  const [menuAnchor, setMenuAnchor] = useState<
+    { left: number; top: number; bottom: number } | null
+  >(null);
   const tabsRef = useRef<Tab[]>([]);
 
   const size = sizes[dock];
@@ -66,6 +79,46 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
+
+  useEffect(() => {
+    localStorage.setItem(PRESET_KEY, preset);
+  }, [preset]);
+
+  useEffect(() => {
+    if (!menuAnchor) return;
+    // Bubble phase, not capture: the menu and the caret stop propagation so a
+    // click on them is not treated as a click outside.
+    const close = () => setMenuAnchor(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuAnchor]);
+
+  // Both docks put the caret near a window edge on some window shape; flipping
+  // up and clamping left keeps the list fully on screen either way.
+  const menuStyle = useMemo(() => {
+    if (!menuAnchor) return undefined;
+    const width = 184;
+    const height = PRESETS.length * 28 + 12;
+    const flipUp = menuAnchor.bottom + height + 8 > window.innerHeight;
+    return {
+      left: Math.max(8, Math.min(menuAnchor.left, window.innerWidth - width - 8)),
+      top: flipUp
+        ? Math.max(8, menuAnchor.top - height - 4)
+        : menuAnchor.bottom + 4,
+      width,
+    } as React.CSSProperties;
+  }, [menuAnchor]);
 
   useEffect(() => {
     localStorage.setItem(SIZE_KEYS.bottom, String(Math.round(sizes.bottom)));
@@ -118,18 +171,46 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
     () => ({
       openAndRunCodeBuddy: async (prompt?: string) => {
         onRequestOpen();
-        let target = tabsRef.current.find((tab) => tab.preset === "codebuddy") ?? null;
+        // The tab bar is a local guess: the PTY may have exited while the window
+        // was hidden. Ask the server which sessions are still alive, then drop
+        // the dead tabs so the bar stops lying about them.
+        let live: Set<string> | null = null;
+        try {
+          const payload = await api.get<{ ok: boolean; sessions: TerminalSession[] }>(
+            "/api/terminal/sessions",
+          );
+          live = new Set(
+            (payload.sessions ?? []).filter((item) => !item.closed).map((item) => item.id),
+          );
+          if (tabsRef.current.some((tab) => !live?.has(tab.id))) {
+            setTabs((current) => current.filter((tab) => live?.has(tab.id)));
+          }
+        } catch {
+          live = null;
+        }
+
+        const usable = (tab: Tab) => (live ? live.has(tab.id) : true);
+        let target = tabsRef.current.find((tab) => tab.preset === "codebuddy" && usable(tab))
+          ?? null;
+        const reused = Boolean(target);
         if (!target) target = await createSession("codebuddy");
         if (!target) return null;
         setActiveId(target.id);
         if (prompt) {
+          const text = prompt.replace(/\r\n/g, "\n").trim();
           try {
             await api.post(`/api/terminal/sessions/${target.id}/input`, {
-              data: prompt.endsWith("\r") ? prompt : `${prompt}\r`,
+              data: text,
+              // A fresh tab needs the banner to appear first: Ink clears anything
+              // typed before it owns the screen. A live tab is already painted.
+              wait_ready: !reused,
+              submit: true,
             });
           } catch (error) {
+            // Surface the real reason (E_PTY_CLOSED and friends) to the caller:
+            // a generic "终端不可用" hides exactly what the user needs to fix.
             onNotice(error instanceof Error ? error.message : "终端写入失败");
-            return null;
+            throw error instanceof Error ? error : new Error("终端写入失败");
           }
         }
         return target.id;
@@ -215,22 +296,34 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
               </button>
             </span>
           ))}
-          <button
-            className="btn subtle term-new"
-            disabled={busy}
-            onClick={() => void createSession("codebuddy")}
-            title="新建 CodeBuddy 标签"
-          >
-            <Plus size={12} /> CodeBuddy
-          </button>
-          <button
-            className="btn subtle term-new"
-            disabled={busy}
-            onClick={() => void createSession("powershell")}
-            title="新建 PowerShell 标签"
-          >
-            <Plus size={12} /> PowerShell
-          </button>
+          <div className="term-new-split">
+            <button
+              className="term-new-main"
+              disabled={busy}
+              title={`新建 ${PRESET_LABEL[preset]} 标签`}
+              onClick={() => void createSession(preset)}
+            >
+              <Plus size={12} /> {PRESET_LABEL[preset]}
+            </button>
+            <button
+              className={`term-new-caret${menuAnchor ? " is-open" : ""}`}
+              disabled={busy}
+              title="选择终端类型"
+              aria-haspopup="menu"
+              aria-expanded={Boolean(menuAnchor)}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setMenuAnchor((current) =>
+                  current
+                    ? null
+                    : { left: rect.left, top: rect.top, bottom: rect.bottom },
+                );
+              }}
+            >
+              <ChevronDown size={12} />
+            </button>
+          </div>
         </div>
         <div className="terminal-actions">
           {active?.pid ? <span className="term-status">PID {active.pid}</span> : null}
@@ -276,6 +369,37 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
           />
         ))}
       </div>
+      {menuAnchor && menuStyle
+        ? createPortal(
+            <div
+              className="term-menu"
+              role="menu"
+              style={menuStyle}
+              onPointerDown={(event) => event.stopPropagation()}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              {PRESETS.map((name) => (
+                <button
+                  key={name}
+                  role="menuitemradio"
+                  aria-checked={name === preset}
+                  className="term-menu-item"
+                  onClick={() => {
+                    setPreset(name);
+                    setMenuAnchor(null);
+                    void createSession(name);
+                  }}
+                >
+                  <span className="term-menu-check">
+                    {name === preset ? <Check size={12} /> : null}
+                  </span>
+                  {PRESET_LABEL[name]}
+                </button>
+              ))}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 });

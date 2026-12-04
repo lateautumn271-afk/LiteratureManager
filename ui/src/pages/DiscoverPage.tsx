@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
+  ClipboardPaste,
   Download,
   FileText,
   Filter,
@@ -29,8 +30,28 @@ const STATUS_CLASS: Record<Status, string> = {
   not_found: "badge",
 };
 
+/** "Copy as path" wraps the value in quotes; nobody wants those in the request. */
+function cleanPath(raw: string): string {
+  let text = String(raw ?? "").replace(/[\u200b\ufeff]/g, "").trim();
+  for (let round = 0; round < 3; round += 1) {
+    const edge = text[0];
+    if (text.length >= 2 && edge === text[text.length - 1] && (edge === '"' || edge === "'")) {
+      text = text.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return text;
+}
+
+function looksLikePath(text: string): boolean {
+  const value = cleanPath(text);
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\") || value.startsWith("/");
+}
+
 export default function DiscoverPage({ onQueue }: Props) {
   const [text, setText] = useState("");
+  const [filePath, setFilePath] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [useGrobid, setUseGrobid] = useState(true);
   const [useLlm, setUseLlm] = useState(false);
@@ -46,12 +67,20 @@ export default function DiscoverPage({ onQueue }: Props) {
 
   const pickFile = (next: File | null) => {
     setFile(next);
+    if (next) setFilePath("");
+    setError("");
+  };
+
+  const usePath = (value: string) => {
+    setFile(null);
+    setFilePath(value);
     setError("");
   };
 
   const parse = useCallback(async () => {
-    if (!file && !text.trim()) {
-      setError("请选择文件或粘贴内容");
+    const path = cleanPath(filePath);
+    if (!file && !path && !text.trim()) {
+      setError("请粘贴路径、选择文件或输入内容");
       return;
     }
     setBusy(true);
@@ -65,6 +94,13 @@ export default function DiscoverPage({ onQueue }: Props) {
         form.append("use_llm", useLlm ? "1" : "0");
         form.append("offline", offline ? "1" : "0");
         payload = await api.upload<DiscoverPayload>("/api/discover", form);
+      } else if (path) {
+        payload = await api.post<DiscoverPayload>("/api/discover", {
+          file_path: path,
+          use_grobid: useGrobid,
+          use_llm: useLlm,
+          offline,
+        });
       } else {
         payload = await api.post<DiscoverPayload>("/api/discover", {
           text,
@@ -90,11 +126,36 @@ export default function DiscoverPage({ onQueue }: Props) {
     } finally {
       setBusy(false);
     }
-  }, [file, text, useGrobid, useLlm, offline]);
+  }, [file, filePath, text, useGrobid, useLlm, offline]);
+
+  /** One icon, three inputs: a local path goes to the path box, everything else
+      (DOI list, citation, JSON batch) is appended to the text area. */
+  const pasteClipboard = useCallback(async () => {
+    let raw = "";
+    try {
+      raw = (await navigator.clipboard.readText()) ?? "";
+    } catch {
+      setError("无法读取剪贴板，请直接粘贴到下方输入框");
+      return;
+    }
+    const value = raw.trim();
+    if (!value) {
+      setError("剪贴板是空的");
+      return;
+    }
+    if (looksLikePath(value)) {
+      usePath(cleanPath(value));
+      return;
+    }
+    setFile(null);
+    setText((current) => (current.trim() ? `${current.trim()}\n${value}` : value));
+    setError("");
+  }, []);
 
   const clearAll = () => {
     setText("");
     pickFile(null);
+    setFilePath("");
     setResult(null);
     setSelected(new Set());
     setError("");
@@ -153,47 +214,79 @@ export default function DiscoverPage({ onQueue }: Props) {
         {result ? <span className="badge">{result.input_kind}</span> : null}
       </div>
 
-      <div className="card">
-        <div
-          className={`dropzone${dropping ? " is-hot" : ""}`}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDropping(true);
-          }}
-          onDragLeave={() => setDropping(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDropping(false);
-            const dropped = event.dataTransfer.files?.[0] ?? null;
-            if (dropped) pickFile(dropped);
-          }}
-          onClick={() => inputRef.current?.click()}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") inputRef.current?.click();
-          }}
-        >
-          <Upload size={16} />
-          <span className="mono">{file ? file.name : "PDF / TXT / JSON"}</span>
-          {file ? (
-            <button
-              className="icon-btn dz-clear"
-              title="移除文件"
-              onClick={(event) => {
-                event.stopPropagation();
-                pickFile(null);
+      <div
+        className={`card${dropping ? " is-hot" : ""}`}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={() => setDropping(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDropping(false);
+          const dropped = event.dataTransfer.files?.[0] ?? null;
+          if (dropped) pickFile(dropped);
+        }}
+      >
+        <div className="toolbar">
+          <label className="search is-grow" title="本地文件完整路径">
+            <FileText size={13} />
+            <input
+              className="input bare mono"
+              placeholder="粘贴或输入本地路径，如 F:\Papers\ref.pdf"
+              value={file ? file.name : filePath}
+              spellCheck={false}
+              onChange={(event) => usePath(event.target.value)}
+              onPaste={(event) => {
+                const pasted = event.clipboardData.getData("text");
+                if (!looksLikePath(pasted)) return;
+                event.preventDefault();
+                usePath(cleanPath(pasted));
               }}
-            >
-              <X size={14} />
-            </button>
-          ) : null}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void parse();
+                }
+                if (event.key === "Escape") usePath("");
+              }}
+            />
+            {file || filePath ? (
+              <button
+                className="icon-btn mini"
+                title="清空"
+                onClick={() => {
+                  pickFile(null);
+                  setFilePath("");
+                }}
+              >
+                <X size={12} />
+              </button>
+            ) : null}
+          </label>
+          <button
+            className="icon-btn"
+            title="从剪贴板导入（路径 / DOI / 引文 / JSON）"
+            onClick={() => void pasteClipboard()}
+          >
+            <ClipboardPaste size={15} />
+          </button>
+          <button
+            className="icon-btn"
+            title="选择文件（PDF / TXT / JSON）"
+            onClick={() => inputRef.current?.click()}
+          >
+            <Upload size={15} />
+          </button>
           <input
             ref={inputRef}
             className="sr-only"
             type="file"
             accept=".pdf,.txt,.json"
-            onChange={(event) => pickFile(event.target.files?.[0] ?? null)}
+            onChange={(event) => {
+              pickFile(event.target.files?.[0] ?? null);
+              event.target.value = "";
+            }}
           />
         </div>
 
@@ -242,7 +335,7 @@ export default function DiscoverPage({ onQueue }: Props) {
       </div>
 
       {result ? (
-        <div className="card">
+        <div className="card grow">
           <div className="card-head">
             <span className="card-title">解析结果</span>
             <span className="badge">{result.counts.total}</span>

@@ -228,10 +228,25 @@
   height: 100%;
   overflow: auto;
   padding: 22px 24px 30px;
+  /* The page area is a column so a data-heavy page can claim the leftover height
+     instead of being clamped by a fixed max-height. It is also the query
+     container for @container rules further down: the terminal dock and the
+     window both shrink this box, and only a container query sees the dock. */
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-width: 0;
 }
 
 .page {
-  max-width: 1080px;
+  flex: 1 0 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -1010,13 +1025,18 @@
   min-height: 0;
   overflow: auto;
   padding: 22px 24px 30px;
+  container-type: inline-size;
+}
+
+/* Settings read best in a column: a 4K window should not stretch a label and its
+   input to opposite ends of the screen. */
+.settings-content > .page {
+  max-width: 1200px;
+  width: 100%;
+  margin-inline: auto;
 }
 
 /* ------------------------------------------------------------ M2: data ---- */
-
-.page-wide {
-  max-width: 1240px;
-}
 
 .muted {
   color: var(--lm-fg-muted);
@@ -1049,31 +1069,26 @@
   min-width: 160px;
 }
 
-.dropzone {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 52px;
-  padding: 0 14px;
-  border: 1px dashed var(--lm-border);
-  border-radius: var(--lm-radius);
-  background: color-mix(in srgb, var(--lm-bg-card) 70%, transparent);
-  color: var(--lm-fg-muted);
-  cursor: pointer;
-  transition: border-color var(--lm-speed) ease, background var(--lm-speed) ease;
-}
-
-.dropzone:hover,
-.dropzone.is-hot {
+/* Drag-and-drop still works on the whole card; the row of controls above the
+   text box is the actual entry point now. */
+.card.is-hot {
   border-color: var(--lm-accent);
-  background: color-mix(in srgb, var(--lm-accent) 8%, transparent);
-  color: var(--lm-fg);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lm-accent) 26%, transparent);
 }
 
-.dz-clear {
-  margin-left: auto;
-  width: 24px;
-  height: 24px;
+.search.is-grow {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.search.is-grow .input.bare {
+  width: 100%;
+}
+
+.icon-btn.mini {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
 }
 
 .search {
@@ -1139,7 +1154,9 @@
   border: 1px solid var(--lm-border);
   border-radius: var(--lm-radius);
   overflow: auto;
-  max-height: 420px;
+  /* Height-relative, not a fixed 420px: on a laptop the table stays reachable,
+     on a 4K display it uses the room that is actually there. */
+  max-height: clamp(240px, 46vh, 620px);
   background: var(--lm-bg-card);
 }
 
@@ -1339,14 +1356,41 @@
   align-items: start;
 }
 
-@media (max-width: 1020px) {
+/* Three bands, measured on the real content box:
+   < 860px   single column (a 340px side panel would leave the table unusable)
+   860-1400  balanced two columns
+   >= 1400   generous table, pinned detail panel */
+@container (max-width: 860px) {
   .split {
     grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
   }
 }
 
+@container (min-width: 1400px) {
+  .split {
+    grid-template-columns: minmax(0, 1fr) minmax(360px, 420px);
+  }
+}
+
+/* A card that grows to fill the page: the table scrolls inside it, so the page
+   itself never scrolls twice and the last row is always reachable. */
+.card.grow {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.card.grow > .table-wrap,
+.card.grow > .table-wrap.tall {
+  flex: 1 1 auto;
+  min-height: 140px;
+  max-height: none;
+}
+
 .table-wrap.tall {
-  max-height: 480px;
+  max-height: clamp(320px, calc(100vh - 360px), 900px);
 }
 
 .table .c-author {
@@ -1580,4 +1624,210 @@
   margin-right: 4px;
   color: var(--lm-fg-muted);
   vertical-align: -2px;
+}
+
+/* ------------------------------------------- V3.0: context menu (Win11) ---- */
+
+.ctx-menu {
+  position: fixed;
+  z-index: 9000;
+  min-width: 210px;
+  max-width: min(380px, calc(100vw - 20px));
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-card) 96%, transparent);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
+  outline: none;
+  animation: ctx-in 90ms ease-out;
+}
+
+@keyframes ctx-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ctx-title {
+  padding: 4px 9px 6px;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  max-width: 100%;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 4px 7px;
+  background: var(--lm-border);
+}
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  color: var(--lm-fg);
+  text-align: left;
+}
+
+.ctx-item.is-active {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+}
+
+.ctx-item.is-danger {
+  color: #d13438;
+}
+
+.ctx-item:disabled {
+  opacity: 0.42;
+  background: transparent;
+}
+
+.ctx-icon {
+  flex: 0 0 auto;
+  width: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-fg-muted);
+}
+
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.ctx-hint {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--lm-fg-muted);
+}
+
+/* --------------------------------------------- V3.0: terminal [+] [v] ---- */
+
+.term-new-split {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: stretch;
+  height: 24px;
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  overflow: hidden;
+}
+
+.term-new-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.term-new-caret {
+  width: 20px;
+  display: grid;
+  place-items: center;
+  border-left: 1px solid var(--lm-border);
+  color: var(--lm-fg-muted);
+}
+
+.term-new-main:hover,
+.term-new-caret:hover,
+.term-new-caret.is-open {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+  color: var(--lm-fg);
+}
+
+.term-new-split:has(button:disabled) {
+  opacity: 0.5;
+}
+
+.term-menu {
+  position: fixed;
+  z-index: 9000;
+  min-width: 172px;
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-card) 96%, transparent);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
+  animation: ctx-in 90ms ease-out;
+}
+
+.term-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  color: var(--lm-fg);
+  text-align: left;
+}
+
+.term-menu-item:hover {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+}
+
+.term-menu-item .term-menu-check {
+  width: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-accent);
+}
+
+/* --------------------------------------- V3.0: adaptive narrow/wide ----- */
+
+@container (max-width: 860px) {
+  .table .c-author {
+    width: 92px;
+  }
+
+  .table .c-stage,
+  .table .c-source {
+    width: 78px;
+  }
+
+  .table .c-error {
+    width: 104px;
+  }
+
+  .stat-row {
+    grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  }
+
+  .search .input.bare {
+    width: clamp(88px, 22vw, 150px);
+  }
+
+  .page-title {
+    font-size: 19px;
+  }
+}
+
+@container (min-width: 1400px) {
+  .table .c-author {
+    width: 168px;
+  }
+
+  .table .c-error {
+    width: 200px;
+  }
+
+  .search .input.bare {
+    width: 200px;
+  }
 }

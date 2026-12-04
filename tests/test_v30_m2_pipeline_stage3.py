@@ -20,6 +20,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
@@ -140,7 +141,8 @@ class _ServerCase(unittest.IsolatedAsyncioTestCase):
         bridge = Stage3Bridge(
             self.root, terminal_manager=self.terminals,
             chrome_probe=lambda port, timeout=0.25: self.chrome_up,
-            chrome_launcher=lambda script: self.chrome_calls.append(script))
+            chrome_launcher=self._launch_chrome,
+            ready_timeout=0.3)
         from litman.server.app import start_server
 
         self.handle = await start_server(self.root, self.web, pipeline_manager=self.manager,
@@ -148,6 +150,11 @@ class _ServerCase(unittest.IsolatedAsyncioTestCase):
         self.base = "http://127.0.0.1:%d" % self.handle.port
         self.token = self.handle.token
         self.session = ClientSession()
+
+    def _launch_chrome(self, plan):
+        """Stand-in for a real launch: the fake port opens right after it runs."""
+        self.chrome_calls.append(plan)
+        self.chrome_up = True
 
     async def asyncTearDown(self) -> None:
         await self.session.close()
@@ -505,10 +512,13 @@ class Stage3Tests(_ServerCase):
         self.assertEqual(self.chrome_calls, [], "must not spawn a second Chrome")
 
     async def test_launch_chrome_requires_the_script_then_calls_the_launcher(self):
-        async with self.session.post(self.base + "/api/stage3/launch-chrome", json={},
-                                     headers=self.headers()) as response:
-            self.assertEqual(response.status, 400)
-            self.assertEqual((await response.json())["error"], "E_CHROME_SCRIPT_MISSING")
+        from litman.server import stage3_bridge
+
+        with mock.patch.object(stage3_bridge, "resolve_browser", return_value=None):
+            async with self.session.post(self.base + "/api/stage3/launch-chrome", json={},
+                                         headers=self.headers()) as response:
+                self.assertEqual(response.status, 400)
+                self.assertEqual((await response.json())["error"], "E_CHROME_NO_BROWSER")
 
         script = self.campus / "start-campus-chrome.ps1"
         script.write_text("# local launcher\n", encoding="utf-8")
@@ -517,7 +527,13 @@ class Stage3Tests(_ServerCase):
             body = await response.json()
         self.assertEqual(response.status, 200, body)
         self.assertFalse(body["already_running"])
-        self.assertEqual(self.chrome_calls, [script])
+        # V3.0 polish: the launcher receives the resolved plan, not a bare path,
+        # so it can pass -Port and pick the fallback browser itself.
+        plan = self.chrome_calls[0]
+        self.assertEqual(plan.mode, "script")
+        self.assertEqual(plan.script, script)
+        self.assertEqual(plan.port, 9333)
+        self.assertTrue(body["ready"])
 
     @REQUIRES_PDF
     async def test_import_archives_a_staged_pdf_and_moves_it(self):

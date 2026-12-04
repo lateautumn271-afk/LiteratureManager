@@ -517,6 +517,25 @@ async def _receive_upload(request: web.Request, root: Path) -> tuple[Path, str, 
     return staged, source_name or staged.name, options
 
 
+def _clean_path_input(raw) -> str:
+    """Normalise what the shell hands us: "Copy as path" adds quotes, drag-drop
+    adds trailing spaces, and neither is part of the filename."""
+    text = str(raw or "").replace("\u200b", "").replace("\ufeff", "").strip()
+    for _ in range(3):
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ("\"", "'"):
+            text = text[1:-1].strip()
+        else:
+            break
+    if text.casefold().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(text)
+        text = unquote(parsed.path or "")
+        if len(text) > 2 and text[0] == "/" and text[2] == ":":
+            text = text[1:]
+    return text.strip()
+
+
 def _prepare_json_input(payload: dict, root: Path) -> tuple[Path, str, dict, bool]:
     """Materialise pasted text (disposable) or validate an existing local path."""
     options = _options(payload)
@@ -526,13 +545,13 @@ def _prepare_json_input(payload: dict, root: Path) -> tuple[Path, str, dict, boo
         staged.write_text(text, encoding="utf-8", newline="\n")
         return staged, "粘贴文本", options, True
 
-    raw_path = str(payload.get("file_path") or "").strip()
+    raw_path = _clean_path_input(payload.get("file_path"))
     if not raw_path:
         raise PipelineInputError("E_DISCOVER_NO_INPUT")
     candidate = Path(raw_path).expanduser()
     try:
         candidate = candidate.resolve()
-    except OSError:
+    except (OSError, ValueError):
         raise PipelineInputError("E_DISCOVER_PATH", raw_path) from None
     if not candidate.is_file():
         raise PipelineInputError("E_DISCOVER_PATH", raw_path)

@@ -117,8 +117,12 @@ class TerminalSession:
     # -- input -------------------------------------------------------------
 
     def write(self, data: str) -> None:
-        if self.closed or data is None:
+        if data is None:
             return
+        # A dead tab used to swallow input silently, which looked exactly like a
+        # hung UI. The caller gets a stable code instead and can open a new tab.
+        if self.closed:
+            raise TerminalError("E_PTY_CLOSED", "session already exited")
         try:
             self.process.write(data)
         except (EOFError, OSError, ValueError) as exc:

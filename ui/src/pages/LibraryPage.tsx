@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronRight,
+  Copy,
+  Ellipsis,
   FileSearch,
   FileText,
   FolderOpen,
   FolderTree,
+  Hash,
   ListChecks,
   Plus,
   RefreshCw,
   Search,
   Trash2,
+  Type,
 } from "lucide-react";
 import { api } from "../api";
+import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import type {
   LibraryBrowsePayload,
   LibraryEntry,
   LibraryWork,
+  LibraryWorkFile,
   LibraryWorksPayload,
   PlanPayload,
 } from "../types";
@@ -65,6 +72,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const [browsePath, setBrowsePath] = useState("");
   const [browse, setBrowse] = useState<LibraryBrowsePayload | null>(null);
   const [browseBusy, setBrowseBusy] = useState(false);
+  const { menu, openMenu, closeMenu } = useContextMenu();
 
   const loadLibraries = useCallback(async (select?: string) => {
     const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>("/api/libraries");
@@ -259,6 +267,142 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     }
   }, [plan, confirmed, libId, loadWorks, onChanged, onNotice]);
 
+  const rootPath =
+    data?.library.root_path ||
+    browse?.root_path ||
+    libraries.find((item) => item.id === libId)?.root_path ||
+    "";
+
+  const fullPath = useCallback(
+    (relPath: string) => {
+      if (!rootPath) return relPath;
+      if (!relPath) return rootPath;
+      const sep = rootPath.includes("\\") ? "\\" : "/";
+      return `${rootPath.replace(/[\\/]+$/, "")}${sep}${relPath.replace(/[\\/]+/g, sep)}`;
+    },
+    [rootPath],
+  );
+
+  const copy = useCallback(
+    async (value: string | null | undefined, label: string) => {
+      const ok = await copyText(String(value ?? ""));
+      if (ok) onNotice(`已复制${label}`);
+      else setError("复制失败：剪贴板不可用");
+    },
+    [onNotice],
+  );
+
+  const workMenu = useCallback(
+    (work: LibraryWork, file?: LibraryWorkFile): MenuItem[] => {
+      const target = file ?? work.files.find((item) => item.exists) ?? work.files[0] ?? null;
+      return [
+        {
+          id: "open",
+          label: "打开 PDF",
+          icon: <FileText size={13} />,
+          disabled: !target?.exists,
+          onSelect: () => {
+            if (target?.exists) void openFile(target.rel_path);
+          },
+        },
+        {
+          id: "folder",
+          label: "打开所在文件夹",
+          icon: <FolderOpen size={13} />,
+          disabled: !target,
+          onSelect: () => {
+            if (target) void openDir(dirname(target.rel_path));
+          },
+        },
+        {
+          id: "path",
+          label: "复制完整路径",
+          icon: <Copy size={13} />,
+          disabled: !target,
+          onSelect: () => void copy(fullPath(target?.rel_path ?? ""), "完整路径"),
+        },
+        {
+          id: "doi",
+          label: "复制 DOI",
+          icon: <Hash size={13} />,
+          separatorBefore: true,
+          disabled: !work.doi,
+          onSelect: () => void copy(work.doi, " DOI"),
+        },
+        {
+          id: "title",
+          label: "复制标题",
+          icon: <Type size={13} />,
+          disabled: !work.title,
+          onSelect: () => void copy(work.title, "标题"),
+        },
+      ];
+    },
+    [copy, fullPath, openDir, openFile],
+  );
+
+  const dirMenu = useCallback(
+    (name: string, relPath: string): MenuItem[] => [
+      {
+        id: "enter",
+        label: "进入文件夹",
+        icon: <ChevronRight size={13} />,
+        onSelect: () => setBrowsePath(relPath),
+      },
+      {
+        id: "reveal",
+        label: "在资源管理器打开",
+        icon: <FolderOpen size={13} />,
+        onSelect: () => void openDir(relPath),
+      },
+      {
+        id: "path",
+        label: "复制完整路径",
+        icon: <Copy size={13} />,
+        separatorBefore: true,
+        onSelect: () => void copy(fullPath(relPath), "完整路径"),
+      },
+      {
+        id: "name",
+        label: "复制文件夹名",
+        icon: <Type size={13} />,
+        onSelect: () => void copy(name, "文件夹名"),
+      },
+    ],
+    [copy, fullPath, openDir],
+  );
+
+  const browseFileMenu = useCallback(
+    (name: string, relPath: string): MenuItem[] => [
+      {
+        id: "open",
+        label: "打开 PDF",
+        icon: <FileText size={13} />,
+        onSelect: () => void openFile(relPath),
+      },
+      {
+        id: "reveal",
+        label: "在资源管理器打开所在文件夹",
+        icon: <FolderOpen size={13} />,
+        onSelect: () => void openDir(dirname(relPath)),
+      },
+      {
+        id: "path",
+        label: "复制完整路径",
+        icon: <Copy size={13} />,
+        separatorBefore: true,
+        onSelect: () => void copy(fullPath(relPath), "完整路径"),
+      },
+      {
+        id: "name",
+        label: "复制文件名",
+        icon: <Type size={13} />,
+        onSelect: () => void copy(name, "文件名"),
+      },
+    ],
+    [copy, fullPath, openDir, openFile],
+  );
+
   return (
     <div className="page">
       <div className="page-head">
@@ -389,16 +533,26 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                   <th className="c-author">作者</th>
                   <th className="c-year">年</th>
                   <th className="c-files">文件</th>
+                  <th className="c-op" />
                 </tr>
               </thead>
               <tbody>
                 {(data?.items ?? []).map((item) => {
                   const present = item.files.filter((file) => file.exists).length;
+                  const primary =
+                    item.files.find((file) => file.exists) ?? item.files[0] ?? null;
                   return (
                     <tr
                       key={item.work_id}
                       className={`is-clickable${item.work_id === selectedId ? " is-selected" : ""}`}
                       onClick={() => setSelectedId(item.work_id)}
+                      onContextMenu={(event) => {
+                        setSelectedId(item.work_id);
+                        openMenu(event, workMenu(item), item.title ?? undefined);
+                      }}
+                      onDoubleClick={() => {
+                        if (primary?.exists) void openFile(primary.rel_path);
+                      }}
                     >
                       <td className="mono ellip" title={item.doi ?? ""}>
                         {item.doi ?? "—"}
@@ -412,6 +566,18 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                         <span className={`badge${present ? " ok" : " warn"}`}>
                           {present}/{item.files.length}
                         </span>
+                      </td>
+                      <td className="c-op">
+                        <button
+                          className="icon-btn"
+                          title="更多操作"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openMenu(event, workMenu(item), item.title ?? undefined);
+                          }}
+                        >
+                          <Ellipsis size={14} />
+                        </button>
                       </td>
                     </tr>
                   );
@@ -456,7 +622,16 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               </dl>
               <div className="files">
                 {selected.files.map((file) => (
-                  <div key={file.file_id} className="file-row">
+                  <div
+                    key={file.file_id}
+                    className="file-row is-clickable"
+                    onContextMenu={(event) =>
+                      openMenu(event, workMenu(selected, file), file.rel_path)
+                    }
+                    onDoubleClick={() => {
+                      if (file.exists) void openFile(file.rel_path);
+                    }}
+                  >
                     <span className={`dot ${file.exists ? "ok" : "err"}`} />
                     <span className="mono ellip" title={file.rel_path}>
                       {file.rel_path}
@@ -466,18 +641,10 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     {file.is_primary ? <span className="badge accent">主</span> : null}
                     <button
                       className="icon-btn"
-                      title="打开所在文件夹"
-                      onClick={() => void openDir(dirname(file.rel_path))}
+                      title="更多操作"
+                      onClick={(event) => openMenu(event, workMenu(selected, file), file.rel_path)}
                     >
-                      <FolderTree size={13} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      title="打开"
-                      disabled={!file.exists}
-                      onClick={() => void openFile(file.rel_path)}
-                    >
-                      <FolderOpen size={13} />
+                      <Ellipsis size={14} />
                     </button>
                   </div>
                 ))}
@@ -579,7 +746,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       </div>
       </>
       ) : (
-        <div className="card">
+        <div className="card grow">
           <div className="card-head">
             <span className="card-title">目录</span>
             <span className="spacer" />
@@ -626,6 +793,8 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     key={dir.rel_path}
                     className="is-clickable"
                     onClick={() => setBrowsePath(dir.rel_path)}
+                    onContextMenu={(event) => openMenu(event, dirMenu(dir.name, dir.rel_path))}
+                    onDoubleClick={() => void openDir(dir.rel_path)}
                   >
                     <td className="ellip" title={dir.rel_path}>
                       <FolderOpen size={13} className="row-icon" /> {dir.name}
@@ -635,13 +804,13 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     <td className="c-op">
                       <button
                         className="icon-btn"
-                        title="在资源管理器打开"
+                        title="更多操作"
                         onClick={(event) => {
                           event.stopPropagation();
-                          void openDir(dir.rel_path);
+                          openMenu(event, dirMenu(dir.name, dir.rel_path));
                         }}
                       >
-                        <FolderTree size={13} />
+                        <Ellipsis size={14} />
                       </button>
                     </td>
                   </tr>
@@ -651,6 +820,10 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     key={file.rel_path}
                     className="is-clickable"
                     onClick={() => void openFile(file.rel_path)}
+                    onContextMenu={(event) =>
+                      openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name)
+                    }
+                    onDoubleClick={() => void openDir(dirname(file.rel_path))}
                   >
                     <td className="ellip" title={file.rel_path}>
                       <FileText size={13} className="row-icon" /> {file.name}
@@ -662,13 +835,13 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     <td className="c-op">
                       <button
                         className="icon-btn"
-                        title="打开 PDF"
+                        title="更多操作"
                         onClick={(event) => {
                           event.stopPropagation();
-                          void openFile(file.rel_path);
+                          openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
                         }}
                       >
-                        <FolderOpen size={13} />
+                        <Ellipsis size={14} />
                       </button>
                     </td>
                   </tr>
@@ -684,53 +857,67 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         </div>
       )}
 
-      {applyOpen && plan ? (
-        <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>
-          <div className="modal" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
-            <div className="card-head">
-              <span className="card-title">审批执行</span>
-              <span className="badge warn">ADR-0003</span>
-              <span className="spacer" />
-              <span className="badge mono">{sha12(plan.plan_sha256)}</span>
-            </div>
-            <dl className="detail">
-              <dt>类型</dt>
-              <dd>{KIND_LABEL[plan.kind] ?? plan.kind}</dd>
-              <dt>动作</dt>
-              <dd className="mono">{plan.summary.total}</dd>
-              <dt>分布</dt>
-              <dd className="mono">
-                {Object.entries(plan.summary.by_type ?? {})
-                  .filter(([, count]) => count)
-                  .map(([name, count]) => `${name} ${count}`)
-                  .join(" · ") || "—"}
-              </dd>
-              <dt>影响</dt>
-              <dd>
-                {plan.kind === "dedup" ? "删除重复副本" : "移动并重命名"}
-                {plan.summary.bytes ? ` · ${(plan.summary.bytes / 1048576).toFixed(1)} MiB` : ""}
-              </dd>
-            </dl>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                onChange={(event) => setConfirmed(event.target.checked)}
-              />
-              已核对动作列表
-            </label>
-            <div className="toolbar">
-              <span className="spacer" />
-              <button className="btn" onClick={() => setApplyOpen(false)}>
-                取消
-              </button>
-              <button className="btn primary" disabled={!confirmed || busy} onClick={() => void applyPlan()}>
-                确认审批并执行
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {/* The overlay lives in a portal: .content is a query container, which also
+          makes it the containing block for fixed children — a modal rendered
+          inside it would scroll away with the page. */}
+      {applyOpen && plan
+        ? createPortal(
+            <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>
+              <div className="modal" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
+                <div className="card-head">
+                  <span className="card-title">审批执行</span>
+                  <span className="badge warn">ADR-0003</span>
+                  <span className="spacer" />
+                  <span className="badge mono">{sha12(plan.plan_sha256)}</span>
+                </div>
+                <dl className="detail">
+                  <dt>类型</dt>
+                  <dd>{KIND_LABEL[plan.kind] ?? plan.kind}</dd>
+                  <dt>动作</dt>
+                  <dd className="mono">{plan.summary.total}</dd>
+                  <dt>分布</dt>
+                  <dd className="mono">
+                    {Object.entries(plan.summary.by_type ?? {})
+                      .filter(([, count]) => count)
+                      .map(([name, count]) => `${name} ${count}`)
+                      .join(" · ") || "—"}
+                  </dd>
+                  <dt>影响</dt>
+                  <dd>
+                    {plan.kind === "dedup" ? "删除重复副本" : "移动并重命名"}
+                    {plan.summary.bytes
+                      ? ` · ${(plan.summary.bytes / 1048576).toFixed(1)} MiB`
+                      : ""}
+                  </dd>
+                </dl>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    onChange={(event) => setConfirmed(event.target.checked)}
+                  />
+                  已核对动作列表
+                </label>
+                <div className="toolbar">
+                  <span className="spacer" />
+                  <button className="btn" onClick={() => setApplyOpen(false)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn primary"
+                    disabled={!confirmed || busy}
+                    onClick={() => void applyPlan()}
+                  >
+                    确认审批并执行
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      <ContextMenu menu={menu} onClose={closeMenu} />
     </div>
   );
 }

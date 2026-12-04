@@ -10,6 +10,7 @@ import {
   Square,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
+import { copyText } from "../components/ContextMenu";
 import type {
   BibRecordDict,
   LibraryEntry,
@@ -197,17 +198,31 @@ export default function AcquirePage(props: Props) {
     }
   }, [loadLibraries, loadStatus, loadStage3, onOverviewRefresh]);
 
-  const launchChrome = useCallback(async () => {
+  const launchChrome = useCallback(async (): Promise<boolean> => {
     setBusy("chrome");
+    setError("");
     try {
-      const payload = await api.post<{ ok: boolean; already_running: boolean; port: number }>(
-        "/api/stage3/launch-chrome",
-        {},
+      const payload = await api.post<{
+        ok: boolean;
+        already_running: boolean;
+        port: number;
+        mode?: string;
+        browser_family?: string;
+        waited_ms?: number;
+      }>("/api/stage3/launch-chrome", {});
+      const family = payload.browser_family === "edge" ? "Edge" : "Chrome";
+      onNotice(
+        payload.already_running
+          ? `${family} :${payload.port} 在线`
+          : `${family} :${payload.port} 已就绪`,
       );
-      onNotice(payload.already_running ? `Chrome :${payload.port} 在线` : `已启动 Chrome :${payload.port}`);
       await loadStage3();
+      return true;
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "启动 Chrome 失败");
+      const message = caught instanceof Error ? caught.message : "启动 Chrome 失败";
+      setError(message);
+      onNotice(`启动浏览器失败：${message}`);
+      return false;
     } finally {
       setBusy("");
     }
@@ -232,13 +247,18 @@ export default function AcquirePage(props: Props) {
     setBusy("oneclick");
     setError("");
     try {
-      await launchChrome();
+      // No Chrome, no point writing a prompt that tells it to drive a port
+      // nothing is listening on — stop here and say why.
+      if (!(await launchChrome())) return;
       const payload = await exportManifest();
       if (!payload) return;
+      onNotice("等待终端就绪…");
       await onSendPrompt(payload.prompt);
       onNotice(`提示词已送入终端 · ${payload.unresolved_count} 条`);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "一键补齐失败");
+      const message = caught instanceof Error ? caught.message : "一键补齐失败";
+      setError(message);
+      onNotice(`一键补齐失败：${message}`);
     } finally {
       setBusy("");
     }
@@ -246,12 +266,9 @@ export default function AcquirePage(props: Props) {
 
   const copyPrompt = useCallback(async () => {
     if (!exported?.prompt) return;
-    try {
-      await navigator.clipboard.writeText(exported.prompt);
-      onNotice("提示词已复制");
-    } catch {
-      setError("剪贴板不可用");
-    }
+    const ok = await copyText(exported.prompt);
+    if (ok) onNotice("提示词已复制");
+    else setError("剪贴板不可用");
   }, [exported, onNotice]);
 
   const runImport = useCallback(async () => {
@@ -283,7 +300,7 @@ export default function AcquirePage(props: Props) {
   const stage3Items = stage3?.items ?? [];
 
   return (
-    <div className="page page-wide">
+    <div className="page">
       <div className="page-head">
         <h2 className="page-title">下载与补齐</h2>
         <span className="badge accent">{queue.length} 队列</span>

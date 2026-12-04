@@ -10,6 +10,8 @@ import {
   Square,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
+import ActivityBar from "../components/ActivityBar";
+import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import { copyText } from "../components/ContextMenu";
 import type {
   BibRecordDict,
@@ -48,6 +50,27 @@ const STATUS_TEXT: Record<string, string> = {
   review: "待核实",
 };
 
+const PRESETS: GridPreset[] = [
+  {
+    id: "balanced",
+    label: "均衡",
+    hint: "上控 · 中 Stage-2 · 下 Stage-3",
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 3 }, stage3: { w: 12, h: 4 } },
+  },
+  {
+    id: "split",
+    label: "宽屏分栏",
+    hint: "顶控 + 左 Stage-2 5 · 右 Stage-3 7",
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 5, h: 6 }, stage3: { w: 7, h: 6 } },
+  },
+  {
+    id: "stage3",
+    label: "补齐优先",
+    hint: "顶栏精简，Stage-3 占主视野",
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 2 }, stage3: { w: 12, h: 6 } },
+  },
+];
+
 export default function AcquirePage(props: Props) {
   const { queue, onConsumed, onSendPrompt, onNotice, onOverviewRefresh } = props;
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
@@ -59,6 +82,7 @@ export default function AcquirePage(props: Props) {
   const [allowSinglePage, setAllowSinglePage] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [oneStep, setOneStep] = useState(0);
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
 
@@ -246,12 +270,16 @@ export default function AcquirePage(props: Props) {
   const oneClick = useCallback(async () => {
     setBusy("oneclick");
     setError("");
+    setOneStep(1);
     try {
       // No Chrome, no point writing a prompt that tells it to drive a port
       // nothing is listening on — stop here and say why.
       if (!(await launchChrome())) return;
+      setOneStep(2);
       const payload = await exportManifest();
       if (!payload) return;
+      setOneStep(3);
+      setBusy("oneclick");
       onNotice("等待终端就绪…");
       await onSendPrompt(payload.prompt);
       onNotice(`提示词已送入终端 · ${payload.unresolved_count} 条`);
@@ -261,6 +289,7 @@ export default function AcquirePage(props: Props) {
       onNotice(`一键补齐失败：${message}`);
     } finally {
       setBusy("");
+      setOneStep(0);
     }
   }, [launchChrome, exportManifest, onSendPrompt, onNotice]);
 
@@ -298,6 +327,22 @@ export default function AcquirePage(props: Props) {
   const counts = snapshot?.counts ?? {};
   const items = useMemo(() => (snapshot?.items ?? []).slice(-80).reverse(), [snapshot]);
   const stage3Items = stage3?.items ?? [];
+  const activityLabel =
+    busy === "chrome"
+      ? `${oneStep ? `${oneStep}/3 ` : ""}启动 Chrome :${stage3?.chrome_port ?? 9333} 并等待就绪…`
+      : busy === "export"
+        ? `${oneStep ? `${oneStep}/3 ` : ""}导出未完成清单…`
+        : busy === "oneclick"
+          ? "3/3 等待 CodeBuddy 就绪并送入提示词…"
+          : busy === "import"
+            ? "正在校验并归档 staging_browser 中的 PDF…"
+            : "";
+  const pipelineLabel =
+    snapshot?.state === "STOPPING"
+      ? "正在停止 Stage-2…"
+      : running
+        ? `Stage-2 正在自动下载（${snapshot?.progress.index ?? 0}/${snapshot?.progress.total ?? 0}）…`
+        : "";
 
   return (
     <div className="page">
@@ -308,6 +353,16 @@ export default function AcquirePage(props: Props) {
         {snapshot?.job_id ? <span className="badge">#{snapshot.job_id}</span> : null}
       </div>
 
+      <ModuleGrid
+        page="download"
+        presets={PRESETS}
+        modules={[
+          {
+            id: "control",
+            title: "目标库与控制",
+            minW: 4,
+            minH: 1,
+            node: (
       <div className="card">
         <div className="toolbar">
           <select
@@ -341,7 +396,14 @@ export default function AcquirePage(props: Props) {
           </button>
         </div>
       </div>
-
+            ),
+          },
+          {
+            id: "stage2",
+            title: "自动下载进度",
+            minW: 4,
+            minH: 2,
+            node: (
       <div className="card">
         <div className="card-head">
           <span className="card-title">Stage-2</span>
@@ -359,6 +421,7 @@ export default function AcquirePage(props: Props) {
         <div className="progress">
           <div className="progress-fill" style={{ width: `${Math.min(100, percent)}%` }} />
         </div>
+        {pipelineLabel ? <ActivityBar label={pipelineLabel} /> : null}
 
         <div className="counts">
           {COUNT_LABELS.map(([key, label]) => (
@@ -415,7 +478,14 @@ export default function AcquirePage(props: Props) {
           </p>
         )}
       </div>
-
+            ),
+          },
+          {
+            id: "stage3",
+            title: "校园网补齐",
+            minW: 4,
+            minH: 2,
+            node: (
       <div className="card">
         <div className="card-head">
           <span className="card-title">Stage-3 校园网补齐</span>
@@ -456,6 +526,7 @@ export default function AcquirePage(props: Props) {
             <Hammer size={13} /> 批量校验归档
           </button>
         </div>
+        {activityLabel ? <ActivityBar label={activityLabel} stepKey={activityLabel} /> : null}
 
         {imported ? (
           <div className="chips">
@@ -505,6 +576,10 @@ export default function AcquirePage(props: Props) {
           <p className="empty-note">暂无未完成条目</p>
         )}
       </div>
+            ),
+          },
+        ]}
+      />
     </div>
   );
 }

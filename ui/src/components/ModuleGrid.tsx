@@ -1,0 +1,402 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
+import { ArrowDown, ArrowUp, Check, ChevronDown, LayoutGrid, RotateCcw } from "lucide-react";
+
+/**
+ * A 12-column integer grid with Motrix-style presets.
+ *
+ * Why not a drag-and-drop library: the layouts are three fixed presets plus a
+ * nudge here and there, and every extra kilobyte here ends up inside the
+ * portable EXE. Pointer events + auto-placement cover it.
+ *
+ * Layout = `order` (visual sequence) × `sizes` (span in grid units). Modules can
+ * be moved and resized but never removed.
+ */
+
+export interface GridModule {
+  id: string;
+  title: string;
+  minW?: number;
+  minH?: number;
+  node: ReactNode;
+}
+
+export interface GridPreset {
+  id: string;
+  label: string;
+  hint?: string;
+  /** Span per module. Missing modules fall back to full width, one row. */
+  sizes: Record<string, { w: number; h: number }>;
+  /** Optional visual sequence; defaults to the declaration order. */
+  order?: string[];
+}
+
+export interface PageLayout {
+  version: 1;
+  preset: string;
+  order: string[];
+  sizes: Record<string, { w: number; h: number }>;
+}
+
+const COLS = 12;
+const MAX_H = 8;
+const ROW_UNIT = 112;
+const GAP = 16;
+const STORAGE_PREFIX = "lm.grid.";
+
+export function storageKey(page: string): string {
+  return `${STORAGE_PREFIX}${page}.v1`;
+}
+
+function defaultSizes(modules: GridModule[], preset: GridPreset) {
+  const out: Record<string, { w: number; h: number }> = {};
+  for (const module of modules) {
+    const given = preset.sizes[module.id];
+    out[module.id] = {
+      w: clampSpan(given?.w ?? COLS, module.minW ?? 1, COLS),
+      h: clampSpan(given?.h ?? 1, module.minH ?? 1, MAX_H),
+    };
+  }
+  return out;
+}
+
+function clampSpan(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(Math.max(Math.round(value), min), max);
+}
+
+function layoutFromPreset(modules: GridModule[], preset: GridPreset): PageLayout {
+  const declared = preset.order ?? modules.map((module) => module.id);
+  const order = declared.filter((id) => modules.some((module) => module.id === id));
+  for (const module of modules) if (!order.includes(module.id)) order.push(module.id);
+  return { version: 1, preset: preset.id, order, sizes: defaultSizes(modules, preset) };
+}
+
+/** Anything that does not survive this check is thrown away, never patched. */
+export function sanitizeLayout(
+  raw: unknown,
+  modules: GridModule[],
+  presets: GridPreset[],
+): PageLayout | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<PageLayout>;
+  if (candidate.version !== 1) return null;
+  if (!Array.isArray(candidate.order) || !candidate.sizes) return null;
+  const known = new Map(modules.map((module) => [module.id, module]));
+  const order = candidate.order.filter(
+    (id, index, all): id is string =>
+      typeof id === "string" && known.has(id) && all.indexOf(id) === index,
+  );
+  // A layout saved before a module existed (or before the page switched module
+  // sets) keeps what it knows and appends the rest — dropping the whole thing
+  // would throw away sizes the user deliberately dialled in.
+  for (const module of modules) if (!order.includes(module.id)) order.push(module.id);
+  const sizes: Record<string, { w: number; h: number }> = {};
+  for (const module of modules) {
+    const given = (candidate.sizes as Record<string, { w: number; h: number }>)[module.id];
+    sizes[module.id] = {
+      w: clampSpan(given?.w ?? COLS, module.minW ?? 1, COLS),
+      h: clampSpan(given?.h ?? 1, module.minH ?? 1, MAX_H),
+    };
+  }
+  const preset = presets.some((item) => item.id === candidate.preset)
+    ? String(candidate.preset)
+    : "custom";
+  return { version: 1, preset, order, sizes };
+}
+
+function readLayout(page: string, modules: GridModule[], presets: GridPreset[]): PageLayout {
+  const fallback = layoutFromPreset(modules, presets[0]);
+  try {
+    const raw = localStorage.getItem(storageKey(page));
+    if (!raw) return fallback;
+    return sanitizeLayout(JSON.parse(raw), modules, presets) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+interface Props {
+  page: string;
+  modules: GridModule[];
+  presets: GridPreset[];
+}
+
+export default function ModuleGrid({ page, modules, presets }: Props) {
+  const [layout, setLayout] = useState<PageLayout>(() => readLayout(page, modules, presets));
+  const [draft, setDraft] = useState<PageLayout | null>(null);
+  const [menu, setMenu] = useState(false);
+  const [resizing, setResizing] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const current = draft ?? layout;
+  const editing = draft !== null;
+
+  useEffect(() => {
+    setDraft(null);
+    setLayout(readLayout(page, modules, presets));
+  }, [page]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const byId = useMemo(() => new Map(modules.map((module) => [module.id, module])), [modules]);
+  const activePreset = presets.find((item) => item.id === layout.preset) ?? null;
+  // A layout saved before a module existed still shows that module, at the end.
+  const order = useMemo(() => {
+    const known = current.order.filter((id) => byId.has(id));
+    const extra = modules.map((module) => module.id).filter((id) => !known.includes(id));
+    return [...known, ...extra];
+  }, [current.order, byId, modules]);
+
+  const apply = useCallback(
+    (next: PageLayout) => {
+      setLayout(next);
+      try {
+        localStorage.setItem(storageKey(page), JSON.stringify(next));
+      } catch {
+        /* a full quota must not break the page */
+      }
+    },
+    [page],
+  );
+
+  const choosePreset = (preset: GridPreset) => {
+    setMenu(false);
+    const next = layoutFromPreset(modules, preset);
+    if (editing) setDraft(next);
+    else apply(next);
+  };
+
+  const move = (id: string, direction: -1 | 1) => {
+    if (!draft) return;
+    const order = [...draft.order];
+    const index = order.indexOf(id);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= order.length) return;
+    [order[index], order[target]] = [order[target], order[index]];
+    setDraft({ ...draft, order, preset: "custom" });
+  };
+
+  const swap = (from: string, to: string) => {
+    if (!draft || from === to) return;
+    const order = [...draft.order];
+    const a = order.indexOf(from);
+    const b = order.indexOf(to);
+    if (a < 0 || b < 0) return;
+    [order[a], order[b]] = [order[b], order[a]];
+    setDraft({ ...draft, order, preset: "custom" });
+  };
+
+  const beginResize = (module: GridModule, event: React.PointerEvent<HTMLDivElement>) => {
+    if (!draft) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const body = bodyRef.current;
+    if (!body) return;
+    const rect = body.getBoundingClientRect();
+    const colUnit = (rect.width + GAP) / COLS;
+    const rowUnit = ROW_UNIT + GAP;
+    const start = { ...(draft.sizes[module.id] ?? { w: COLS, h: 1 }) };
+    const originX = event.clientX;
+    const originY = event.clientY;
+    setResizing(module.id);
+    document.body.style.userSelect = "none";
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const w = clampSpan(
+        start.w + (moveEvent.clientX - originX) / colUnit,
+        module.minW ?? 1,
+        COLS,
+      );
+      const h = clampSpan(start.h + (moveEvent.clientY - originY) / rowUnit, module.minH ?? 1, MAX_H);
+      setDraft((live) =>
+        live ? { ...live, preset: "custom", sizes: { ...live.sizes, [module.id]: { w, h } } } : live,
+      );
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      document.body.style.userSelect = "";
+      setResizing(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+
+  return (
+    <div className="module-grid">
+      <div className="grid-bar">
+        {editing ? (
+          <>
+            <span className="grid-hint">拖动卡片换位 · 拖右下角改大小</span>
+            <button className="btn" onClick={() => setDraft(null)}>
+              取消
+            </button>
+            <button
+              className="btn"
+              onClick={() => setDraft(layoutFromPreset(modules, presets[0]))}
+            >
+              <RotateCcw size={12} /> 重置
+            </button>
+            <button className="btn primary" onClick={() => apply(draft)}>
+              <Check size={12} /> 应用
+            </button>
+          </>
+        ) : (
+          <div className="grid-preset">
+            <button
+              className="btn"
+              title="切换布局"
+              aria-haspopup="menu"
+              aria-expanded={menu}
+              onClick={() => setMenu((open) => !open)}
+            >
+              <LayoutGrid size={13} /> {activePreset?.label ?? "自定义布局"}
+              <ChevronDown size={12} />
+            </button>
+            {menu ? (
+              <>
+                <div className="grid-menu-back" onClick={() => setMenu(false)} />
+                <div className="grid-menu" role="menu">
+                  {presets.map((preset) => (
+                    <button
+                      key={preset.id}
+                      role="menuitemradio"
+                      aria-checked={preset.id === layout.preset}
+                      className="grid-menu-item"
+                      onClick={() => choosePreset(preset)}
+                    >
+                      <MiniGrid modules={modules} preset={preset} />
+                      <span className="grid-menu-text">
+                        <b>{preset.label}</b>
+                        {preset.hint ? <i>{preset.hint}</i> : null}
+                      </span>
+                      <span className="grid-menu-check">
+                        {preset.id === layout.preset ? <Check size={12} /> : null}
+                      </span>
+                    </button>
+                  ))}
+                  <div className="grid-menu-sep" />
+                  <button
+                    className="grid-menu-item is-plain"
+                    onClick={() => {
+                      setMenu(false);
+                      setDraft({ ...layout });
+                    }}
+                  >
+                    <LayoutGrid size={14} />
+                    <span className="grid-menu-text">
+                      <b>自定义布局</b>
+                      <i>调整大小与顺序</i>
+                    </span>
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      <div className="grid-body" ref={bodyRef} data-editing={editing ? "1" : undefined}>
+        {order.map((id, index) => {
+          const module = byId.get(id);
+          if (!module) return null;
+          const size = current.sizes[id] ?? { w: COLS, h: 1 };
+          // A lone module always fills the row, whatever the preset said.
+          const span = modules.length === 1 ? { w: COLS, h: size.h } : size;
+          const style: CSSProperties = { gridColumn: `span ${span.w}`, gridRow: `span ${span.h}` };
+          return (
+            <section
+              key={id}
+              className={`grid-cell${dragging === id ? " is-dragging" : ""}${
+                resizing === id ? " is-resizing" : ""
+              }`}
+              style={style}
+              draggable={editing}
+              onDragStart={(event) => {
+                event.dataTransfer.setData("text/litman-module", id);
+                event.dataTransfer.effectAllowed = "move";
+                setDragging(id);
+              }}
+              onDragEnd={() => setDragging(null)}
+              onDragOver={(event) => {
+                if (editing) event.preventDefault();
+              }}
+              onDrop={(event) => {
+                if (!editing) return;
+                event.preventDefault();
+                const from = event.dataTransfer.getData("text/litman-module") || dragging;
+                if (from) swap(from, id);
+                setDragging(null);
+              }}
+            >
+              {editing ? (
+                <div className="grid-cell-bar">
+                  <span className="grid-cell-name">{module.title}</span>
+                  <button
+                    className="icon-btn mini"
+                    title="上移"
+                    disabled={index === 0}
+                    onClick={() => move(id, -1)}
+                  >
+                    <ArrowUp size={11} />
+                  </button>
+                  <button
+                    className="icon-btn mini"
+                    title="下移"
+                    disabled={index === order.length - 1}
+                    onClick={() => move(id, 1)}
+                  >
+                    <ArrowDown size={11} />
+                  </button>
+                </div>
+              ) : null}
+              <div className="grid-cell-body">{module.node}</div>
+              {editing ? (
+                <div
+                  className="grid-resize"
+                  title="拖动调整大小"
+                  onPointerDown={(event) => beginResize(module, event)}
+                  onDragStart={(event) => event.preventDefault()}
+                >
+                  ↘
+                </div>
+              ) : null}
+              {resizing === id ? (
+                <span className="grid-size mono">
+                  {size.w} × {size.h}
+                </span>
+              ) : null}
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MiniGrid({ modules, preset }: { modules: GridModule[]; preset: GridPreset }) {
+  return (
+    <span className="mini-grid" aria-hidden>
+      {modules.map((module) => {
+        const size = preset.sizes[module.id] ?? { w: COLS, h: 1 };
+        return (
+          <i
+            key={module.id}
+            style={{
+              gridColumn: `span ${Math.min(size.w, COLS)}`,
+              gridRow: `span ${Math.min(size.h, 3)}`,
+            }}
+          />
+        );
+      })}
+    </span>
+  );
+}

@@ -31,6 +31,18 @@ PRESETS = ("codebuddy", "powershell")
 DEFAULT_PRESET = "codebuddy"
 SNAPSHOT_LIMIT = 200_000
 READ_CHUNK = 4096
+# Idle ConPTY keep-alive. ``read()`` returns "" once pywinpty has eaten it.
+HEARTBEAT = "0011Ignore"
+IDLE_TICK = 0.01
+
+
+def _strip_heartbeat(chunk: str) -> str:
+    """Drop the keep-alive marker, including when it is glued to real output."""
+    if not chunk:
+        return ""
+    if HEARTBEAT not in chunk:
+        return chunk
+    return chunk.replace(HEARTBEAT, "")
 
 
 class TerminalError(RuntimeError):
@@ -68,8 +80,17 @@ class TerminalSession:
                 break
             except Exception:  # noqa: BLE001 - a dying pseudoconsole must not kill the app
                 break
+            chunk = _strip_heartbeat(chunk)
             if not chunk:
-                break
+                # pywinpty answers an idle ConPTY with a heartbeat frame and
+                # strips it before returning, i.e. ``read()`` yields "" while the
+                # child is perfectly alive. Breaking here killed the socket the
+                # moment CodeBuddy went quiet ("[进程已退出]" on a live tab).
+                # Only a real EOF or a dead process ends the pump.
+                if not self._alive():
+                    break
+                time.sleep(IDLE_TICK)
+                continue
             try:
                 self._loop.call_soon_threadsafe(self._broadcast, chunk)
             except RuntimeError:
@@ -82,6 +103,12 @@ class TerminalSession:
             self._loop.call_soon_threadsafe(self._finish, code)
         except RuntimeError:
             pass
+
+    def _alive(self) -> bool:
+        try:
+            return bool(self.process.isalive())
+        except Exception:  # noqa: BLE001
+            return False
 
     def _broadcast(self, chunk: str) -> None:
         self._buffer.append(chunk)

@@ -10,6 +10,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import ActivityBar from "../components/ActivityBar";
+import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import type { BibRecordDict, DiscoverPayload } from "../types";
 
 interface Props {
@@ -29,6 +31,27 @@ const STATUS_CLASS: Record<Status, string> = {
   review: "badge warn",
   not_found: "badge",
 };
+
+const PRESETS: GridPreset[] = [
+  {
+    id: "balanced",
+    label: "均衡",
+    hint: "上下排布，结果撑满下方",
+    sizes: { input: { w: 12, h: 2 }, results: { w: 12, h: 4 } },
+  },
+  {
+    id: "split",
+    label: "宽屏分栏",
+    hint: "左输入 5 · 右结果 7",
+    sizes: { input: { w: 5, h: 6 }, results: { w: 7, h: 6 } },
+  },
+  {
+    id: "list",
+    label: "列表优先",
+    hint: "精简输入，超大结果表",
+    sizes: { input: { w: 12, h: 2 }, results: { w: 12, h: 6 } },
+  },
+];
 
 /** "Copy as path" wraps the value in quotes; nobody wants those in the request. */
 function cleanPath(raw: string): string {
@@ -205,6 +228,21 @@ export default function DiscoverPage({ onQueue }: Props) {
   }, [result, selected, onQueue]);
 
   const tiers = Object.keys(result?.tier_counts ?? {});
+  const hasLocalInput = Boolean(file || filePath.trim());
+  const stageText = [
+    hasLocalInput
+      ? offline
+        ? "正在离线本地解析文件…"
+        : useGrobid
+          ? "正在解析文件（GROBID → 交叉核验）…"
+          : "正在解析文件…"
+      : offline
+        ? "正在离线本地解析…"
+        : "正在解析 DOI / 引文…",
+    useLlm ? "→ LLM 裁决" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div className="page">
@@ -214,6 +252,16 @@ export default function DiscoverPage({ onQueue }: Props) {
         {result ? <span className="badge">{result.input_kind}</span> : null}
       </div>
 
+      <ModuleGrid
+        page="discover"
+        presets={PRESETS}
+        modules={[
+          {
+            id: "input",
+            title: "导入与解析",
+            minW: 4,
+            minH: 1,
+            node: (
       <div
         className={`card${dropping ? " is-hot" : ""}`}
         onDragOver={(event) => {
@@ -332,10 +380,17 @@ export default function DiscoverPage({ onQueue }: Props) {
             <FileText size={13} /> 开始解析
           </button>
         </div>
+        {busy ? <ActivityBar label={stageText} /> : null}
       </div>
-
-      {result ? (
-        <div className="card grow">
+            ),
+          },
+          {
+            id: "results",
+            title: "解析结果",
+            minW: 4,
+            minH: 3,
+            node: result ? (
+      <div className="card grow">
           <div className="card-head">
             <span className="card-title">解析结果</span>
             <span className="badge">{result.counts.total}</span>
@@ -447,7 +502,17 @@ export default function DiscoverPage({ onQueue }: Props) {
             </button>
           </div>
         </div>
-      ) : null}
+            ) : (
+              <div className="card">
+                <div className="card-head">
+                  <span className="card-title">解析结果</span>
+                </div>
+                <p className="empty-note">解析结果会显示在这里</p>
+              </div>
+            ),
+          },
+        ]}
+      />
     </div>
   );
 }

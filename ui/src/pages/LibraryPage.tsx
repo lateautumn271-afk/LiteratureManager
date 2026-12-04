@@ -17,7 +17,9 @@ import {
   Type,
 } from "lucide-react";
 import { api } from "../api";
+import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
+import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import type {
   LibraryBrowsePayload,
   LibraryEntry,
@@ -33,6 +35,45 @@ interface Props {
 }
 
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
+
+const PRESETS: GridPreset[] = [
+  {
+    id: "balanced",
+    label: "均衡",
+    hint: "左列表撑满 · 右详情+维护",
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      list: { w: 8, h: 3 },
+      detail: { w: 4, h: 2 },
+      maintenance: { w: 4, h: 1 },
+      directory: { w: 12, h: 4 },
+    },
+  },
+  {
+    id: "list",
+    label: "列表优先",
+    hint: "宽表 + 下方并排",
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      list: { w: 12, h: 4 },
+      detail: { w: 6, h: 2 },
+      maintenance: { w: 6, h: 2 },
+      directory: { w: 12, h: 5 },
+    },
+  },
+  {
+    id: "detail",
+    label: "详情优先",
+    hint: "左列表 7 · 右详情/维护 5",
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      list: { w: 7, h: 4 },
+      detail: { w: 5, h: 3 },
+      maintenance: { w: 5, h: 2 },
+      directory: { w: 12, h: 3 },
+    },
+  },
+];
 
 function sha12(value: string): string {
   return value.slice(0, 12);
@@ -66,6 +107,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const [recursive, setRecursive] = useState(false);
   const [plan, setPlan] = useState<PlanPayload | null>(null);
   const [planBusy, setPlanBusy] = useState(false);
+  const [planStep, setPlanStep] = useState("");
   const [applyOpen, setApplyOpen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [mode, setMode] = useState<"works" | "browse">("works");
@@ -224,6 +266,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     async (kind: "dedup" | "organize") => {
       if (!libId) return;
       setPlanBusy(true);
+      setPlanStep(`正在扫描并生成${KIND_LABEL[kind]}计划（只读，不改动文件）…`);
       setError("");
       try {
         const payload = await api.post<PlanPayload>(
@@ -239,6 +282,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         setError(caught instanceof Error ? caught.message : "生成计划失败");
       } finally {
         setPlanBusy(false);
+        setPlanStep("");
       }
     },
     [libId, recursive, onNotice],
@@ -247,6 +291,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const applyPlan = useCallback(async () => {
     if (!plan || !confirmed) return;
     setBusy(true);
+    setPlanStep(`正在执行${KIND_LABEL[plan.kind] ?? plan.kind} · ${plan.summary.total} 项…`);
     setError("");
     try {
       const summary = `${KIND_LABEL[plan.kind] ?? plan.kind} · ${plan.summary.total} 项 · ${sha12(plan.plan_sha256)}`;
@@ -264,6 +309,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       setError(caught instanceof Error ? caught.message : "执行失败");
     } finally {
       setBusy(false);
+      setPlanStep("");
     }
   }, [plan, confirmed, libId, loadWorks, onChanged, onNotice]);
 
@@ -417,6 +463,16 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         {error ? <span className="hint-inline err">{error}</span> : null}
       </div>
 
+      <ModuleGrid
+        page={mode === "works" ? "library" : "library-dir"}
+        presets={PRESETS}
+        modules={[
+          {
+            id: "toolbar",
+            title: "库选择与搜索",
+            minW: 4,
+            minH: 1,
+            node: (
       <div className="card tight">
         <div className="toolbar">
           <select
@@ -513,10 +569,16 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           </div>
         ) : null}
       </div>
-
-      {mode === "works" ? (
-      <>
-      <div className="split">
+            ),
+          },
+          ...(mode === "works"
+            ? [
+                {
+                  id: "list",
+                  title: "文献列表",
+                  minW: 4,
+                  minH: 2,
+                  node: (
         <div className="card">
           <div className="card-head">
             <span className="card-title">文献</span>
@@ -590,7 +652,14 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             {!libId ? <p className="empty-note">先登记一个库</p> : null}
           </div>
         </div>
-
+                  ),
+                },
+                {
+                  id: "detail",
+                  title: "文献详情",
+                  minW: 3,
+                  minH: 2,
+                  node: (
         <div className="card">
           <div className="card-head">
             <span className="card-title">详情</span>
@@ -654,8 +723,14 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             <p className="empty-note">选择一行</p>
           )}
         </div>
-      </div>
-
+                  ),
+                },
+                {
+                  id: "maintenance",
+                  title: "去重与整理",
+                  minW: 3,
+                  minH: 1,
+                  node: (
       <div className="card">
         <div className="card-head">
           <span className="card-title">维护</span>
@@ -683,6 +758,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             <ListChecks size={13} /> 整理计划
           </button>
         </div>
+        {planStep && !applyOpen ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
 
         {plan ? (
           <>
@@ -744,9 +820,17 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           <p className="empty-note">生成计划只读，不改动文件</p>
         )}
       </div>
-      </>
-      ) : (
-        <div className="card grow">
+                  ),
+                },
+              ]
+            : [
+                {
+                  id: "directory",
+                  title: "目录浏览",
+                  minW: 4,
+                  minH: 2,
+                  node: (
+        <div className="card">
           <div className="card-head">
             <span className="card-title">目录</span>
             <span className="spacer" />
@@ -855,7 +939,11 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             {!libId ? <p className="empty-note">先登记一个库</p> : null}
           </div>
         </div>
-      )}
+                  ),
+                },
+              ]),
+      ]}
+      />
 
       {/* The overlay lives in a portal: .content is a query container, which also
           makes it the containing block for fixed children — a modal rendered
@@ -890,6 +978,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                       : ""}
                   </dd>
                 </dl>
+                {planStep ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
                 <label className="toggle">
                   <input
                     type="checkbox"

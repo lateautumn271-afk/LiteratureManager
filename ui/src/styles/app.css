@@ -1831,3 +1831,394 @@
     width: 200px;
   }
 }
+
+/* ------------------------------------------- V3.0-3: activity bar ------- */
+
+.activity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.activity-track {
+  position: relative;
+  height: 3px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--lm-fg) 10%, transparent);
+}
+
+.activity-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--lm-accent), transparent);
+  animation: activity-slide 1.35s ease-in-out infinite;
+}
+
+@keyframes activity-slide {
+  from {
+    left: -40%;
+  }
+  to {
+    left: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-thumb {
+    animation-duration: 4s;
+  }
+}
+
+.activity-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.activity-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.activity-clock {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------- V3.0-3: module grid ----- */
+
+.module-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 0 auto;
+}
+
+.grid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.grid-hint {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+.grid-preset {
+  position: relative;
+}
+
+.grid-menu-back {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+}
+
+.grid-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 31;
+  width: 268px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-card) 97%, transparent);
+  backdrop-filter: blur(20px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.3);
+}
+
+.grid-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.grid-menu-item:hover {
+  background: color-mix(in srgb, var(--lm-fg) 8%, transparent);
+}
+
+.grid-menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.grid-menu-text b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.grid-menu-text i {
+  font-size: 10.5px;
+  font-style: normal;
+  color: var(--lm-fg-muted);
+}
+
+.grid-menu-check {
+  flex: 0 0 auto;
+  width: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-accent);
+}
+
+.grid-menu-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--lm-border);
+}
+
+.mini-grid {
+  flex: 0 0 auto;
+  width: 54px;
+  height: 34px;
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  grid-auto-rows: 3px;
+  gap: 1.5px;
+  padding: 3px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+}
+
+.mini-grid i {
+  background: color-mix(in srgb, var(--lm-accent) 55%, transparent);
+  border-radius: 1px;
+}
+
+.grid-body {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-auto-rows: 112px;
+  gap: 16px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.grid-cell {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.grid-cell-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.grid-cell-body > .card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.grid-cell-body > .card > .table-wrap,
+.grid-cell-body > .card > .table-wrap.tall {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+/* A single toolbar row in a 112px cell would hug the top edge. */
+.grid-cell-body > .card.tight {
+  justify-content: center;
+}
+
+/* 分栏预设里输入卡被拉高时，多出来的高度应该给文本框，而不是留一块空白。 */
+.grid-cell-body > .card > textarea.area {
+  flex: 1;
+  min-height: 96px;
+}
+
+.grid-body[data-editing] .grid-cell {
+  outline: 1px dashed color-mix(in srgb, var(--lm-accent) 55%, transparent);
+  outline-offset: 3px;
+  border-radius: var(--lm-radius);
+}
+
+.grid-cell.is-dragging {
+  opacity: 0.55;
+}
+
+.grid-cell.is-resizing {
+  outline-style: solid;
+}
+
+.grid-cell-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 2px 3px;
+  z-index: 2;
+}
+
+.grid-cell-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--lm-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grid-resize {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--lm-fg-muted);
+  cursor: nwse-resize;
+  border-radius: 4px;
+  z-index: 3;
+}
+
+.grid-resize:hover {
+  background: color-mix(in srgb, var(--lm-accent) 22%, transparent);
+  color: var(--lm-fg);
+}
+
+.grid-size {
+  position: absolute;
+  right: 26px;
+  bottom: 4px;
+  z-index: 4;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--lm-accent);
+  color: #fff;
+}
+
+/* Safety net: a narrow content box (small window or a wide right-hand terminal)
+   collapses the grid instead of squeezing every card into a sliver. */
+@container (max-width: 860px) {
+  .grid-body {
+    grid-auto-rows: auto;
+  }
+
+  .grid-cell {
+    grid-column: 1 / -1 !important;
+    grid-row: auto !important;
+  }
+
+  .grid-cell-body {
+    overflow: visible;
+  }
+
+  .grid-cell-body > .card > .table-wrap,
+  .grid-cell-body > .card > .table-wrap.tall {
+    max-height: clamp(240px, 46vh, 620px);
+  }
+}
+
+/* ── Status distribution (待核实与报告 · 只读摘要卡) ─────────────────────── */
+.dist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0 2px;
+}
+
+.dist-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 42px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dist-row:hover {
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+}
+
+.dist-row.is-active {
+  border-color: color-mix(in srgb, var(--lm-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
+}
+
+.dist-name {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  min-width: 0;
+}
+
+.dist-track {
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 10%, transparent);
+  overflow: hidden;
+}
+
+.dist-track > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--lm-accent);
+  transition: width 180ms ease;
+}
+
+.dist-count {
+  font-size: 11px;
+  text-align: right;
+  color: var(--lm-fg);
+}
+
+.dist-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 6px 0;
+}
+
+.dist-note {
+  margin: 0;
+  padding: 3px 6px 0;
+  font-size: 10.5px;
+  color: var(--lm-fg-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dist-track > i {
+    transition: none;
+  }
+}

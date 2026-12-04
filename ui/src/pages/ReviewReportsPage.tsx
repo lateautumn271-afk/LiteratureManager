@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Download, FileJson, FolderOpen, RefreshCw } from "lucide-react";
 import { api } from "../api";
+import ActivityBar from "../components/ActivityBar";
+import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import type {
   JobEntry,
   ReviewItem,
@@ -36,6 +38,46 @@ const EXPORTS: Array<{ format: string; label: string }> = [
   { format: "doi", label: "DOI 清单" },
   { format: "unresolved", label: "未完成清单" },
 ];
+
+const PRESETS: GridPreset[] = [
+  {
+    id: "balanced",
+    label: "均衡",
+    hint: "条目 8 · 右侧核对+分布上下填满",
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      items: { w: 8, h: 4 },
+      summary: { w: 4, h: 2 },
+      evidence: { w: 4, h: 2 },
+    },
+  },
+  {
+    id: "list",
+    label: "列表优先",
+    hint: "宽表在上 · 下方并排",
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      items: { w: 12, h: 4 },
+      summary: { w: 6, h: 2 },
+      evidence: { w: 6, h: 2 },
+    },
+  },
+  {
+    id: "evidence",
+    label: "核对优先",
+    hint: "左条目 5 · 右校验 7",
+    order: ["toolbar", "items", "evidence", "summary"],
+    sizes: {
+      toolbar: { w: 12, h: 1 },
+      items: { w: 5, h: 4 },
+      evidence: { w: 7, h: 2 },
+      summary: { w: 7, h: 2 },
+    },
+  },
+];
+
+/** Stable order for the state histogram, so the bars do not jump between loads. */
+const STATE_ORDER = ["SUCCESS", "NEED_REVIEW", "NEED_APPROVAL", "FAILED"];
 
 function stateClass(item: ReviewItem): string {
   if (item.stage === "NEED_REVIEW" || item.stage === "NEED_APPROVAL") {
@@ -98,6 +140,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
   const [data, setData] = useState<ReviewPayload | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exportStep, setExportStep] = useState("");
   const [error, setError] = useState("");
 
   const loadJobs = useCallback(async () => {
@@ -142,8 +185,25 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
     [data, selectedId],
   );
 
+  // Straight projection of `counts.by_state` — no extra request, no derived state.
+  const stateRows = useMemo(() => {
+    const byState = data?.counts.by_state ?? {};
+    const states = STATE_ORDER.filter((state) => (byState[state] ?? 0) > 0);
+    for (const [state, count] of Object.entries(byState)) {
+      if (count > 0 && !states.includes(state)) states.push(state);
+    }
+    const total = states.reduce((sum, state) => sum + (byState[state] ?? 0), 0) || 1;
+    return states.map((state) => ({
+      state,
+      count: byState[state] ?? 0,
+      pct: Math.max(4, Math.round(((byState[state] ?? 0) / total) * 100)),
+    }));
+  }, [data]);
+
   const exportReport = useCallback(
     async (format: string) => {
+      const label = EXPORTS.find((item) => item.format === format)?.label ?? format;
+      setExportStep(`正在导出 ${label}…`);
       try {
         const payload = await api.post<{ ok: boolean; path: string }>("/api/reports/export", {
           format,
@@ -152,6 +212,8 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
         onNotice(payload.path);
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : "导出失败");
+      } finally {
+        setExportStep("");
       }
     },
     [data, jobId, onNotice],
@@ -176,117 +238,199 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
         {error ? <span className="hint-inline err">{error}</span> : null}
       </div>
 
-      <div className="card tight">
-        <div className="toolbar">
-          <select
-            className="input select"
-            value={jobId}
-            onChange={(event) => setJobId(event.target.value)}
-            title="选择作业"
-          >
-            <option value="latest">最新</option>
-            {jobs.map((job) => (
-              <option key={job.id} value={String(job.id)}>
-                #{job.id} · {job.kind} · {job.state} · {job.total}
-              </option>
-            ))}
-          </select>
-          <div className="chips">
-            {FILTERS.map((item) => (
-              <button
-                key={item.id}
-                className={`chip${filter === item.id ? " is-active" : ""}`}
-                onClick={() => setFilter(item.id)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-          <span className="spacer" />
-          <button className="icon-btn" title="刷新" onClick={() => void loadItems()} disabled={busy}>
-            <RefreshCw size={15} />
-          </button>
-          {EXPORTS.map((item) => (
-            <button
-              key={item.format}
-              className="btn"
-              title={`导出 ${item.label}`}
-              onClick={() => void exportReport(item.format)}
-            >
-              <Download size={12} /> {item.label}
-            </button>
-          ))}
-          <button className="btn subtle" title="打开报告目录" onClick={() => void openReports()}>
-            <FolderOpen size={13} />
-          </button>
-        </div>
-      </div>
-
-      <div className="split">
-        <div className="card">
-          <div className="card-head">
-            <span className="card-title">条目</span>
-            <span className="spacer" />
-            <button className="btn subtle" onClick={() => onOpenSettings("sources")}>
-              <FileJson size={12} /> 数据源
-            </button>
-          </div>
-          <div className="table-wrap tall">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>DOI</th>
-                  <th className="c-status">状态</th>
-                  <th className="c-stage">阶段</th>
-                  <th className="c-source">来源</th>
-                  <th className="c-error">错误码</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(data?.items ?? []).map((item) => (
-                  <tr
-                    key={item.job_item_id}
-                    className={`is-clickable${item.job_item_id === selectedId ? " is-selected" : ""}`}
-                    onClick={() => setSelectedId(item.job_item_id)}
+      <ModuleGrid
+        page="review"
+        presets={PRESETS}
+        modules={[
+          {
+            id: "toolbar",
+            title: "作业与筛选",
+            minW: 4,
+            minH: 1,
+            node: (
+              <div className="card tight">
+                <div className="toolbar">
+                  <select
+                    className="input select"
+                    value={jobId}
+                    onChange={(event) => setJobId(event.target.value)}
+                    title="选择作业"
                   >
-                    <td className="mono ellip" title={item.doi ?? ""}>
-                      {item.doi ?? "—"}
-                    </td>
-                    <td className="c-status">
-                      <span className={stateClass(item)}>{item.state}</span>
-                    </td>
-                    <td className="c-stage mono">{item.stage}</td>
-                    <td className="c-source ellip">{item.source ?? "—"}</td>
-                    <td className="c-error mono ellip" title={item.error_code ?? ""}>
-                      {item.error_code ?? "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {(data?.items.length ?? 0) === 0 ? (
-              <p className="empty-note">{busy ? "读取中" : "此筛选下没有条目"}</p>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="card">
-          {selected ? (
-            <>
-              <div className="card-head">
-                <span className="card-title ellip" title={selected.title ?? ""}>
-                  {selected.title || selected.doi || "—"}
-                </span>
-                <span className="spacer" />
-                <span className="badge mono">{selected.doi ?? "—"}</span>
+                    <option value="latest">最新</option>
+                    {jobs.map((job) => (
+                      <option key={job.id} value={String(job.id)}>
+                        #{job.id} · {job.kind} · {job.state} · {job.total}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="chips">
+                    {FILTERS.map((item) => (
+                      <button
+                        key={item.id}
+                        className={`chip${filter === item.id ? " is-active" : ""}`}
+                        onClick={() => setFilter(item.id)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="spacer" />
+                  <button
+                    className="icon-btn"
+                    title="刷新"
+                    onClick={() => void loadItems()}
+                    disabled={busy}
+                  >
+                    <RefreshCw size={15} />
+                  </button>
+                  {EXPORTS.map((item) => (
+                    <button
+                      key={item.format}
+                      className="btn"
+                      title={`导出 ${item.label}`}
+                      disabled={Boolean(exportStep)}
+                      onClick={() => void exportReport(item.format)}
+                    >
+                      <Download size={12} /> {item.label}
+                    </button>
+                  ))}
+                  <button
+                    className="btn subtle"
+                    title="打开报告目录"
+                    onClick={() => void openReports()}
+                  >
+                    <FolderOpen size={13} />
+                  </button>
+                </div>
+                {exportStep ? <ActivityBar label={exportStep} stepKey={exportStep} /> : null}
               </div>
-              <ValidationPanel item={selected} />
-            </>
-          ) : (
-            <p className="empty-note">选择一行</p>
-          )}
-        </div>
-      </div>
+            ),
+          },
+          {
+            id: "items",
+            title: "条目列表",
+            minW: 4,
+            minH: 2,
+            node: (
+              <div className="card">
+                <div className="card-head">
+                  <span className="card-title">条目</span>
+                  <span className="spacer" />
+                  <button className="btn subtle" onClick={() => onOpenSettings("sources")}>
+                    <FileJson size={12} /> 数据源
+                  </button>
+                </div>
+                <div className="table-wrap tall">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>DOI</th>
+                        <th className="c-status">状态</th>
+                        <th className="c-stage">阶段</th>
+                        <th className="c-source">来源</th>
+                        <th className="c-error">错误码</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data?.items ?? []).map((item) => (
+                        <tr
+                          key={item.job_item_id}
+                          className={`is-clickable${
+                            item.job_item_id === selectedId ? " is-selected" : ""
+                          }`}
+                          onClick={() => setSelectedId(item.job_item_id)}
+                        >
+                          <td className="mono ellip" title={item.doi ?? ""}>
+                            {item.doi ?? "—"}
+                          </td>
+                          <td className="c-status">
+                            <span className={stateClass(item)}>{item.state}</span>
+                          </td>
+                          <td className="c-stage mono">{item.stage}</td>
+                          <td className="c-source ellip">{item.source ?? "—"}</td>
+                          <td className="c-error mono ellip" title={item.error_code ?? ""}>
+                            {item.error_code ?? "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {(data?.items.length ?? 0) === 0 ? (
+                    <p className="empty-note">{busy ? "读取中" : "此筛选下没有条目"}</p>
+                  ) : null}
+                </div>
+              </div>
+            ),
+          },
+          {
+            id: "summary",
+            title: "状态分布",
+            minW: 3,
+            minH: 2,
+            node: (
+              <div className="card">
+                <div className="card-head">
+                  <span className="card-title">状态分布</span>
+                  <span className="spacer" />
+                  <span className="badge">{data?.counts.total ?? 0} 总计</span>
+                  <span className="badge accent">{data?.counts.shown ?? 0} 当前</span>
+                </div>
+                <div className="dist">
+                  {stateRows.map((row) => (
+                    <button
+                      key={row.state}
+                      className={`dist-row${filter === row.state ? " is-active" : ""}`}
+                      title={`只看 ${row.state}`}
+                      onClick={() => setFilter(row.state)}
+                    >
+                      <span className="dist-name mono ellip">{row.state}</span>
+                      <span className="dist-track">
+                        <i style={{ width: `${row.pct}%` }} />
+                      </span>
+                      <span className="dist-count mono">{row.count}</span>
+                    </button>
+                  ))}
+                  {stateRows.length === 0 ? <p className="empty-note">暂无条目</p> : null}
+                </div>
+                {data && Object.keys(data.counts.by_stage ?? {}).length ? (
+                  <div className="dist-stages">
+                    {Object.entries(data.counts.by_stage).map(([stage, count]) => (
+                      <span key={stage} className="badge mono">
+                        {stage} {count}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <p className="dist-note">只读统计 · 点击一行即按该状态筛选</p>
+              </div>
+            ),
+          },
+          {
+            id: "evidence",
+            title: "校验与归档",
+            minW: 3,
+            minH: 2,
+            node: (
+              <div className="card">
+                {selected ? (
+                  <>
+                    <div className="card-head">
+                      <span className="card-title ellip" title={selected.title ?? ""}>
+                        {selected.title || selected.doi || "—"}
+                      </span>
+                      <span className="spacer" />
+                      <span className="badge mono">{selected.doi ?? "—"}</span>
+                    </div>
+                    <ValidationPanel item={selected} />
+                  </>
+                ) : (
+                  <p className="empty-note">选择一行</p>
+                )}
+              </div>
+            ),
+          },
+        ]}
+      />
     </div>
   );
 }

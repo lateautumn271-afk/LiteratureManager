@@ -343,11 +343,15 @@ class PortableConfigCompatTests(unittest.TestCase):
         self.assertEqual(config.ui_theme, "win11-system")
         self.assertEqual(config.ui_terminal_dock, "bottom")
         self.assertEqual(config.campus_chrome_port, 9333)
-        self.assertTrue(config.codebuddy_cli_path.endswith("codebuddy.ps1"))
+        # V3.0 Wave 4：发布版不再内置任何开发机路径；缺省就是"未配置"。
+        self.assertEqual(config.codebuddy_cli_path, "")
+        self.assertEqual(config.codebuddy_config_dir, "")
+        self.assertEqual(config.campus_lit_dir, "")
 
         payload = config.to_dict()
         for key in ("ui_theme", "ui_terminal_dock", "codebuddy_cli_path",
-                    "codebuddy_config_dir", "campus_lit_dir", "campus_chrome_port"):
+                    "codebuddy_config_dir", "campus_lit_dir", "campus_chrome_port",
+                    "ui_language"):
             self.assertIn(key, payload)
 
     def test_round_trip_keeps_new_fields(self):

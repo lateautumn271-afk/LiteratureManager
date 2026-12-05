@@ -400,6 +400,9 @@ ATTENTION_MARKER = "[LM_ATTENTION]"
 ATTENTION_COOLDOWN = 15.0
 MAX_NOTIFY_TITLE = 120
 MAX_NOTIFY_MESSAGE = 400
+#: 桌面卡片按钮文案。默认中文；``ui_language=en`` 时整张卡片换英文。
+TOAST_LABELS_ZH = {"yes": "是（回到页面）", "no": "否（稍后）"}
+TOAST_LABELS_EN = {"yes": "Open Chrome", "no": "Later"}
 # 窄终端会把一行 [LM_ATTENTION] 折成多行：最多接 4 段续行就必须落地，
 # 不能因为等一个永远不来的句号而把提醒吞掉。
 ATTENTION_WRAP_LINES = 4
@@ -857,8 +860,36 @@ $script:form.Dispose()
 """
 
 
+def _toast_labels(language) -> dict:
+    return TOAST_LABELS_EN if str(language or "").strip().casefold() == "en" else TOAST_LABELS_ZH
+
+
+def attention_toast_text(publisher, count, reason, language="auto", *,
+                         base_url: str = "") -> dict:
+    """把一条 attention 变成卡片文案：``auto``/``zh-CN`` 中文，``en`` 英文。
+
+    只产出文案，不碰进程、不碰网络——测试可以直接断言它。
+    """
+    who = display_publisher(publisher)
+    count = int(count or 0)
+    labels = _toast_labels(language)
+    if labels is TOAST_LABELS_EN:
+        title = ("Action needed · %s" % who) if count <= 0 else (
+            "Action needed · %s (%d)" % (who, count))
+        message = ("%s requires human verification or sign-in. "
+                   "Return to the browser?" % who)
+    else:
+        title = "需要人工处理 · %s" % who
+        if count > 0:
+            title = "需要人工处理 · %s（%d 篇）" % (who, count)
+        message = attention_question(publisher, reason)
+    return {"title": title, "message": message,
+            "yes_label": labels["yes"], "no_label": labels["no"]}
+
+
 def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None,
-                    focus_chrome: bool = False):
+                    focus_chrome: bool = False,
+                    yes_label: str = "", no_label: str = ""):
     """Fire-and-forget Win11 Fluent card in the bottom-right corner.
 
     The tray balloon is gone on purpose: under Windows 11 Focus Assist and the
@@ -884,8 +915,8 @@ def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None
     env["LM_NOTIFY_TITLE"] = _clip(title, MAX_NOTIFY_TITLE) or "LiteratureManager"
     # 空正文会让卡片只剩一条空白，必须兜底成一句人话。
     env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE) or "请查看 LiteratureManager"
-    env["LM_NOTIFY_YES"] = "是（回到页面）"
-    env["LM_NOTIFY_NO"] = "否（稍后）"
+    env["LM_NOTIFY_YES"] = _clip(yes_label, 40) or TOAST_LABELS_ZH["yes"]
+    env["LM_NOTIFY_NO"] = _clip(no_label, 40) or TOAST_LABELS_ZH["no"]
     env["LM_NOTIFY_EVENT"] = TOAST_EVENT_NAME
     env["LM_NOTIFY_PID"] = ""
     env["LM_NOTIFY_HWND"] = ""
@@ -1255,18 +1286,20 @@ class Stage3Bridge:
             profile_dir = status.get("chrome_profile_dir") or ""
         except Exception:  # noqa: BLE001
             port, profile_dir = 0, ""
-        publisher = state.get("publisher") or "unknown"
-        count = int(state.get("count") or 0)
-        who = display_publisher(publisher)
-        title = "需要人工处理 · %s" % who
-        if count > 0:
-            title = "需要人工处理 · %s（%d 篇）" % (who, count)
-        message = attention_question(publisher, state.get("reason"))
+        try:
+            language = _config_for(self.root).ui_language
+        except Exception:  # noqa: BLE001 - a broken settings file falls back to Chinese
+            language = "auto"
+        text = attention_toast_text(state.get("publisher") or "unknown",
+                                    state.get("count") or 0, state.get("reason"),
+                                    language)
 
         def _run() -> None:
             try:
-                self._fire_toast(title, message, port=port, profile_dir=profile_dir,
-                                 focus_chrome=True)
+                self._fire_toast(text["title"], text["message"], port=port,
+                                 profile_dir=profile_dir, focus_chrome=True,
+                                 yes_label=text["yes_label"],
+                                 no_label=text["no_label"])
             except Exception:  # noqa: BLE001 - a muted toast must never surface as an error
                 pass
 
@@ -1275,13 +1308,15 @@ class Stage3Bridge:
     # -- toast lifetime: 一次只留一张卡片 ----------------------------------
 
     def _fire_toast(self, title: str, message: str, *, port: int = 0,
-                    profile_dir=None, focus_chrome: bool = False):
+                    profile_dir=None, focus_chrome: bool = False,
+                    yes_label: str = "", no_label: str = ""):
         """Dismiss whatever is on screen, then show exactly one new card."""
         self._dismiss_active_toast()
         # 先给旧卡片发信号让它自己滑出（动画不留残影），再由新卡片接棒。
         _signal_toast_close()
         proc = self.notifier(title, message, port=port, profile_dir=profile_dir,
-                             focus_chrome=focus_chrome)
+                             focus_chrome=focus_chrome,
+                             yes_label=yes_label, no_label=no_label)
         with self._toast_lock:
             self._active_toast_proc = proc
         return proc
@@ -1463,13 +1498,18 @@ class Stage3Bridge:
         title = _clip(payload.get("title") or "LiteratureManager", MAX_NOTIFY_TITLE)
         message = _clip(payload.get("message") or "", MAX_NOTIFY_MESSAGE)
         kind = _clip(payload.get("kind") or "info", 20)
+        # 显式传入的文案优先；按钮文案同理（测试提醒按钮要能验证双语）。
+        labels = _toast_labels(payload.get("language"))
+        yes_label = _clip(payload.get("yes_label") or labels["yes"], 40)
+        no_label = _clip(payload.get("no_label") or labels["no"], 40)
         status = _status_safe(self)
         port = int(status.get("chrome_port") or 0)
         profile_dir = status.get("chrome_profile_dir") or ""
         try:
             await asyncio.to_thread(
                 self._fire_toast, title, message, port=port,
-                profile_dir=profile_dir, focus_chrome=False)
+                profile_dir=profile_dir, focus_chrome=False,
+                yes_label=yes_label, no_label=no_label)
         except Exception as exc:  # noqa: BLE001 - surface a stable code, not a traceback
             return _json({"ok": False, "error": "E_NOTIFY_FAILED", "detail": str(exc)}, 500)
         return _json({"ok": True, "sent": True, "kind": kind,

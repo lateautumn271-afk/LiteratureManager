@@ -859,6 +859,7 @@ class SettingsLayoutContract(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
         cls.shell = (UI / "pages" / "SettingsShell.tsx").read_text(encoding="utf-8")
+        cls.help = (UI / "pages" / "HelpPage.tsx").read_text(encoding="utf-8")
         cls.sources = (UI / "pages" / "SettingsSources.tsx").read_text(encoding="utf-8")
         cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
         cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
@@ -923,9 +924,12 @@ class SettingsLayoutContract(unittest.TestCase):
         self.assertIn("gap: 10px", block)
 
     def test_help_copy_explains_the_new_flow(self):
-        self.assertIn("出版商分组", self.shell)
-        self.assertIn("自动跳过", self.shell)
-        self.assertIn("置顶 Chrome", self.shell)
+        # Wave 4：帮助文案搬进了独立的「帮助与关于」页，设置壳只负责挂载它；
+        # 「置顶 Chrome」这类操作文案跟着按钮留在下载页。
+        self.assertIn("出版商分组", self.help)
+        self.assertIn("自动跳过", self.help)
+        self.assertIn("HelpPage", self.shell)
+        self.assertIn("置顶 Chrome", self.acquire)
 
     def test_acquire_page_has_focus_button_groups_and_banner(self):
         self.assertIn("/api/stage3/focus-chrome", self.acquire)

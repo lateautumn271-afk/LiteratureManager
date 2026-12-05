@@ -5,6 +5,7 @@ import { Terminal } from "@xterm/xterm";
 import { Check, ChevronDown, Plus, SquareTerminal, X } from "lucide-react";
 import { api, wsUrl } from "../api";
 import type { TerminalSession } from "../types";
+import { useT } from "../i18n";
 
 export interface TerminalHandle {
   /** Reveal the dock, reuse (or create) a CodeBuddy tab, and type a prompt. */
@@ -58,6 +59,7 @@ function clampSize(dock: Dock, value: number): number {
 }
 
 const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock(props, ref) {
+  const t = useT();
   const { open, dock, onDockChange, onClose, onRequestOpen, themeKey, onNotice,
     onAttention } = props;
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -147,7 +149,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         setActiveId(session.id);
         return tab;
       } catch (error) {
-        onNotice(error instanceof Error ? error.message : "终端启动失败");
+        onNotice(error instanceof Error ? error.message : t("终端启动失败"));
         return null;
       } finally {
         setBusy(false);
@@ -212,8 +214,8 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
           } catch (error) {
             // Surface the real reason (E_PTY_CLOSED and friends) to the caller:
             // a generic "终端不可用" hides exactly what the user needs to fix.
-            onNotice(error instanceof Error ? error.message : "终端写入失败");
-            throw error instanceof Error ? error : new Error("终端写入失败");
+            onNotice(error instanceof Error ? error.message : t("终端写入失败"));
+            throw error instanceof Error ? error : new Error(t("终端写入失败"));
           }
         }
         return target.id;
@@ -289,7 +291,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
               {tab.title}
               <button
                 className="tab-close"
-                title="关闭标签"
+                title={t("关闭标签")}
                 onClick={(event) => {
                   event.stopPropagation();
                   void closeTab(tab.id);
@@ -303,7 +305,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
             <button
               className="term-new-main"
               disabled={busy}
-              title={`新建 ${PRESET_LABEL[preset]} 标签`}
+              title={t("新建 {shell} 标签", { shell: PRESET_LABEL[preset] })}
               onClick={() => void createSession(preset)}
             >
               <Plus size={12} /> {PRESET_LABEL[preset]}
@@ -311,7 +313,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
             <button
               className={`term-new-caret${menuAnchor ? " is-open" : ""}`}
               disabled={busy}
-              title="选择终端类型"
+              title={t("选择终端类型")}
               aria-haspopup="menu"
               aria-expanded={Boolean(menuAnchor)}
               onPointerDown={(event) => event.stopPropagation()}
@@ -332,14 +334,14 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
           {active?.pid ? <span className="term-status">PID {active.pid}</span> : null}
           <button
             className="icon-btn term-icon"
-            title={dock === "bottom" ? "停靠到右侧" : "停靠到底部"}
+            title={t(dock === "bottom" ? "停靠到右侧" : "停靠到底部")}
             onClick={() => onDockChange(dock === "bottom" ? "right" : "bottom")}
           >
             {dock === "bottom" ? <ArrowIcon to="right" /> : <ArrowIcon to="bottom" />}
           </button>
           <button
             className="icon-btn term-icon"
-            title="隐藏终端 (Ctrl+`)"
+            title={t("隐藏终端 (Ctrl+`)")}
             onClick={onClose}
           >
             <X size={14} />
@@ -351,7 +353,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
           <div className="term-empty">
             <div className="term-empty-inner">
               <SquareTerminal size={20} />
-              <div className="hint-inline">Ctrl + ` 随时唤出</div>
+              <div className="hint-inline">{t("Ctrl + ` 随时唤出")}</div>
               <div className="toolbar">
                 <button className="btn" onClick={() => void createSession("codebuddy")} disabled={busy}>
                   <Plus size={13} /> CodeBuddy
@@ -441,6 +443,7 @@ function terminalTheme(): Record<string, string> {
 }
 
 function TerminalView({ sessionId, visible, themeKey, onAttention }: ViewProps) {
+  const t = useT();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -499,14 +502,14 @@ function TerminalView({ sessionId, visible, themeKey, onAttention }: ViewProps) 
         }
         if (message.type === "output" && message.data) term.write(message.data);
         if (message.type === "exit") {
-          term.write("\r\n\x1b[2m[进程已退出]\x1b[0m\r\n");
+          term.write(`\r\n\x1b[2m[${t("进程已退出")}]\x1b[0m\r\n`);
         }
       } catch {
         /* ignore malformed frames */
       }
     };
     socket.onclose = () => {
-      if (!disposed) term.write("\r\n\x1b[2m[连接已断开]\x1b[0m\r\n");
+      if (!disposed) term.write(`\r\n\x1b[2m[${t("连接已断开")}]\x1b[0m\r\n`);
     };
 
     const dataSub = term.onData((data) => {

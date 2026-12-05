@@ -276,7 +276,9 @@ def parse_citations(citations: list[str], base: str = DEFAULT_BASE,
         except urllib.error.HTTPError as exc:
             last_error = f'GROBID 返回 {exc.code}: {exc.read()[:200]!r}'
         except urllib.error.URLError as exc:
-            raise RuntimeError(f'连不上 GROBID（{base}），先跑 E:/Softwares/GROBID/start-grobid.bat：{exc}') from exc
+            raise RuntimeError(
+                f'连不上本地 GROBID（{base}），请确认本地 GROBID 服务已启动'
+                f'（详见 设置→帮助与关于 的 GROBID 教程）：{exc}') from exc
         if attempt == 0:
             time.sleep(1.5)
     if last_error:

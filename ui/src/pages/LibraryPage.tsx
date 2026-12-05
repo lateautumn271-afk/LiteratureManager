@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronRight,
@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Type,
 } from "lucide-react";
@@ -28,10 +29,12 @@ import type {
   LibraryWorksPayload,
   PlanPayload,
 } from "../types";
+import { useT } from "../i18n";
 
 interface Props {
   onChanged: () => void;
   onNotice: (text: string) => void;
+  onOpenHelp: (anchor: string) => void;
 }
 
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
@@ -92,7 +95,13 @@ function humanSize(bytes: number): string {
   return `${(bytes / 1073741824).toFixed(2)} GB`;
 }
 
-export default function LibraryPage({ onChanged, onNotice }: Props) {
+export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) {
+  const t = useT();
+  const presets = PRESETS.map((preset) => ({
+    ...preset,
+    label: t(preset.label),
+    hint: preset.hint ? t(preset.hint) : undefined,
+  }));
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
   const [libId, setLibId] = useState("");
   const [data, setData] = useState<LibraryWorksPayload | null>(null);
@@ -103,6 +112,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const [error, setError] = useState("");
   const [register, setRegister] = useState(false);
   const [regName, setRegName] = useState("");
+  const regNameRef = useRef<HTMLInputElement | null>(null);
   const [regPath, setRegPath] = useState("");
   const [recursive, setRecursive] = useState(false);
   const [plan, setPlan] = useState<PlanPayload | null>(null);
@@ -148,7 +158,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       );
     } catch (caught) {
       setData(null);
-      setError(caught instanceof Error ? caught.message : "读取失败");
+      setError(caught instanceof Error ? caught.message : t("读取失败"));
     } finally {
       setBusy(false);
     }
@@ -156,7 +166,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
 
   useEffect(() => {
     void loadLibraries().catch((caught) =>
-      setError(caught instanceof Error ? caught.message : "读取库失败"),
+      setError(caught instanceof Error ? caught.message : t("读取库失败")),
     );
   }, [loadLibraries]);
 
@@ -186,7 +196,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       setBrowse(payload);
     } catch (caught) {
       setBrowse(null);
-      setError(caught instanceof Error ? caught.message : "读取目录失败");
+      setError(caught instanceof Error ? caught.message : t("读取目录失败"));
     } finally {
       setBrowseBusy(false);
     }
@@ -210,7 +220,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
 
   const registerLibrary = useCallback(async () => {
     if (!regName.trim() || !regPath.trim()) {
-      setError("名称与路径必填");
+      setError(t("名称与路径必填"));
       return;
     }
     setBusy(true);
@@ -225,9 +235,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       setRegister(false);
       await loadLibraries(payload.library.id);
       onChanged();
-      onNotice(`已登记 · ${payload.library.name}`);
+      onNotice(t("已登记 · {name}", { name: payload.library.name }));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "登记失败");
+      setError(caught instanceof Error ? caught.message : t("登记失败"));
     } finally {
       setBusy(false);
     }
@@ -239,9 +249,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         await api.post(`/api/libraries/${encodeURIComponent(libId)}/open-file`, {
           rel_path: relPath,
         });
-        onNotice("已打开");
+        onNotice(t("已打开"));
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : "打开失败");
+        setError(caught instanceof Error ? caught.message : t("打开失败"));
       }
     },
     [libId, onNotice],
@@ -254,9 +264,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         await api.post(`/api/libraries/${encodeURIComponent(libId)}/open-dir`, {
           rel_path: relPath,
         });
-        onNotice("已打开目录");
+        onNotice(t("已打开目录"));
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : "打开目录失败");
+        setError(caught instanceof Error ? caught.message : t("打开目录失败"));
       }
     },
     [libId, onNotice],
@@ -266,7 +276,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     async (kind: "dedup" | "organize") => {
       if (!libId) return;
       setPlanBusy(true);
-      setPlanStep(`正在扫描并生成${KIND_LABEL[kind]}计划（只读，不改动文件）…`);
+      setPlanStep(t("正在扫描并生成{kind}计划（只读，不改动文件）…", { kind: t(KIND_LABEL[kind]) }));
       setError("");
       try {
         const payload = await api.post<PlanPayload>(
@@ -276,10 +286,12 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         setPlan(payload);
         setApplyOpen(false);
         setConfirmed(false);
-        onNotice(payload.summary.total ? `${KIND_LABEL[kind]} · ${payload.summary.total} 项` : "无动作");
+        onNotice(payload.summary.total
+          ? t("{kind} · {n} 项", { kind: t(KIND_LABEL[kind]), n: payload.summary.total })
+          : t("无动作"));
       } catch (caught) {
         setPlan(null);
-        setError(caught instanceof Error ? caught.message : "生成计划失败");
+        setError(caught instanceof Error ? caught.message : t("生成计划失败"));
       } finally {
         setPlanBusy(false);
         setPlanStep("");
@@ -291,10 +303,16 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   const applyPlan = useCallback(async () => {
     if (!plan || !confirmed) return;
     setBusy(true);
-    setPlanStep(`正在执行${KIND_LABEL[plan.kind] ?? plan.kind} · ${plan.summary.total} 项…`);
+    setPlanStep(t("正在执行{kind} · {n} 项…", {
+      kind: t(KIND_LABEL[plan.kind] ?? plan.kind), n: plan.summary.total,
+    }));
     setError("");
     try {
-      const summary = `${KIND_LABEL[plan.kind] ?? plan.kind} · ${plan.summary.total} 项 · ${sha12(plan.plan_sha256)}`;
+      const summary = t("{kind} · {n} 项 · {sha}", {
+      kind: t(KIND_LABEL[plan.kind] ?? plan.kind),
+      n: plan.summary.total,
+      sha: sha12(plan.plan_sha256),
+    });
       const payload = await api.post<{ ok: boolean; count: number }>(
         `/api/libraries/${encodeURIComponent(libId)}/apply`,
         { plan_sha256: plan.plan_sha256, confirm_summary: summary },
@@ -302,11 +320,11 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       setPlan(null);
       setApplyOpen(false);
       setConfirmed(false);
-      onNotice(`已执行 · ${payload.count} 项`);
+      onNotice(t("已执行 · {n} 项", { n: payload.count }));
       await loadWorks();
       onChanged();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "执行失败");
+      setError(caught instanceof Error ? caught.message : t("执行失败"));
     } finally {
       setBusy(false);
       setPlanStep("");
@@ -329,13 +347,19 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     [rootPath],
   );
 
+  /** 空状态里的按钮：把登记表单打开并直接聚焦到名称，少点一次。 */
+  const focusRegister = () => {
+    setRegister(true);
+    window.setTimeout(() => regNameRef.current?.focus(), 60);
+  };
+
   const copy = useCallback(
     async (value: string | null | undefined, label: string) => {
       const ok = await copyText(String(value ?? ""));
-      if (ok) onNotice(`已复制${label}`);
-      else setError("复制失败：剪贴板不可用");
+      if (ok) onNotice(t("已复制 {item}", { item: t(label) }));
+      else setError(t("复制失败：剪贴板不可用"));
     },
-    [onNotice],
+    [onNotice, t],
   );
 
   const workMenu = useCallback(
@@ -344,7 +368,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
       return [
         {
           id: "open",
-          label: "打开 PDF",
+          label: t("打开 PDF"),
           icon: <FileText size={13} />,
           disabled: !target?.exists,
           onSelect: () => {
@@ -353,7 +377,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         },
         {
           id: "folder",
-          label: "打开所在文件夹",
+          label: t("打开所在文件夹"),
           icon: <FolderOpen size={13} />,
           disabled: !target,
           onSelect: () => {
@@ -362,14 +386,14 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         },
         {
           id: "path",
-          label: "复制完整路径",
+          label: t("复制完整路径"),
           icon: <Copy size={13} />,
           disabled: !target,
-          onSelect: () => void copy(fullPath(target?.rel_path ?? ""), "完整路径"),
+          onSelect: () => void copy(fullPath(target?.rel_path ?? ""), t("完整路径")),
         },
         {
           id: "doi",
-          label: "复制 DOI",
+          label: t("复制 DOI"),
           icon: <Hash size={13} />,
           separatorBefore: true,
           disabled: !work.doi,
@@ -377,10 +401,10 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         },
         {
           id: "title",
-          label: "复制标题",
+          label: t("复制标题"),
           icon: <Type size={13} />,
           disabled: !work.title,
-          onSelect: () => void copy(work.title, "标题"),
+          onSelect: () => void copy(work.title, t("标题")),
         },
       ];
     },
@@ -391,28 +415,28 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     (name: string, relPath: string): MenuItem[] => [
       {
         id: "enter",
-        label: "进入文件夹",
+        label: t("进入文件夹"),
         icon: <ChevronRight size={13} />,
         onSelect: () => setBrowsePath(relPath),
       },
       {
         id: "reveal",
-        label: "在资源管理器打开",
+        label: t("在资源管理器打开"),
         icon: <FolderOpen size={13} />,
         onSelect: () => void openDir(relPath),
       },
       {
         id: "path",
-        label: "复制完整路径",
+        label: t("复制完整路径"),
         icon: <Copy size={13} />,
         separatorBefore: true,
-        onSelect: () => void copy(fullPath(relPath), "完整路径"),
+        onSelect: () => void copy(fullPath(relPath), t("完整路径")),
       },
       {
         id: "name",
-        label: "复制文件夹名",
+        label: t("复制文件夹名"),
         icon: <Type size={13} />,
-        onSelect: () => void copy(name, "文件夹名"),
+        onSelect: () => void copy(name, t("文件夹名")),
       },
     ],
     [copy, fullPath, openDir],
@@ -422,28 +446,28 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
     (name: string, relPath: string): MenuItem[] => [
       {
         id: "open",
-        label: "打开 PDF",
+        label: t("打开 PDF"),
         icon: <FileText size={13} />,
         onSelect: () => void openFile(relPath),
       },
       {
         id: "reveal",
-        label: "在资源管理器打开所在文件夹",
+        label: t("在资源管理器打开所在文件夹"),
         icon: <FolderOpen size={13} />,
         onSelect: () => void openDir(dirname(relPath)),
       },
       {
         id: "path",
-        label: "复制完整路径",
+        label: t("复制完整路径"),
         icon: <Copy size={13} />,
         separatorBefore: true,
-        onSelect: () => void copy(fullPath(relPath), "完整路径"),
+        onSelect: () => void copy(fullPath(relPath), t("完整路径")),
       },
       {
         id: "name",
-        label: "复制文件名",
+        label: t("复制文件名"),
         icon: <Type size={13} />,
-        onSelect: () => void copy(name, "文件名"),
+        onSelect: () => void copy(name, t("文件名")),
       },
     ],
     [copy, fullPath, openDir, openFile],
@@ -452,12 +476,12 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
   return (
     <div className="page">
       <div className="page-head">
-        <h2 className="page-title">文献库</h2>
-        <span className="badge accent">{libraries.length} 库</span>
-        <span className="badge">{data?.counts.works ?? 0} 文献</span>
-        <span className="badge">{data?.counts.files ?? 0} 文件</span>
+        <h2 className="page-title">{t("文献库")}</h2>
+        <span className="badge accent">{libraries.length} {t("库")}</span>
+        <span className="badge">{data?.counts.works ?? 0} {t("文献")}</span>
+        <span className="badge">{data?.counts.files ?? 0} {t("文件")}</span>
         {data?.counts.missing ? (
-          <span className="badge warn">{data.counts.missing} 缺文件</span>
+          <span className="badge warn">{data.counts.missing} {t("缺文件")}</span>
         ) : null}
         <span className="spacer" />
         {error ? <span className="hint-inline err">{error}</span> : null}
@@ -465,11 +489,11 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
 
       <ModuleGrid
         page={mode === "works" ? "library" : "library-dir"}
-        presets={PRESETS}
+        presets={presets}
         modules={[
           {
             id: "toolbar",
-            title: "库选择与搜索",
+            title: t("库选择与搜索"),
             minW: 4,
             minH: 1,
             node: (
@@ -484,9 +508,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               setBrowsePath("");
               setBrowse(null);
             }}
-            title="选择库"
+            title={t("选择库")}
           >
-            {libraries.length === 0 ? <option value="">未登记</option> : null}
+            {libraries.length === 0 ? <option value="">{t("未登记")}</option> : null}
             {libraries.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.name}
@@ -496,17 +520,17 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           <div className="seg" role="tablist">
             <button
               className={`seg-item${mode === "works" ? " is-active" : ""}`}
-              title="按已入库文献浏览"
+              title={t("按已入库文献浏览")}
               onClick={() => setMode("works")}
             >
-              已入库
+              {t("已入库")}
             </button>
             <button
               className={`seg-item${mode === "browse" ? " is-active" : ""}`}
-              title="按磁盘目录逐层浏览"
+              title={t("按磁盘目录逐层浏览")}
               onClick={() => setMode("browse")}
             >
-              目录浏览
+              {t("目录浏览")}
             </button>
           </div>
           {mode === "works" ? (
@@ -514,7 +538,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               <Search size={13} />
               <input
                 className="input bare"
-                placeholder="DOI / 标题 / 作者 / 年份 / 文件名"
+                placeholder={t("DOI / 标题 / 作者 / 年份 / 文件名")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
               />
@@ -522,7 +546,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           ) : null}
           <button
             className="icon-btn"
-            title="刷新"
+            title={t("刷新")}
             onClick={() => void (mode === "browse" ? loadBrowse() : loadWorks())}
             disabled={busy || browseBusy}
           >
@@ -534,37 +558,51 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             disabled={!libId}
             title={
               mode === "browse"
-                ? "在资源管理器中打开当前目录"
-                : "在资源管理器中打开库根目录"
+                ? t("在资源管理器中打开当前目录")
+                : t("在资源管理器中打开库根目录")
             }
             onClick={() => void openDir(mode === "browse" ? browsePath : "")}
           >
-            <FolderTree size={13} /> 打开目录
+            <FolderTree size={13} /> {t("打开目录")}
           </button>
           <button
             className={`btn${register ? " subtle" : ""}`}
             onClick={() => setRegister((current) => !current)}
           >
-            <Plus size={13} /> 登记库
+            <Plus size={13} /> {t("登记库")}
           </button>
         </div>
+        {libraries.length === 0 ? (
+          <div className="onboard-strip">
+            <Sparkles size={13} />
+            <span>{t("还没有文献库：先建一个目标库，下载才会归档进去")}</span>
+            <span className="spacer" />
+            <button className="btn tiny" onClick={focusRegister}>
+              {t("新建文献库")}
+            </button>
+            <button className="btn tiny subtle" onClick={() => onOpenHelp("quick-start")}>
+              {t("查看快速上手")}
+            </button>
+          </div>
+        ) : null}
         {register ? (
           <div className="toolbar">
             <input
+              ref={regNameRef}
               className="input"
-              placeholder="名称"
+              placeholder={t("名称")}
               value={regName}
               onChange={(event) => setRegName(event.target.value)}
             />
             <input
               className="input wide"
-              placeholder="本地路径"
+              placeholder={t("本地路径")}
               value={regPath}
               spellCheck={false}
               onChange={(event) => setRegPath(event.target.value)}
             />
             <button className="btn primary" disabled={busy} onClick={() => void registerLibrary()}>
-              登记
+              {t("登记")}
             </button>
           </div>
         ) : null}
@@ -575,26 +613,26 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             ? [
                 {
                   id: "list",
-                  title: "文献列表",
+                  title: t("文献列表"),
                   minW: 4,
                   minH: 2,
                   node: (
         <div className="card">
           <div className="card-head">
-            <span className="card-title">文献</span>
+            <span className="card-title">{t("文献")}</span>
             <span className="badge">{data?.total ?? 0}</span>
             <span className="spacer" />
-            {planBusy ? <span className="hint-inline">生成中</span> : null}
+            {planBusy ? <span className="hint-inline">{t("生成中")}</span> : null}
           </div>
           <div className="table-wrap tall">
             <table className="table">
               <thead>
                 <tr>
                   <th>DOI</th>
-                  <th>标题</th>
-                  <th className="c-author">作者</th>
-                  <th className="c-year">年</th>
-                  <th className="c-files">文件</th>
+                  <th>{t("标题")}</th>
+                  <th className="c-author">{t("作者")}</th>
+                  <th className="c-year">{t("年")}</th>
+                  <th className="c-files">{t("文件")}</th>
                   <th className="c-op" />
                 </tr>
               </thead>
@@ -632,7 +670,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                       <td className="c-op">
                         <button
                           className="icon-btn"
-                          title="更多操作"
+                          title={t("更多操作")}
                           onClick={(event) => {
                             event.stopPropagation();
                             openMenu(event, workMenu(item), item.title ?? undefined);
@@ -647,46 +685,46 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               </tbody>
             </table>
             {libId && (data?.items.length ?? 0) === 0 ? (
-              <p className="empty-note">{busy ? "读取中" : "无匹配文献"}</p>
+              <p className="empty-note">{busy ? t("读取中") : t("无匹配文献")}</p>
             ) : null}
-            {!libId ? <p className="empty-note">先登记一个库</p> : null}
+            {!libId ? <p className="empty-note">{t("先登记一个库")}</p> : null}
           </div>
         </div>
                   ),
                 },
                 {
                   id: "detail",
-                  title: "文献详情",
+                  title: t("文献详情"),
                   minW: 3,
                   minH: 2,
                   node: (
         <div className="card">
           <div className="card-head">
-            <span className="card-title">详情</span>
+            <span className="card-title">{t("详情")}</span>
             <span className="spacer" />
             {selected?.files[0]?.exists ? (
               <button
                 className="btn subtle"
                 onClick={() => void openFile(selected.files[0].rel_path)}
               >
-                <FolderOpen size={13} /> 打开 PDF
+                <FolderOpen size={13} /> {t("打开 PDF")}
               </button>
             ) : null}
           </div>
           {selected ? (
             <>
               <dl className="detail">
-                <dt>标题</dt>
+                <dt>{t("标题")}</dt>
                 <dd>{selected.title || "—"}</dd>
-                <dt>作者</dt>
+                <dt>{t("作者")}</dt>
                 <dd>{selected.authors.length ? selected.authors.join(", ") : "—"}</dd>
-                <dt>年份</dt>
+                <dt>{t("年份")}</dt>
                 <dd className="mono">{selected.year ?? "—"}</dd>
-                <dt>期刊</dt>
+                <dt>{t("期刊")}</dt>
                 <dd>{selected.journal || "—"}</dd>
                 <dt>DOI</dt>
                 <dd className="mono">{selected.doi ?? "—"}</dd>
-                <dt>类型</dt>
+                <dt>{t("类型")}</dt>
                 <dd>{selected.kind}</dd>
               </dl>
               <div className="files">
@@ -707,10 +745,10 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     </span>
                     <span className="spacer" />
                     <span className="badge">{file.validation_status}</span>
-                    {file.is_primary ? <span className="badge accent">主</span> : null}
+                    {file.is_primary ? <span className="badge accent">{t("主")}</span> : null}
                     <button
                       className="icon-btn"
-                      title="更多操作"
+                      title={t("更多操作")}
                       onClick={(event) => openMenu(event, workMenu(selected, file), file.rel_path)}
                     >
                       <Ellipsis size={14} />
@@ -720,42 +758,42 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
               </div>
             </>
           ) : (
-            <p className="empty-note">选择一行</p>
+            <p className="empty-note">{t("选择一行")}</p>
           )}
         </div>
                   ),
                 },
                 {
                   id: "maintenance",
-                  title: "去重与整理",
+                  title: t("去重与整理"),
                   minW: 3,
                   minH: 1,
                   node: (
       <div className="card">
         <div className="card-head">
-          <span className="card-title">维护</span>
+          <span className="card-title">{t("维护")}</span>
           <span className="spacer" />
-          <label className="toggle" title="整理时包含子目录">
+          <label className="toggle" title={t("整理时包含子目录")}>
             <input
               type="checkbox"
               checked={recursive}
               onChange={(event) => setRecursive(event.target.checked)}
             />
-            递归
+            {t("递归")}
           </label>
           <button
             className="btn"
             disabled={!libId || planBusy}
             onClick={() => void makePlan("dedup")}
           >
-            <Trash2 size={13} /> 去重计划
+            <Trash2 size={13} /> {t("去重计划")}
           </button>
           <button
             className="btn"
             disabled={!libId || planBusy}
             onClick={() => void makePlan("organize")}
           >
-            <ListChecks size={13} /> 整理计划
+            <ListChecks size={13} /> {t("整理计划")}
           </button>
         </div>
         {planStep && !applyOpen ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
@@ -763,8 +801,8 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
         {plan ? (
           <>
             <div className="toolbar">
-              <span className="badge accent">{KIND_LABEL[plan.kind] ?? plan.kind}</span>
-              <span className="badge">{plan.summary.total} 动作</span>
+              <span className="badge accent">{t(KIND_LABEL[plan.kind] ?? plan.kind)}</span>
+              <span className="badge">{plan.summary.total} {t("动作")}</span>
               <span className="badge mono" title={plan.plan_sha256}>
                 {sha12(plan.plan_sha256)}
               </span>
@@ -772,27 +810,27 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                 <span className="badge">{(plan.summary.bytes / 1048576).toFixed(1)} MiB</span>
               ) : null}
               {plan.review_required.length ? (
-                <span className="badge warn">{plan.review_required.length} 需人工</span>
+                <span className="badge warn">{plan.review_required.length} {t("需人工")}</span>
               ) : null}
               <span className="spacer" />
               <button className="btn" onClick={() => setPlan(null)}>
-                放弃
+                {t("放弃")}
               </button>
               <button
                 className="btn primary"
                 disabled={!plan.summary.total}
                 onClick={() => setApplyOpen(true)}
               >
-                <FileSearch size={13} /> 审批并执行
+                <FileSearch size={13} /> {t("审批并执行")}
               </button>
             </div>
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
-                    <th className="c-op">动作</th>
-                    <th>源</th>
-                    <th>目标</th>
+                    <th className="c-op">{t("动作")}</th>
+                    <th>{t("源")}</th>
+                    <th>{t("目标")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -813,11 +851,11 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                   ))}
                 </tbody>
               </table>
-              {plan.actions.length === 0 ? <p className="empty-note">无动作</p> : null}
+              {plan.actions.length === 0 ? <p className="empty-note">{t("无动作")}</p> : null}
             </div>
           </>
         ) : (
-          <p className="empty-note">生成计划只读，不改动文件</p>
+          <p className="empty-note">{t("生成计划只读，不改动文件")}</p>
         )}
       </div>
                   ),
@@ -826,20 +864,20 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             : [
                 {
                   id: "directory",
-                  title: "目录浏览",
+                  title: t("目录浏览"),
                   minW: 4,
                   minH: 2,
                   node: (
         <div className="card">
           <div className="card-head">
-            <span className="card-title">目录</span>
+            <span className="card-title">{t("目录")}</span>
             <span className="spacer" />
-            {browseBusy ? <span className="hint-inline">读取中</span> : null}
-            <span className="badge">{browse?.dirs.length ?? 0} 文件夹</span>
+            {browseBusy ? <span className="hint-inline">{t("读取中")}</span> : null}
+            <span className="badge">{browse?.dirs.length ?? 0} {t("文件夹")}</span>
             <span className="badge">{browse?.files.length ?? 0} PDF</span>
             <button
               className="icon-btn"
-              title="在资源管理器打开当前目录"
+              title={t("在资源管理器打开当前目录")}
               disabled={!libId}
               onClick={() => void openDir(browsePath)}
             >
@@ -848,7 +886,7 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
           </div>
 
           <div className="crumbs">
-            {(browse?.breadcrumbs ?? [{ name: "库根", rel_path: "" }]).map((crumb, index, all) => (
+            {(browse?.breadcrumbs ?? [{ name: t("库根"), rel_path: "" }]).map((crumb, index, all) => (
               <span key={crumb.rel_path || "root"} className="crumb-item">
                 {index ? <ChevronRight size={12} className="crumb-sep" /> : null}
                 <button
@@ -865,9 +903,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             <table className="table">
               <thead>
                 <tr>
-                  <th>名称</th>
-                  <th className="c-year">类型</th>
-                  <th className="c-files">大小</th>
+                  <th>{t("名称")}</th>
+                  <th className="c-year">{t("类型")}</th>
+                  <th className="c-files">{t("大小")}</th>
                   <th className="c-op" />
                 </tr>
               </thead>
@@ -883,12 +921,12 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     <td className="ellip" title={dir.rel_path}>
                       <FolderOpen size={13} className="row-icon" /> {dir.name}
                     </td>
-                    <td className="c-year">文件夹</td>
+                    <td className="c-year">{t("文件夹")}</td>
                     <td className="c-files">—</td>
                     <td className="c-op">
                       <button
                         className="icon-btn"
-                        title="更多操作"
+                        title={t("更多操作")}
                         onClick={(event) => {
                           event.stopPropagation();
                           openMenu(event, dirMenu(dir.name, dir.rel_path));
@@ -913,13 +951,13 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                       <FileText size={13} className="row-icon" /> {file.name}
                     </td>
                     <td className="c-year">
-                      {file.indexed ? <span className="badge ok">已入库</span> : "PDF"}
+                      {file.indexed ? <span className="badge ok">{t("已入库")}</span> : "PDF"}
                     </td>
                     <td className="c-files mono">{humanSize(file.size_bytes)}</td>
                     <td className="c-op">
                       <button
                         className="icon-btn"
-                        title="更多操作"
+                        title={t("更多操作")}
                         onClick={(event) => {
                           event.stopPropagation();
                           openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
@@ -934,9 +972,9 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             </table>
             {libId && !browseBusy && browse
               && browse.dirs.length === 0 && browse.files.length === 0 ? (
-              <p className="empty-note">这一层没有子文件夹或 PDF</p>
+              <p className="empty-note">{t("这一层没有子文件夹或 PDF")}</p>
             ) : null}
-            {!libId ? <p className="empty-note">先登记一个库</p> : null}
+            {!libId ? <p className="empty-note">{t("先登记一个库")}</p> : null}
           </div>
         </div>
                   ),
@@ -953,26 +991,26 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
             <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>
               <div className="modal" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
                 <div className="card-head">
-                  <span className="card-title">审批执行</span>
+                  <span className="card-title">{t("审批执行")}</span>
                   <span className="badge warn">ADR-0003</span>
                   <span className="spacer" />
                   <span className="badge mono">{sha12(plan.plan_sha256)}</span>
                 </div>
                 <dl className="detail">
-                  <dt>类型</dt>
-                  <dd>{KIND_LABEL[plan.kind] ?? plan.kind}</dd>
-                  <dt>动作</dt>
+                  <dt>{t("类型")}</dt>
+                  <dd>{t(KIND_LABEL[plan.kind] ?? plan.kind)}</dd>
+                  <dt>{t("动作")}</dt>
                   <dd className="mono">{plan.summary.total}</dd>
-                  <dt>分布</dt>
+                  <dt>{t("分布")}</dt>
                   <dd className="mono">
                     {Object.entries(plan.summary.by_type ?? {})
                       .filter(([, count]) => count)
                       .map(([name, count]) => `${name} ${count}`)
                       .join(" · ") || "—"}
                   </dd>
-                  <dt>影响</dt>
+                  <dt>{t("影响")}</dt>
                   <dd>
-                    {plan.kind === "dedup" ? "删除重复副本" : "移动并重命名"}
+                    {plan.kind === "dedup" ? t("删除重复副本") : t("移动并重命名")}
                     {plan.summary.bytes
                       ? ` · ${(plan.summary.bytes / 1048576).toFixed(1)} MiB`
                       : ""}
@@ -985,19 +1023,19 @@ export default function LibraryPage({ onChanged, onNotice }: Props) {
                     checked={confirmed}
                     onChange={(event) => setConfirmed(event.target.checked)}
                   />
-                  已核对动作列表
+                  {t("已核对动作列表")}
                 </label>
                 <div className="toolbar">
                   <span className="spacer" />
                   <button className="btn" onClick={() => setApplyOpen(false)}>
-                    取消
+                    {t("取消")}
                   </button>
                   <button
                     className="btn primary"
                     disabled={!confirmed || busy}
                     onClick={() => void applyPlan()}
                   >
-                    确认审批并执行
+                    {t("确认审批并执行")}
                   </button>
                 </div>
               </div>

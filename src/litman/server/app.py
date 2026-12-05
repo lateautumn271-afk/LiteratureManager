@@ -12,6 +12,7 @@ import asyncio
 import json
 import mimetypes
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ UI_SETTING_KEYS = (
     "campus_lit_dir",
     "campus_chrome_port",
     "ui_stage3_notifications",
+    "ui_language",
 )
 
 GUARD = web.AppKey("guard", AccessGuard)
@@ -50,6 +52,17 @@ PORTABLE_ROOT = web.AppKey("portable_root", Path)
 WEB_DIR = web.AppKey("web_dir", object)
 THEMES = web.AppKey("themes", ThemeRegistry)
 TERMINALS = web.AppKey("terminals", TerminalManager)
+# V3.0 Wave 4：环境自检的两个可注入探针（离线测试必须完全确定）。
+GROBID_PROBE = web.AppKey("grobid_probe", object)
+WHICH_FN = web.AppKey("which_fn", object)
+
+#: 帮助页展示的教程锚点。自检结果里的 ``anchor`` 一律取自这张表，前端只需滚动。
+GROBID_ANCHOR = "grobid-setup"
+CODEBUDDY_ANCHOR = "codebuddy-setup"
+SOURCES_ANCHOR = "sources-guide"
+CAMPUS_CLI_BIN = ("codebuddy.ps1", "codebuddy.cmd", "codebuddy")
+CAMPUS_SKILL_HINT = ("start-campus-chrome.ps1",
+                     ".codebuddy/skills/campus-literature-download/SKILL.md")
 
 _MIME_OVERRIDES = {
     ".js": "text/javascript; charset=utf-8",
@@ -124,7 +137,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                pipeline_manager: PipelineManager | None = None,
                stage3_bridge: Stage3Bridge | None = None,
                opener=None,
-               env_refresher=None) -> web.Application:
+               env_refresher=None,
+               grobid_probe=None,
+               which_fn=None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
@@ -134,6 +149,10 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     ``env_refresher`` replaces the Windows registry reader used by
     ``GET /api/sources?refresh_env=1``; it must be injected here rather than
     written onto a frozen ``web.Application``.
+
+    ``grobid_probe`` / ``which_fn`` exist for ``GET /api/diagnostics``: an
+    offline test must be able to answer "is GROBID alive" and "is there a
+    codebuddy binary on PATH" without touching the network or the real PATH.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -149,6 +168,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[PORTABLE_ROOT] = root
     app[WEB_DIR] = Path(web_dir).expanduser().resolve() if web_dir else None
     app[THEMES] = ThemeRegistry(root)
+    app[GROBID_PROBE] = grobid_probe or _default_grobid_probe
+    app[WHICH_FN] = which_fn or shutil.which
     terminals = terminal_manager or TerminalManager(root, config)
     app[TERMINALS] = terminals
     pipeline = pipeline_manager or PipelineManager(root, config=config)
@@ -162,6 +183,7 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 
     r = app.router
     r.add_get("/api/health", _health)
+    r.add_get("/api/diagnostics", _diagnostics)
     r.add_get("/api/overview", _overview)
     r.add_get("/api/themes", _themes_list)
     r.add_post("/api/themes/select", _themes_select)
@@ -218,6 +240,123 @@ async def _health(request: web.Request) -> web.Response:
         "host": guard.host,
         "python": "%d.%d.%d" % sys.version_info[:3],
     })
+
+
+async def _diagnostics(request: web.Request) -> web.Response:
+    """只读环境自检：帮助页「环境自检」卡片的唯一数据源。
+
+    三条纪律：不联网（GROBID 只探回环）、不写库（短连接只读，锁按需释放）、
+    **绝不回传任何环境变量的值**——只回传"有/没有"。同样绝不出现任何开发机
+    个人路径：建议路径要么来自 ``shutil.which`` 的真实命中，要么是便携结构。
+    """
+    app = request.app
+    root: Path = app[PORTABLE_ROOT]
+    paths = init_portable_root(root)
+    try:
+        config = load_config(paths)
+    except PortableError:
+        config = PortableConfig()
+
+    grobid = await asyncio.to_thread(app[GROBID_PROBE])
+    if not isinstance(grobid, dict):
+        grobid = {}
+    cli = _path_probe(config.codebuddy_cli_path, kind="file")
+    config_dir = _path_probe(config.codebuddy_config_dir, kind="dir")
+    campus = _path_probe(config.campus_lit_dir, kind="dir")
+    campus["ready"] = bool(campus["exists"]) and any(
+        (Path(campus["path"]) / hint).exists() for hint in CAMPUS_SKILL_HINT)
+
+    sources = _source_summary(paths, config)
+    overview = await asyncio.to_thread(db_access.safe_overview, root)
+    libraries = int(overview.get("libraries") or 0) if overview.get("ok") else 0
+
+    return _json({
+        "ok": True,
+        "portable_root": str(root),
+        "grobid": {
+            "available": bool(grobid.get("available")),
+            "base": str(grobid.get("base") or "http://127.0.0.1:8070"),
+            "optional": True,
+            "anchor": GROBID_ANCHOR,
+        },
+        "codebuddy": {
+            "cli": cli,
+            "config_dir": config_dir,
+            "campus_lit": campus,
+            "ready": bool(cli["exists"]) and bool(campus["ready"]),
+            "optional": True,
+            "anchor": CODEBUDDY_ANCHOR,
+            "chrome_port": int(config.campus_chrome_port),
+        },
+        "sources": dict(sources, anchor=SOURCES_ANCHOR),
+        "libraries_count": libraries,
+        "db": {"ok": bool(overview.get("ok")), "error": str(overview.get("error") or "")},
+        "suggested_paths": _suggested_paths(root, app[WHICH_FN]),
+    })
+
+
+def _default_grobid_probe() -> dict:
+    from litman.discovery.health import detect_grobid_status
+
+    try:
+        return detect_grobid_status()
+    except Exception:  # noqa: BLE001 - a broken probe must not 500 the help page
+        return {"available": False, "base": "http://127.0.0.1:8070", "detail": "",
+                "optional": True}
+
+
+def _path_probe(value, *, kind: str) -> dict:
+    text = str(value or "").strip()
+    if not text:
+        return {"configured": False, "exists": False, "path": ""}
+    path = Path(text).expanduser()
+    exists = path.is_file() if kind == "file" else path.is_dir()
+    return {"configured": True, "exists": bool(exists), "path": str(path)}
+
+
+def _source_summary(paths, config: PortableConfig) -> dict:
+    """只统计数量。源名与密钥名都不出现在这里——帮助页不需要它们。"""
+    try:
+        from litman.acquisition import source_registry
+
+        entries = source_registry.list_sources(paths, config)
+    except Exception:  # noqa: BLE001 - a broken plugin must not break diagnostics
+        return {"total": 0, "enabled": 0, "effective": 0, "unpaywall_ready": False,
+                "error": "E_SOURCES_UNAVAILABLE"}
+    total = len(entries)
+    enabled = sum(1 for entry in entries if entry.get("enabled"))
+    effective = sum(1 for entry in entries if entry.get("effective_enabled"))
+    unpaywall_ready = any(
+        str(entry.get("name")) == "unpaywall" and entry.get("effective_enabled")
+        for entry in entries)
+    return {"total": total, "enabled": enabled, "effective": effective,
+            "unpaywall_ready": bool(unpaywall_ready)}
+
+
+def _suggested_paths(root: Path, which_fn) -> dict:
+    """``which`` 命中就据安装根推导；未命中就给便携目录里的建议结构。"""
+    for name in CAMPUS_CLI_BIN:
+        try:
+            hit = which_fn(name)
+        except Exception:  # noqa: BLE001 - a broken PATH read is just a miss
+            hit = None
+        if not hit:
+            continue
+        cli = Path(str(hit)).expanduser()
+        base = cli.parent.parent if cli.parent.name.casefold() == "bin" else cli.parent
+        return {
+            "codebuddy_cli_path": str(cli),
+            "campus_lit_dir": str(base / "campus-lit"),
+            "codebuddy_config_dir": str(base / "data"),
+            "detected_from_system": True,
+        }
+    base = root / "tools" / "CodeBuddyCLI"
+    return {
+        "codebuddy_cli_path": str(base / "bin" / "codebuddy.ps1"),
+        "campus_lit_dir": str(base / "campus-lit"),
+        "codebuddy_config_dir": str(base / "data"),
+        "detected_from_system": False,
+    }
 
 
 async def _overview(request: web.Request) -> web.Response:

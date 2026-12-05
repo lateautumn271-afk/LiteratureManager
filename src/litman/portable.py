@@ -49,11 +49,23 @@ UI_THEME_DEFAULT = "win11-system"
 UI_TERMINAL_DOCKS = ("bottom", "right")
 UI_TERMINAL_DOCK_DEFAULT = "bottom"
 UI_THEME_BUILTINS = ("win11-system", "win11-light", "win11-dark")
+# V3.0 Wave 4：界面语言。``auto`` 由前端按 ``navigator.language`` 解析。
+UI_LANGUAGES = ("auto", "zh-CN", "en")
+UI_LANGUAGE_DEFAULT = "auto"
+_UI_LANGUAGE_ALIASES = {
+    "auto": "auto",
+    "zh": "zh-CN", "zh-cn": "zh-CN", "zh_cn": "zh-CN", "zh-hans": "zh-CN",
+    "zh-hans-cn": "zh-CN", "zh-sg": "zh-CN", "zh-tw": "zh-CN", "zh-hk": "zh-CN",
+    "cn": "zh-CN", "chinese": "zh-CN",
+    "en": "en", "en-us": "en", "en_gb": "en", "en-gb": "en", "en-au": "en",
+    "en-ca": "en", "english": "en",
+}
 
-# 便携包里 CodeBuddy 相关路径的默认值（用户可在"设置与帮助"里改）。
-DEFAULT_CODEBUDDY_CLI = r"E:\Softwares\CodeBuddyCLI\bin\codebuddy.ps1"
-DEFAULT_CODEBUDDY_CONFIG_DIR = r"E:\Softwares\CodeBuddyCLI\data"
-DEFAULT_CAMPUS_LIT_DIR = r"E:\Softwares\CodeBuddyCLI\campus-lit"
+# 便携包里 CodeBuddy 相关路径的默认值。**刻意留空**：正式发布版不得内置任何
+# 开发机路径；老用户 settings.json 里已经写明的值照旧加载，不受影响。
+DEFAULT_CODEBUDDY_CLI = ""
+DEFAULT_CODEBUDDY_CONFIG_DIR = ""
+DEFAULT_CAMPUS_LIT_DIR = ""
 DEFAULT_CAMPUS_CHROME_PORT = 9333
 
 
@@ -218,6 +230,18 @@ def normalize_ui_terminal_dock(value) -> str:
     return dock
 
 
+def normalize_ui_language(value) -> str:
+    """``zh``/``zh_CN``/``en-US`` 等写法都归一；非法值直接报错而不是静默改写。"""
+    text = str(value or "").strip().casefold()
+    if not text:
+        return UI_LANGUAGE_DEFAULT
+    resolved = _UI_LANGUAGE_ALIASES.get(text)
+    if resolved is None:
+        raise PortableError("E_CONFIG_UI_LANGUAGE",
+                            "ui_language must be one of %s" % (UI_LANGUAGES,))
+    return resolved
+
+
 def normalize_chrome_port(value) -> int:
     if isinstance(value, bool):
         raise PortableError("E_CONFIG_CHROME_PORT", "campus_chrome_port must be 1024..65535")
@@ -277,6 +301,8 @@ class PortableConfig:
     campus_chrome_port: int = DEFAULT_CAMPUS_CHROME_PORT
     # V3.0-P4：Stage-3 需要人工处理时弹 Windows 通知。默认开，可随时关掉。
     ui_stage3_notifications: bool = True
+    # V3.0 Wave 4：界面语言。auto = 跟随系统。
+    ui_language: str = UI_LANGUAGE_DEFAULT
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -300,6 +326,7 @@ class PortableConfig:
         # A JSON true/"true"/1 all mean the same thing; anything unrecognisable
         # falls back to the default (on) rather than silently disabling alerts.
         self.ui_stage3_notifications = _truthy_bool(self.ui_stage3_notifications, True)
+        self.ui_language = normalize_ui_language(self.ui_language)
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
 
@@ -340,6 +367,7 @@ class PortableConfig:
             "campus_lit_dir": self.campus_lit_dir,
             "campus_chrome_port": self.campus_chrome_port,
             "ui_stage3_notifications": bool(self.ui_stage3_notifications),
+            "ui_language": self.ui_language,
         }
 
     @classmethod
@@ -366,7 +394,17 @@ class PortableConfig:
             campus_lit_dir=data.get("campus_lit_dir", DEFAULT_CAMPUS_LIT_DIR),
             campus_chrome_port=data.get("campus_chrome_port", DEFAULT_CAMPUS_CHROME_PORT),
             ui_stage3_notifications=data.get("ui_stage3_notifications", True),
+            # 旧配置里写了个看不懂的语言值时回退 auto，绝不因此让程序起不来。
+            ui_language=_safe_ui_language(data.get("ui_language", UI_LANGUAGE_DEFAULT)),
         )
+
+
+def _safe_ui_language(value) -> str:
+    """读配置专用：非法值一律回退 ``auto``，把校验留给显式保存。"""
+    try:
+        return normalize_ui_language(value)
+    except PortableError:
+        return UI_LANGUAGE_DEFAULT
 
 
 def find_sensitive(data, path="") -> list:

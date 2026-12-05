@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Chrome,
   ClipboardCopy,
+  Copy,
   Download,
   FileDown,
   Hammer,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Square,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
@@ -25,6 +27,7 @@ import type {
   Stage3Payload,
   Stage3ResumePayload,
 } from "../types";
+import { useT } from "../i18n";
 
 interface Props {
   queue: BibRecordDict[];
@@ -34,6 +37,9 @@ interface Props {
   onSendPrompt: (prompt: string) => Promise<void>;
   onNotice: (text: string) => void;
   onOverviewRefresh: () => void;
+  libraryCount: number;
+  onOpenLibrary: () => void;
+  onOpenHelp: (anchor: string) => void;
 }
 
 const COUNT_LABELS: Array<[string, string]> = [
@@ -78,8 +84,36 @@ const PRESETS: GridPreset[] = [
 ];
 
 export default function AcquirePage(props: Props) {
-  const { queue, onConsumed, onRemoveQueued, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh } =
-    props;
+  const t = useT();
+  const { queue, onConsumed, onRemoveQueued, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh,
+    libraryCount, onOpenLibrary, onOpenHelp } = props;
+
+  /** 预设只存中文键，渲染时过 t()。 */
+  const presets = PRESETS.map((preset) => ({
+    ...preset,
+    label: t(preset.label),
+    hint: preset.hint ? t(preset.hint) : undefined,
+  }));
+
+  /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。 */
+  const queueDois = useMemo(() => {
+    const seen = new Set<string>();
+    for (const record of queue) {
+      const doi = String(record.doi ?? "").trim();
+      if (doi) seen.add(doi);
+    }
+    return Array.from(seen);
+  }, [queue]);
+
+  const copyQueueDois = async () => {
+    if (!queueDois.length) return;
+    try {
+      await navigator.clipboard.writeText(queueDois.join("\n"));
+      onNotice(t("已复制 {n} 条 DOI", { n: queueDois.length }));
+    } catch {
+      onNotice(t("无法写入剪贴板，请手动选中复制"));
+    }
+  };
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
   const [libraryId, setLibraryId] = useState("");
   const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null);
@@ -118,7 +152,7 @@ export default function AcquirePage(props: Props) {
     try {
       setStage3(await api.get<Stage3Payload>("/api/stage3/unresolved?job_id=latest"));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "读取未完成清单失败");
+      setError(caught instanceof Error ? caught.message : t("读取未完成清单失败"));
     }
   }, []);
 
@@ -185,11 +219,11 @@ export default function AcquirePage(props: Props) {
 
   const start = useCallback(async () => {
     if (!queue.length) {
-      setError("队列为空：先到「发现与导入」勾选已确认条目");
+      setError(t("队列为空：先到「发现与导入」勾选已确认条目"));
       return;
     }
     if (!libraryId) {
-      setError("请选择目标库");
+      setError(t("请选择目标库"));
       return;
     }
     setBusy("start");
@@ -203,7 +237,7 @@ export default function AcquirePage(props: Props) {
       onConsumed();
       await loadStatus();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "启动失败");
+      setError(caught instanceof Error ? caught.message : t("启动失败"));
     } finally {
       setBusy("");
     }
@@ -214,7 +248,7 @@ export default function AcquirePage(props: Props) {
     try {
       await api.post("/api/pipeline/stop");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "暂停失败");
+      setError(caught instanceof Error ? caught.message : t("暂停失败"));
     } finally {
       setBusy("");
     }
@@ -245,15 +279,15 @@ export default function AcquirePage(props: Props) {
       const family = payload.browser_family === "edge" ? "Edge" : "Chrome";
       onNotice(
         payload.already_running
-          ? `${family} :${payload.port} 在线`
-          : `${family} :${payload.port} 已就绪`,
+          ? t("{family} :{port} 在线", { family, port: payload.port })
+          : t("{family} :{port} 已就绪", { family, port: payload.port }),
       );
       await loadStage3();
       return true;
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "启动 Chrome 失败";
+      const message = caught instanceof Error ? caught.message : t("启动 Chrome 失败");
       setError(message);
-      onNotice(`启动浏览器失败：${message}`);
+      onNotice(t("启动浏览器失败：{msg}", { msg: message }));
       return false;
     } finally {
       setBusy("");
@@ -268,7 +302,7 @@ export default function AcquirePage(props: Props) {
       await loadStage3();
       return payload;
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "导出失败");
+      setError(caught instanceof Error ? caught.message : t("导出失败"));
       return null;
     } finally {
       setBusy("");
@@ -288,13 +322,13 @@ export default function AcquirePage(props: Props) {
       if (!payload) return;
       setOneStep(3);
       setBusy("oneclick");
-      onNotice("等待终端就绪…");
+      onNotice(t("等待终端就绪…"));
       await onSendPrompt(payload.prompt);
-      onNotice(`提示词已送入终端 · ${payload.unresolved_count} 条`);
+      onNotice(t("提示词已送入终端 · {n} 条", { n: payload.unresolved_count }));
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "一键补齐失败";
+      const message = caught instanceof Error ? caught.message : t("一键补齐失败");
       setError(message);
-      onNotice(`一键补齐失败：${message}`);
+      onNotice(t("一键补齐失败：{msg}", { msg: message }));
     } finally {
       setBusy("");
       setOneStep(0);
@@ -304,15 +338,15 @@ export default function AcquirePage(props: Props) {
   const copyPrompt = useCallback(async () => {
     if (!exported?.prompt) return;
     const ok = await copyText(exported.prompt);
-    if (ok) onNotice("提示词已复制");
-    else setError("剪贴板不可用");
+    if (ok) onNotice(t("提示词已复制"));
+    else setError(t("剪贴板不可用"));
   }, [exported, onNotice]);
 
   /** 人工在 Chrome 里过完验证码/登录后，只要一句话就能让模型接着跑。
       这里不点 Chrome、不碰验证码——自动化到"再发一句提示词"为止。 */
   const runImport = useCallback(async () => {
     if (!libraryId) {
-      setError("请选择目标库");
+      setError(t("请选择目标库"));
       return;
     }
     setBusy("import");
@@ -327,15 +361,17 @@ export default function AcquirePage(props: Props) {
       const failures = failureRows(payload);
       onNotice(
         failures.length
-          ? `归档 ${payload.imported} 篇，${failures.length} 篇未通过（${failureCodes(failures)}）`
-          : `归档 ${payload.imported} 篇，全部通过`,
+          ? t("归档 {imported} 篇，{failed} 篇未通过（{codes}）", {
+              imported: payload.imported, failed: failures.length, codes: failureCodes(failures, t),
+            })
+          : t("归档 {imported} 篇，全部通过", { imported: payload.imported }),
       );
       await Promise.all([loadStage3(), loadStatus()]);
       onOverviewRefresh();
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "批量归档失败";
+      const message = caught instanceof Error ? caught.message : t("批量归档失败");
       setError(message);
-      onNotice(`批量校验归档失败：${message}`);
+      onNotice(t("批量校验归档失败：{msg}", { msg: message }));
     } finally {
       setBusy("");
     }
@@ -349,9 +385,9 @@ export default function AcquirePage(props: Props) {
         "/api/stage3/focus-chrome",
         {},
       );
-      onNotice(payload.title ? `已置顶 · ${payload.title}` : "已置顶 Campus Chrome");
+      onNotice(payload.title ? t("已置顶 · {title}", { title: payload.title }) : t("已置顶 Campus Chrome"));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "置顶失败");
+      setError(caught instanceof Error ? caught.message : t("置顶失败"));
     } finally {
       setBusy("");
     }
@@ -362,7 +398,7 @@ export default function AcquirePage(props: Props) {
       await api.post("/api/stage3/attention/clear", {});
       await loadStage3();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "清除提醒失败");
+      setError(caught instanceof Error ? caught.message : t("清除提醒失败"));
     }
   }, [loadStage3]);
 
@@ -376,12 +412,12 @@ export default function AcquirePage(props: Props) {
         publishers,
       });
       await onSendPrompt(payload.prompt);
-      onNotice("已发送第二轮补齐提示词");
+      onNotice(t("已发送第二轮补齐提示词"));
       await clearAttention();
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "继续补齐失败";
+      const message = caught instanceof Error ? caught.message : t("继续补齐失败");
       setError(message);
-      onNotice(`继续补齐失败：${message}`);
+      onNotice(t("继续补齐失败：{msg}", { msg: message }));
     } finally {
       setBusy("");
     }
@@ -402,29 +438,33 @@ export default function AcquirePage(props: Props) {
   );
   const activityLabel =
     busy === "chrome"
-      ? `${oneStep ? `${oneStep}/3 ` : ""}启动 Chrome :${stage3?.chrome_port ?? 9333} 并等待就绪…`
+      ? t("{step}启动 Chrome :{port} 并等待就绪…", {
+              step: oneStep ? `${oneStep}/3 ` : "", port: stage3?.chrome_port ?? 9333,
+            })
       : busy === "export"
-        ? `${oneStep ? `${oneStep}/3 ` : ""}导出未完成清单…`
+        ? t("{step}导出未完成清单…", { step: oneStep ? `${oneStep}/3 ` : "" })
         : busy === "oneclick"
-          ? "3/3 等待 CodeBuddy 就绪并送入提示词…"
+          ? t("3/3 等待 CodeBuddy 就绪并送入提示词…")
           : busy === "import"
-            ? "正在校验并归档 staging_browser 中的 PDF…"
+            ? t("正在校验并归档 staging_browser 中的 PDF…")
             : busy === "resume"
-              ? "正在生成第二轮补齐提示词并送入终端…"
+              ? t("正在生成第二轮补齐提示词并送入终端…")
               : "";
   const pipelineLabel =
     snapshot?.state === "STOPPING"
-      ? "正在停止 Stage-2…"
+      ? t("正在停止 Stage-2…")
       : running
-        ? `Stage-2 正在自动下载（${snapshot?.progress.index ?? 0}/${snapshot?.progress.total ?? 0}）…`
+        ? t("Stage-2 正在自动下载（{i}/{n}）…", {
+              i: snapshot?.progress.index ?? 0, n: snapshot?.progress.total ?? 0,
+            })
         : "";
 
   return (
     <div className="page">
       <div className="page-head">
-        <h2 className="page-title">下载与补齐</h2>
+        <h2 className="page-title">{t("下载与补齐")}</h2>
         <span className={`badge${queue.length ? " accent" : ""}`}>
-          {queue.length ? `${queue.length} 条待下载` : "队列为空"}
+          {queue.length ? t("{n} 条待下载", { n: queue.length }) : t("队列为空")}
         </span>
         {snapshot ? <span className="badge">{snapshot.state}</span> : null}
         {snapshot?.job_id ? <span className="badge">#{snapshot.job_id}</span> : null}
@@ -432,23 +472,36 @@ export default function AcquirePage(props: Props) {
 
       <ModuleGrid
         page="download"
-        presets={PRESETS}
+        presets={presets}
         modules={[
           {
             id: "control",
-            title: "目标库与控制",
+            title: t("目标库与控制"),
             minW: 4,
             minH: 1,
             node: (
       <div className="card">
+        {libraryCount === 0 ? (
+          <div className="onboard-strip">
+            <Sparkles size={13} />
+            <span>{t("还没有文献库：先建一个目标库，下载才能归档进去")}</span>
+            <span className="spacer" />
+            <button className="btn tiny" onClick={onOpenLibrary}>
+              {t("先去文献库")}
+            </button>
+            <button className="btn tiny subtle" onClick={() => onOpenHelp("quick-start")}>
+              {t("查看快速上手")}
+            </button>
+          </div>
+        ) : null}
         <div className="toolbar">
           <select
             className="input select"
             value={libraryId}
             onChange={(event) => setLibraryId(event.target.value)}
-            title="目标库"
+            title={t("目标库")}
           >
-            {libraries.length === 0 ? <option value="">（无库）</option> : null}
+            {libraries.length === 0 ? <option value="">{t("（无库）")}</option> : null}
             {libraries.map((library) => (
               <option key={library.id} value={library.id}>
                 {library.name}
@@ -456,7 +509,7 @@ export default function AcquirePage(props: Props) {
             ))}
           </select>
           <span className={`badge${queue.length ? " accent" : ""}`}>
-            {queue.length ? `${queue.length} 条待下载` : "无待下载"}
+            {queue.length ? t("{n} 条待下载", { n: queue.length }) : t("无待下载")}
           </span>
           <span className="spacer" />
           {error ? <span className="hint-inline err">{error}</span> : null}
@@ -465,13 +518,13 @@ export default function AcquirePage(props: Props) {
             disabled={running || busy === "start" || !queue.length}
             onClick={() => void start()}
           >
-            <Play size={13} /> 开始下载
+            <Play size={13} /> {t("开始下载")}
           </button>
           <button className="btn" disabled={!running} onClick={() => void stop()}>
-            <Square size={13} /> 暂停
+            <Square size={13} /> {t("暂停")}
           </button>
           <button className="btn" disabled={busy === "refresh"} onClick={() => void refreshAll()}>
-            <RefreshCw size={13} /> 刷新
+            <RefreshCw size={13} /> {t("刷新")}
           </button>
         </div>
       </div>
@@ -479,7 +532,7 @@ export default function AcquirePage(props: Props) {
           },
           {
             id: "stage2",
-            title: "自动下载进度",
+            title: t("自动下载进度"),
             minW: 4,
             minH: 2,
             node: (
@@ -501,13 +554,21 @@ export default function AcquirePage(props: Props) {
         {queue.length ? (
           <div className="queue-preview" data-testid="download-queue">
             <div className="queue-head">
-              <span className="card-title">待下载队列（{queue.length} 条）</span>
+              <span className="card-title">{t("待下载队列（{queue.length} 条）")}</span>
               <span className="queue-hint">
-                已就绪，点击上方「开始下载」启动 Stage-2 自动下载
+                {t("已就绪，点击上方「开始下载」启动 Stage-2 自动下载")}
               </span>
               <span className="spacer" />
+              <button
+                className="btn"
+                disabled={!queueDois.length}
+                title={t("复制 DOI 列表")}
+                onClick={() => void copyQueueDois()}
+              >
+                <Copy size={13} /> {t("复制 DOI")}
+              </button>
               <button className="btn" onClick={() => onClearQueue()}>
-                清空队列
+                {t("清空队列")}
               </button>
             </div>
             <div className="table-wrap">
@@ -515,9 +576,9 @@ export default function AcquirePage(props: Props) {
                 <thead>
                   <tr>
                     <th>DOI</th>
-                    <th>标题</th>
-                    <th className="c-year">年份</th>
-                    <th className="c-act" aria-label="移除" />
+                    <th>{t("标题")}</th>
+                    <th className="c-year">{t("年份")}</th>
+                    <th className="c-act" aria-label={t("移除")} />
                   </tr>
                 </thead>
                 <tbody>
@@ -533,8 +594,8 @@ export default function AcquirePage(props: Props) {
                       <td className="c-act">
                         <button
                           className="queue-remove"
-                          title="从队列移除"
-                          aria-label={`移除 ${record.doi ?? "该条"}`}
+                          title={t("从队列移除")}
+                          aria-label={t("移除 {target}", { target: record.doi ?? t("该条") })}
                           onClick={() => onRemoveQueued(index)}
                         >
                           ×
@@ -557,7 +618,7 @@ export default function AcquirePage(props: Props) {
           {COUNT_LABELS.map(([key, label]) => (
             <span key={key} className="count">
               <span className="count-n">{counts[key] ?? 0}</span>
-              <span className="count-l">{label}</span>
+              <span className="count-l">{t(label)}</span>
             </span>
           ))}
         </div>
@@ -579,9 +640,9 @@ export default function AcquirePage(props: Props) {
               <thead>
                 <tr>
                   <th>DOI</th>
-                  <th className="c-status">状态</th>
-                  <th className="c-status">阶段</th>
-                  <th>标题</th>
+                  <th className="c-status">{t("状态")}</th>
+                  <th className="c-status">{t("阶段")}</th>
+                  <th>{t("标题")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -590,7 +651,7 @@ export default function AcquirePage(props: Props) {
                     <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
                     <td className="c-status">
                       <span className={item.status === "failed" ? "badge warn" : "badge"}>
-                        {STATUS_TEXT[item.status ?? ""] ?? item.status ?? "—"}
+                        {t(STATUS_TEXT[item.status ?? ""] ?? "") || item.status || "—"}
                       </span>
                     </td>
                     <td className="c-status mono">{item.stage ?? "—"}</td>
@@ -604,7 +665,7 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : (
           <p className="empty-note">
-            {running ? "正在处理首条…" : snapshot?.state === "IDLE" ? "尚未开始" : "无条目"}
+            {running ? t("正在处理首条…") : snapshot?.state === "IDLE" ? t("尚未开始") : t("无条目")}
           </p>
         )}
       </div>
@@ -612,22 +673,22 @@ export default function AcquirePage(props: Props) {
           },
           {
             id: "stage3",
-            title: "校园网补齐",
+            title: t("校园网补齐"),
             minW: 4,
             minH: 2,
             node: (
       <div className="card">
         <div className="card-head">
-          <span className="card-title">Stage-3 校园网补齐</span>
-          <span className="badge warn">{stage3?.unresolved_count ?? 0} 未完成</span>
-          <span className="badge">{stage3?.staging_pdf_count ?? 0} 暂存</span>
+          <span className="card-title">{t("Stage-3 校园网补齐")}</span>
+          <span className="badge warn">{stage3?.unresolved_count ?? 0} {t("未完成")}</span>
+          <span className="badge">{stage3?.staging_pdf_count ?? 0} {t("暂存")}</span>
           <span className={`badge ${stage3?.chrome_running ? "ok" : ""}`}>
             <span className={`dot ${stage3?.chrome_running ? "ok" : "warn"}`} />
             Chrome :{stage3?.chrome_port ?? 9333}
           </span>
           <span className="spacer" />
           {exported?.prompt ? (
-            <button className="icon-btn" title="复制提示词" onClick={() => void copyPrompt()}>
+            <button className="icon-btn" title={t("复制提示词")} onClick={() => void copyPrompt()}>
               <ClipboardCopy size={14} />
             </button>
           ) : null}
@@ -639,7 +700,7 @@ export default function AcquirePage(props: Props) {
             <span className="attention-text">
               <b>{attention.publisher}</b>
               <span className="attention-meta">
-                {attention.count} 篇 · {attention.reason}
+                {t("{n} 篇 · {reason}", { n: attention.count, reason: attention.reason })}
               </span>
               {attention.message ? (
                 <span className="attention-msg ellip" title={attention.message}>
@@ -649,79 +710,79 @@ export default function AcquirePage(props: Props) {
             </span>
             <span className="spacer" />
             <button className="btn" onClick={() => void focusChrome()}>
-              <Pin size={12} /> 置顶 Chrome
+              <Pin size={12} /> {t("置顶 Chrome")}
             </button>
             <button
               className="btn primary"
               disabled={busy === "resume"}
-              title="我已在该 Chrome 里人工完成验证码/登录，让模型接着补齐剩下的条目"
+              title={t("我已在该 Chrome 里人工完成验证码/登录，让模型接着补齐剩下的条目")}
               onClick={() => void resumePass2()}
             >
-              <ShieldCheck size={12} /> 已验证，继续补齐
+              <ShieldCheck size={12} /> {t("已验证，继续补齐")}
             </button>
             <button className="btn" onClick={() => void clearAttention()}>
-              已处理
+              {t("已处理")}
             </button>
           </div>
         ) : null}
 
         <div className="toolbar">
           <button className="btn" disabled={busy === "chrome"} onClick={() => void launchChrome()}>
-            <Chrome size={13} /> 启动 Chrome
+            <Chrome size={13} /> {t("启动 Chrome")}
           </button>
           <button
             className="btn"
             disabled={busy === "focus" || !stage3?.chrome_running}
             title={
               stage3?.chrome_running
-                ? "把 Campus Chrome 窗口拉到最前"
-                : "Chrome 还没启动"
+                ? t("把 Campus Chrome 窗口拉到最前")
+                : t("Chrome 还没启动")
             }
             onClick={() => void focusChrome()}
           >
-            <Pin size={13} /> 置顶 Chrome
+            <Pin size={13} /> {t("置顶 Chrome")}
           </button>
           <button className="btn" disabled={busy === "export"} onClick={() => void exportManifest()}>
-            <FileDown size={13} /> 导出清单
+            <FileDown size={13} /> {t("导出清单")}
           </button>
           <button className="btn" disabled={busy === "oneclick"} onClick={() => void oneClick()}>
-            <Download size={13} /> 一键校园网补齐
+            <Download size={13} /> {t("一键校园网补齐")}
           </button>
           {(stage3?.unresolved_count ?? 0) > 0 && stage3?.chrome_running ? (
             <button
               className="btn"
               disabled={busy === "resume"}
-              title="按清单再补一轮：已落盘的跳过，只重试仍需人工的出版商"
+              title={t("按清单再补一轮：已落盘的跳过，只重试仍需人工的出版商")}
               onClick={() => void resumePass2()}
             >
-              <RefreshCw size={13} /> 继续补齐
+              <RefreshCw size={13} /> {t("继续补齐")}
             </button>
           ) : null}
           <span className="spacer" />
-          <label className="toggle" title="允许单页 PDF 归档">
+          <label className="toggle" title={t("允许单页 PDF 归档")}>
             <input
               type="checkbox"
               checked={allowSinglePage}
               onChange={(event) => setAllowSinglePage(event.target.checked)}
             />
-            允许单页
+            {t("允许单页")}
           </label>
           <button className="btn primary" disabled={busy === "import"} onClick={() => void runImport()}>
-            <Hammer size={13} /> 批量校验归档
+            <Hammer size={13} /> {t("批量校验归档")}
           </button>
         </div>
         {activityLabel ? <ActivityBar label={activityLabel} stepKey={activityLabel} /> : null}
 
         {imported ? (
           <div className="chips">
-            <span className="badge ok">{imported.imported} 归档</span>
+            <span className="badge ok">{imported.imported} {t("归档")}</span>
             {Object.entries(imported.counts).map(([status, number]) => (
               <span key={status} className="chip static">
                 {status}
                 <span className="chip-n">{number}</span>
               </span>
             ))}
-            <span className="badge">{imported.scanned} 扫描</span>
+            <span className="badge">{imported.scanned} {t("扫描")}</span>
           </div>
         ) : null}
 
@@ -729,22 +790,22 @@ export default function AcquirePage(props: Props) {
           <div className="import-failures">
             <div className="card-head">
               <span className="card-title">
-                {failureRows(imported).length} 篇未通过归档
+                {t("{n} 篇未通过归档", { n: failureRows(imported).length })}
               </span>
               <span className="spacer" />
               <span className="hint-inline">
-                文件仍留在 staging，修好书目或确认可单页后可重试
+                {t("文件仍留在 staging，修好书目或确认可单页后可重试")}
               </span>
             </div>
             <div className="table-wrap">
               <table className="table">
                 <thead>
                   <tr>
-                    <th>文件</th>
+                    <th>{t("文件")}</th>
                     <th>DOI</th>
-                    <th className="c-status">状态</th>
-                    <th className="c-status">错误码</th>
-                    <th>说明</th>
+                    <th className="c-status">{t("状态")}</th>
+                    <th className="c-status">{t("错误码")}</th>
+                    <th>{t("说明")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -779,7 +840,7 @@ export default function AcquirePage(props: Props) {
               className={`chip${publisherFilter ? "" : " is-active"}`}
               onClick={() => setPublisherFilter("")}
             >
-              全部
+              {t("全部")}
               <span className="chip-n">{stage3Items.length}</span>
             </button>
             {publisherGroups.map((group) => (
@@ -788,7 +849,7 @@ export default function AcquirePage(props: Props) {
                 className={`chip${publisherFilter === group.publisher_hint ? " is-active" : ""}${
                   group.tier === "low_friction" ? " is-low" : ""
                 }`}
-                title={group.tier === "low_friction" ? "一般无需人工验证" : "常需要登录或验证"}
+                title={group.tier === "low_friction" ? t("一般无需人工验证") : t("常需要登录或验证")}
                 onClick={() => setPublisherFilter(group.publisher_hint)}
               >
                 {group.publisher_hint}
@@ -804,10 +865,10 @@ export default function AcquirePage(props: Props) {
               <thead>
                 <tr>
                   <th>DOI</th>
-                  <th className="c-status">来源</th>
-                  <th className="c-status">错误</th>
-                  <th>标题</th>
-                  <th>建议文件名</th>
+                  <th className="c-status">{t("来源")}</th>
+                  <th className="c-status">{t("错误")}</th>
+                  <th>{t("标题")}</th>
+                  <th>{t("建议文件名")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -831,7 +892,7 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : (
           <p className="empty-note">
-            {publisherFilter ? "该出版商下没有未完成条目" : "暂无未完成条目"}
+            {publisherFilter ? t("该出版商下没有未完成条目") : t("暂无未完成条目")}
           </p>
         )}
       </div>
@@ -862,9 +923,14 @@ function failureRows(payload: Stage3ImportPayload) {
   return (payload.items ?? []).filter((item) => IMPORT_FAILURE_STATUSES.has(item.status));
 }
 
-function failureCodes(rows: Array<{ error_code?: string | null; status: string }>): string {
+type T = (key: string, vars?: Record<string, string | number>) => string;
+
+function failureCodes(
+  rows: Array<{ error_code?: string | null; status: string }>,
+  t: T,
+): string {
   const codes = Array.from(
     new Set(rows.map((row) => row.error_code || row.status).filter(Boolean)),
   );
-  return codes.slice(0, 3).join("、") + (codes.length > 3 ? " 等" : "");
+  return codes.slice(0, 3).join(t("、")) + (codes.length > 3 ? t(" 等") : "");
 }

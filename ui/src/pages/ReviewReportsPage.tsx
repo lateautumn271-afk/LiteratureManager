@@ -10,6 +10,7 @@ import type {
   ReviewValidation,
   SettingsSection,
 } from "../types";
+import { useT } from "../i18n";
 
 interface Props {
   onNotice: (text: string) => void;
@@ -87,44 +88,47 @@ function stateClass(item: ReviewItem): string {
 }
 
 function ValidationPanel({ item }: { item: ReviewItem }) {
+  const t = useT();
   const validation: ReviewValidation | null = item.validation;
   if (!validation) {
-    return <p className="empty-note">无校验报告</p>;
+    return <p className="empty-note">{t("无校验报告")}</p>;
   }
   const tech = validation.tech;
   const identity = validation.identity;
   return (
     <>
       <div className="card-head">
-        <span className="card-title">双重校验</span>
+        <span className="card-title">{t("双重校验")}</span>
         <span className="spacer" />
         {tech ? <span className="badge mono">{tech.status}</span> : null}
         {identity ? <span className="badge mono">{identity.method}</span> : null}
       </div>
       <dl className="detail">
-        <dt>技术</dt>
+        <dt>{t("技术")}</dt>
         <dd className="mono">
           {tech
-            ? `${tech.page_count} 页 · ${tech.has_text_layer ? "有文本层" : "无文本层"}${
-                tech.is_image_scan ? " · 扫描版" : ""
-              }`
+            ? `${t("{n} 页", { n: tech.page_count })} · ${
+                tech.has_text_layer ? t("有文本层") : t("无文本层")
+              }${tech.is_image_scan ? t(" · 扫描版") : ""}`
             : "—"}
         </dd>
-        <dt>哈希</dt>
+        <dt>{t("哈希")}</dt>
         <dd className="mono ellip" title={tech?.sha256 ?? ""}>
           {tech?.sha256 ? tech.sha256.slice(0, 16) : "—"}
         </dd>
-        <dt>异常</dt>
+        <dt>{t("异常")}</dt>
         <dd>{tech?.anomalies.length ? tech.anomalies.join(", ") : "—"}</dd>
-        <dt>身份</dt>
+        <dt>{t("身份")}</dt>
         <dd className="mono">
           {identity
-            ? `标题 ${(identity.title_similarity ?? 0).toFixed(2)} · 作者 ${
-                identity.author_family_found ? "命中" : "未中"
-              } · 年份 ${identity.year_found ? "命中" : "未中"}`
+            ? `${t("标题 {score}", { score: (identity.title_similarity ?? 0).toFixed(2) })} · ${
+                t("作者")
+              } ${identity.author_family_found ? t("命中") : t("未中")} · ${
+                t("年份")
+              } ${identity.year_found ? t("命中") : t("未中")}`
             : "—"}
         </dd>
-        <dt>归档</dt>
+        <dt>{t("归档")}</dt>
         <dd className="mono ellip" title={item.archived_rel_path ?? ""}>
           {item.archived_rel_path ?? "—"}
         </dd>
@@ -134,6 +138,12 @@ function ValidationPanel({ item }: { item: ReviewItem }) {
 }
 
 export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
+  const t = useT();
+  const presets = PRESETS.map((preset) => ({
+    ...preset,
+    label: t(preset.label),
+    hint: preset.hint ? t(preset.hint) : undefined,
+  }));
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [jobId, setJobId] = useState<string>("latest");
   const [filter, setFilter] = useState("attention");
@@ -148,7 +158,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
       const payload = await api.get<{ ok: boolean; jobs: JobEntry[] }>("/api/jobs?limit=20");
       setJobs(payload.jobs ?? []);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "读取作业失败");
+      setError(caught instanceof Error ? caught.message : t("读取作业失败"));
     }
   }, []);
 
@@ -166,7 +176,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
       );
     } catch (caught) {
       setData(null);
-      setError(caught instanceof Error ? caught.message : "读取条目失败");
+      setError(caught instanceof Error ? caught.message : t("读取条目失败"));
     } finally {
       setBusy(false);
     }
@@ -203,7 +213,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
   const exportReport = useCallback(
     async (format: string) => {
       const label = EXPORTS.find((item) => item.format === format)?.label ?? format;
-      setExportStep(`正在导出 ${label}…`);
+      setExportStep(t("正在导出 {item}…", { item: t(label) }));
       try {
         const payload = await api.post<{ ok: boolean; path: string }>("/api/reports/export", {
           format,
@@ -211,7 +221,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
         });
         onNotice(payload.path);
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : "导出失败");
+        setError(caught instanceof Error ? caught.message : t("导出失败"));
       } finally {
         setExportStep("");
       }
@@ -224,15 +234,15 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
       const payload = await api.post<{ ok: boolean; path: string }>("/api/reports/open-dir", {});
       onNotice(payload.path);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "打开失败");
+      setError(caught instanceof Error ? caught.message : t("打开失败"));
     }
   }, [onNotice]);
 
   return (
     <div className="page">
       <div className="page-head">
-        <h2 className="page-title">待核实与报告</h2>
-        <span className="badge">{data?.counts.total ?? 0} 条目</span>
+        <h2 className="page-title">{t("待核实与报告")}</h2>
+        <span className="badge">{data?.counts.total ?? 0} {t("条目")}</span>
         {data ? <span className="badge accent">{data.counts.shown}</span> : null}
         <span className="spacer" />
         {error ? <span className="hint-inline err">{error}</span> : null}
@@ -240,17 +250,16 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
 
       {/* 两个页面都叫"核实"，很容易互相找错门：这里说清楚谁管哪一段。 */}
       <p className="stage-note">
-        阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、
-        审批请求与作业报告。
+        {t("阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、审批请求与作业报告。")}
       </p>
 
       <ModuleGrid
         page="review"
-        presets={PRESETS}
+        presets={presets}
         modules={[
           {
             id: "toolbar",
-            title: "作业与筛选",
+            title: t("作业与筛选"),
             minW: 4,
             minH: 1,
             node: (
@@ -260,9 +269,9 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     className="input select"
                     value={jobId}
                     onChange={(event) => setJobId(event.target.value)}
-                    title="选择作业"
+                    title={t("选择作业")}
                   >
-                    <option value="latest">最新</option>
+                    <option value="latest">{t("最新")}</option>
                     {jobs.map((job) => (
                       <option key={job.id} value={String(job.id)}>
                         #{job.id} · {job.kind} · {job.state} · {job.total}
@@ -276,14 +285,14 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                         className={`chip${filter === item.id ? " is-active" : ""}`}
                         onClick={() => setFilter(item.id)}
                       >
-                        {item.label}
+                        {t(item.label)}
                       </button>
                     ))}
                   </div>
                   <span className="spacer" />
                   <button
                     className="icon-btn"
-                    title="刷新"
+                    title={t("刷新")}
                     onClick={() => void loadItems()}
                     disabled={busy}
                   >
@@ -293,16 +302,16 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     <button
                       key={item.format}
                       className="btn"
-                      title={`导出 ${item.label}`}
+                      title={t("导出 {item}", { item: t(item.label) })}
                       disabled={Boolean(exportStep)}
                       onClick={() => void exportReport(item.format)}
                     >
-                      <Download size={12} /> {item.label}
+                      <Download size={12} /> {t(item.label)}
                     </button>
                   ))}
                   <button
                     className="btn subtle"
-                    title="打开报告目录"
+                    title={t("打开报告目录")}
                     onClick={() => void openReports()}
                   >
                     <FolderOpen size={13} />
@@ -314,16 +323,16 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
           },
           {
             id: "items",
-            title: "条目列表",
+            title: t("条目列表"),
             minW: 4,
             minH: 2,
             node: (
               <div className="card">
                 <div className="card-head">
-                  <span className="card-title">条目</span>
+                  <span className="card-title">{t("条目")}</span>
                   <span className="spacer" />
                   <button className="btn subtle" onClick={() => onOpenSettings("sources")}>
-                    <FileJson size={12} /> 数据源
+                    <FileJson size={12} /> {t("数据源")}
                   </button>
                 </div>
                 <div className="table-wrap tall">
@@ -331,10 +340,10 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     <thead>
                       <tr>
                         <th>DOI</th>
-                        <th className="c-status">状态</th>
-                        <th className="c-stage">阶段</th>
-                        <th className="c-source">来源</th>
-                        <th className="c-error">错误码</th>
+                        <th className="c-status">{t("状态")}</th>
+                        <th className="c-stage">{t("阶段")}</th>
+                        <th className="c-source">{t("来源")}</th>
+                        <th className="c-error">{t("错误码")}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -362,7 +371,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     </tbody>
                   </table>
                   {(data?.items.length ?? 0) === 0 ? (
-                    <p className="empty-note">{busy ? "读取中" : "此筛选下没有条目"}</p>
+                    <p className="empty-note">{busy ? t("读取中") : t("此筛选下没有条目")}</p>
                   ) : null}
                 </div>
               </div>
@@ -370,23 +379,23 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
           },
           {
             id: "summary",
-            title: "状态分布",
+            title: t("状态分布"),
             minW: 3,
             minH: 2,
             node: (
               <div className="card">
                 <div className="card-head">
-                  <span className="card-title">状态分布</span>
+                  <span className="card-title">{t("状态分布")}</span>
                   <span className="spacer" />
-                  <span className="badge">{data?.counts.total ?? 0} 总计</span>
-                  <span className="badge accent">{data?.counts.shown ?? 0} 当前</span>
+                  <span className="badge">{data?.counts.total ?? 0} {t("总计")}</span>
+                  <span className="badge accent">{data?.counts.shown ?? 0} {t("当前")}</span>
                 </div>
                 <div className="dist">
                   {stateRows.map((row) => (
                     <button
                       key={row.state}
                       className={`dist-row${filter === row.state ? " is-active" : ""}`}
-                      title={`只看 ${row.state}`}
+                      title={t("只看 {state}", { state: row.state })}
                       onClick={() => setFilter(row.state)}
                     >
                       <span className="dist-name mono ellip">{row.state}</span>
@@ -396,7 +405,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                       <span className="dist-count mono">{row.count}</span>
                     </button>
                   ))}
-                  {stateRows.length === 0 ? <p className="empty-note">暂无条目</p> : null}
+                  {stateRows.length === 0 ? <p className="empty-note">{t("暂无条目")}</p> : null}
                 </div>
                 {data && Object.keys(data.counts.by_stage ?? {}).length ? (
                   <div className="dist-stages">
@@ -407,13 +416,13 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     ))}
                   </div>
                 ) : null}
-                <p className="dist-note">只读统计 · 点击一行即按该状态筛选</p>
+                <p className="dist-note">{t("只读统计 · 点击一行即按该状态筛选")}</p>
               </div>
             ),
           },
           {
             id: "evidence",
-            title: "校验与归档",
+            title: t("校验与归档"),
             minW: 3,
             minH: 2,
             node: (
@@ -430,7 +439,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     <ValidationPanel item={selected} />
                   </>
                 ) : (
-                  <p className="empty-note">选择一行</p>
+                  <p className="empty-note">{t("选择一行")}</p>
                 )}
               </div>
             ),

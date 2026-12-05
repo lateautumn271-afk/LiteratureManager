@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, LayoutGrid, RotateCcw } from "lucide-react";
+import { useT } from "../i18n";
 
 /**
  * A 12-column integer grid with Motrix-style presets.
@@ -130,6 +131,7 @@ interface Props {
 }
 
 export default function ModuleGrid({ page, modules, presets }: Props) {
+  const t = useT();
   const [layout, setLayout] = useState<PageLayout>(() => readLayout(page, modules, presets));
   const [draft, setDraft] = useState<PageLayout | null>(null);
   const [menu, setMenu] = useState(false);
@@ -235,30 +237,30 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
       <div className="grid-bar">
         {editing ? (
           <>
-            <span className="grid-hint">拖动卡片换位 · 拖右下角改大小</span>
+            <span className="grid-hint">{t("拖动卡片换位 · 拖右下角改大小")}</span>
             <button className="btn" onClick={() => setDraft(null)}>
-              取消
+              {t("取消")}
             </button>
             <button
               className="btn"
               onClick={() => setDraft(layoutFromPreset(modules, presets[0]))}
             >
-              <RotateCcw size={12} /> 重置
+              <RotateCcw size={12} /> {t("重置")}
             </button>
             <button className="btn primary" onClick={() => apply(draft)}>
-              <Check size={12} /> 应用
+              <Check size={12} /> {t("应用")}
             </button>
           </>
         ) : (
           <div className="grid-preset">
             <button
               className="btn"
-              title="切换布局"
+              title={t("切换布局")}
               aria-haspopup="menu"
               aria-expanded={menu}
               onClick={() => setMenu((open) => !open)}
             >
-              <LayoutGrid size={13} /> {activePreset?.label ?? "自定义布局"}
+              <LayoutGrid size={13} /> {activePreset?.label ?? t("自定义布局")}
               <ChevronDown size={12} />
             </button>
             {menu ? (
@@ -293,8 +295,8 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
                   >
                     <LayoutGrid size={14} />
                     <span className="grid-menu-text">
-                      <b>自定义布局</b>
-                      <i>调整大小与顺序</i>
+                      <b>{t("自定义布局")}</b>
+                      <i>{t("调整大小与顺序")}</i>
                     </span>
                   </button>
                 </div>
@@ -342,7 +344,7 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
                   <span className="grid-cell-name">{module.title}</span>
                   <button
                     className="icon-btn mini"
-                    title="上移"
+                    title={t("上移")}
                     disabled={index === 0}
                     onClick={() => move(id, -1)}
                   >
@@ -350,7 +352,7 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
                   </button>
                   <button
                     className="icon-btn mini"
-                    title="下移"
+                    title={t("下移")}
                     disabled={index === order.length - 1}
                     onClick={() => move(id, 1)}
                   >
@@ -362,7 +364,7 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
               {editing ? (
                 <div
                   className="grid-resize"
-                  title="拖动调整大小"
+                  title={t("拖动调整大小")}
                   onPointerDown={(event) => beginResize(module, event)}
                   onDragStart={(event) => event.preventDefault()}
                 >

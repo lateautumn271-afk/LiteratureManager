@@ -2,6 +2,7 @@ import { Fragment, useCallback, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
   ClipboardPaste,
+  CircleHelp,
   Copy,
   Download,
   ExternalLink,
@@ -23,9 +24,11 @@ import type {
   DiscoverPayload,
   LookupPayload,
 } from "../types";
+import { useT } from "../i18n";
 
 interface Props {
   onQueue: (records: BibRecordDict[]) => void;
+  onOpenHelp: (anchor: string) => void;
 }
 
 type Status = "confirmed" | "review" | "not_found";
@@ -110,7 +113,8 @@ function defaultSelection(rows: BibRecordDict[]): Set<number> {
   return picked;
 }
 
-export default function DiscoverPage({ onQueue }: Props) {
+export default function DiscoverPage({ onQueue, onOpenHelp }: Props) {
+  const t = useT();
   const [text, setText] = useState("");
   const [filePath, setFilePath] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -139,6 +143,13 @@ export default function DiscoverPage({ onQueue }: Props) {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  /* 预设只存中文键，渲染前过一遍 t()：语言一换布局菜单也跟着换。 */
+  const presets = PRESETS.map((preset) => ({
+    ...preset,
+    label: t(preset.label),
+    hint: preset.hint ? t(preset.hint) : undefined,
+  }));
+
   const pickFile = (next: File | null) => {
     setFile(next);
     if (next) setFilePath("");
@@ -163,7 +174,7 @@ export default function DiscoverPage({ onQueue }: Props) {
   const parse = useCallback(async () => {
     const path = cleanPath(filePath);
     if (!file && !path && !text.trim()) {
-      setError("请粘贴路径、选择文件或输入内容");
+      setError(t("请粘贴路径、选择文件或输入内容"));
       return;
     }
     setBusy(true);
@@ -203,7 +214,7 @@ export default function DiscoverPage({ onQueue }: Props) {
       setPristine([]);
       setSelected(new Set());
       resetDerived();
-      setError(caught instanceof Error ? caught.message : "解析失败");
+      setError(caught instanceof Error ? caught.message : t("解析失败"));
     } finally {
       setBusy(false);
     }
@@ -216,12 +227,12 @@ export default function DiscoverPage({ onQueue }: Props) {
     try {
       raw = (await navigator.clipboard.readText()) ?? "";
     } catch {
-      setError("无法读取剪贴板，请直接粘贴到下方输入框");
+      setError(t("无法读取剪贴板，请直接粘贴到下方输入框"));
       return;
     }
     const value = raw.trim();
     if (!value) {
-      setError("剪贴板是空的");
+      setError(t("剪贴板是空的"));
       return;
     }
     if (looksLikePath(value)) {
@@ -310,7 +321,7 @@ export default function DiscoverPage({ onQueue }: Props) {
       ? { ...record, confirmation_status: "confirmed", decided_by: "human", tier: "B" }
       : record)));
     setSelected((current) => new Set(current).add(index));
-    setNote("已标记为人工确认");
+    setNote(t("已标记为人工确认"));
   };
 
   /** 撤销＝回滚到解析那一刻的这条原始记录，不猜「上一版」。 */
@@ -326,7 +337,7 @@ export default function DiscoverPage({ onQueue }: Props) {
     });
     setLookup(null);
     setDraftDoi(stripDoiPrefix(source.doi ?? ""));
-    setNote("已撤销人工确认");
+    setNote(t("已撤销人工确认"));
   };
 
   const toggleReview = (index: number) => {
@@ -344,9 +355,9 @@ export default function DiscoverPage({ onQueue }: Props) {
   const copyDoi = async (doi: string) => {
     try {
       await navigator.clipboard.writeText(doi);
-      setNote("已复制 DOI");
+      setNote(t("已复制 DOI"));
     } catch {
-      setNote("无法写入剪贴板，请手动选中复制");
+      setNote(t("无法写入剪贴板，请手动选中复制"));
     }
   };
 
@@ -354,7 +365,7 @@ export default function DiscoverPage({ onQueue }: Props) {
   const lookupRow = async (index: number) => {
     const doi = stripDoiPrefix(draftDoi);
     if (!isDoiLike(doi)) {
-      setNote("DOI 形状不合法：应以 10.xxxx/ 开头");
+      setNote(t("DOI 形状不合法：应以 10.xxxx/ 开头"));
       return;
     }
     setLookupBusy(true);
@@ -363,7 +374,7 @@ export default function DiscoverPage({ onQueue }: Props) {
       const payload = await api.post<LookupPayload>("/api/discover/lookup-doi", { doi });
       setLookup(payload);
       if (!payload.found) {
-        setNote("注册接口没有返回书目，仍需人工核对");
+        setNote(t("注册接口没有返回书目，仍需人工核对"));
         return;
       }
       const meta = payload.metadata;
@@ -380,12 +391,12 @@ export default function DiscoverPage({ onQueue }: Props) {
         if (meta.kind) patched.kind = meta.kind;
         return patched;
       }));
-      setNote("已按注册接口补全书目");
+      setNote(t("已按注册接口补全书目"));
     } catch (caught) {
       setLookup(null);
       setNote(caught instanceof ApiError
-        ? `查询失败：${caught.message}`
-        : "查询失败：网络不可用");
+        ? t("查询失败：{msg}", { msg: caught.message })
+        : t("查询失败：网络不可用"));
     } finally {
       setLookupBusy(false);
     }
@@ -405,7 +416,28 @@ export default function DiscoverPage({ onQueue }: Props) {
       };
     }));
     setSelected((current) => new Set(current).add(index));
-    setNote("已核实并勾选");
+    setNote(t("已核实并勾选"));
+  };
+
+  /** 已勾选条目里的裸 DOI，去重后按行输出：丢进别的工具一次粘完。 */
+  const pickedDois = useMemo(() => {
+    const out: string[] = [];
+    records.forEach((record, index) => {
+      if (!selected.has(index) || !selectable(record)) return;
+      const doi = stripDoiPrefix(record.doi ?? "");
+      if (doi && !out.includes(doi)) out.push(doi);
+    });
+    return out;
+  }, [records, selected]);
+
+  const copyPickedDois = async () => {
+    if (!pickedDois.length) return;
+    try {
+      await navigator.clipboard.writeText(pickedDois.join("\n"));
+      setNote(t("已复制 {n} 条 DOI", { n: pickedDois.length }));
+    } catch {
+      setNote(t("无法写入剪贴板，请手动选中复制"));
+    }
   };
 
   const queue = useCallback(() => {
@@ -420,14 +452,14 @@ export default function DiscoverPage({ onQueue }: Props) {
   const stageText = [
     hasLocalInput
       ? offline
-        ? "正在离线本地解析文件…"
+        ? t("正在离线本地解析文件…")
         : useGrobid
-          ? "正在解析文件（GROBID → 交叉核验）…"
-          : "正在解析文件…"
+          ? t("正在解析文件（GROBID → 交叉核验）…")
+          : t("正在解析文件…")
       : offline
-        ? "正在离线本地解析…"
-        : "正在解析 DOI / 引文…",
-    useLlm ? "→ LLM 裁决" : "",
+        ? t("正在离线本地解析…")
+        : t("正在解析 DOI / 引文…"),
+    useLlm ? t("→ LLM 裁决") : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -435,18 +467,18 @@ export default function DiscoverPage({ onQueue }: Props) {
   return (
     <div className="page">
       <div className="page-head">
-        <h2 className="page-title">发现与导入</h2>
+        <h2 className="page-title">{t("发现与导入")}</h2>
         {result ? <span className="badge accent">{result.source_name}</span> : null}
         {result ? <span className="badge">{result.input_kind}</span> : null}
       </div>
 
       <ModuleGrid
         page="discover"
-        presets={PRESETS}
+        presets={presets}
         modules={[
           {
             id: "input",
-            title: "导入与解析",
+            title: t("导入与解析"),
             minW: 4,
             minH: 1,
             node: (
@@ -465,11 +497,11 @@ export default function DiscoverPage({ onQueue }: Props) {
         }}
       >
         <div className="toolbar">
-          <label className="search is-grow" title="本地文件完整路径">
+          <label className="search is-grow" title={t("本地文件完整路径")}>
             <FileText size={13} />
             <input
               className="input bare mono"
-              placeholder="粘贴或输入本地路径，如 F:\Papers\ref.pdf"
+              placeholder={t("粘贴或输入本地路径，如 F:\Papers\ref.pdf")}
               value={file ? file.name : filePath}
               spellCheck={false}
               onChange={(event) => usePath(event.target.value)}
@@ -490,7 +522,7 @@ export default function DiscoverPage({ onQueue }: Props) {
             {file || filePath ? (
               <button
                 className="icon-btn mini"
-                title="清空"
+                title={t("清空")}
                 onClick={() => {
                   pickFile(null);
                   setFilePath("");
@@ -502,14 +534,14 @@ export default function DiscoverPage({ onQueue }: Props) {
           </label>
           <button
             className="icon-btn"
-            title="从剪贴板导入（路径 / DOI / 引文 / JSON）"
+            title={t("从剪贴板导入（路径 / DOI / 引文 / JSON）")}
             onClick={() => void pasteClipboard()}
           >
             <ClipboardPaste size={15} />
           </button>
           <button
             className="icon-btn"
-            title="选择文件（PDF / TXT / JSON）"
+            title={t("选择文件（PDF / TXT / JSON）")}
             onClick={() => inputRef.current?.click()}
           >
             <Upload size={15} />
@@ -529,7 +561,7 @@ export default function DiscoverPage({ onQueue }: Props) {
         <textarea
           className="input area"
           rows={4}
-          placeholder="DOI、引文或 JSON 批次"
+          placeholder={t("DOI、引文或 JSON 批次")}
           value={text}
           spellCheck={false}
           onChange={(event) => setText(event.target.value)}
@@ -540,32 +572,39 @@ export default function DiscoverPage({ onQueue }: Props) {
             <button
               className={`seg-item${useGrobid ? " is-on" : ""}`}
               onClick={() => setUseGrobid((value) => !value)}
-              title={`PDF走GROBID解析：${useGrobid ? "开启" : "关闭"}`}
+              title={t(useGrobid ? "PDF 走 GROBID 解析：开启" : "PDF 走 GROBID 解析：关闭")}
             >
               GROBID
             </button>
             <button
+              className="icon-btn mini help-dot"
+              title={t("查看 GROBID 配置教程")}
+              onClick={() => onOpenHelp("grobid-setup")}
+            >
+              <CircleHelp size={12} />
+            </button>
+            <button
               className={`seg-item${useLlm ? " is-on" : ""}`}
               onClick={() => setUseLlm((value) => !value)}
-              title={`LLM兜底裁决：${useLlm ? "开启" : "关闭"}`}
+              title={t(useLlm ? "LLM 兜底裁决：开启" : "LLM 兜底裁决：关闭")}
             >
               LLM
             </button>
             <button
               className={`seg-item${offline ? " is-on" : ""}`}
               onClick={() => setOffline((value) => !value)}
-              title={`离线仅本地解析：${offline ? "开启" : "关闭"}`}
+              title={t(offline ? "离线仅本地解析：开启" : "离线仅本地解析：关闭")}
             >
-              离线
+              {t("离线")}
             </button>
           </div>
           <span className="spacer" />
           {error ? <span className="hint-inline err">{error}</span> : null}
           <button className="btn" onClick={clearAll} disabled={busy}>
-            清空
+            {t("清空")}
           </button>
           <button className="btn primary" onClick={() => void parse()} disabled={busy}>
-            <FileText size={13} /> 开始解析
+            <FileText size={13} /> {t("开始解析")}
           </button>
         </div>
         {busy ? <ActivityBar label={stageText} /> : null}
@@ -574,20 +613,20 @@ export default function DiscoverPage({ onQueue }: Props) {
           },
           {
             id: "results",
-            title: "解析结果",
+            title: t("解析结果"),
             minW: 4,
             minH: 3,
             node: result ? (
       <div className="card grow">
           <div className="card-head">
-            <span className="card-title">解析结果</span>
+            <span className="card-title">{t("解析结果")}</span>
             <span className="badge">{counts.total}</span>
             <span className="badge ok">{counts.confirmed}</span>
             <span className="badge warn">{counts.review}</span>
             <span className="badge">{counts.not_found}</span>
             <span className="spacer" />
             <button className="btn subtle" onClick={selectAllConfirmed}>
-              <CheckCheck size={13} /> 全选已确认
+              <CheckCheck size={13} /> {t("全选已确认")}
             </button>
           </div>
 
@@ -597,30 +636,30 @@ export default function DiscoverPage({ onQueue }: Props) {
               <button
                 className={`chip${status === "all" ? " is-active" : ""}`}
                 onClick={() => setStatus("all")}
-                title="不按状态筛选"
+                title={t("不按状态筛选")}
               >
-                全部
+                {t("全部")}
                 <span className="chip-n">{counts.total}</span>
               </button>
               <button
                 className={`chip${status === "confirmed" ? " is-active" : ""}`}
                 onClick={() => setStatus("confirmed")}
               >
-                已确认
+                {t("已确认")}
                 <span className="chip-n">{counts.confirmed}</span>
               </button>
               <button
                 className={`chip${status === "review" ? " is-active" : ""}`}
                 onClick={() => setStatus("review")}
               >
-                待核实
+                {t("待核实")}
                 <span className="chip-n">{counts.review}</span>
               </button>
               <button
                 className={`chip${status === "not_found" ? " is-active" : ""}`}
                 onClick={() => setStatus("not_found")}
               >
-                未找到
+                {t("未找到")}
                 <span className="chip-n">{counts.not_found}</span>
               </button>
             </div>
@@ -629,9 +668,9 @@ export default function DiscoverPage({ onQueue }: Props) {
               <button
                 className={`chip${tier === "all" ? " is-active" : ""}`}
                 onClick={() => setTier("all")}
-                title="不按档位筛选"
+                title={t("不按档位筛选")}
               >
-                全档
+                {t("全档")}
               </button>
               {tiers.map((name) => (
                 <button
@@ -649,7 +688,7 @@ export default function DiscoverPage({ onQueue }: Props) {
               <Search size={13} />
               <input
                 className="input bare"
-                placeholder="过滤 DOI / 标题"
+                placeholder={t("过滤 DOI / 标题")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
               />
@@ -662,12 +701,12 @@ export default function DiscoverPage({ onQueue }: Props) {
                 <tr>
                   <th className="c-check" />
                   <th className="c-num">#</th>
-                  <th className="c-tier">档</th>
-                  <th className="c-status">状态</th>
+                  <th className="c-tier">{t("档")}</th>
+                  <th className="c-status">{t("状态")}</th>
                   <th>DOI</th>
-                  <th>标题</th>
-                  <th className="c-year">年</th>
-                  <th className="c-ops">操作</th>
+                  <th>{t("标题")}</th>
+                  <th className="c-year">{t("年")}</th>
+                  <th className="c-ops">{t("操作")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -688,7 +727,7 @@ export default function DiscoverPage({ onQueue }: Props) {
                             type="checkbox"
                             checked={canPick && selected.has(index)}
                             disabled={!canPick}
-                            title={canPick ? "" : "未确认或无 DOI，不可入队"}
+                            title={canPick ? "" : t("未确认或无 DOI，不可入队")}
                             onChange={() => toggle(index)}
                           />
                         </td>
@@ -698,7 +737,7 @@ export default function DiscoverPage({ onQueue }: Props) {
                         </td>
                         <td className="c-status">
                           <span className={STATUS_CLASS[statusKey] ?? "badge"}>
-                            {STATUS_LABEL[statusKey] ?? statusKey}
+                            {t(STATUS_LABEL[statusKey] ?? statusKey)}
                           </span>
                         </td>
                         <td className="mono ellip" title={record.doi ?? ""}>
@@ -712,12 +751,12 @@ export default function DiscoverPage({ onQueue }: Props) {
                           <div className="row-ops">
                             {record.decided_by === "human" ? (
                               <>
-                                <span className="badge ok" title="由人工核实确认">
-                                  已确认 · 人工
+                                <span className="badge ok" title={t("由人工核实确认")}>
+                                  {t("已确认")} · {t("人工")}
                                 </span>
                                 <button
                                   className="icon-btn mini"
-                                  title="撤销人工确认，回到解析结果"
+                                  title={t("撤销人工确认，回到解析结果")}
                                   onClick={() => undoRow(index)}
                                 >
                                   <Undo2 size={12} />
@@ -728,19 +767,19 @@ export default function DiscoverPage({ onQueue }: Props) {
                                 className="btn tiny"
                                 disabled={!canConfirm}
                                 title={canConfirm
-                                  ? "人工确认这条 DOI（档位记为 B）"
-                                  : "先补一个合法 DOI 才能确认"}
+                                  ? t("人工确认这条 DOI（档位记为 B）")
+                                  : t("先补一个合法 DOI 才能确认")}
                                 onClick={() => confirmRow(index)}
                               >
-                                <ShieldCheck size={12} /> 确认
+                                <ShieldCheck size={12} /> {t("确认")}
                               </button>
                             ) : null}
                             <button
                               className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
-                              title="展开原始引文、改 DOI、联网核对"
+                              title={t("展开原始引文、改 DOI、联网核对")}
                               onClick={() => toggleReview(index)}
                             >
-                              <SearchCheck size={12} /> 核对
+                              <SearchCheck size={12} /> {t("核对")}
                             </button>
                           </div>
                         </td>
@@ -750,9 +789,9 @@ export default function DiscoverPage({ onQueue }: Props) {
                           <td colSpan={8}>
                             <div className="review-panel">
                               <div className="review-block">
-                                <span className="review-label">原始引文</span>
+                                <span className="review-label">{t("原始引文")}</span>
                                 <p className="review-raw">
-                                  {record.raw_citation || "（该条目没有留下原始引文）"}
+                                  {record.raw_citation || t("（该条目没有留下原始引文）")}
                                 </p>
                               </div>
                               <div className="review-block">
@@ -779,14 +818,14 @@ export default function DiscoverPage({ onQueue }: Props) {
                                     disabled={lookupBusy}
                                     onClick={() => void lookupRow(index)}
                                   >
-                                    <RefreshCw size={12} /> 联网拉取书目
+                                    <RefreshCw size={12} /> {t("联网拉取书目")}
                                   </button>
                                   <button
                                     className="btn tiny subtle"
                                     disabled={!stripDoiPrefix(draftDoi)}
                                     onClick={() => void copyDoi(stripDoiPrefix(draftDoi))}
                                   >
-                                    <Copy size={12} /> 复制 DOI
+                                    <Copy size={12} /> {t("复制 DOI")}
                                   </button>
                                   <button
                                     className="btn tiny subtle"
@@ -803,9 +842,9 @@ export default function DiscoverPage({ onQueue }: Props) {
                               </div>
                               {lookup?.found ? (
                                 <div className="review-block">
-                                  <span className="review-label">注册接口</span>
+                                  <span className="review-label">{t("注册接口")}</span>
                                   <p className="review-meta">
-                                    <strong>{lookup.metadata.title || "（无标题）"}</strong>
+                                    <strong>{lookup.metadata.title || t("（无标题）")}</strong>
                                     <br />
                                     {[
                                       lookup.metadata.authors.join(", "),
@@ -816,15 +855,15 @@ export default function DiscoverPage({ onQueue }: Props) {
                                         : "",
                                       lookup.metadata.pages,
                                       lookup.metadata.kind,
-                                    ].filter(Boolean).join(" · ") || "（无作者/期刊信息）"}
+                                    ].filter(Boolean).join(" · ") || t("（无作者/期刊信息）")}
                                   </p>
                                 </div>
                               ) : null}
                               {lookup && !lookup.found ? (
                                 <div className="review-block">
-                                  <span className="review-label">注册接口</span>
+                                  <span className="review-label">{t("注册接口")}</span>
                                   <p className="review-meta">
-                                    {lookup.doi} 查不到，请核对 DOI 或原始引文后再确认
+                                    {lookup.doi} {t("查不到，请核对 DOI 或原始引文后再确认")}
                                   </p>
                                 </div>
                               ) : null}
@@ -835,13 +874,13 @@ export default function DiscoverPage({ onQueue }: Props) {
                                   className="btn tiny subtle"
                                   onClick={() => setOpenIndex(null)}
                                 >
-                                  收起
+                                  {t("收起")}
                                 </button>
                                 <button
                                   className="btn tiny primary"
                                   onClick={() => markVerified(index)}
                                 >
-                                  <ShieldCheck size={12} /> 标记为已核实并勾选
+                                  <ShieldCheck size={12} /> {t("标记为已核实并勾选")}
                                 </button>
                               </div>
                             </div>
@@ -853,7 +892,7 @@ export default function DiscoverPage({ onQueue }: Props) {
                 })}
               </tbody>
             </table>
-            {rows.length === 0 ? <p className="empty-note">无匹配条目</p> : null}
+            {rows.length === 0 ? <p className="empty-note">{t("无匹配条目")}</p> : null}
           </div>
 
           {result.warnings.length ? (
@@ -863,20 +902,23 @@ export default function DiscoverPage({ onQueue }: Props) {
           ) : null}
 
           <div className="toolbar">
-            <span className="badge">{selected.size} 已选</span>
+            <span className="badge">{selected.size} {t("已选")}</span>
             {note ? <span className="hint-inline">{note}</span> : null}
             <span className="spacer" />
+            <button className="btn" disabled={!pickedDois.length} onClick={() => void copyPickedDois()}>
+              <Copy size={13} /> {t("复制 DOI 列表")}
+            </button>
             <button className="btn primary" disabled={!selected.size} onClick={queue}>
-              <Download size={13} /> 送入下载队列 ({selected.size})
+              <Download size={13} /> {t("送入下载队列 ({n})", { n: selected.size })}
             </button>
           </div>
         </div>
             ) : (
               <div className="card">
                 <div className="card-head">
-                  <span className="card-title">解析结果</span>
+                  <span className="card-title">{t("解析结果")}</span>
                 </div>
-                <p className="empty-note">解析结果会显示在这里</p>
+                <p className="empty-note">{t("解析结果会显示在这里")}</p>
               </div>
             ),
           },

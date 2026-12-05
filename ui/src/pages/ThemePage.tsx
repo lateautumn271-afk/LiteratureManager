@@ -2,12 +2,13 @@ import { Check, FileCode2, FolderOpen, RefreshCw, Sun, Moon, Monitor } from "luc
 import type { CSSProperties } from "react";
 import type { ThemeSummary, ThemesPayload } from "../types";
 import { resolveTokens } from "../theme";
+import { useT } from "../i18n";
 
 interface Props {
   payload: ThemesPayload | null;
   systemDark: boolean;
   busy: boolean;
-  status: string;
+  status?: string;
   onSelect: (id: string) => void;
   onReload: () => void;
   onTemplate: () => void;
@@ -21,6 +22,7 @@ const MODES = [
 ];
 
 export default function ThemePage(props: Props) {
+  const t = useT();
   const { payload, systemDark, busy, status, onSelect, onReload, onTemplate, onOpenDir } = props;
   const active = payload?.active ?? "win11-system";
   const mode = MODES.some((item) => item.id === active) ? active : null;
@@ -40,13 +42,13 @@ export default function ThemePage(props: Props) {
   return (
     <div className="page">
       <div className="page-head">
-        <h2 className="page-title">外观与主题</h2>
-        <span className="badge accent">{payload?.themes.length ?? 0} 套</span>
+        <h2 className="page-title">{t("外观与主题")}</h2>
+        <span className="badge accent">{payload?.themes.length ?? 0} {t("套")}</span>
       </div>
 
       <div className="card">
         <div className="card-head">
-          <span className="card-title">内置模式</span>
+          <span className="card-title">{t("内置模式")}</span>
           <span className="spacer" />
           <div className="seg">
             {MODES.map((item) => {
@@ -57,10 +59,10 @@ export default function ThemePage(props: Props) {
                   className={`seg-item${mode === item.id ? " is-active" : ""}`}
                   disabled={busy}
                   onClick={() => onSelect(item.id)}
-                  title={item.label}
+                  title={t(item.label)}
                 >
                   <Icon size={13} />
-                  {item.label}
+                  {t(item.label)}
                 </button>
               );
             })}
@@ -68,13 +70,13 @@ export default function ThemePage(props: Props) {
         </div>
         <div className="toolbar">
           <button className="btn" onClick={onTemplate} disabled={busy}>
-            <FileCode2 size={13} /> 生成模板
+            <FileCode2 size={13} /> {t("生成模板")}
           </button>
           <button className="btn" onClick={onOpenDir} disabled={busy}>
-            <FolderOpen size={13} /> 打开目录
+            <FolderOpen size={13} /> {t("打开目录")}
           </button>
           <button className="btn" onClick={onReload} disabled={busy}>
-            <RefreshCw size={13} /> 热重载
+            <RefreshCw size={13} /> {t("热重载")}
           </button>
           <span className="spacer" />
           <span className="hint-inline">{status}</span>
@@ -95,7 +97,7 @@ export default function ThemePage(props: Props) {
 
       <div className="card">
         <div className="card-head">
-          <span className="card-title">Token 预览</span>
+          <span className="card-title">{t("Token 预览")}</span>
           <span className="spacer" />
           <span className="badge">{payload?.theme.base ?? "light"}</span>
           <span className="badge">{payload?.theme.backdrop ?? "mica"}</span>

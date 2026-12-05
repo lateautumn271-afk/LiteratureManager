@@ -38,6 +38,45 @@ export interface UiSettings {
   campus_lit_dir: string;
   campus_chrome_port: number;
   ui_stage3_notifications: boolean;
+  ui_language: "auto" | "zh-CN" | "en";
+}
+
+/** `GET /api/diagnostics` —— 帮助页「环境自检」的唯一数据源（只读、不回密钥）。 */
+export interface PathProbe {
+  configured: boolean;
+  exists: boolean;
+  path: string;
+}
+
+export interface DiagnosticsPayload {
+  ok: boolean;
+  portable_root: string;
+  grobid: { available: boolean; base: string; optional: boolean; anchor: string };
+  codebuddy: {
+    cli: PathProbe;
+    config_dir: PathProbe;
+    campus_lit: PathProbe & { ready: boolean };
+    ready: boolean;
+    optional: boolean;
+    anchor: string;
+    chrome_port: number;
+  };
+  sources: {
+    total: number;
+    enabled: number;
+    effective: number;
+    unpaywall_ready: boolean;
+    anchor: string;
+    error?: string;
+  };
+  libraries_count: number;
+  db: { ok: boolean; error: string };
+  suggested_paths: {
+    codebuddy_cli_path: string;
+    campus_lit_dir: string;
+    codebuddy_config_dir: string;
+    detected_from_system: boolean;
+  };
 }
 
 export interface Health {

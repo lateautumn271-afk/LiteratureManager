@@ -15,6 +15,7 @@ import DiscoverPage from "./pages/DiscoverPage";
 import LibraryPage from "./pages/LibraryPage";
 import ReviewReportsPage from "./pages/ReviewReportsPage";
 import SettingsShell from "./pages/SettingsShell";
+import { I18nProvider, makeT, resolveLanguage } from "./i18n";
 import { applyTheme, SYSTEM_QUERY, systemPrefersDark } from "./theme";
 import type {
   BibRecordDict,
@@ -27,6 +28,7 @@ import type {
   UiSettings,
 } from "./types";
 
+// 导航的 label 存中文原文键，渲染时过 `t()`：语言一换整个壳子跟着换。
 const NAV = [
   { id: "discover" as NavId, label: "发现与导入", icon: Compass },
   { id: "download" as NavId, label: "下载与补齐", icon: Download },
@@ -34,7 +36,7 @@ const NAV = [
   { id: "review" as NavId, label: "待核实与报告", icon: ShieldCheck },
 ];
 
-const TITLES: Record<NavId, string> = {
+const NAV_TITLES: Record<NavId, string> = {
   discover: "发现与导入",
   download: "下载与补齐",
   library: "文献库",
@@ -63,7 +65,13 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [fatal, setFatal] = useState("");
+  // 帮助页的定位锚点：任何页面的 `?` 都通过它跳到具体教程小节。
+  const [helpAnchor, setHelpAnchor] = useState("");
   const terminalRef = useRef<TerminalHandle>(null);
+
+  // App 自己不在 Provider 内部（它持有 settings），所以单独算一份 t。
+  const lang = resolveLanguage(settings?.ui_language);
+  const t = makeT(lang);
 
   const loadThemes = useCallback(async () => {
     setThemes(await api.get<ThemesPayload>("/api/themes"));
@@ -95,7 +103,7 @@ export default function App() {
         setOverview(overviewPayload);
       } catch (error) {
         if (!alive) return;
-        setFatal(error instanceof Error ? error.message : "无法连接本地服务");
+        setFatal(error instanceof Error ? error.message : t("无法连接本地服务"));
       }
     })();
     return () => {
@@ -133,9 +141,9 @@ export default function App() {
     try {
       await api.post("/api/themes/select", { id });
       await loadThemes();
-      setStatus(`已切换 · ${id}`);
+      setStatus(t("已切换 · {id}", { id }));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "切换失败");
+      setStatus(error instanceof Error ? error.message : t("切换失败"));
     } finally {
       setBusy(false);
     }
@@ -148,9 +156,9 @@ export default function App() {
         "/api/themes/reload",
       );
       await loadThemes();
-      setStatus(`已重载 · ${payload.themes.length} 套`);
+      setStatus(t("已重载 · {n} 套主题", { n: payload.themes.length }));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "重载失败");
+      setStatus(error instanceof Error ? error.message : t("重载失败"));
     } finally {
       setBusy(false);
     }
@@ -164,9 +172,9 @@ export default function App() {
         {},
       );
       await loadThemes();
-      setStatus(`模板已生成 · ${payload.path}`);
+      setStatus(t("模板已生成 · {path}", { path: payload.path }));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "生成失败");
+      setStatus(error instanceof Error ? error.message : t("生成失败"));
     } finally {
       setBusy(false);
     }
@@ -175,9 +183,9 @@ export default function App() {
   const openThemeDir = useCallback(async () => {
     try {
       await api.post("/api/themes/open-dir", {});
-      setStatus("已打开主题目录");
+      setStatus(t("已打开主题目录"));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "打开失败");
+      setStatus(error instanceof Error ? error.message : t("打开失败"));
     }
   }, []);
 
@@ -190,9 +198,9 @@ export default function App() {
       );
       setSettings(payload.settings);
       await loadThemes();
-      setStatus("已保存");
+      setStatus(t("已保存"));
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "保存失败");
+      setStatus(error instanceof Error ? error.message : t("保存失败"));
     } finally {
       setBusy(false);
     }
@@ -201,7 +209,7 @@ export default function App() {
   const sendPromptToTerminal = useCallback(async (prompt: string) => {
     setTermOpen(true);
     const sessionId = await terminalRef.current?.openAndRunCodeBuddy(prompt);
-    if (!sessionId) throw new Error("终端不可用");
+    if (!sessionId) throw new Error(t("终端不可用"));
   }, []);
 
   const refreshOverview = useCallback(() => {
@@ -210,6 +218,13 @@ export default function App() {
 
   const openSettings = useCallback((next: SettingsSection) => {
     setSection(next);
+    setSettingsOpen(true);
+  }, []);
+
+  /** `?` 按钮的统一入口：切到帮助页并带上锚点（帮助页自己负责滚动与高亮）。 */
+  const openHelp = useCallback((anchor: string) => {
+    setHelpAnchor(String(anchor || ""));
+    setSection("help");
     setSettingsOpen(true);
   }, []);
 
@@ -239,16 +254,20 @@ export default function App() {
     <>
       <div className="pane" hidden={nav !== "discover"}>
         <DiscoverPage
+          onOpenHelp={openHelp}
           onQueue={(records) => {
             setQueue(records);
             setNav("download");
-            setStatus(`已入队 ${records.length} 条`);
+            setStatus(t("已入队 {n} 条", { n: records.length }));
           }}
         />
       </div>
       <div className="pane" hidden={nav !== "download"}>
         <AcquirePage
           queue={queue}
+          libraryCount={overview?.libraries ?? 0}
+          onOpenLibrary={() => setNav("library")}
+          onOpenHelp={openHelp}
           onConsumed={() => setQueue([])}
           onRemoveQueued={(index) =>
             setQueue((current) => current.filter((_, position) => position !== index))
@@ -260,7 +279,11 @@ export default function App() {
         />
       </div>
       <div className="pane" hidden={nav !== "library"}>
-        <LibraryPage onChanged={refreshOverview} onNotice={setStatus} />
+        <LibraryPage
+          onChanged={refreshOverview}
+          onNotice={setStatus}
+          onOpenHelp={openHelp}
+        />
       </div>
       <div className="pane" hidden={nav !== "review"}>
         <ReviewReportsPage onNotice={setStatus} onOpenSettings={openSettings} />
@@ -271,21 +294,21 @@ export default function App() {
   if (fatal) {
     return (
       <div className="page" style={{ padding: 32 }}>
-        <h2 className="page-title">无法连接本地服务</h2>
+        <h2 className="page-title">{t("无法连接本地服务")}</h2>
         <p className="empty-note">{fatal}</p>
       </div>
     );
   }
 
   return (
-    <>
+    <I18nProvider language={settings?.ui_language ?? "auto"}>
       <div className="app">
         <aside className={`nav${collapsed ? " is-collapsed" : ""}`}>
           <div className="nav-head">
             <button
               type="button"
               className="nav-mark"
-              title={collapsed ? "展开导航" : "收起导航"}
+              title={collapsed ? t("展开导航") : t("收起导航")}
               onClick={() => setCollapsed((current) => !current)}
             >
               LM
@@ -300,10 +323,10 @@ export default function App() {
                   key={item.id}
                   className={`nav-item${nav === item.id ? " is-active" : ""}`}
                   onClick={() => setNav(item.id)}
-                  title={item.label}
+                  title={t(item.label)}
                 >
                   <Icon size={16} />
-                  <span className="nav-label">{item.label}</span>
+                  <span className="nav-label">{t(item.label)}</span>
                 </button>
               );
             })}
@@ -312,10 +335,10 @@ export default function App() {
             <button
               className="nav-item"
               onClick={() => openSettings("appearance")}
-              title="设置"
+              title={t("设置")}
             >
               <SettingsIcon size={16} />
-              <span className="nav-label">设置</span>
+              <span className="nav-label">{t("设置")}</span>
             </button>
           </div>
           <div className="nav-foot">
@@ -326,26 +349,28 @@ export default function App() {
 
         <div className="shell">
           <header className="topbar">
-            <span className="topbar-title">{TITLES[nav]}</span>
+            <span className="topbar-title">{t(NAV_TITLES[nav])}</span>
             <span className="badge">{themes?.active ?? "—"}</span>
-            <span className="badge">{overview?.works ?? 0} 文献</span>
-            <span className="badge">{overview?.files ?? 0} 文件</span>
+            <span className="badge">{t("{n} 文献", { n: overview?.works ?? 0 })}</span>
+            <span className="badge">{t("{n} 文件", { n: overview?.files ?? 0 })}</span>
             <span className="topbar-spacer" />
             {attention?.active && nav !== "download" ? (
               <button
                 className="attention-badge"
-                title={`${attention.publisher} 有 ${attention.count} 篇需要人工处理，点击前往`}
+                title={t("{who} 有 {n} 篇需要人工处理，点击前往", {
+                  who: attention.publisher, n: attention.count,
+                })}
                 onClick={() => setNav("download")}
               >
                 <Bell size={12} />
-                {attention.count ? `${attention.count} 篇待处理` : "需要人工处理"}
+                {attention.count ? t("{n} 篇待处理", { n: attention.count }) : t("需要人工处理")}
               </button>
             ) : null}
             <div className="topbar-actions">
               {status ? <span className="hint-inline">{status}</span> : null}
               <button
                 className={`icon-btn${termOpen ? " is-on" : ""}`}
-                title="终端 (Ctrl+`)"
+                title={t("终端 (Ctrl+`)")}
                 onClick={() => setTermOpen((current) => !current)}
               >
                 <SquareTerminal size={16} />
@@ -383,7 +408,8 @@ export default function App() {
           settings={settings}
           health={health}
           busy={busy}
-          status={status}
+          targetAnchor={helpAnchor}
+          onOpenHelp={openHelp}
           onSelectTheme={(id) => void selectTheme(id)}
           onReloadThemes={() => void reloadThemes()}
           onTemplate={() => void exportTemplate()}
@@ -393,6 +419,6 @@ export default function App() {
           onBusy={setBusy}
         />
       ) : null}
-    </>
+    </I18nProvider>
   );
 }

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Lock, RefreshCw, Save, ShieldAlert } from "lucide-react";
+import { CircleHelp, Lock, RefreshCw, Save, ShieldAlert } from "lucide-react";
 import { api } from "../api";
 import type { RuntimeConfig, SourceEntry, SourceEnv, SourcesPayload } from "../types";
+import { useI18n } from "../i18n";
 
 interface Props {
   onNotice: (text: string) => void;
   onBusy: (busy: boolean) => void;
+  onOpenHelp: (anchor: string) => void;
 }
 
 type Draft = Partial<Pick<RuntimeConfig, "workflow_mode" | "proxy_url" | "prefetch_concurrency">>;
@@ -43,7 +45,8 @@ function needsInstitutionToken(entry: SourceEntry): boolean {
   );
 }
 
-export default function SettingsSources({ onNotice, onBusy }: Props) {
+export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props) {
+  const { t, sourceMeta } = useI18n();
   const [payload, setPayload] = useState<SourcesPayload | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const [error, setError] = useState("");
@@ -57,7 +60,7 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
       setPayload(next);
       setError("");
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "读取失败");
+      setError(caught instanceof Error ? caught.message : t("读取失败"));
     }
   }, []);
 
@@ -82,9 +85,9 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
           enabled: !entry.enabled,
         });
         await load();
-        onNotice(`${entry.name} · ${entry.enabled ? "停用" : "启用"}`);
+        onNotice(`${entry.name} · ${entry.enabled ? t("停用") : t("启用")}`);
       } catch (caught) {
-        setError(caught instanceof Error ? caught.message : "切换失败");
+        setError(caught instanceof Error ? caught.message : t("切换失败"));
       } finally {
         setPending("");
         onBusy(false);
@@ -109,9 +112,9 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
       );
       setPayload((current) => (current ? { ...current, runtime: next.runtime } : current));
       setDraft({});
-      onNotice("已保存");
+      onNotice(t("已保存"));
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "保存失败");
+      setError(caught instanceof Error ? caught.message : t("保存失败"));
     } finally {
       onBusy(false);
     }
@@ -126,13 +129,13 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
       <div className="settings-sources-layout">
       <div className="card">
         <div className="card-head">
-          <span className="card-title">来源</span>
+          <span className="card-title">{t("来源")}</span>
           <span className="badge">{sources.length}</span>
           <span className="spacer" />
-          <span className="badge">密钥仅存环境变量</span>
+          <span className="badge">{t("密钥仅存环境变量")}</span>
           <button
             className="icon-btn"
-            title="刷新（含读取最新系统环境变量）"
+            title={t("刷新（含读取最新系统环境变量）")}
             onClick={() => void load(true)}
           >
             <RefreshCw size={14} />
@@ -146,33 +149,48 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
                 className={`switch${entry.enabled ? " is-on" : ""}`}
                 title={
                   entry.policy_locked
-                    ? "策略锁定"
-                    : `${entry.name}：${entry.enabled ? "已启用" : "已停用"}`
+                    ? t("策略锁定")
+                    : `${entry.name}：${entry.enabled ? t("已启用") : t("已停用")}`
                 }
                 disabled={entry.policy_locked || pending === entry.name}
                 onClick={() => void toggle(entry)}
               >
                 <span className="knob" />
               </button>
-              <span className="source-name mono" title={entry.description}>
-                {entry.display_name || entry.name}
+              <span
+                className="source-name mono"
+                title={sourceMeta(entry.name)?.description ?? entry.description}
+              >
+                {sourceMeta(entry.name)?.name ?? (entry.display_name || entry.name)}
               </span>
               <span className="badge tier">{entry.order_index}</span>
-              <span className="badge">{KIND_LABEL[entry.kind] ?? entry.kind}</span>
+              <span className="badge">{t(KIND_LABEL[entry.kind] ?? entry.kind)}</span>
               {entry.policy_locked ? (
-                <span className="badge warn">
-                  <Lock size={10} /> 锁定
-                </span>
+                <button
+                  className="badge warn as-btn"
+                  title={t("查看策略锁定说明")}
+                  onClick={() => onOpenHelp("source:scihub")}
+                >
+                  <Lock size={10} /> {t("锁定")}
+                </button>
               ) : null}
               {!entry.policy_locked && entry.enabled && !entry.effective_enabled ? (
                 needsInstitutionToken(entry) ? (
-                  <span className="badge warn" title={INSTTOKEN_HINT}>
-                    <ShieldAlert size={10} /> 需机构 Token
-                  </span>
+                  <button
+                    className="badge warn as-btn"
+                    title={t(INSTTOKEN_HINT)}
+                    onClick={() => onOpenHelp("source:" + entry.name)}
+                  >
+                    <ShieldAlert size={10} /> {t("需机构 Token")}
+                  </button>
                 ) : (
-                  <span className="badge warn">
-                    <ShieldAlert size={10} /> 缺密钥
-                  </span>
+                  <button
+                    className="badge warn as-btn"
+                    title={t("去帮助页看该源的密钥配置")}
+                    onClick={() => onOpenHelp("source:" + entry.name)}
+                  >
+                    <ShieldAlert size={10} /> {t("缺密钥")}
+                  </button>
                 )
               ) : null}
               {entry.load_error ? (
@@ -186,37 +204,44 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
                     <span
                       key={item.name}
                       className={`badge mono${tone}`}
-                      title={envTitle(item)}
+                      title={t(envTitle(item))}
                     >
                       {item.name}
-                      {item.present ? " ✓" : item.missing ? " 缺失" : ""}
+                      {item.present ? " ✓" : item.missing ? t(" 缺失") : ""}
                     </span>
                   );
                 })}
               </span>
+              <button
+                className="icon-btn mini help-dot"
+                title={t("查看该数据源配置")}
+                onClick={() => onOpenHelp("source:" + entry.name)}
+              >
+                <CircleHelp size={12} />
+              </button>
             </div>
           ))}
         </div>
         <p className="empty-note">
-          启用条件 = 开关打开且所需环境变量齐全；scihub 永久锁定。
+          {t("启用条件 = 开关打开且所需环境变量齐全；scihub 永久锁定。")}
         </p>
       </div>
 
       <div className="card settings-sources-aside">
         <div className="card-head">
-          <span className="card-title">运行配置</span>
+          <span className="card-title">{t("运行配置")}</span>
           <span className="spacer" />
           <button className="btn" disabled={!dirty} onClick={() => setDraft({})}>
-            撤销
+            {t("撤销")}
           </button>
           <button className="btn primary" disabled={!dirty} onClick={() => void save()}>
-            <Save size={13} /> 保存
+            <Save size={13} /> {t("保存")}
           </button>
         </div>
         <div className="grid-2">
           <div>
             <div className="field">
-              <span className="field-label">流水线模式</span>
+              <span className="field-label">{t("流水线模式")}</span>
               <div className="seg">
                 {MODES.map((mode) => (
                   <button
@@ -224,13 +249,13 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
                     className={`seg-item${value("workflow_mode") === mode.id ? " is-active" : ""}`}
                     onClick={() => setDraft((current) => ({ ...current, workflow_mode: mode.id }))}
                   >
-                    {mode.label}
+                    {t(mode.label)}
                   </button>
                 ))}
               </div>
             </div>
             <label className="field">
-              <span className="field-label">查源并发</span>
+              <span className="field-label">{t("查源并发")}</span>
               <input
                 className="input number"
                 inputMode="numeric"
@@ -248,7 +273,7 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
             </label>
           </div>
           <label className="field">
-            <span className="field-label">代理地址</span>
+            <span className="field-label">{t("代理地址")}</span>
             <input
               className="input"
               placeholder="http://127.0.0.1:7890"
@@ -259,8 +284,8 @@ export default function SettingsSources({ onNotice, onBusy }: Props) {
               }
             />
             <span className="field-hint">
-              留空跟随系统 · 不写凭证
-              {runtime?.proxy_has_credentials ? " · 已脱敏" : ""}
+              {t("留空跟随系统 · 不写凭证")}
+              {runtime?.proxy_has_credentials ? t(" · 已脱敏") : ""}
             </span>
           </label>
         </div>

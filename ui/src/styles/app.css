@@ -2798,3 +2798,30 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ------------------------------------------- V3.1-W5: adopt panel -------- */
+
+/* 存量入库面板：常驻入口是工具栏按钮，展开后才占地方——没入库需求的人永远看不到它。 */
+.adopt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+.adopt-panel .toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.adopt-stats {
+  row-gap: 4px;
+}
+
+.adopt-panel .progress {
+  margin-top: 2px;
+}

@@ -238,6 +238,42 @@ export interface PlanPayload {
   recursive: boolean;
 }
 
+/* ------------------------------------------------------------ V3.1-W5 ---- */
+
+/** `GET /api/libraries/{id}/unindexed-probe` —— 轻量探针，不是扫描。 */
+export interface AdoptProbe {
+  ok: boolean;
+  library_id: string;
+  indexed_files: number;
+  disk_pdfs_sampled: number;
+  truncated: boolean;
+  has_unindexed: boolean;
+}
+
+/** `GET /api/libraries/adopt/status` —— 只读内存，DB 忙时也能回答。 */
+export interface AdoptStatus {
+  ok?: boolean;
+  running: boolean;
+  library_id: string | null;
+  phase: string;
+  total: number;
+  processed: number;
+  adopted: number;
+  updated: number;
+  skipped: number;
+  with_doi: number;
+  without_doi: number;
+  enriched: number;
+  resolved_dois: number;
+  corrupt: number;
+  single_page: number;
+  report_path: string | null;
+  error: string | null;
+  cancelled: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
 export interface JobEntry {
   id: number;
   library_id: string;

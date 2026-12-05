@@ -66,6 +66,12 @@ MODES = ("two-stage", "unattended")
 # 拦成 403 的 Europe PMC）不该挤占后面合法机构库的尝试名额。
 MAX_MIRRORS = 10
 
+#: ``files.tech_state`` values that mean "this copy is usable as-is".
+#: ``OK`` comes from the Stage-2 technical gate; ``VERIFIED`` from ``litman adopt``
+#: (Wave 5). Both describe the same fact, so a later pipeline run must not treat
+#: an adopted file as broken and demand re-download approval.
+HEALTHY_TECH_STATES = frozenset({"OK", "VERIFIED"})
+
 # 审批计划里候选文件的落地目录（库内，plan 的路径校验要求 source 在库内）。
 APPROVAL_STAGING = os.path.join(".staging", "approvals")
 
@@ -1656,7 +1662,7 @@ def _partition_existing(root: Path, links) -> tuple:
         if not path.is_file():
             broken.append({**link, "reason": "E_FILE_MISSING"})
             continue
-        if link.get("tech_state") != "OK":
+        if link.get("tech_state") not in HEALTHY_TECH_STATES:
             broken.append({**link, "reason": "E_TECH_STATE_%s" % link.get("tech_state")})
             continue
         recorded = (link.get("sha256") or "").lower()
@@ -1673,7 +1679,7 @@ def _pick_donor(db, doi: str, library_id: str):
         if donor_library is None:
             continue
         path = Path(donor_library["root_path"]) / row["rel_path"]
-        if not path.is_file() or row.get("tech_state") != "OK":
+        if not path.is_file() or row.get("tech_state") not in HEALTHY_TECH_STATES:
             continue
         recorded = (row.get("sha256") or "").lower()
         if recorded and sha256_of(path) != recorded:

@@ -12,6 +12,7 @@ import {
   ListChecks,
   Plus,
   RefreshCw,
+  ScanLine,
   Search,
   Sparkles,
   Trash2,
@@ -22,6 +23,8 @@ import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import type {
+  AdoptProbe,
+  AdoptStatus,
   LibraryBrowsePayload,
   LibraryEntry,
   LibraryWork,
@@ -124,6 +127,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [browsePath, setBrowsePath] = useState("");
   const [browse, setBrowse] = useState<LibraryBrowsePayload | null>(null);
   const [browseBusy, setBrowseBusy] = useState(false);
+  const [probe, setProbe] = useState<AdoptProbe | null>(null);
+  const [adoptOpen, setAdoptOpen] = useState(false);
+  const [adoptStatus, setAdoptStatus] = useState<AdoptStatus | null>(null);
+  const [adoptEnrich, setAdoptEnrich] = useState(false);
+  const [adoptResolve, setAdoptResolve] = useState(false);
+  const [adoptError, setAdoptError] = useState("");
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const loadLibraries = useCallback(async (select?: string) => {
@@ -178,6 +187,82 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   useEffect(() => {
     void loadWorks();
   }, [loadWorks]);
+
+  const loadProbe = useCallback(async () => {
+    if (!libId) {
+      setProbe(null);
+      return;
+    }
+    try {
+      const payload = await api.get<AdoptProbe>(
+        `/api/libraries/${encodeURIComponent(libId)}/unindexed-probe`,
+      );
+      setProbe(payload);
+    } catch {
+      setProbe(null);
+    }
+  }, [libId]);
+
+  useEffect(() => {
+    void loadProbe();
+  }, [loadProbe]);
+
+  const refreshAfterAdopt = useCallback(async () => {
+    await loadWorks();
+    await loadProbe();
+    onChanged();
+  }, [loadWorks, loadProbe, onChanged]);
+
+  useEffect(() => {
+    if (!adoptStatus?.running) return;
+    const timer = window.setInterval(() => {
+      void api
+        .get<AdoptStatus>("/api/libraries/adopt/status")
+        .then((payload) => {
+          setAdoptStatus(payload);
+          if (!payload.running) {
+            window.clearInterval(timer);
+            void refreshAfterAdopt();
+          }
+        })
+        .catch(() => undefined);
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [adoptStatus?.running, refreshAfterAdopt]);
+
+  const startAdopt = useCallback(
+    async (enrichOnly = false) => {
+      if (!libId) return;
+      setAdoptError("");
+      try {
+        const payload = await api.post<{ ok: boolean; status: AdoptStatus }>(
+          `/api/libraries/${encodeURIComponent(libId)}/adopt`,
+          {
+            workers: 6,
+            enrich_bib: adoptEnrich,
+            resolve_doi: adoptResolve,
+            enrich_only: enrichOnly,
+          },
+        );
+        setAdoptStatus(payload.status);
+        setAdoptOpen(true);
+      } catch (caught) {
+        setAdoptError(caught instanceof Error ? caught.message : t("启动入库失败"));
+      }
+    },
+    [libId, adoptEnrich, adoptResolve],
+  );
+
+  const cancelAdopt = useCallback(async () => {
+    try {
+      const payload = await api.post<{ ok: boolean; cancelled: boolean }>(
+        "/api/libraries/adopt/cancel",
+      );
+      if (!payload.cancelled) onNotice(t("没有正在运行的入库任务"));
+    } catch (caught) {
+      setAdoptError(caught instanceof Error ? caught.message : t("中止失败"));
+    }
+  }, [onNotice]);
 
   const loadBrowse = useCallback(async () => {
     if (!libId) {
@@ -336,6 +421,15 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     browse?.root_path ||
     libraries.find((item) => item.id === libId)?.root_path ||
     "";
+
+  const adoptRunning = Boolean(adoptStatus?.running);
+  const adoptPercent =
+    adoptStatus && adoptStatus.total > 0
+      ? Math.min(100, Math.round((adoptStatus.processed / adoptStatus.total) * 100))
+      : 0;
+  const adoptReportName = adoptStatus?.report_path
+    ? adoptStatus.report_path.split(/[\\/]/).pop() ?? adoptStatus.report_path
+    : "";
 
   const fullPath = useCallback(
     (relPath: string) => {
@@ -566,6 +660,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <FolderTree size={13} /> {t("打开目录")}
           </button>
           <button
+            className={`btn${adoptOpen ? " subtle" : ""}`}
+            disabled={!libId}
+            title={t("扫描库目录里尚未入库的 PDF（只读，不移动不改名）")}
+            onClick={() => setAdoptOpen((current) => !current)}
+          >
+            <ScanLine size={13} /> {t("扫描入库")}
+          </button>
+          <button
             className={`btn${register ? " subtle" : ""}`}
             onClick={() => setRegister((current) => !current)}
           >
@@ -604,6 +706,110 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <button className="btn primary" disabled={busy} onClick={() => void registerLibrary()}>
               {t("登记")}
             </button>
+          </div>
+        ) : null}
+        {libId && probe?.has_unindexed && !adoptRunning ? (
+          <div className="onboard-strip">
+            <ScanLine size={13} />
+            <span>{t("检测到目录中存在未入库 PDF，是否原地扫描入库？（只读不移动、不改名）")}</span>
+            <span className="spacer" />
+            <button className="btn tiny primary" onClick={() => void startAdopt()}>
+              {t("扫描入库")}
+            </button>
+          </div>
+        ) : null}
+        {adoptOpen && libId ? (
+          <div className="adopt-panel">
+            <div className="toolbar">
+              <label className="toggle" title={t("用 OpenAlex 批量补齐期刊、卷期、页码与作者")}>
+                <input
+                  type="checkbox"
+                  checked={adoptEnrich}
+                  disabled={adoptRunning}
+                  onChange={(event) => setAdoptEnrich(event.target.checked)}
+                />
+                {t("扫完后批量补齐 DOI 书目（OpenAlex 50 条/批）")}
+              </label>
+              <label className="toggle" title={t("只接受标题、年份、作者同时命中的高置信结果")}>
+                <input
+                  type="checkbox"
+                  checked={adoptResolve}
+                  disabled={adoptRunning}
+                  onChange={(event) => setAdoptResolve(event.target.checked)}
+                />
+                {t("高置信反查缺失 DOI")}
+              </label>
+              <span className="spacer" />
+              <button
+                className="btn primary"
+                disabled={adoptRunning}
+                onClick={() => void startAdopt(false)}
+              >
+                <ScanLine size={13} /> {t("本地快扫入库（增量）")}
+              </button>
+              <button
+                className="btn"
+                disabled={adoptRunning}
+                onClick={() => void startAdopt(true)}
+              >
+                {t("仅补全已有条目")}
+              </button>
+              {adoptRunning ? (
+                <button className="btn" onClick={() => void cancelAdopt()}>
+                  {t("中止")}
+                </button>
+              ) : null}
+            </div>
+            {adoptError ? <p className="hint-inline err">{adoptError}</p> : null}
+            {adoptStatus && (adoptRunning || adoptStatus.finished_at) ? (
+              <>
+                <div className="toolbar adopt-stats">
+                  <span className="badge accent">
+                    {t("阶段 {phase}", { phase: adoptStatus.phase })}
+                  </span>
+                  <span className="badge mono">
+                    {adoptStatus.processed}/{adoptStatus.total}
+                  </span>
+                  <span className="badge ok">{t("新增 {n}", { n: adoptStatus.adopted })}</span>
+                  <span className="badge">{t("跳过 {n}", { n: adoptStatus.skipped })}</span>
+                  <span className="badge">
+                    {t("含 DOI {n}", { n: adoptStatus.with_doi })}
+                  </span>
+                  <span className="badge">
+                    {t("已补全 {n}", { n: adoptStatus.enriched })}
+                  </span>
+                  {adoptStatus.corrupt ? (
+                    <span className="badge warn">
+                      {t("异常 {n}", { n: adoptStatus.corrupt })}
+                    </span>
+                  ) : null}
+                  {adoptStatus.cancelled ? <span className="badge warn">{t("已中止")}</span> : null}
+                </div>
+                <div className="progress" title={`${adoptPercent}%`}>
+                  <div className="progress-fill" style={{ width: `${adoptPercent}%` }} />
+                </div>
+                {adoptStatus.error ? (
+                  <p className="hint-inline err">{t("入库失败：{code}", { code: adoptStatus.error })}</p>
+                ) : null}
+                {!adoptRunning && adoptStatus.report_path ? (
+                  <div className="toolbar">
+                    <span className="hint-inline mono ellip" title={adoptStatus.report_path}>
+                      {t("体检报告")}：{adoptReportName}
+                    </span>
+                    <span className="spacer" />
+                    <button
+                      className="icon-btn"
+                      title={t("复制报告路径")}
+                      onClick={() => void copy(adoptStatus.report_path, t("报告路径"))}
+                    >
+                      <Copy size={13} />
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            ) : (
+              <p className="empty-note">{t("原地扫描：只读文件，只写数据库与体检报告")}</p>
+            )}
           </div>
         ) : null}
       </div>

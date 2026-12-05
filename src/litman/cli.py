@@ -241,6 +241,78 @@ def cmd_library_list(args) -> int:
     return EXIT_OK
 
 
+def cmd_library_remove(args) -> int:
+    from litman.adoption import remove_library
+
+    db = None
+    try:
+        db = _open_db(args)
+        result = remove_library(db, args.library_id,
+                                reassign_children=bool(args.reassign_children))
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    _emit(result, args.json)
+    return EXIT_OK
+
+
+def cmd_adopt(args) -> int:
+    """Phase A (in-place index) + optional Phase B (online completion)."""
+    from litman.adoption import run_adoption
+
+    db = None
+    last = {"processed": -1}
+
+    def progress(snapshot: dict) -> None:
+        if args.json:
+            return
+        processed = int(snapshot.get("processed") or 0)
+        total = int(snapshot.get("total") or 0)
+        step = max(50, total // 10) if total else 50
+        if processed != total and processed - last["processed"] < step:
+            return
+        last["processed"] = processed
+        _print("[%s] %d/%d · 新增 %d · 更新 %d · 跳过 %d · 含 DOI %d · 异常 %d" % (
+            snapshot.get("phase") or "A", processed, total,
+            snapshot.get("adopted") or 0, snapshot.get("updated") or 0,
+            snapshot.get("skipped") or 0, snapshot.get("with_doi") or 0,
+            snapshot.get("corrupt") or 0))
+
+    try:
+        db = _open_db(args)
+        if db.get_library(args.library_id) is None:
+            _emit({"ok": False, "error": "E_LIBRARY_MISSING",
+                   "detail": args.library_id}, args.json)
+            return EXIT_INVALID
+        result = run_adoption(
+            db, args.portable_root, args.library_id,
+            workers=args.workers, limit=args.limit, dry_run=bool(args.dry_run),
+            enrich_bib=bool(args.enrich_bib), resolve_doi=bool(args.resolve_doi),
+            enrich_only=bool(args.enrich_only), write_report=not args.no_report,
+            on_progress=progress)
+    except Exception as exc:  # noqa: BLE001
+        _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
+               "detail": getattr(exc, "detail", str(exc))}, args.json)
+        return EXIT_INVALID
+    finally:
+        if db is not None:
+            db.close()
+    if not args.json:
+        _print("入库完成：新增 %d · 更新 %d · 跳过 %d · 含 DOI %d · 无 DOI %d · 异常 %d" % (
+            result.get("adopted", 0), result.get("updated", 0),
+            result.get("skipped", 0), result.get("with_doi", 0),
+            result.get("without_doi", 0), result.get("corrupt", 0)))
+        if result.get("report_path"):
+            _print("体检报告：%s" % result["report_path"])
+        _print("磁盘改动：0 个文件（只读扫描）")
+    _emit(result, args.json)
+    return EXIT_OK
+
+
 def cmd_db_backup(args) -> int:
     db = None
     try:
@@ -821,6 +893,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_lib_list.add_argument("--portable-root", required=True)
     p_lib_list.add_argument("--json", action="store_true")
     p_lib_list.set_defaults(func=cmd_library_list)
+    p_lib_remove = library_sub.add_parser(
+        "remove", help="deregister a library (metadata only; files on disk are untouched)")
+    p_lib_remove.add_argument("library_id")
+    p_lib_remove.add_argument("--portable-root", required=True)
+    p_lib_remove.add_argument("--reassign-children", action="store_true",
+                              help="re-point files under a registered child library, then remove")
+    p_lib_remove.add_argument("--json", action="store_true")
+    p_lib_remove.set_defaults(func=cmd_library_remove)
+
+    p_adopt = sub.add_parser(
+        "adopt", help="index an existing PDF folder in place (read-only on disk)")
+    p_adopt.add_argument("library_id")
+    p_adopt.add_argument("--portable-root", required=True)
+    p_adopt.add_argument("--workers", type=int, default=None,
+                         help="parallel readers, 1..12 (default: min(6, CPU))")
+    p_adopt.add_argument("--limit", type=int, default=None,
+                         help="stop after N un-indexed files (trial runs)")
+    p_adopt.add_argument("--dry-run", action="store_true",
+                         help="parse everything, write nothing")
+    p_adopt.add_argument("--enrich-bib", action="store_true",
+                         help="Phase B1: fill journal/authors via OpenAlex, 50 DOIs per batch")
+    p_adopt.add_argument("--resolve-doi", action="store_true",
+                         help="Phase B2: look up missing DOIs with a strict confidence gate")
+    p_adopt.add_argument("--enrich-only", action="store_true",
+                         help="skip Phase A and run only the requested Phase B steps")
+    p_adopt.add_argument("--no-report", action="store_true",
+                         help="do not write the health report under reports/")
+    p_adopt.add_argument("--json", action="store_true")
+    p_adopt.set_defaults(func=cmd_adopt)
 
     p_db = sub.add_parser("db", help="database maintenance")
     db_sub = p_db.add_subparsers(dest="db_command", required=True)

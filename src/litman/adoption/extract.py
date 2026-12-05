@@ -1,0 +1,479 @@
+"""Deterministic, offline identity extraction for in-place adoption.
+
+Four levels, strongest evidence first:
+
+1. ``adopt_pdf_doi`` — DOI from the PDF metadata, then from the front matter of
+   pages 1–2. The reference list is cut off *before* scanning: a cited work's
+   DOI must never become this file's DOI.
+2. ``adopt_filename_doi`` — ``10.1016_j.baae.2010.02.002.pdf`` and
+   ``10.1021__acsomega.9b00270.pdf`` are a DOI that lost its slash to the
+   filesystem. Restored, then shape-checked.
+3. ``adopt_filename_bib`` — ``Author - Year - Title.pdf`` or ``Year - Title.pdf``.
+   A missing author prefix stays ``None``: ADR-0002 forbids inventing one.
+4. ``adopt_stem`` — PDF ``metadata.title`` or the bare file stem, flagged
+   ``adopt_identity: "unidentified"`` so downstream code knows it is a guess.
+
+Everything here is read-only. The cleaned title is for display and the database;
+the file name on disk is never touched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..discovery import DOFE_v6 as dofe
+from ..discovery.bib_record import extract_first_author_family, normalize_doi
+
+PROBE_VERSION = "lm-adopt-probe/1.0"
+
+#: Minimum text length that still counts as "this PDF has a text layer".
+MIN_TEXT_CHARS = 20
+
+#: Only the front matter is evidence. 2,500 characters covers the title block,
+#: abstract and the first-page footer that carries ``doi:10.…``.
+FRONT_TEXT_LIMIT = 2500
+
+#: Some text must precede the heading; a document that opens with
+#: ``References`` is a bibliography, not a paper.
+REFERENCE_HEADING_MIN_CONTEXT = 40
+
+_DOI_SHAPE_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+
+_REFERENCE_HEADING_RE = re.compile(
+    r"^[ \t]*(?:\d{1,2}[.)]?\s*)?"
+    r"(?:references(?:\s+and\s+notes)?|bibliography|literature\s+cited|works\s+cited|"
+    r"references\s+and\s+further\s+reading|参考文献)"
+    r"[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+#: ``10.1016_j.baae.2010.02.002`` / ``10.1021__acsomega.9b00270`` / ``%2F``.
+_FILENAME_DOI_RE = re.compile(r"(10\.\d{4,9})(?:__|_|%2[Ff])([^/\\\s]+)")
+
+_YEAR_TOKEN_RE = re.compile(r"^(?:18|19|20|21)\d{2}$")
+_SPACED_SEPARATOR_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
+_PAREN_YEAR_RE = re.compile(
+    r"^(?P<author>.+?)\s*\((?P<year>(?:18|19|20|21)\d{2})\)\s*(?P<title>.+)$")
+
+_XREF_RE = re.compile(r"</?xref\b[^>]*>", re.IGNORECASE)
+_MARKUP_TAG_RE = re.compile(r"</?(?:i|b|em|strong|sup|sub|scp)>", re.IGNORECASE)
+
+#: Name particles that belong to the family name ("van der Berg").
+_NAME_PARTICLES = frozenset({
+    "van", "von", "der", "den", "de", "da", "das", "dos", "du", "del", "della",
+    "di", "la", "le", "ten", "ter", "bin", "ibn", "al", "el", "st.",
+})
+
+_ET_AL_RE = re.compile(r"\s*,?\s*(?:et\s+al\.?|and\s+others)\s*$", re.IGNORECASE)
+_INITIALS_RE = re.compile(r"^(?:[A-Z]\.){1,4}$|^[A-Z]{1,4}$")
+_GENERIC_TITLE_RE = re.compile(
+    r"^(?:discussion|index|masthead|erratum|corrigendum|editorial|preface|"
+    r"front\s+matter|back\s+matter|contents|table\s+of\s+contents|cover)$",
+    re.IGNORECASE,
+)
+
+
+# --------------------------------------------------------------------------- #
+# small helpers
+# --------------------------------------------------------------------------- #
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _valid_doi(value: str | None) -> str | None:
+    """Normalise and shape-check a candidate; ``None`` when it is not a DOI."""
+    normalised = normalize_doi(value)
+    if not normalised or len(normalised) > 255:
+        return None
+    if not _DOI_SHAPE_RE.match(normalised):
+        return None
+    if not dofe.is_doi(normalised):
+        return None
+    return normalised
+
+
+def clean_title(value: Any) -> str | None:
+    """Light cosmetic cleanup for display only — never written back to disk."""
+    text = html.unescape(str(value or ""))
+    text = _XREF_RE.sub(" ", text)
+    text = _MARKUP_TAG_RE.sub(" ", text)
+    text = text.replace("_i_", " ").replace("_scp_", " ")
+    text = text.replace("\u00ad", "").replace("\u200b", "")
+    text = re.sub(r"\s+", " ", text).strip(" \t\r\n.;,")
+    if not text:
+        return None
+    return text[:600]
+
+
+def strip_reference_section(text: str, limit: int = FRONT_TEXT_LIMIT) -> str:
+    """Cut the front matter at the first real ``References`` heading.
+
+    The heading is matched as a *whole line*, so a table-of-contents entry
+    (``References ...... 45``) never matches. Two extra guards keep a genuinely
+    short front matter intact: at least :data:`REFERENCE_HEADING_MIN_CONTEXT`
+    characters must precede it, and a year or a DOI must appear within the next
+    300 characters — that is what a bibliography looks like.
+    """
+    window = str(text or "")[:limit]
+    for match in _REFERENCE_HEADING_RE.finditer(window):
+        if len(window[:match.start()].strip()) < REFERENCE_HEADING_MIN_CONTEXT:
+            continue
+        tail = window[match.end():match.end() + 300]
+        if not (re.search(r"\b(?:18|19|20|21)\d{2}\b", tail) or "10." in tail):
+            continue
+        return window[:match.start()]
+    return window
+
+
+# --------------------------------------------------------------------------- #
+# filename parsing
+# --------------------------------------------------------------------------- #
+
+
+def _clean_author_prefix(raw: str) -> str | None:
+    text = _ET_AL_RE.sub("", str(raw or "")).strip(" \t,.;:")
+    text = re.sub(r"\s+", " ", text)
+    if not text or len(text) > 80:
+        return None
+    if "," in text:
+        return extract_first_author_family(text)
+    tokens = [token for token in re.split(r"\s+", text) if token]
+    if not tokens:
+        return None
+    if len(tokens) >= 2 and _INITIALS_RE.match(tokens[-1]):
+        # "Smith J." / "Smith JA" — the family name is the first token.
+        return extract_first_author_family(text)
+    index = len(tokens) - 1
+    while index > 0 and tokens[index - 1].casefold() in _NAME_PARTICLES:
+        index -= 1
+    if index < len(tokens) - 1:
+        # "van der Berg" stays whole: the particles are part of the family name.
+        candidate = " ".join(tokens[index:]).strip(" .,")
+        return candidate or None
+    return extract_first_author_family(text)
+
+
+def _year_of(value: str) -> int | None:
+    text = str(value or "").strip().strip("()[]")
+    match = re.search(r"\b((?:18|19|20|21)\d{2})\b", text)
+    if not match:
+        return None
+    year = int(match.group(1))
+    return year if 1800 <= year <= 2100 else None
+
+
+def parse_filename_identity(stem: str) -> dict:
+    """Parse ``Author - Year - Title`` / ``Year - Title`` / ``Author (Year) Title``.
+
+    Returns ``{"first_author_family", "year", "title", "matched"}``. Missing
+    pieces stay ``None`` — in particular a ``Year - Title`` name yields no
+    author, because there is no author to read (ADR-0002).
+    """
+    text = str(stem or "").strip()
+    result = {"first_author_family": None, "year": None, "title": None, "matched": False}
+    if not text:
+        return result
+
+    parenthesised = _PAREN_YEAR_RE.match(text)
+    if parenthesised:
+        author = _clean_author_prefix(parenthesised.group("author"))
+        title = clean_title(parenthesised.group("title"))
+        if title:
+            result.update(first_author_family=author, year=int(parenthesised.group("year")),
+                          title=title, matched=True)
+            return result
+
+    parts = _SPACED_SEPARATOR_RE.split(text, maxsplit=2)
+    if len(parts) >= 3 and _year_of(parts[1]) is not None:
+        title = clean_title(parts[2])
+        if title:
+            result.update(first_author_family=_clean_author_prefix(parts[0]),
+                          year=_year_of(parts[1]), title=title, matched=True)
+            return result
+    if len(parts) >= 2 and _YEAR_TOKEN_RE.match(parts[0].strip()):
+        title = clean_title(parts[1] if len(parts) == 2 else " - ".join(parts[1:]))
+        if title:
+            result.update(first_author_family=None, year=int(parts[0].strip()),
+                          title=title, matched=True)
+    return result
+
+
+def doi_from_filename(stem: str) -> str | None:
+    """Restore a DOI whose ``/`` became ``_`` or ``__`` in the file name."""
+    for match in _FILENAME_DOI_RE.finditer(str(stem or "")):
+        registrant, suffix = match.group(1), match.group(2).rstrip(".")
+        if len(suffix) < 4:
+            continue
+        if not re.search(r"[A-Za-z.]", suffix):
+            continue
+        candidate = _valid_doi("%s/%s" % (registrant, suffix))
+        if candidate:
+            return candidate
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# PDF probing
+# --------------------------------------------------------------------------- #
+
+
+def _pymupdf():
+    """Lazy import; ``import pymupdf`` avoids the legacy ``fitz`` alias."""
+    try:
+        import pymupdf  # type: ignore
+    except ImportError:  # pragma: no cover - the PDF extra is installed here
+        try:
+            import fitz as pymupdf  # type: ignore
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError("E_PDF_BACKEND") from exc
+    return pymupdf
+
+
+@dataclass
+class PdfProbe:
+    """Read-only technical state of one PDF, plus its front matter text."""
+
+    path: str
+    size_bytes: int = 0
+    sha256: str = ""
+    page_count: int = 0
+    has_text_layer: bool = False
+    is_image_scan: bool = False
+    encrypted: bool = False
+    corrupt: bool = False
+    metadata: dict = field(default_factory=dict)
+    front_text: str = ""
+    detail: str = ""
+
+    @property
+    def tech_state(self) -> str:
+        """``VERIFIED`` / ``SINGLE_PAGE`` / ``SCAN`` / ``CORRUPT`` (Phase A spec)."""
+        if self.corrupt:
+            return "CORRUPT"
+        if self.page_count == 1:
+            return "SINGLE_PAGE"
+        if self.is_image_scan:
+            return "SCAN"
+        return "VERIFIED"
+
+    def as_cache_row(self) -> dict:
+        return {
+            "status": self.tech_state,
+            "page_count": self.page_count,
+            "has_text_layer": self.has_text_layer,
+            "is_image_scan": self.is_image_scan,
+            "anomalies": [] if not self.corrupt else [self.detail or "CORRUPT"],
+            "metadata": self.metadata,
+            "text_sample": self.front_text[:5000],
+        }
+
+
+def probe_pdf(path: Path | str) -> PdfProbe:
+    """Hash the file and read pages 1–2. Never renders, never writes."""
+    target = Path(path)
+    probe = PdfProbe(path=str(target))
+    try:
+        stat = os.stat(target)
+    except OSError as exc:
+        probe.corrupt = True
+        probe.detail = "stat failed: %s" % exc.__class__.__name__
+        return probe
+    probe.size_bytes = int(stat.st_size)
+    if probe.size_bytes == 0:
+        probe.corrupt = True
+        probe.detail = "empty file"
+        return probe
+    try:
+        probe.sha256 = sha256_of(target)
+    except OSError as exc:
+        probe.corrupt = True
+        probe.detail = "unreadable: %s" % exc.__class__.__name__
+        return probe
+
+    document = None
+    try:
+        pymupdf = _pymupdf()
+        document = pymupdf.open(str(target))
+        if getattr(document, "needs_pass", False):
+            probe.encrypted = True
+            probe.corrupt = True
+            probe.detail = "password required"
+            return probe
+        probe.page_count = int(document.page_count or 0)
+        if probe.page_count <= 0:
+            probe.corrupt = True
+            probe.detail = "zero pages"
+            return probe
+        try:
+            probe.metadata = {str(key): str(value)
+                              for key, value in (document.metadata or {}).items()
+                              if value not in (None, "")}
+        except Exception:  # noqa: BLE001 - metadata is optional evidence
+            probe.metadata = {}
+
+        chunks = []
+        page_images = False
+        for index in range(min(2, probe.page_count)):
+            try:
+                chunks.append(document.load_page(index).get_text("text") or "")
+            except Exception:  # noqa: BLE001 - a broken page means a broken file
+                probe.corrupt = True
+                probe.detail = "page %d unreadable" % index
+                return probe
+        try:
+            page_images = bool(document.load_page(0).get_images(full=True))
+        except Exception:  # noqa: BLE001 - absence of image info is not fatal
+            page_images = False
+
+        text = "\n".join(chunks)
+        probe.front_text = text
+        probe.has_text_layer = len(text.strip()) >= MIN_TEXT_CHARS
+        probe.is_image_scan = (not probe.has_text_layer) and page_images
+        probe.detail = "pages=%d" % probe.page_count
+        return probe
+    except Exception as exc:  # noqa: BLE001 - any open failure is a corrupt file
+        probe.corrupt = True
+        probe.detail = type(exc).__name__
+        return probe
+    finally:
+        if document is not None:
+            try:
+                document.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# identity
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Identity:
+    doi: str | None = None
+    title: str | None = None
+    first_author_family: str | None = None
+    year: int | None = None
+    method: str = "adopt_stem"
+    evidence: dict = field(default_factory=dict)
+
+    @property
+    def unidentified(self) -> bool:
+        return self.method == "adopt_stem" and not self.doi
+
+    @property
+    def evidence_method(self) -> str:
+        """Map onto the closed ``identity_evidence.method`` CHECK domain.
+
+        The v1 schema only accepts ``MATCHED_BY_DOI`` /
+        ``MATCHED_BY_COMPOSITE_EVIDENCE`` / ``CONFLICT`` /
+        ``INSUFFICIENT_EVIDENCE``. The precise adopt method is preserved in
+        ``evidence_json.adopt_method`` so an existing portable database keeps
+        working without a destructive table rebuild.
+        """
+        if self.method in ("adopt_pdf_doi", "adopt_filename_doi", "adopt_online_verified"):
+            return "MATCHED_BY_DOI"
+        if self.method == "adopt_filename_bib":
+            return "MATCHED_BY_COMPOSITE_EVIDENCE"
+        return "INSUFFICIENT_EVIDENCE"
+
+    def bib(self) -> dict:
+        payload = {
+            "adopt_method": self.method,
+            "adopt_identity": "unidentified" if self.unidentified else "identified",
+        }
+        if not self.doi:
+            payload["adopt_doi_pending"] = True
+        return payload
+
+
+def _doi_from_metadata(metadata: dict) -> str | None:
+    for key in ("doi", "subject", "keywords", "title", "author", "creator"):
+        value = metadata.get(key)
+        if not value:
+            continue
+        for match in dofe.DOI_RE.finditer(str(value)):
+            candidate = _valid_doi(dofe.tidy_doi(match.group()))
+            if candidate:
+                return candidate
+    return None
+
+
+def doi_from_front_text(text: str) -> str | None:
+    window = strip_reference_section(text)
+    for match in dofe.DOI_RE.finditer(window):
+        candidate = _valid_doi(dofe.tidy_doi(match.group()))
+        if candidate:
+            return candidate
+    return None
+
+
+def identify(path: Path | str, probe: PdfProbe | None = None) -> Identity:
+    """Run the four levels and return the strongest identity available."""
+    target = Path(path)
+    probe = probe or probe_pdf(target)
+    stem = target.stem
+    parsed = parse_filename_identity(stem)
+    metadata_title = clean_title(probe.metadata.get("title"))
+    evidence: dict = {
+        "rel_path": None,
+        "file_name": target.name,
+        "size_bytes": probe.size_bytes,
+        "sha256": probe.sha256,
+        "metadata_title": metadata_title,
+        "filename": {"year": parsed["year"],
+                     "first_author_family": parsed["first_author_family"],
+                     "title": parsed["title"]},
+    }
+
+    doi = _doi_from_metadata(probe.metadata)
+    source = "adopt_pdf_doi" if doi else None
+    if doi is None:
+        doi = doi_from_front_text(probe.front_text)
+        source = "adopt_pdf_doi" if doi else None
+    if doi is None:
+        doi = doi_from_filename(stem)
+        source = "adopt_filename_doi" if doi else None
+
+    if parsed["matched"]:
+        title = parsed["title"] or metadata_title or clean_title(stem)
+        author = parsed["first_author_family"]
+        year = parsed["year"]
+        method = source or "adopt_filename_bib"
+    else:
+        title = metadata_title or clean_title(stem)
+        author = None
+        year = None
+        method = source or "adopt_stem"
+
+    evidence["doi_source"] = source
+    return Identity(doi=doi, title=title, first_author_family=author, year=year,
+                    method=method, evidence=evidence)
+
+
+__all__ = [
+    "FRONT_TEXT_LIMIT",
+    "Identity",
+    "PROBE_VERSION",
+    "PdfProbe",
+    "clean_title",
+    "doi_from_filename",
+    "doi_from_front_text",
+    "identify",
+    "parse_filename_identity",
+    "probe_pdf",
+    "sha256_of",
+    "strip_reference_section",
+]

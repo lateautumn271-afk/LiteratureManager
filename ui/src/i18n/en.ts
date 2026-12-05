@@ -546,4 +546,39 @@ export const EN: Record<string, string> = {
   "需人工": "need a human",
   "需机构 Token": "Needs institutional token",
   "（无库）": "(no library)",
+  // ------------------------------------------------------------ V3.1-W5 ----
+  "扫描入库": "Scan into library",
+  "扫描库目录里尚未入库的 PDF（只读，不移动不改名）":
+    "Scan PDFs that are not indexed yet (read-only; nothing is moved or renamed)",
+  "检测到目录中存在未入库 PDF，是否原地扫描入库？（只读不移动、不改名）":
+    "Unindexed PDFs found in this folder. Scan them in place? (read-only: nothing is moved or renamed)",
+  "用 OpenAlex 批量补齐期刊、卷期、页码与作者":
+    "Fill journal, volume, pages and authors from OpenAlex in batches",
+  "扫完后批量补齐 DOI 书目（OpenAlex 50 条/批）":
+    "After scanning, fill the DOI bibliography in batches (OpenAlex, 50 per batch)",
+  "只接受标题、年份、作者同时命中的高置信结果":
+    "Accept only high-confidence hits where title, year and author all agree",
+  "高置信反查缺失 DOI": "High-confidence lookup for missing DOIs",
+  "本地快扫入库（增量）": "Scan in place (incremental)",
+  "仅补全已有条目": "Only complete existing entries",
+  "中止": "Stop",
+  "已中止": "Stopped",
+  "阶段 {phase}": "Phase {phase}",
+  "新增 {n}": "{n} new",
+  "跳过 {n}": "{n} skipped",
+  "含 DOI {n}": "{n} with DOI",
+  "已补全 {n}": "{n} enriched",
+  "异常 {n}": "{n} issues",
+  "入库失败：{code}": "Adoption failed: {code}",
+  "体检报告": "Health report",
+  "复制报告路径": "Copy report path",
+  "报告路径": "report path",
+  "原地扫描：只读文件，只写数据库与体检报告":
+    "In-place scan: files are only read; only the database and the health report are written",
+  "启动入库失败": "Could not start the scan",
+  "没有正在运行的入库任务": "No adoption job is running",
+  "中止失败": "Could not stop the job",
+  "已有的 PDF 文件夹怎么一键入库？": "How do I index an existing PDF folder?",
+  "「文献库」里选中库后点「扫描入库」：只读扫描、原地登记，不移动也不改名。可以顺带补齐 DOI 书目或高置信反查缺失 DOI，完成后给出体检报告（含损坏、单页、扫描件与重复分组）。":
+    "Select the library under Libraries and click Scan into library: it reads the files in place and registers them without moving or renaming anything. You can also fill in the DOI bibliography or run a high-confidence lookup for missing DOIs; a health report (corrupt, single-page, scans, duplicate groups) is written at the end.",
 };

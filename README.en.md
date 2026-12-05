@@ -191,6 +191,12 @@ python tools/verify_exe_vs_source_a29.py        # 9 consistency checks between t
 
 ---
 
+## Contributors & Acknowledgments
+
+Initiated and directed by [@lateautumn271-afk](https://github.com/lateautumn271-afk), built in collaboration with AI engineering partners **Antigravity** (architecture, review & verification) and **WorkBuddy** (implementation & testing).
+
+Open-source projects grow through their users, too: thanks to everyone who files an issue, reports a bug, or suggests an improvement — you make this tool more reliable and more usable.
+
 ## License
 
 Released under the [MIT License](LICENSE).

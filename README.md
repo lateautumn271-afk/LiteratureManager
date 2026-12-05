@@ -191,6 +191,12 @@ python tools/verify_exe_vs_source_a29.py        # 校验 EXE 与源码的一致�
 
 ---
 
+## 贡献者与致谢
+
+本项目由 [@lateautumn271-afk](https://github.com/lateautumn271-afk) 发起并主导产品设计、需求定义与验收，与 AI 工程协作伙伴 **Antigravity**（架构设计、审查与质量门禁）及 **WorkBuddy**（工程实现与测试）协同构建。
+
+开源项目的成长同样离不开使用者：感谢每一位提交 Issue、反馈问题、提出建议的朋友，你们让这个工具变得更可靠、更好用。
+
 ## 开源协议
 
 本项目使用 [MIT License](LICENSE) 发布。

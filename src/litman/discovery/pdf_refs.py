@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 try:                                    # 包内相对导入（v2.0 起唯一形态）
@@ -84,12 +85,71 @@ def _refish_count(lines: list[Line], start: int, span: int = 12) -> int:
                if MARKER_RE.match(ln.text) or year.search(ln.text) or looks_like_ref(ln.text))
 
 
+# ---- 跨页重复页眉/页脚 --------------------------------------------------- #
+# 运行页眉（"BLUEPRINTS FOR COMPLEX LEARNING" / "AAH GRAPHICS"）会在每一页的
+# 顶部或底部原样重复。它们夹在参考文献区里就成了伪条目，或被并进上一条引文，
+# 跨页的长引文字表因此被撕成两半。
+FURNITURE_MAX_LEN = 80
+FURNITURE_MIN_PAGES = 2
+_DOI_IN_LINE_RE = re.compile(r'\b10\.\d{4,9}/|doi\s*:', re.I)
+_FOUR_DIGIT_RE = re.compile(r'\b\d{4}\b')
+
+
+def _furniture_key(text: str) -> str:
+    """页眉/页脚比对键：抹平大小写、连字、空白与标点。
+
+    页码只在**不含四位年份**时才折叠成 ``#``——参考文献本身带年份，条目之间
+    往往只差作者序号，若无脑折叠数字，结构相同的两条引文会被误判成页眉。
+    """
+    value = unicodedata.normalize('NFKC', str(text or '')).casefold()
+    if not _FOUR_DIGIT_RE.search(value):
+        value = re.sub(r'\d+', '#', value)
+    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9#]+', ' ', value)).strip()
+
+
+def strip_repeated_furniture(lines: list[Line]) -> list[Line]:
+    """丢掉在 ≥2 个不同页的顶部/底部重复出现的短文本（运行页眉/页脚）。
+
+    只看每页每栏的**极值位置**（首 2 行 + 末 2 行），所以正文里偶合重复的短句
+    不会被误删；含 DOI/``doi:`` 的行一律保留（那是真引文）；归一化后长度
+    ``<= 80`` 才算页眉——长段落即使重复也是正文。
+    """
+    if not lines:
+        return lines
+    by_page: dict[int, list[Line]] = {}
+    for line in lines:
+        by_page.setdefault(line.page, []).append(line)
+    if len(by_page) < FURNITURE_MIN_PAGES:
+        return lines
+
+    pages_hit: dict[str, set[int]] = {}
+    for page, page_lines in by_page.items():
+        columns: dict[int, list[Line]] = {}
+        for line in sorted(page_lines, key=lambda item: item.y0):
+            columns.setdefault(line.col, []).append(line)
+        for column in columns.values():
+            edge = column[:2] + (column[-2:] if len(column) > 2 else [])
+            for line in edge:
+                key = _furniture_key(line.text)
+                if not key or len(key) > FURNITURE_MAX_LEN:
+                    continue
+                if _DOI_IN_LINE_RE.search(line.text):
+                    continue
+                pages_hit.setdefault(key, set()).add(page)
+
+    repeated = {key for key, pages in pages_hit.items() if len(pages) >= FURNITURE_MIN_PAGES}
+    if not repeated:
+        return lines
+    return [line for line in lines if _furniture_key(line.text) not in repeated]
+
+
 def find_section(lines: list[Line]) -> list[Line]:
     """返回参考文献区块内的行；找不到就返回空列表。
 
     标题必须「后面确实跟着参考文献」才算数——Royal Society 这类 PDF 会在首页
     印一个 "References" 导航链接，只看文字会把整篇文章当文献表。
     """
+    lines = strip_repeated_furniture(lines)
     start = None
     for idx, ln in enumerate(lines):
         if HEADING_RE.match(ln.text.strip()) and _refish_count(lines, idx + 1, 30) >= 6:

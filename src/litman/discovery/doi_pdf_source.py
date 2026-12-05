@@ -248,8 +248,12 @@ def _build_ref(core_mod, pdf_grobid, pdf_title, idx: int, entry, fields: dict) -
     if not title:
         title, source = '', 'none'
     kind = pdf_grobid.classify_kind(raw, fields.get('kind') or 'other')
-    authors = fields.get('authors') or []
-    author = authors[0] if authors else ''
+    authors = [str(a).strip() for a in (fields.get('authors') or []) if str(a).strip()]
+    # 只留第一位作者会丢掉"作者前缀"，而 GROBID 的截断往往正好发生在第一位
+    # （"Charles R Hargraves" → "Charles R"）。保留前 5 位，让下游能拿原文
+    # 作者前缀去佐证；surname_tokens/extract_first_author_family 只取第一段，
+    # 所以首作者姓氏的语义完全不变。
+    author = ', '.join(authors[:5]) if authors else ''
     year, journal = fields.get('year'), fields.get('journal') or ''
     volume, pages = fields.get('volume') or '', fields.get('pages') or ''
     if not fields:

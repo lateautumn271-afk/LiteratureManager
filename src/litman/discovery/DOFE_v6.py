@@ -1731,6 +1731,88 @@ def publication_match(ref: Reference, candidate: dict) -> bool:
     return False
 
 
+def _norm_with_map(text: str) -> tuple[str, list[int]]:
+    """:func:`norm` 的逐字符版本，附带「输出字符 → 原文下标」映射。
+
+    用来把"规范化后的题名"在"规范化后的原文"里定位，再把位置映射回原串切前缀。
+    """
+    raw = str(text or '')
+    out: list[str] = []
+    index: list[int] = []
+    pending_space = False
+    for position, char in enumerate(raw):
+        piece = norm(char)
+        if not piece:
+            pending_space = bool(out)
+            continue
+        if pending_space:
+            out.append(' ')
+            index.append(max(0, position - 1))
+            pending_space = False
+        for chunk in piece:
+            out.append(chunk)
+            index.append(position)
+    return ''.join(out), index
+
+
+def author_prefix(ref: Reference) -> str:
+    """``ref.raw`` 里位于题名之前的作者前缀段（GROBID/切分器截断时唯一的作者证据）。
+
+    先按规范化文本找题名起点；找不到（OCR 把题名改了字）就退回"前 140 字符里
+    第一个年份或第一个句号之前"的部分。
+    """
+    raw = str(getattr(ref, 'raw', '') or '')
+    if not raw:
+        return ''
+    needle = norm(getattr(ref, 'title', '') or '')
+    if needle:
+        haystack, mapping = _norm_with_map(raw)
+        position = haystack.find(needle)
+        if 0 < position < len(mapping):
+            return raw[:mapping[position]]
+    head = raw[:140]
+    stop = head.find('.')
+    if stop < 0:
+        stop = len(head)
+    year = re.search(r'\b(?:19|20)\d{2}\b', head)
+    if year and year.start() < stop:
+        stop = year.start()
+    return head[:stop]
+
+
+def _first_family_token(name) -> str:
+    """候选第一位作者的「姓」：``"Charles R Hargraves"`` / ``"Hargraves CR"`` 都给 hargraves。"""
+    text = str(name or '').strip()
+    if not text:
+        return ''
+    if ',' in text:
+        text = text.split(',', 1)[0]
+    words = [word for word in re.split(r'\s+', text) if word]
+    while len(words) > 1 and _initials_only(words[-1]):
+        words.pop()
+    tokens = [token for token in norm(' '.join(words)).split() if len(token) > 1]
+    return tokens[-1] if tokens else ''
+
+
+def prefix_author_evidence(ref: Reference, candidate: dict) -> bool:
+    """原文作者前缀里出现候选第一作者姓氏 → 作者证据成立（零误报口径）。
+
+    只在 ``author_matches`` 返回 False/None 时启用。姓氏须 >= 3 个字符并以
+    **完整词边界**出现在前缀里；书评（``Axten 1973`` 评 ``Newell & Simon 1972``）
+    的候选作者不会出现在前缀中，因此仍然被拒。
+    """
+    authors = candidate.get('authors') or []
+    if not authors:
+        return False
+    family = _first_family_token(authors[0])
+    if len(family) < 3:
+        return False
+    prefix = norm(author_prefix(ref))
+    if not prefix:
+        return False
+    return re.search(r'\b' + re.escape(family) + r'\b', prefix) is not None
+
+
 def assess(ref: Reference, candidate: dict) -> dict:
     # 无标题体例（Science / ACS / EMBO J / PNAS 的 "Author, Journal Vol, page (Year)"）
     # 走独立分支：那里没有标题可比，只认书目坐标四项硬证据。
@@ -1743,6 +1825,13 @@ def assess(ref: Reference, candidate: dict) -> dict:
     corporate = corporate_authors(candidate.get('authors') or [])
     if corporate and aok is False:
         aok = None
+    # GROBID 会把 "Charles R Hargraves" 截成 "Charles R"、把多作者只留第一位，
+    # 于是 Crossref 明明返回了正确 DOI 却被判"作者不一致"。作者前缀是同一段
+    # 原始文字的副本，候选人姓氏在其中按词边界出现即可作为独立佐证。
+    prefix_ok = False
+    if aok is not True and prefix_author_evidence(ref, candidate):
+        aok = True
+        prefix_ok = True
     years = []
     for yr in (candidate.get('years') or [candidate.get('year')]):
         try:
@@ -1754,11 +1843,6 @@ def assess(ref: Reference, candidate: dict) -> dict:
     author_val = 1 if aok is True else (0 if aok is False else 0.2)
     score = round(100*(0.78*sim+0.12*author_val+0.10*year_val),1)
     doi = candidate.get('doi','')
-    safe_title = len(norm(ref.title)) >= 16 and len(norm(ref.title).split()) >= 3
-    # Short exact titles need an independent journal or publisher match.
-    # Never confirm a short book title based only on title + author + year.
-    if not safe_title and len(norm(ref.title)) >= 7 and sim >= 0.985:
-        safe_title = publication_match(ref, candidate)
     # Book-review DOIs are NOT the same as the reviewed books; similarly, a
     # chapter, preprint, thesis or dataset must not masquerade as its source article.
     expected = infer_reference_kind(ref.raw)
@@ -1768,6 +1852,25 @@ def assess(ref: Reference, candidate: dict) -> dict:
     # 机构署名时只认卷页，不认刊名：刊名相同太容易撞。
     author_evidence = aok is True or (aok is None and corporate and volume_page_match(ref, candidate))
     located = volume_page_match(ref, candidate)
+    normalised_title = norm(ref.title)
+    title_words = normalised_title.split()
+    safe_title = len(normalised_title) >= 16 and len(title_words) >= 3
+    # Short exact titles need an independent journal or publisher match.
+    # Never confirm a short book title based only on title + author + year.
+    if not safe_title and len(normalised_title) >= 7 and sim >= 0.985:
+        safe_title = pub_ok
+    # V3.0 Wave 2：两词精准题名（"Certified Grasping"）被「≥3 词」这道坎拦住，
+    # 实测 sim=1.00 + 同作者 + 同年 + 类型对，证据已经成链。放行条件必须同时
+    # 具备注册/出版证据（原文自带 DOI，或 arXiv 的官方 DOI），这样普通书名
+    # （无任何出版证据）照旧进不来。卷页/刊名吻合的情形由上面那条
+    # ``pub_ok`` 分支提前处理，这里不必重复。
+    short_title_lift = False
+    if (not safe_title and len(normalised_title) >= 14 and len(title_words) >= 2
+            and sim >= 0.99 and author_evidence and year_gap == 0 and type_ok):
+        if (ref.embedded_dois
+                or str(doi or '').casefold().startswith('10.48550/arxiv.')):
+            safe_title = True
+            short_title_lift = True
     strict = bool(safe_title and sim >= 0.93 and author_evidence
                   and year_gap is not None and year_gap <= 1 and type_ok)
     # V3.0 联合证据：作者 + 同年 + 同卷 + 同首页 + 标题 ≥0.85，比"纯标题 0.93"
@@ -1790,6 +1893,8 @@ def assess(ref: Reference, candidate: dict) -> dict:
             'author_ok':aok,'year_gap':year_gap,'type_ok':type_ok,
             'expected_type':expected,'confirmed':confirmed,
             'corporate_authors':corporate,
+            'author_prefix_ok':prefix_ok,
+            'short_title_lift':short_title_lift,
             'publication_ok':pub_ok}
 
 

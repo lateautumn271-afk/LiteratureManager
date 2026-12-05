@@ -66,6 +66,22 @@ def _pages(bibl) -> str:
     return f'{start}-{end}' if end and end != start else start
 
 
+_INITIALS_TOKEN_RE = re.compile(r'^[A-Z]\.?(?:[- ]?[A-Z]\.?)*$')
+
+
+def _looks_like_initials(word: str) -> bool:
+    """``J`` / ``CR`` / ``J.R.`` 是缩写；``Li`` / ``Liu`` 是姓（长度或元音判定）。"""
+    core_text = str(word or '').strip().strip(',;').rstrip('.')
+    if not core_text or len(core_text) > 4 or not core_text.isalpha():
+        return False
+    if not _INITIALS_TOKEN_RE.match(core_text) and not core_text.isupper():
+        return False
+    # 全大写的真姓（LI / WU / BASS）不该被当成缩写：含元音的 3–4 字母按姓名处理。
+    if len(core_text) >= 3 and any(ch in 'AEIOUY' for ch in core_text.upper()):
+        return False
+    return True
+
+
 def _authors(bibl) -> list[str]:
     out: list[str] = []
     nodes = bibl.findall('.//tei:analytic/tei:author', NS)
@@ -76,8 +92,19 @@ def _authors(bibl) -> list[str]:
     for author in nodes:
         surname = _text(author, 'tei:persName/tei:surname')
         forenames = [(_text(f, '.') or '') for f in author.findall('tei:persName/tei:forename', NS)]
+        forenames = [name for name in (str(f).strip() for f in forenames) if name]
         if surname:
+            surname = surname.strip()
             initials = ''.join(f[:1] for f in forenames if f)
+            if len(surname) <= 1:
+                # GROBID 有时把名字缩写当成姓氏（"C. Karen Liu" → surname="C"），
+                # 留着一个单字母"surname"会让 author_matches 拿一个字母去比对，
+                # 把本来正确的候选判成"作者不一致"。真姓通常还在 forename 里。
+                rescued = [name for name in forenames if not _looks_like_initials(name)]
+                if not rescued:
+                    continue                      # 纯脏记录：丢掉比留着有用
+                surname = rescued[-1].split()[-1]
+                initials = ''.join(f[:1] for f in forenames[:forenames.index(rescued[-1])])
             out.append(f'{surname} {initials}'.strip())
             continue
         org = _text(author, 'tei:orgName') or ' '.join(''.join(author.itertext()).split())

@@ -29,7 +29,7 @@ Get-FileHash .\LiteratureManager-v3.0.0-win64-portable.zip -Algorithm SHA256
 - **内置中／英双语**：界面语言支持「跟随系统 / 简体中文 / English」，切换即时生效并自动保存。
 - **Stage 1 发现与导入**：DOI、引文、JSON 批次、PDF 参考文献提取；`DIRECT/A/B/C` 档位筛选；行内人工核实并经 Crossref / OpenAlex 补齐书目；一键复制已勾选 DOI。可选本机 GROBID 提升 PDF 解析精度。
 - **Stage 2 自动获取与校验归档**：12 个内置合规来源 + 自定义源插件；本库/跨库复用；PDF 技术校验 + 书目身份校验；两段式与无人值守两种模式；单页预览自动拦截。
-- **Stage 3 校园网补齐（可选增强）**：内置终端 `Ctrl+``、专属隔离 Chrome/Edge（调试端口默认 `9333`，永不占用 `9222`）、按出版商分组、遇验证自动跳过并在右下角提醒、Pass-2 一键继续、批量校验归档。
+- **Stage 3 校园网补齐（可选增强）**：内置终端 <kbd>Ctrl</kbd> + <kbd>`</kbd>、专属隔离 Chrome/Edge（调试端口默认 `9333`，永不占用 `9222`）、按出版商分组、遇验证自动跳过并在右下角提醒、Pass-2 一键继续、批量校验归档。
 - **文献库浏览与安全整理**：秒搜与目录浏览；「生成只读计划 → 审阅勾选 → 显式确认执行」的两阶段去重与整理。
 - **首次公开即带新手引导**：「帮助与关于」提供环境自检（GROBID / 数据源 / CodeBuddy / 文献库数量）与 5 组图文教程；设置页每个数据源、GROBID、终端、CodeBuddy 都可一键跳转到对应教程。
 
@@ -40,7 +40,7 @@ Get-FileHash .\LiteratureManager-v3.0.0-win64-portable.zip -Algorithm SHA256
 - **Bilingual out of the box**: follow the system, or pin Simplified Chinese or English; the switch applies immediately and saves itself.
 - **Stage 1 · Discover & import**: DOIs, citations, JSON batches, PDF reference extraction; `DIRECT/A/B/C` tier filters; inline manual review with Crossref / OpenAlex bibliography fill; one-click copy of selected DOIs. Optional local GROBID improves PDF parsing.
 - **Stage 2 · Automatic acquisition, validation, archiving**: 12 built-in compliant sources plus custom source plugins; same-library and cross-library reuse; technical PDF validation plus bibliographic identity validation; two-stage and unattended modes; single-page previews rejected.
-- **Stage 3 · Campus-network completion (optional)**: built-in terminal (`Ctrl+``), a dedicated isolated Chrome/Edge on debug port `9333` (never `9222`), publisher grouping, automatic skip with a non-intrusive corner notification on a verification wall, one-click Pass-2, and batch validate & archive.
+- **Stage 3 · Campus-network completion (optional)**: built-in terminal (<kbd>Ctrl</kbd> + <kbd>`</kbd>), a dedicated isolated Chrome/Edge on debug port `9333` (never `9222`), publisher grouping, automatic skip with a non-intrusive corner notification on a verification wall, one-click Pass-2, and batch validate & archive.
 - **Library browsing and safe tidying**: instant search and disk browsing; two-phase dedup and tidying — read-only plan → review and tick → explicit confirmation.
 - **Onboarding ships with the first release**: **Help & about** provides an environment check (GROBID / sources / CodeBuddy / libraries) plus five illustrated tutorial groups, and every source, GROBID, terminal and CodeBuddy row has a `?` that jumps straight there.
 

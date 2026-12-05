@@ -44,7 +44,7 @@ No installer, no account, no `%APPDATA%` writes — the app and all of its data 
 
 > Stage 3 is **optional**. Stages 1 and 2 are fully usable without it.
 
-- **Built-in terminal**: open it with `Ctrl+`` and let the CodeBuddy CLI drive the completion run.
+- **Built-in terminal**: open it with <kbd>Ctrl</kbd> + <kbd>`</kbd> and let the CodeBuddy CLI drive the completion run.
 - **Dedicated isolated browser**: a separate Chrome/Edge debugging instance, default debug port `9333` (**never `9222`** — that is your everyday browser's debug port). The login lives in its own profile and persists across launches.
 - **Grouped by publisher**: Springer, Nature, IEEE and friends first; Wiley, Elsevier and other login-heavy publishers later.
 - **Verification walls are skipped, not bypassed**: on Pass-1 the publisher is recorded, skipped, and a non-intrusive Windows notification appears in the corner. After you clear the check by hand, click “Verified, continue” to send **Pass-2** — files already on disk are skipped and only the remaining publishers are retried.

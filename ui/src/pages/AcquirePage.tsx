@@ -320,14 +320,22 @@ export default function AcquirePage(props: Props) {
         allow_single_page: allowSinglePage,
       });
       setImported(payload);
+      const failures = failureRows(payload);
+      onNotice(
+        failures.length
+          ? `归档 ${payload.imported} 篇，${failures.length} 篇未通过（${failureCodes(failures)}）`
+          : `归档 ${payload.imported} 篇，全部通过`,
+      );
       await Promise.all([loadStage3(), loadStatus()]);
       onOverviewRefresh();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "批量归档失败");
+      const message = caught instanceof Error ? caught.message : "批量归档失败";
+      setError(message);
+      onNotice(`批量校验归档失败：${message}`);
     } finally {
       setBusy("");
     }
-  }, [libraryId, allowSinglePage, loadStage3, loadStatus, onOverviewRefresh]);
+  }, [libraryId, allowSinglePage, loadStage3, loadStatus, onOverviewRefresh, onNotice]);
 
   const focusChrome = useCallback(async () => {
     setBusy("focus");
@@ -672,6 +680,54 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : null}
 
+        {imported && failureRows(imported).length ? (
+          <div className="import-failures">
+            <div className="card-head">
+              <span className="card-title">
+                {failureRows(imported).length} 篇未通过归档
+              </span>
+              <span className="spacer" />
+              <span className="hint-inline">
+                文件仍留在 staging，修好书目或确认可单页后可重试
+              </span>
+            </div>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>文件</th>
+                    <th>DOI</th>
+                    <th className="c-status">状态</th>
+                    <th className="c-status">错误码</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {failureRows(imported).map((item, index) => (
+                    <tr key={`${item.file ?? "row"}-${index}`}>
+                      <td className="mono ellip" title={item.file ?? ""}>
+                        {item.file ?? "—"}
+                      </td>
+                      <td className="mono ellip" title={item.doi ?? ""}>
+                        {item.doi || "—"}
+                      </td>
+                      <td className="c-status">
+                        <span className="badge warn">{item.status}</span>
+                      </td>
+                      <td className="c-status mono ellip" title={item.error_code ?? ""}>
+                        {item.error_code || "—"}
+                      </td>
+                      <td className="ellip" title={item.detail ?? ""}>
+                        {item.detail || "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+
         {publisherGroups.length ? (
           <div className="chips publisher-chips">
             <button
@@ -744,4 +800,26 @@ export default function AcquirePage(props: Props) {
 
 function shortDoi(doi: string): string {
   return doi.length > 34 ? `${doi.slice(0, 32)}…` : doi;
+}
+
+/** 批量归档里除 SUCCESS / ALREADY_ARCHIVED 之外的都算「没进去」，必须让用户看见。 */
+const IMPORT_FAILURE_STATUSES = new Set([
+  "ERROR",
+  "NEED_REVIEW",
+  "INVALID_PDF",
+  "SINGLE_PAGE_PREVIEW",
+  "AMBIGUOUS",
+  "UNMATCHED",
+  "NEED_APPROVAL",
+]);
+
+function failureRows(payload: Stage3ImportPayload) {
+  return (payload.items ?? []).filter((item) => IMPORT_FAILURE_STATUSES.has(item.status));
+}
+
+function failureCodes(rows: Array<{ error_code?: string | null; status: string }>): string {
+  const codes = Array.from(
+    new Set(rows.map((row) => row.error_code || row.status).filter(Boolean)),
+  );
+  return codes.slice(0, 3).join("、") + (codes.length > 3 ? " 等" : "");
 }

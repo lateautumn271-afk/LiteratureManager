@@ -1275,10 +1275,29 @@ def inspect_parsing(text: str, args) -> None:
         print(f'\n已保存可人工检查的分段表：{audit}')
 
 
+_GREEK_NAMES = {
+    'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'δ': 'delta', 'ε': 'epsilon',
+    'ζ': 'zeta', 'η': 'eta', 'θ': 'theta', 'ι': 'iota', 'κ': 'kappa',
+    'λ': 'lambda', 'μ': 'mu', 'ν': 'nu', 'ξ': 'xi', 'ο': 'omicron',
+    'π': 'pi', 'ρ': 'rho', 'σ': 'sigma', 'ς': 'sigma', 'τ': 'tau',
+    'υ': 'upsilon', 'φ': 'phi', 'χ': 'chi', 'ψ': 'psi', 'ω': 'omega',
+}
+# 破折号/软连字符/私有区字符（ACS 的 PUA 连字符）统一当分隔符。
+_DASH_VARIANTS = re.compile(r'[\u2010-\u2015\u2212\u00ad\ue000-\uf8ff]+')
+
+
 def norm(s: str) -> str:
-    s = unicodedata.normalize('NFKD', s or '').casefold()
-    s = ''.join(x for x in s if not unicodedata.combining(x))
-    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', s)).strip()
+    """归一化到「可比较的拉丁小写词串」。
+
+    V3.0 补三处实测漏配：希腊字母（α→alpha）、变音符号（NFKD 去组合音标）、
+    破折号与私有区字符（否则 ``Chemistry\\ue0d5Modeling`` 与 ``Chemistry-Modeling``
+    永远比不上）。
+    """
+    text = unicodedata.normalize('NFKD', str(s or '')).casefold()
+    text = _DASH_VARIANTS.sub(' ', text)
+    text = ''.join(ch for ch in text if not unicodedata.combining(ch))
+    text = ''.join(_GREEK_NAMES.get(ch, ch) for ch in text)
+    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', text)).strip()
 
 
 def title_similarity(a: str, b: str) -> float:
@@ -1748,8 +1767,21 @@ def assess(ref: Reference, candidate: dict) -> dict:
     # 作者证据可以是"个人作者命中"，也可以是"机构署名 + 卷号/起始页独立命中"。
     # 机构署名时只认卷页，不认刊名：刊名相同太容易撞。
     author_evidence = aok is True or (aok is None and corporate and volume_page_match(ref, candidate))
-    confirmed = bool(is_doi(doi) and safe_title and sim>=0.93
-                     and author_evidence and year_gap is not None and year_gap<=1 and type_ok)
+    located = volume_page_match(ref, candidate)
+    strict = bool(safe_title and sim >= 0.93 and author_evidence
+                  and year_gap is not None and year_gap <= 1 and type_ok)
+    # V3.0 联合证据：作者 + 同年 + 同卷 + 同首页 + 标题 ≥0.85，比"纯标题 0.93"
+    # 强得多（OCR 把长标题吃掉几个词时，0.93 那道坎永远过不去）。
+    joint = bool(sim >= 0.85 and author_evidence and year_gap == 0
+                 and located and type_ok)
+    # 标题被 OCR 截断/换行撕坏（sim < 0.85）但四项书目坐标全部精确命中：
+    # 作者、年份、卷+首页、刊名都独立吻合时，坐标本身就是唯一键。
+    # 但仍要求标题**看得出是同一篇**（sim ≥ 0.40）：一条与原文毫不相干的标题
+    # 即使卷页撞上，也只能是"恰好同卷同页的另一篇文章"，不能凭坐标吞掉。
+    coordinate = bool(sim >= 0.40 and aok is True and year_gap == 0 and located
+                      and journal_matches(ref.journal, candidate) and type_ok)
+    link_ok = bool(is_doi(doi))
+    confirmed = bool(link_ok and (strict or joint or (sim < 0.85 and coordinate)))
     # A candidate whose metadata was proposed by an LLM was never checked against
     # a registration agency, so it can never be auto-confirmed — only reviewed.
     if candidate.get('verified') is False:
@@ -2379,7 +2411,13 @@ def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
         return Result(ref.number, '待核查', '', None, '', ref.title, '', '标题太短，无法安全检索', ref.raw)
     # 已提供 DOI 且直接核验通过，不必进行额外的模糊检索。
     rated = [assess(ref, cand) for cand in results if cand.get('doi')]
-    confirmed_direct = [x for x in rated if x['confirmed']]
+    # 原文自己写着的 DOI 直接查回来的注册记录：作者 + 年份（±1）+ 类型都对、
+    # 标题 ≥0.75 就足以确认。这不是模糊检索的猜测，而是"原文指定 + 注册库印证"。
+    from_embedded = [x for x in rated
+                     if x['author_ok'] is True and x['year_gap'] is not None
+                     and x['year_gap'] <= 1 and x['type_ok']
+                     and x['title_score'] >= 0.75]
+    confirmed_direct = [x for x in rated if x['confirmed']] or from_embedded
     if confirmed_direct:
         x = max(confirmed_direct, key=lambda x: x['score'])
         if candidate_callback:
@@ -2427,6 +2465,15 @@ def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
     rated = unique
     if candidate_callback:
         candidate_callback(ref.number, rated[:8])
+    # 标题检索没确认、但原文带得住书目坐标（作者/刊/卷/页/年）时，再走一次
+    # 坐标定位：老文献的标题常被 OCR 撕碎，坐标反而没坏。
+    if not any(x['confirmed'] for x in rated) and has_bib_locator(ref):
+        try:
+            by_locator = _resolve_bibliographic(ref, client, candidate_callback)
+        except Exception:  # noqa: BLE001 - 兜底路径失败就按原结果给结论
+            by_locator = None
+        if by_locator is not None and getattr(by_locator, 'status', '') == '已确认':
+            return by_locator
     if not rated:
         if errors:
             return Result(ref.number, '查询失败', '', None, '', ref.title, '', '; '.join(errors), ref.raw)

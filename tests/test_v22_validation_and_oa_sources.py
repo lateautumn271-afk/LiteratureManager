@@ -556,7 +556,9 @@ class OpenAlexKeyTests(unittest.TestCase):
 # 6. PMC 双直链 / BMC 归一化 / 排序
 # --------------------------------------------------------------------------- #
 class PmcAndBmcTests(unittest.TestCase):
-    def test_europepmc_emits_primary_then_backup_link(self):
+    def test_europepmc_prefers_the_anonymous_aws_bucket_then_the_renderer(self):
+        # 实测：ptpmcrender 批量请求经常 403，先走 AWS Registry of Open Data 的
+        # 匿名公开桶；pmc_backup_pdf_url 仍是已知 100% 反爬等待页，不再自动塞入。
         payload = {"resultList": {"result": [{
             "id": "3845118", "pmcid": "PMC3845118", "doi": DOI_ALPHA,
             "fullTextUrlList": {"fullTextUrl": []},
@@ -566,11 +568,13 @@ class PmcAndBmcTests(unittest.TestCase):
                                              base_url=server.base + "/rest")
             result = adapter.fetch(doi=DOI_ALPHA)
         urls = [candidate.url for candidate in result.candidates]
-        self.assertEqual(urls[0], "https://europepmc.org/backend/ptpmcrender.fcgi"
+        self.assertEqual(urls[0], "https://pmc-oa-opendata.s3.amazonaws.com"
+                                  "/PMC3845118.1/PMC3845118.1.pdf")
+        self.assertEqual(urls[1], "https://europepmc.org/backend/ptpmcrender.fcgi"
                                   "?accid=PMC3845118&blobtype=pdf")
-        self.assertIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC3845118/pdf/", urls)
+        self.assertNotIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC3845118/pdf/", urls)
 
-    def test_semantic_scholar_also_emits_backup_link(self):
+    def test_semantic_scholar_emits_the_s3_mirror_not_the_backup_page(self):
         payload = {"openAccessPdf": {"url": "https://example.org/oa/paper.pdf"},
                    "externalIds": {"PubMedCentral": "PMC3845118"}}
         with LocalServer({"/graph/v1/paper/": json_route(payload)}) as server:
@@ -579,9 +583,11 @@ class PmcAndBmcTests(unittest.TestCase):
                                                api_key="")
             result = adapter.fetch(doi=DOI_ALPHA)
         urls = [candidate.url for candidate in result.candidates]
-        self.assertIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC3845118/pdf/", urls)
+        self.assertIn("https://pmc-oa-opendata.s3.amazonaws.com"
+                      "/PMC3845118.1/PMC3845118.1.pdf", urls)
         self.assertIn("https://europepmc.org/backend/ptpmcrender.fcgi"
                       "?accid=PMC3845118&blobtype=pdf", urls)
+        self.assertNotIn("https://pmc.ncbi.nlm.nih.gov/articles/PMC3845118/pdf/", urls)
 
     def test_bmc_counter_and_track_links_become_content_pdf(self):
         self.assertEqual(

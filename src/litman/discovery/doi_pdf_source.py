@@ -14,6 +14,7 @@ pymupdf 是懒加载的：缺它时 import 本模块不会失败，所有接口�
 from __future__ import annotations
 
 import pathlib
+import re
 from dataclasses import dataclass, field
 
 from . import DOFE_v6 as core
@@ -59,6 +60,30 @@ def _primitives():
     from . import pdf_text
     from . import pdf_title
     return pdf_text, pdf_refs, pdf_grobid, pdf_title
+
+
+# 水印/页眉行：带这些标记的行不算"正文"。
+_WATERMARK_LINE = re.compile(
+    r'(?:downloaded\s+from|all\s+rights\s+reserved|copyright|©|'
+    r'licen[cs]e[ds]?\s+(?:to|by|under)|terms\s+and\s+conditions|'
+    r'https?://|www\.|doi\.org/|purchase|subscribe|institutional\s+access|'
+    r'author\s+manuscript|page\s+\d+\s+of\s+\d+)', re.I)
+
+
+def _effective_line_count(lines) -> int:
+    """真正像正文的行数：够长、有字母、不是水印/页眉/版权行。"""
+    count = 0
+    for line in lines or ():
+        text = str(getattr(line, "text", "") or "").strip()
+        if len(text) < 8:
+            continue
+        letters = sum(1 for char in text if char.isalpha())
+        if letters < 6:
+            continue
+        if _WATERMARK_LINE.search(text):
+            continue
+        count += 1
+    return count
 
 
 def _page_count(pdf_text, path: pathlib.Path) -> int:
@@ -133,6 +158,13 @@ def load_pdf(path, *, use_grobid: bool = True, max_pages: int = DEFAULT_MAX_PAGE
     if not lines:
         return PdfImport(shown, pages, 'no_text', False, [],
                          '这份 PDF 没有文本层（可能是扫描件），无法提取参考文献')
+
+    # 有些"扫描件"其实带一层水印文本（Downloaded from … / All rights reserved /
+    # Copyright …），旧版会把它当成正文去切条目，产出 0 条或一堆垃圾。有效正文
+    # 少于 5 行时直接按无文本处理，让上游提示"疑似扫描件"，别再假装解析过。
+    if _effective_line_count(lines) < 5:
+        return PdfImport(shown, pages, 'no_text', False, [],
+                         '仅有页眉/水印文本（疑似扫描件），未找到可用的正文')
 
     # 2) 定位参考文献区并切条目
     ordered = pdf_text.column_split(lines)

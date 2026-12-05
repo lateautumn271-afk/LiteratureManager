@@ -18,7 +18,8 @@ except ImportError:                     # 保底：模块被单独加载时的�
 # 标题写法五花八门：References / References and Notes / Notes and References /
 # 7. References / REFERENCES CITED / Bibliography ...（要求整行短且只在标题处成行）
 HEADING_RE = re.compile(
-    r'^\s*(?:\d{1,2}[\.\)]?\s*)?'
+    r'^\s*(?:[■●▪◆◾◼§❖•*\-–—]\s*)?'
+    r'(?:\d{1,2}[\.\)]?\s*)?'
     r'(?:references?(?:\s+and\s+notes?|\s+cited)?|notes\s+and\s+references?|'
     r'bibliography|literature\s+cited|works\s+cited|reference\s+list|cited\s+literature)'
     r'\s*[:.]?\s*$', re.I)
@@ -29,10 +30,15 @@ HEADING_RE = re.compile(
 # ICML 的 Appendix 数学证明与 Science 的致谢整段混进了参考文献。
 NEXT_SECTION_RE = re.compile(
     r'^\s*(?:author\s+contributions?|funding|conflicts?\s+of\s+interest|'
+    r'competing\s+(?:financial\s+)?interests?|declaration\s+of\s+interests?|'
     r'data\s+availability(?:\s+statement)?|acknowledg\w*|notes\s+and\s+acknowledg\w*|'
     r'institutional\s+review\s+board(?:\s+statement)?|informed\s+consent(?:\s+statement)?|'
     r'abbreviations|supplementary\s+materials?|supporting\s+online\s+material|'
     r'appendix|appendices|figure\s+legends?|tables?|'
+    r'author\s+affiliations?|affiliations?|'
+    r'online\s+methods|materials?\s+and\s+methods|methods|experimental\s+procedures?|'
+    r'accession\s+codes?|urls?|consortium|'
+    r'errata|corrigend(?:um|a)|publisher\s+correction|'
     r'received\s+on\s+\w+\s+\d{1,2},\s*\d{4})\b'
     r'\s*[:.]?(?:\s+|$)|'
     r'^\s*(?:figure|table|fig\.)\s*\d+[.:)\s]', re.I)
@@ -102,13 +108,25 @@ def find_section(lines: list[Line]) -> list[Line]:
         if NEXT_SECTION_RE.match(ln.text) and len(ln.text) < 120:
             # 后面的内容如果还有成片的参考文献，说明这只是夹在中间的章节（MDPI 常见），
             # 跳过它继续收；否则才认为参考文献区结束。
-            if _refish_count(lines, i + 1, 60) >= 15:
+            # V3.0：只在「紧跟着就是文献流」时才允许跳过——旧版看 60 行内有没有 15 条，
+            # Nature Genetics / Annual Reviews 的 Methods + Affiliations 大段里零星
+            # 夹着的年份足以骗过它，于是后附内容整段混进参考文献。
+            if _refish_count(lines, i + 1, 60) < 15:
+                break
+            look = i + 1
+            skipped = 0
+            while look < len(lines) and skipped < 4 and _is_noise(lines[look]):
+                look += 1
+                skipped += 1
+            if look >= len(lines) or not (MARKER_RE.match(lines[look].text)
+                                          or year.search(lines[look].text)
+                                          or looks_like_ref(lines[look].text)):
+                break
+            i += 1
+            while i < len(lines) and not (MARKER_RE.match(lines[i].text)
+                                          or year.search(lines[i].text)):
                 i += 1
-                while i < len(lines) and not (MARKER_RE.match(lines[i].text)
-                                              or year.search(lines[i].text)):
-                    i += 1
-                continue
-            break
+            continue
         if _is_noise(ln):
             i += 1
             continue
@@ -200,41 +218,136 @@ def _median(values: list[float]) -> float:
     return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
 
 
+_LINE_NUMBER_RE = re.compile(r'^\s*(\d{1,4})[ \t]+(?=\S)')
+
+
+def _strip_manuscript_line_numbers(body: list[Line]) -> list[Line]:
+    """剥掉投稿系统印在左缘的连续行号（bioRxiv / Nature 手稿的 ``417 418 …``）。
+
+    只在「至少 60% 的行以整数开头、且这些整数基本连续递增」时才动手——参考
+    文献表里以年份开头的行（``1990. Title``）既不是多数、也不递增，不会被误剥。
+    四位数落在 1800–2100 的整段一律视为年份（与 :func:`_marker_number` 同一口径）。
+    """
+    found = [_LINE_NUMBER_RE.match(line.text) for line in body]
+    numbers = [int(match.group(1)) for match in found if match]
+    if len(numbers) < 10 or len(numbers) < len(body) * 0.6:
+        return body
+    if any(1800 <= number <= 2100 for number in numbers):
+        return body                       # 这是一列年份，不是行号
+    steps = [later - earlier for earlier, later in zip(numbers, numbers[1:])]
+    if not steps or sum(1 for step in steps if 0 <= step <= 5) < len(steps) * 0.9:
+        return body
+    stripped: list[Line] = []
+    for line, match in zip(body, found):
+        if match is None:
+            stripped.append(line)
+            continue
+        stripped.append(Line(page=line.page, block=line.block, x0=line.x0, y0=line.y0,
+                             x1=line.x1, y1=line.y1, size=line.size,
+                             text=line.text[match.end():], col=line.col))
+    return stripped
+
+
+def _marker_number(match) -> int | None:
+    """取出编号本身；四位数的 ``1990.`` 是年份，不能当成条目序号。"""
+    raw = match.group(1) or match.group(2) or match.group(3)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if not (match.group(1) or match.group(2)) and 1800 <= value <= 2100:
+        return None
+    return value
+
+
+def _numbered_body(body: list[Line]) -> bool:
+    """编号列表模式：``(1) (2) (3)`` / ``[1] [2]`` / ``1. 2. 3.`` 基本单调递增。"""
+    numbers = []
+    for line in body:
+        match = MARKER_RE.match(line.text)
+        if match is None:
+            continue
+        number = _marker_number(match)
+        if number is not None:
+            numbers.append(number)
+    if len(numbers) < 5:
+        return False
+    steps = [later - earlier for earlier, later in zip(numbers, numbers[1:])]
+    if not steps:
+        return False
+    return sum(1 for step in steps if 1 <= step <= 12) >= len(steps) * 0.8
+
+
+def _baseline_dy(body: list[Line]) -> float:
+    """同栏正常行距：``b.y0 - a.y0`` 落在 4–30pt 的低分位（不是会变负的尾距）。"""
+    values = []
+    for earlier, later in zip(body, body[1:]):
+        if earlier.page != later.page or earlier.col != later.col:
+            continue
+        dy = later.y0 - earlier.y0
+        if 4 <= dy <= 30:
+            values.append(dy)
+    if not values:
+        return 0.0
+    values.sort()
+    return values[len(values) // 4]
+
+
+_CONTINUATION_TAIL_RE = re.compile(r'(?:[-\u2010\u2013\u2014,;]|\b(?:and|&|of|the|in|for|with|von|van))\s*$', re.I)
+
+
 def split_entries(body: list[Line], *, indent_tol: float | None = None) -> list[Entry]:
     """把区块内的行切成条目。返回的 text 已合并续行、去编号。
 
-    缩进基准按「栏」分别计算：双栏 PDF 左右栏的左边距不同，
-    用全局最小值会把右栏所有首行误判成续行。
+    V3.0 的三条硬改动，全部来自 35 篇真实 PDF 的实测：
+
+    * **左边界按 ``(page, col)`` 计算**：Annual Reviews / 书籍的奇偶页镜像页边距
+      会让全局基准整整错开一栏，整页引文被并成一条；
+    * **编号列表模式**：ACS 的 ``(1) (2) …`` 一旦命中，就只在合法序号处开新条，
+      无编号的行一律当续行——旧版靠缩进/短尾行切分把 1 条碎成 87 行；
+    * **基线行距 ``dy = b.y0 - a.y0``**：用 ``b.y0 - a.y1`` 在行高变化时会得到
+      负值，Cell Press 的 ``Liu 2005`` 因此每行都被判成新条目。
     """
     if not body:
         return []
+    body = _strip_manuscript_line_numbers(body)
+    if not body:
+        return []
 
-    margin: dict[int, float] = {}
-    tol_map: dict[int, float] = {}
-    for col in {ln.col for ln in body}:
-        col_lines = [ln for ln in body if ln.col == col]
-        margin[col], auto_tol = pdf_text.left_edge_and_tol(col_lines)
-        tol_map[col] = indent_tol if indent_tol is not None else auto_tol
+    by_key: dict[tuple[int, int], list[Line]] = {}
+    for line in body:
+        by_key.setdefault((line.page, line.col), []).append(line)
+    col_edges = {col: pdf_text.left_edge_and_tol([ln for ln in body if ln.col == col])
+                 for col in {ln.col for ln in body}}
+    global_edges = pdf_text.left_edge_and_tol(body)
+    edges: dict[tuple[int, int], tuple[float, float]] = {}
+    for key, lines in by_key.items():
+        # 某页某栏不足 4 行时无法自证边距，回退到该栏的全局边距。
+        edges[key] = (pdf_text.left_edge_and_tol(lines) if len(lines) >= 4
+                      else col_edges.get(key[1], global_edges))
 
-    widths = sorted(ln.width for ln in body)
+    def _edge(line: Line) -> tuple[float, float]:
+        margin, tol = edges.get((line.page, line.col), global_edges)
+        return margin, (indent_tol if indent_tol is not None else tol)
+
+    widths = sorted(line.width for line in body)
     col_width = widths[int(len(widths) * 0.75)] if widths else 0.0
-    gaps = [b.y0 - a.y1 for a, b in zip(body, body[1:])
-            if b.page == a.page and b.col == a.col and 0 <= b.y0 - a.y1 < 60]
-    pitch = _median([g for g in gaps if g > 0]) or 2.0
+    fallback_gaps = [b.y0 - a.y1 for a, b in zip(body, body[1:])
+                     if b.page == a.page and b.col == a.col and 0 <= b.y0 - a.y1 < 60]
+    pitch = _median([gap for gap in fallback_gaps if gap > 0]) or 2.0
+    base_dy = _baseline_dy(body)
+    numbered = _numbered_body(body)
 
-    # 版面风格判定：若相当一部分行的左端明显缩进，说明是「悬挂缩进」排版，
-    # 此时首行贴边就是最可靠的条目边界；否则退回行距/短尾行规则。
-    # V2.8.2：计数限定在「合理悬挂缩进带」``(margin+tol, margin+45pt]`` 内——更远的
-    # 右移是右对齐页码/表格残片，不是续行。门槛同时从 0.35 降到 0.20 并加绝对下限
-    # 4 行：8pt 标准悬挂缩进的真实占比常在 24–32%（Hong 1995 为 30/94=31.9%、
-    # Doll Jr 2012 为 26/105=24.8%），旧门槛把它们全判成非缩进排版，于是单行引文
-    # 被粘连成团（Hong 1995 只剩 18–23 条、Doll Jr 2012 只剩 29 条）。
     indented = sum(
-        1 for ln in body
-        if (margin.get(ln.col, 0.0) + tol_map.get(ln.col, 2.0)
-            < ln.x0 <= margin.get(ln.col, 0.0) + 45.0)
+        1 for line in body
+        if _edge(line)[0] + _edge(line)[1] < line.x0 <= _edge(line)[0] + 45.0
     )
-    use_indent_only = indented >= 4 and indented > len(body) * 0.20
+    near_margin = [line for line in body if line.x0 <= _edge(line)[0] + _edge(line)[1]]
+    near_refish = sum(1 for line in near_margin if looks_like_ref(line.text))
+    # 悬挂缩进只在「贴边的行大多真像条目」时才可信：首行缩进的续行也贴边，
+    # 但它们不是条目开头。编号列表里这条规则一律不参与。
+    use_indent_only = (not numbered and indented >= 4 and indented > len(body) * 0.20
+                       and (not near_margin or near_refish >= len(near_margin) * 0.5))
 
     entries: list[Entry] = []
     cur: list[Line] = []
@@ -262,44 +375,54 @@ def split_entries(body: list[Line], *, indent_tol: float | None = None) -> list[
                                      page=cur[0].page, x0=cur[0].x0))
         cur, cur_marker = [], ''
 
-    for idx, ln in enumerate(body):
-        marker = MARKER_RE.match(ln.text)
-        at_margin = ln.x0 <= margin.get(ln.col, 0.0) + tol_map.get(ln.col, 2.0)
+    for line in body:
+        marker = MARKER_RE.match(line.text)
+        margin, tol = _edge(line)
+        at_margin = line.x0 <= margin + tol
 
         starts = False
         if marker and len(marker.group(0).strip()) <= 5:
             starts = True
-        elif cur and at_margin:
+        elif cur and at_margin and not numbered:
             prev = cur[-1]
-            same_col = prev.page == ln.page and prev.col == ln.col
-            gap = (ln.y0 - prev.y1) if same_col else 999
+            same_col = prev.page == line.page and prev.col == line.col
+            dy = (line.y0 - prev.y0) if same_col else None
             short_tail = col_width > 0 and prev.width < col_width * 0.55
             ends_punct = bool(re.search(r'[.)\]]$', prev.text.rstrip()))
             dangling = bool(re.search(r'(?:doi:?|https?:?|dx\.doi\.org|/|\b10\.?)$',
                                       prev.text.rstrip(), re.I))
-            # 上一行停在 doi:/http:/10. 这类未完成片段上 → 一定是续行，跨栏跨页也不切
-            if dangling:
+            # 续行保护：下一行小写开头，或上一行停在连字符/逗号/分号/and 上。
+            continuation = (line.text[:1].islower()
+                            or bool(_CONTINUATION_TAIL_RE.search(prev.text.rstrip())))
+            if dangling or continuation:
                 starts = False
+            elif not same_col:
+                starts = True          # 换栏/换页的第一行一定是新条目（除非上面两条）
             elif use_indent_only:
                 starts = True
-            # 行距明显变大，或上一行是「短尾行」——都说明上一条结束了
-            elif gap > max(pitch * 1.6, 3.0) or (short_tail and ends_punct):
-                starts = True
+            elif base_dy > 0:
+                starts = bool(dy is not None and dy > base_dy * 1.16
+                              and dy - base_dy >= 1.5)
+                if not starts and short_tail and ends_punct:
+                    starts = True
+            else:
+                gap = (line.y0 - prev.y1) if same_col else 999
+                starts = gap > max(pitch * 1.6, 3.0) or (short_tail and ends_punct)
 
         if starts:
             flush()
         if marker:
             mark = (marker.group(1) or marker.group(2) or marker.group(3) or '').strip()
-            rest = ln.text[marker.end():]
+            rest = line.text[marker.end():]
             if not rest.strip():      # 编号自己占一行，正文在下一行
                 pending = mark
                 continue
             cur_marker = mark
-            ln = Line(page=ln.page, block=ln.block, x0=ln.x0, y0=ln.y0, x1=ln.x1,
-                      y1=ln.y1, size=ln.size, text=rest, col=ln.col)
+            line = Line(page=line.page, block=line.block, x0=line.x0, y0=line.y0,
+                        x1=line.x1, y1=line.y1, size=line.size, text=rest, col=line.col)
         elif pending:                 # 上一行只有编号，这一行才是条目正文
             cur_marker, pending = pending, ''
-        cur.append(ln)
+        cur.append(line)
     flush()
 
     # 标题与正文接壤时，开头几行常是正文尾巴；只掐掉「第一个像条目」之前的部分

@@ -10,6 +10,7 @@ from ..sources import (
     SourceResult,
     _JsonSourceAdapter,
     _normalize_one,
+    is_open_repository_url,
     sanitize_url,
 )
 
@@ -74,6 +75,12 @@ class UnpaywallSourceAdapter(_JsonSourceAdapter):
             if not isinstance(location, dict):
                 continue
             pdf_url = str(location.get("url_for_pdf") or "").strip()
+            if not pdf_url:
+                # 开放仓储常常只登记落地页（ZORA / SONAR / HAL / 机构库）。
+                # 只认已知开放仓储，绝不对出版商付费墙做展开尝试。
+                landing = str(location.get("url_for_landing_page") or "").strip()
+                if landing and is_open_repository_url(landing):
+                    pdf_url = landing
             if not pdf_url:
                 continue  # 纯 HTML 落地页不当 PDF 用
             direct, note = _normalize_one(pdf_url)

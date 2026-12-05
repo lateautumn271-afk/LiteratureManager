@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
@@ -17,6 +18,39 @@ import pymupdf
 # 这些文件照样能抽出文字，噪声只是干扰日志
 pymupdf.TOOLS.mupdf_display_errors(False)
 pymupdf.TOOLS.mupdf_display_warnings(False)
+
+# ACS 这类 PDF 把连字符画成私有区字符（``Chemistry\ue0d5Modeling``）：夹在两个
+# 字母之间的 PUA 等价于连字符，其余位置（孤立装饰符）清成空格。
+_PUA_BETWEEN_LETTERS = re.compile(
+    r"(?<=[A-Za-z\u00c0-\u024f])([\ue000-\uf8ff]+)(?=[A-Za-z\u00c0-\u024f])")
+_PUA_ANY = re.compile(r"[\ue000-\uf8ff]+")
+# Cell 等字体把组合变音符号拆成独立 glyph：``Ba ̈ ckhed`` / ``Lunde ́ n``。
+_SPLIT_DIACRITICS = re.compile(r"([A-Za-z])\s*([\u0300-\u036f]+)\s*([A-Za-z])")
+
+
+def _join_split_diacritics(text: str) -> str:
+    """把「字母 + 空格 + 组合音标 + 空格 + 字母」拼回一个 NFC 字符。"""
+    previous = None
+    while previous != text:
+        previous = text
+        text = _SPLIT_DIACRITICS.sub(
+            lambda match: unicodedata.normalize("NFC", match.group(1) + match.group(2)
+                                                + match.group(3)),
+            text)
+    return text
+
+
+def normalise_text(text: str) -> str:
+    """逐行清洗：NFKC + PUA 破折号 + 拆散的组合变音符号。
+
+    顺序有讲究：先 NFKC 还原 ``ﬁ``/``ﬃ`` 等连字，再处理 PUA（NFKC 不碰私有区），
+    最后拼合音标并再做一次 NFC——否则 ``Bäckhed`` 会留下游离的 ``\u0308``。
+    """
+    cleaned = unicodedata.normalize("NFKC", str(text or ""))
+    cleaned = _PUA_BETWEEN_LETTERS.sub("-", cleaned)
+    cleaned = _PUA_ANY.sub(" ", cleaned)
+    cleaned = _join_split_diacritics(cleaned)
+    return unicodedata.normalize("NFC", cleaned)
 
 
 @dataclass
@@ -82,8 +116,9 @@ def read_lines(pdf_path: str | pathlib.Path, *, max_pages: int | None = None,
                 segments = _split_at_edges(spans, edges)
                 for seg in segments:
                     text = "".join(sp["text"] for sp in seg)
-                    # NFKC：把 ﬁ ﬂ ﬃ 等连字还原，否则题名对不上 Crossref
-                    text = unicodedata.normalize("NFKC", text).strip()
+                    # NFKC：把 ﬁ ﬂ ﬃ 等连字还原，否则题名对不上 Crossref；
+                    # 同一趟顺手处理 PUA 破折号与拆散的组合音标。
+                    text = normalise_text(text).strip()
                     if not text:
                         continue
                     x0 = min(sp["bbox"][0] for sp in seg)

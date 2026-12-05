@@ -410,19 +410,23 @@ class AcsMdpiParsingTests(unittest.TestCase):
 
 
 class EuropePmcMirrorTests(unittest.TestCase):
-    def test_articles_pmc_gains_a_render_candidate(self):
+    def test_articles_pmc_gains_the_bucket_then_the_renderer(self):
+        # V3.0：AWS 公开桶（匿名对象存储）排在 ptpmcrender 之前——后者批量 403。
         rows = normalize_candidate_urls([
             Candidate("europepmc", "https://europepmc.org/articles/pmc2095491?pdf=render",
                       doi="10.1/x", note="oa_pdf")])
         mirrors = [row for row in rows if row.note == "pmc_pdf"]
-        self.assertEqual(len(mirrors), 1, rows)
-        self.assertIn("ptpmcrender.fcgi?accid=PMC2095491", mirrors[0].url)
+        self.assertEqual(len(mirrors), 2, rows)
+        self.assertEqual(mirrors[0].url,
+                         "https://pmc-oa-opendata.s3.amazonaws.com/PMC2095491.1/PMC2095491.1.pdf")
+        self.assertIn("ptpmcrender.fcgi?accid=PMC2095491", mirrors[1].url)
 
-    def test_mirror_is_added_once(self):
+    def test_mirror_is_added_once_per_url(self):
         candidate = Candidate("europepmc", "https://europepmc.org/articles/pmc2095491",
                               doi="10.1/x", note="oa_pdf")
         rows = normalize_candidate_urls([candidate, candidate])
-        self.assertEqual(len([r for r in rows if r.note == "pmc_pdf"]), 1)
+        self.assertEqual(len([r for r in rows if r.note == "pmc_pdf"]), 2,
+                         "同一条落地页只应补一次，两条镜像（桶 + 渲染）各一条")
 
     def test_other_urls_get_no_mirror(self):
         rows = normalize_candidate_urls([

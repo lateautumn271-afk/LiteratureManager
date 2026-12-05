@@ -271,7 +271,8 @@ PUBLISHER_HOSTS = (
     "onlinelibrary.wiley.com", "sciencedirect.com", "cell.com", "pnas.org",
     "springer.com", "nature.com", "tandfonline.com", "academic.oup.com",
 )
-OPEN_REPOSITORY_HOSTS = ("hal.science", "zenodo.org", "biorxiv.org", "plos.org",
+OPEN_REPOSITORY_HOSTS = ("hal.science", "zenodo.org", "biorxiv.org", "medrxiv.org",
+                         "arxiv.org", "plos.org",
                          "peerj.com", "mdpi.com", "europepmc.org", "ncbi.nlm.nih.gov",
                          "openaire.eu", "figshare.com", "datadryad.org", "archive.org")
 # 子域名形态的机构库（eprints.soton.ac.uk / strathprints.strath.ac.uk …）：
@@ -306,13 +307,37 @@ def pmc_pdf_url(pmcid: str) -> str:
             % normalize_pmcid(pmcid))
 
 
+# 实测：``ptpmcrender.fcgi`` 在批量拉取时经常直接 403（反爬等待页），而 NCBI 与
+# AWS Registry of Open Data 共同维护的 ``pmc-oa-opendata`` 桶是同内容的**匿名
+# HTTPS 开放获取副本**：无需凭证、无需登录、不经过任何反爬校验，纯静态对象存储。
+# 因此把它排在渲染端点前面（先直连对象存储，再退回 Europe PMC 渲染）。
+PMC_OA_BUCKET = "https://pmc-oa-opendata.s3.amazonaws.com"
+
+
+def pmc_s3_pdf_url(pmcid: str) -> str:
+    """AWS 公开桶里的 PMC OA 包内 PDF：``{PMCID}.1/{PMCID}.1.pdf``。"""
+    normalized = normalize_pmcid(pmcid)
+    if not normalized:
+        return ""                     # 无有效编号时绝不拼出一个 ".1/.1.pdf" 的坏 URL
+    return "%s/%s.1/%s.1.pdf" % (PMC_OA_BUCKET, normalized, normalized)
+
+
 def pmc_backup_pdf_url(pmcid: str) -> str:
-    """PMC 站内备用直链：Europe PMC 渲染端点偶尔 403 时还有一条路。"""
+    """PMC 站内备用直链（保留导出以兼容旧单测；默认链路不再使用）。"""
     return "https://pmc.ncbi.nlm.nih.gov/articles/%s/pdf/" % normalize_pmcid(pmcid)
 
 
 def arxiv_pdf_url(arxiv_id: str) -> str:
     return "https://arxiv.org/pdf/%s.pdf" % str(arxiv_id or "").strip().strip("/")
+
+
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.I)
+
+
+def arxiv_pdf_from_doi(doi: str) -> str:
+    """``10.48550/arXiv.2301.00001`` → arXiv 的确定性 PDF 直链（无网络）。"""
+    match = _ARXIV_DOI_RE.match(str(doi or "").strip())
+    return arxiv_pdf_url(match.group(1)) if match else ""
 
 
 def _host_is(host: str, domain: str) -> bool:
@@ -378,7 +403,79 @@ def _normalize_one(url: str) -> tuple:
         if path.casefold().startswith("/content/pdf/") and path.casefold().endswith(".pdf"):
             return url, "oa_pdf"
 
+    # 预印本：bioRxiv / medRxiv 的全文 PDF 是 ``…/<doi>.full.pdf``（``.full`` 不可省）。
+    if _host_is(host, "biorxiv.org") or _host_is(host, "medrxiv.org"):
+        lowered = path.casefold()
+        if lowered.startswith("/content/10.1101/"):
+            if lowered.endswith((".pdf", ".full.pdf")):
+                return url, "preprint_pdf"
+            direct = parts._replace(path=path.rstrip("/") + ".full.pdf",
+                                    query="", fragment="").geturl()
+            return direct, "preprint_pdf"
+
+    # PLOS：文章页的 ``?id=`` 查询不是 PDF，``/article/file?id=…&type=printable`` 才是。
+    if _host_is(host, "plos.org"):
+        segments = [part for part in path.split("/") if part]
+        if len(segments) >= 2 and segments[-1] == "article" and "file" not in segments:
+            journal = "/".join(segments[:-1])
+            query = urllib.parse.parse_qs(parts.query or "")
+            doi_value = (query.get("id") or [""])[0]
+            if doi_value:
+                prefix = "/%s/article/file" % journal if journal else "/article/file"
+                return ("https://journals.plos.org%s?id=%s&type=printable"
+                        % (prefix, urllib.parse.quote(doi_value, safe="/")),
+                        "oa_pdf")
+        if path.casefold().endswith("/file") or "/article/file" in path.casefold():
+            return url, "oa_pdf"
+
+    # MDPI：/issn/volume/issue/article 需要补 ``/pdf``；已经是 ``/pdf`` 的不动。
+    if _host_is(host, "mdpi.com"):
+        segments = [part for part in path.split("/") if part]
+        if segments and segments[-1].casefold() == "pdf":
+            return url, "oa_pdf"
+        numeric = sum(1 for part in segments if part.isdigit())
+        if numeric >= 3 and len(segments) >= 4:
+            direct = parts._replace(path=path.rstrip("/") + "/pdf",
+                                    query="", fragment="").geturl()
+            return direct, "oa_pdf"
+
+    # Frontiers：``/articles/<doi>/full`` 是阅读页，``/pdf`` 才是全文。
+    if _host_is(host, "frontiersin.org"):
+        lowered = path.casefold()
+        if lowered.startswith("/articles/") and lowered.endswith("/full"):
+            direct = parts._replace(path=path[: -len("/full")] + "/pdf",
+                                    query="", fragment="").geturl()
+            return direct, "oa_pdf"
+        if lowered.startswith("/articles/") and lowered.endswith("/pdf"):
+            return url, "oa_pdf"
+
+    # DOI 解析器：arXiv / bioRxiv 的 DOI 本身就能确定直链，不必先访问落地页。
+    if _host_is(host, "doi.org") or _host_is(host, "dx.doi.org"):
+        doi_part = urllib.parse.unquote(path.lstrip("/"))
+        arxiv = arxiv_pdf_from_doi(doi_part)
+        if arxiv:
+            return arxiv, "arxiv_pdf"
+        if doi_part.casefold().startswith("10.1101/"):
+            return ("https://www.biorxiv.org/content/%s.full.pdf" % doi_part,
+                    "preprint_pdf")
+
     return url, None
+
+
+def is_open_repository_url(url: str) -> bool:
+    """URL 是否落在已知**开放仓储**（非出版商付费墙）。
+
+    Unpaywall 的 ``oa_locations`` 常常只有落地页、没有 ``url_for_pdf``；只有确认
+    落地页属于开放仓储才值得拿去做一次单跳展开，出版商网页一律不动。
+    """
+    host = _url_host(url)
+    if not host:
+        return False
+    if any(_host_is(host, domain) for domain in PUBLISHER_HOSTS):
+        return False
+    if any(_host_is(host, domain) for domain in OPEN_REPOSITORY_HOSTS):
+        return True
+    return any(token in host for token in OPEN_REPOSITORY_TOKENS)
 
 
 class _LandingPageParser(HTMLParser):
@@ -458,7 +555,9 @@ def extract_landing_pdf_urls(html: str, base_url: str, *, limit: int = 3) -> lis
         if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
             continue
         path = (parts.path or "").casefold()
-        if not (path.endswith(".pdf") or "/bitstream/" in path or "/download" in path):
+        if not (path.endswith(".pdf") or "/bitstream/" in path or "/download" in path
+                or "/files/" in path or "viewcontent.cgi" in path
+                or path.endswith("/pdf") or ".pdf?" in absolute.casefold()):
             continue
         host = (parts.hostname or "").casefold()
         same_host = host == base_host
@@ -525,13 +624,16 @@ def _europepmc_mirrors(candidates) -> list:
         match = _EUROPEPMC_ARTICLE_RE.search(path)
         if not match:
             continue
-        mirror = pmc_pdf_url("PMC" + match.group(1))
-        key = mirror.casefold()
-        if key in seen or key == url.casefold():
-            continue
-        seen.add(key)
-        mirrors.append(Candidate("pmc", mirror,
-                                 doi=getattr(candidate, "doi", None), note="pmc_pdf"))
+        pmcid = "PMC" + match.group(1)
+        # 先 AWS 公开桶（匿名对象存储，不经反爬），再 Europe PMC 渲染端点。
+        for mirror, note in ((pmc_s3_pdf_url(pmcid), "pmc_pdf"),
+                             (pmc_pdf_url(pmcid), "pmc_pdf")):
+            key = mirror.casefold()
+            if key in seen or key == url.casefold():
+                continue
+            seen.add(key)
+            mirrors.append(Candidate("pmc", mirror,
+                                     doi=getattr(candidate, "doi", None), note=note))
     return mirrors
 
 

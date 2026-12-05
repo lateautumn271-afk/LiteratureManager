@@ -428,7 +428,15 @@ export interface Stage3ImportPayload {
   scanned: number;
   candidate_count: number;
   counts: Record<string, number>;
-  items: Array<{ status: string; error_code?: string | null; detail?: string; doi?: string }>;
+  items: Array<{
+    status: string;
+    error_code?: string | null;
+    detail?: string;
+    doi?: string | null;
+    file?: string;
+    filled?: string[];
+    matched_by?: string;
+  }>;
   staging_dir: string;
   staging_pdf_count: number;
   used_manifest: boolean;

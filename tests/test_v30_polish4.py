@@ -949,5 +949,122 @@ class SettingsLayoutContract(unittest.TestCase):
         self.assertNotIn("jsdelivr", html)
 
 
+# --------------------------------------------------------------------------- #
+# 11. Wave 1：重绘去重、占位符守卫、单实例卡片
+# --------------------------------------------------------------------------- #
+
+
+class _FakeToastProc:
+    """Minimal stand-in for ``subprocess.Popen``: only poll/terminate matter."""
+
+    def __init__(self) -> None:
+        self.terminated = False
+
+    def poll(self):
+        return 1 if self.terminated else None
+
+    def terminate(self):
+        self.terminated = True
+
+
+class AttentionDedupe(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = init_portable_root(Path(self._tmp.name) / "portable").root
+        self.notifier = _Recorder()
+        self.bridge = Stage3Bridge(self.root, notifier=self.notifier)
+
+    async def asyncTearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _wait_calls(self, expected: int, timeout: float = 2.0) -> int:
+        deadline = time.monotonic() + timeout
+        while len(self.notifier.calls) < expected and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return len(self.notifier.calls)
+
+    def test_the_prompt_template_is_not_a_runtime_alert(self):
+        # 提示词回显：``publisher=<出版商> count=<篇数> reason=<login|captcha>``
+        for line in (
+            "[LM_ATTENTION] publisher=<出版商> count=<篇数> reason=<login|captcha> | <一句话说明>",
+            "[LM_ATTENTION] publisher=<comma-separated-publishers> count=3",
+            "[LM_ATTENTION] publisher=<publisher> count=3 reason=<login|terms|captcha|blocked> | x",
+        ):
+            self.assertIsNone(parse_attention_line(line), line)
+
+    def test_a_real_line_that_merely_mentions_a_placeholder_still_parses(self):
+        parsed = parse_attention_line(
+            "[LM_ATTENTION] publisher=wiley count=1 reason=captcha | 说明里有 <尖括号> 也不算模板")
+        self.assertIsNotNone(parsed)
+
+    async def test_a_conpty_repaint_never_fires_twice_even_after_the_cooldown(self):
+        line = "[LM_ATTENTION] publisher=nature count=5 reason=login,captcha | 需要登录"
+        with mock.patch.object(stage3_bridge, "ATTENTION_COOLDOWN", 0.0):
+            self.bridge.observe_terminal_output("tab", line)
+            self.assertEqual(self._wait_calls(1), 1)
+            time.sleep(0.05)
+            # 屏幕重绘：同样的物理行再来两次。
+            self.bridge.observe_terminal_output("tab", line)
+            self.bridge.observe_terminal_output("tab", line)
+            time.sleep(0.2)
+        self.assertEqual(len(self.notifier.calls), 1, "重绘不得复活旧提醒")
+
+    async def test_a_new_count_is_a_new_event(self):
+        with mock.patch.object(stage3_bridge, "ATTENTION_COOLDOWN", 0.0):
+            self.bridge.observe_terminal_output(
+                "tab", "[LM_ATTENTION] publisher=wiley count=1 reason=captcha | a")
+            self.bridge.observe_terminal_output(
+                "tab", "[LM_ATTENTION] publisher=wiley count=6 reason=captcha | a")
+            self.assertEqual(self._wait_calls(2), 2)
+
+    async def test_fingerprints_are_isolated_per_terminal_session(self):
+        line = "[LM_ATTENTION] publisher=wiley count=2 reason=captcha | 验证"
+        with mock.patch.object(stage3_bridge, "ATTENTION_COOLDOWN", 0.0):
+            self.bridge.observe_terminal_output("tab-a", line)
+            self.bridge.observe_terminal_output("tab-b", line)
+            self.assertEqual(self._wait_calls(2), 2, "换一个会话就是新情况")
+
+    async def test_clearing_the_banner_allows_a_genuine_repeat(self):
+        line = "[LM_ATTENTION] publisher=wiley count=2 reason=captcha | 验证"
+        with mock.patch.object(stage3_bridge, "ATTENTION_COOLDOWN", 0.0):
+            self.bridge.observe_terminal_output("tab", line)
+            self.bridge.clear_attention()
+            self.bridge.observe_terminal_output("tab", line)
+            self.assertEqual(self._wait_calls(2), 2)
+
+    def test_a_new_card_terminates_the_previous_one(self):
+        first = _FakeToastProc()
+        second = _FakeToastProc()
+        procs = [second]
+
+        def _notify(*_args, **_kwargs):
+            return procs[0]
+
+        bridge = Stage3Bridge(self.root, notifier=_notify)
+        bridge._active_toast_proc = first
+        with mock.patch.object(stage3_bridge, "_signal_toast_close",
+                               lambda *a, **k: True):
+            bridge._fire_toast("t", "m")
+        self.assertTrue(first.terminated, "旧卡片必须先被请走")
+        self.assertIs(bridge._active_toast_proc, second)
+
+    def test_an_already_dead_card_is_not_terminated_twice(self):
+        dead = _FakeToastProc()
+        dead.terminated = True
+        bridge = Stage3Bridge(self.root, notifier=lambda *a, **k: _FakeToastProc())
+        bridge._active_toast_proc = dead
+        with mock.patch.object(stage3_bridge, "_signal_toast_close",
+                               lambda *a, **k: True):
+            bridge._fire_toast("t", "m")
+        self.assertTrue(dead.terminated)
+
+    def test_the_script_consumes_the_named_event(self):
+        script = stage3_bridge._NOTIFY_SCRIPT
+        self.assertIn("$env:LM_NOTIFY_EVENT", script)
+        self.assertIn("EventWaitHandle", script)
+        self.assertIn("WaitOne(0)", script)
+        self.assertIn("$script:watch.Stop()", script)
+
+
 if __name__ == "__main__":
     unittest.main()

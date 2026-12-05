@@ -9,13 +9,16 @@ Boundaries kept here:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import shutil
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
+from ..discovery.bib_record import extract_first_author_family
 from ..validation import WorkTarget, validate_candidate
 from ..validation.identity import arxiv_sidebar_match, classify_identity, extract_dois
 from ..validation.pdf_tech import sha256_of, validate_pdf_technical
@@ -457,6 +460,62 @@ def _existing_archived(db, target: WorkTarget, library_id: str, root: Path):
     return [link for link in links if (root / link["rel_path"]).is_file()]
 
 
+def _backfill_target(target, db, tech_metadata) -> tuple:
+    """归档前只补空位：先 DB，再 PDF 内嵌属性（ADR-0002：查不到就空着）。
+
+    ``archive_verified`` 要求标题与第一作者，裸 DOI 的 Stage-3 归档就卡在
+    ``E_AUTHOR_MISSING``；但补全绝不等于编造——两个来源都没有就照旧报错。
+    """
+    patch: dict = {}
+    filled: list = []
+    title = str(getattr(target, "title", "") or "").strip()
+    family = str(getattr(target, "first_author_family", "") or "").strip()
+    year = getattr(target, "year", None)
+
+    doi = str(getattr(target, "doi", "") or "").strip()
+    if doi:
+        try:
+            work = db.get_work_by_doi(doi)
+        except Exception:  # noqa: BLE001 - 补全失败不阻断归档判定
+            work = None
+        if isinstance(work, dict):
+            if not title and str(work.get("title") or "").strip():
+                patch["title"] = str(work["title"]).strip()
+            if not family and str(work.get("first_author_family") or "").strip():
+                patch["first_author_family"] = str(work["first_author_family"]).strip()
+            if year in (None, "") and work.get("year") not in (None, ""):
+                try:
+                    patch["year"] = int(work["year"])
+                except (TypeError, ValueError):
+                    pass
+
+    metadata = tech_metadata if isinstance(tech_metadata, dict) else {}
+    if not patch.get("title", title) and str(metadata.get("title") or "").strip():
+        patch["title"] = str(metadata["title"]).strip()
+    if not patch.get("first_author_family", family):
+        derived = extract_first_author_family(
+            metadata.get("author") or metadata.get("authors") or metadata.get("creator"))
+        if derived:
+            patch["first_author_family"] = derived
+    if not patch:
+        return target, filled
+    # ``WorkTarget`` 是 frozen dataclass：setattr 会抛 FrozenInstanceError，
+    # 必须走 dataclasses.replace 造一个新值（旧的 copy+setattr 在真实对象上
+    # 永远静默失败，于是"补全"从来没生效过）。
+    enriched = target
+    try:
+        enriched = replace(target, **patch)
+    except (TypeError, ValueError):
+        try:
+            enriched = copy.copy(target)
+            for key, value in patch.items():
+                setattr(enriched, key, value)
+        except Exception:  # noqa: BLE001 - 不可复制的替身保持原样
+            return target, []
+    filled = list(patch)
+    return enriched, filled
+
+
 def _import_one(db, path: Path, library_id: str, root: Path, candidates, by_doi: dict,
                 by_filename: dict, *, allow_single_page: bool, validator_backend,
                 template) -> dict:
@@ -473,9 +532,14 @@ def _import_one(db, path: Path, library_id: str, root: Path, candidates, by_doi:
         return entry
 
     target = candidate.target
+    # 裸 DOI 记录常常只有编号：先用库里的较新书目补，再用 PDF 内嵌属性补空位，
+    # 否则 archive_verified 只能以 E_AUTHOR_MISSING 拒收（用户看到的就是"没反应"）。
+    target, _filled = _backfill_target(target, db, getattr(tech, "metadata", None))
     entry["doi"] = target.doi
     entry["matched_by"] = matched_by
     entry["job_item_id"] = candidate.job_item_id
+    if _filled:
+        entry["filled"] = list(_filled)
 
     # 唯一判定真源：命中候选后仍完整走一遍双门，绝不因为匹配阶段已经看过 PDF
     # 就跳过校验。job_item_id 刻意不传——校验副作用改状态属于下载链的语义，

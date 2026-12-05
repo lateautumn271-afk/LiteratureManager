@@ -406,8 +406,10 @@ class PmcBackupTests(unittest.TestCase):
             Candidate("europepmc", "https://europepmc.org/articles/pmc2095491",
                       doi="10.1/x", note="oa_pdf")])
         render = [row for row in rows if row.note == "pmc_pdf"]
-        self.assertEqual(len(render), 1)
-        self.assertIn("ptpmcrender.fcgi?accid=PMC2095491", render[0].url)
+        # V3.0：AWS 匿名桶排在渲染端点前面，渲染端点作为回退仍然保留。
+        self.assertEqual(len(render), 2)
+        self.assertEqual(render[0].url, sources_mod.pmc_s3_pdf_url("PMC2095491"))
+        self.assertIn("ptpmcrender.fcgi?accid=PMC2095491", render[1].url)
         self.assertEqual([row for row in rows
                           if "pmc.ncbi.nlm.nih.gov" in row.url], [],
                          "/articles/pmcXXXX 不再追加 NCBI WAF 探测链接")

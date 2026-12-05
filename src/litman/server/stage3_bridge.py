@@ -383,6 +383,9 @@ ATTENTION_CARRY_LIMIT = 400
 
 _ATTENTION_LINE = re.compile(r"\[LM_ATTENTION\](?P<body>[^\r\n]*)")
 _ATTENTION_KV = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s|]*)")
+# 提示词回显：``publisher=<出版商> count=<篇数> reason=<login|...>``。
+# 那是模板，不是运行结果，绝不能当成真提醒弹出来。
+_ATTENTION_PLACEHOLDER = re.compile(r"<[^<>]{1,80}>")
 
 
 def _attention_is_complete(line: str) -> bool:
@@ -420,6 +423,11 @@ def parse_attention_line(line: str) -> dict | None:
         return None
     head, _, tail = match.group("body").partition("|")
     fields = {key.lower(): value.strip() for key, value in _ATTENTION_KV.findall(head)}
+    # 提示词本身会被 Ink TUI 回显一遍，里面写的是 ``publisher=<出版商>``。
+    # 模板占位符不是运行结果：直接忽略，绝不弹提醒。``reason=<login|captcha>``
+    # 里的 ``|`` 会把 KV 切成半截，所以除了成对括号，还要拦住单个尖括号。
+    if ("<" in head or ">" in head) or _ATTENTION_PLACEHOLDER.search(head):
+        return None
     raw_count = fields.get("count", "")
     try:
         count = max(0, int(raw_count))
@@ -556,6 +564,36 @@ def _default_focus_chrome(port: int, profile_dir=None) -> dict:
 
 # -- Win32: bottom-right toast (no third-party modules) --------------------- #
 
+# 命名事件：新卡片出现前先 SetEvent，旧卡片在 200ms 内自己滑出。
+TOAST_EVENT_NAME = r"Local\LiteratureManager_Stage3Toast"
+SYNCHRONIZE_ACCESS = 0x00100000
+
+
+def _signal_toast_close(name: str = TOAST_EVENT_NAME) -> bool:
+    """Best-effort "close the card on screen" without owning its process."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenEventW(SYNCHRONIZE_ACCESS, False, name)
+        # 没有旧卡片时事件根本不存在：OpenEventW 返回 NULL，什么都不用做。
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - 信号只是锦上添花，失败也要继续弹新卡
+        return False
+
 _NOTIFY_SCRIPT = r"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -564,6 +602,15 @@ $script:hwnd = [IntPtr]::Zero
 if ($env:LM_NOTIFY_HWND) {
   # int64：HWND 在 64 位上不保证落在 Int32 范围里。
   try { $script:hwnd = [IntPtr][int64]$env:LM_NOTIFY_HWND } catch { $script:hwnd = [IntPtr]::Zero }
+}
+
+# 命名事件：新卡片会把旧卡片"请走"，屏幕上永远只有最新的一张（绝不堆叠）。
+$script:signal = $null
+if ($env:LM_NOTIFY_EVENT) {
+  try {
+    $script:signal = New-Object System.Threading.EventWaitHandle(
+      $false, [System.Threading.EventResetMode]::AutoReset, $env:LM_NOTIFY_EVENT)
+  } catch { $script:signal = $null }
 }
 
 # 一次编译两件事：Win32 的还原窗口入口，以及一个不抢键盘焦点的窗体基类。
@@ -746,6 +793,12 @@ $script:slideIn.add_Tick({
   }
 })
 
+$script:watch = New-Object System.Windows.Forms.Timer
+$script:watch.Interval = 200
+$script:watch.add_Tick({
+  if ($script:signal -and $script:signal.WaitOne(0)) { & $script:dismiss }
+})
+
 $script:yes.add_Click({ & $script:bringForward; & $script:dismiss })
 $script:no.add_Click({ & $script:dismiss })
 $script:form.add_Click({ & $script:dismiss })
@@ -768,8 +821,10 @@ $script:watchHover = {
 $script:form.Show()
 $script:form.BringToFront()
 $script:slideIn.Start()
+$script:watch.Start()
 [System.Windows.Forms.Application]::Run($script:form)
 
+$script:watch.Stop()
 $script:slideIn.Stop()
 $script:countdown.Stop()
 $script:slideOut.Stop()
@@ -806,6 +861,7 @@ def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None
     env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE) or "请查看 LiteratureManager"
     env["LM_NOTIFY_YES"] = "是（回到页面）"
     env["LM_NOTIFY_NO"] = "否（稍后）"
+    env["LM_NOTIFY_EVENT"] = TOAST_EVENT_NAME
     env["LM_NOTIFY_PID"] = ""
     env["LM_NOTIFY_HWND"] = ""
     if focus_chrome and port:
@@ -953,7 +1009,13 @@ class Stage3Bridge:
         self.submit_delay = float(submit_delay)
         self._attention: dict | None = None
         self._attention_seen: dict[tuple[str, str], float] = {}
+        # ConPTY（Ink TUI）每次刷屏都会把历史行重画一遍：15 秒冷却一过，同一条
+        # [LM_ATTENTION] 就又"活"了。指纹按会话记死，重绘多少次都只弹一次。
+        self._attention_emitted: dict[str, set[tuple[str, str, int, str]]] = {}
         self._attention_lock = threading.Lock()
+        # 同一时刻屏幕右下角只允许一张卡片：新的来了，旧的先请走。
+        self._active_toast_proc = None
+        self._toast_lock = threading.Lock()
         # 窄终端把一行折成多段：正在攒的那条逻辑行，以及上一块没写完的半行。
         self._attention_pending: dict[str, list[str]] = {}
         self._attention_carry: dict[str, str] = {}
@@ -1019,9 +1081,20 @@ class Stage3Bridge:
                     "message": "", "at": "", "sid": ""}
         return state
 
-    def clear_attention(self) -> dict:
+    def clear_attention(self, sid: str | None = None) -> dict:
+        """Dismiss the banner; also forget what was already shown to the user.
+
+        Clearing is the human saying "I saw it". Whether the terminal repaints the
+        same lines afterwards must not resurrect the card, so the per-session
+        fingerprints are dropped here — the *next* genuine occurrence can notify
+        again, an old screen redraw cannot.
+        """
         with self._attention_lock:
             self._attention = None
+            if sid is None:
+                self._attention_emitted.clear()
+            else:
+                self._attention_emitted.pop(str(sid), None)
         return self.attention_snapshot()
 
     def observe_terminal_output(self, sid: str, chunk: str) -> None:
@@ -1106,11 +1179,19 @@ class Stage3Bridge:
 
     def _note_attention(self, parsed: dict, sid: str) -> bool:
         key = (parsed["publisher"], parsed["reason"])
+        # 指纹必须包含正文与篇数：同一出版商换了一批篇数是新情况，要弹；
+        # 同一句话被 ConPTY 重绘出来只是旧屏幕内容，绝不再弹。
+        fingerprint = (str(parsed["publisher"]).casefold(), str(parsed["reason"]).casefold(),
+                       int(parsed["count"]), str(parsed["message"]).casefold())
         now = time.monotonic()
         with self._attention_lock:
+            emitted = self._attention_emitted.setdefault(str(sid or ""), set())
+            if fingerprint in emitted:
+                return False
             last = self._attention_seen.get(key)
             if last is not None and now - last < ATTENTION_COOLDOWN:
                 return False
+            emitted.add(fingerprint)
             self._attention_seen[key] = now
             state = dict(parsed)
             state.update({
@@ -1155,12 +1236,39 @@ class Stage3Bridge:
 
         def _run() -> None:
             try:
-                self.notifier(title, message, port=port, profile_dir=profile_dir,
-                              focus_chrome=True)
+                self._fire_toast(title, message, port=port, profile_dir=profile_dir,
+                                 focus_chrome=True)
             except Exception:  # noqa: BLE001 - a muted toast must never surface as an error
                 pass
 
         threading.Thread(target=_run, name="stage3-notify", daemon=True).start()
+
+    # -- toast lifetime: 一次只留一张卡片 ----------------------------------
+
+    def _fire_toast(self, title: str, message: str, *, port: int = 0,
+                    profile_dir=None, focus_chrome: bool = False):
+        """Dismiss whatever is on screen, then show exactly one new card."""
+        self._dismiss_active_toast()
+        # 先给旧卡片发信号让它自己滑出（动画不留残影），再由新卡片接棒。
+        _signal_toast_close()
+        proc = self.notifier(title, message, port=port, profile_dir=profile_dir,
+                             focus_chrome=focus_chrome)
+        with self._toast_lock:
+            self._active_toast_proc = proc
+        return proc
+
+    def _dismiss_active_toast(self) -> None:
+        """Terminate the previous card process, if it is somehow still alive."""
+        with self._toast_lock:
+            proc = self._active_toast_proc
+            self._active_toast_proc = None
+        if proc is None:
+            return
+        try:
+            if callable(getattr(proc, "poll", None)) and proc.poll() is None:
+                proc.terminate()
+        except Exception:  # noqa: BLE001 - a dead child is not an error
+            pass
 
     # -- handlers ----------------------------------------------------------
 
@@ -1293,7 +1401,7 @@ class Stage3Bridge:
         profile_dir = status.get("chrome_profile_dir") or ""
         try:
             await asyncio.to_thread(
-                self.notifier, title, message, port=port,
+                self._fire_toast, title, message, port=port,
                 profile_dir=profile_dir, focus_chrome=False)
         except Exception as exc:  # noqa: BLE001 - surface a stable code, not a traceback
             return _json({"ok": False, "error": "E_NOTIFY_FAILED", "detail": str(exc)}, 500)

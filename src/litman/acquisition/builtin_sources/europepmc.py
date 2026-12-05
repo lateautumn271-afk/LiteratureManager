@@ -9,8 +9,8 @@ from ..sources import (
     SourceResult,
     _JsonSourceAdapter,
     normalize_pmcid,
-    pmc_backup_pdf_url,
     pmc_pdf_url,
+    pmc_s3_pdf_url,
     sanitize_url,
 )
 
@@ -55,8 +55,10 @@ class EuropePMCSourceAdapter(_JsonSourceAdapter):
             matched = True
             pmcid = normalize_pmcid(entry.get("pmcid"))
             if pmcid:
-                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi, note="pmc_pdf"))
-                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
+                # AWS 公开桶优先：匿名 HTTPS 对象存储，不经过任何反爬校验。
+                rows.append(Candidate(self.name, pmc_s3_pdf_url(pmcid), doi=doi,
+                                      note="pmc_pdf"))
+                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
                                       note="pmc_pdf"))
             for item in ((entry.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
                 if str(item.get("documentStyle") or "").casefold() != "pdf":

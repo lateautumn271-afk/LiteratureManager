@@ -12,8 +12,8 @@ from ..sources import (
     _normalize_one,
     arxiv_pdf_url,
     normalize_pmcid,
-    pmc_backup_pdf_url,
     pmc_pdf_url,
+    pmc_s3_pdf_url,
     sanitize_url,
 )
 
@@ -72,9 +72,10 @@ class SemanticScholarOAAdapter(_JsonSourceAdapter):
         if isinstance(external, dict):
             pmcid = normalize_pmcid(external.get("PubMedCentral"))
             if pmcid:
-                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
+                # AWS 公开桶优先：匿名 HTTPS 对象存储，不经过任何反爬校验。
+                rows.append(Candidate(self.name, pmc_s3_pdf_url(pmcid), doi=doi,
                                       note="pmc_pdf"))
-                rows.append(Candidate(self.name, pmc_backup_pdf_url(pmcid), doi=doi,
+                rows.append(Candidate(self.name, pmc_pdf_url(pmcid), doi=doi,
                                       note="pmc_pdf"))
             arxiv_id = str(external.get("ArXiv") or "").strip()
             if arxiv_id:

@@ -2427,3 +2427,61 @@
 .chip.is-low .chip-n {
   color: var(--lm-accent);
 }
+
+/* 待下载队列预览：从「发现与导入」送进来的条目必须一眼可见，而不是只剩一个数字。 */
+.queue-preview {
+  margin: 8px 0 10px;
+  padding: 8px 10px 4px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 34%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 7%, transparent);
+}
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 4px;
+}
+
+.queue-hint {
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.queue-preview .table-wrap {
+  max-height: 176px;
+  overflow: auto;
+}
+
+.queue-remove {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid var(--lm-border);
+  background: transparent;
+  color: var(--lm-fg-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.queue-remove:hover {
+  color: #ffffff;
+  border-color: #c42b1c;
+  background: #c42b1c;
+}
+
+.c-year {
+  width: 64px;
+}
+
+.c-act {
+  width: 44px;
+  text-align: right;
+}

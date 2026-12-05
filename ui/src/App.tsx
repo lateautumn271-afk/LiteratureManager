@@ -250,6 +250,10 @@ export default function App() {
         <AcquirePage
           queue={queue}
           onConsumed={() => setQueue([])}
+          onRemoveQueued={(index) =>
+            setQueue((current) => current.filter((_, position) => position !== index))
+          }
+          onClearQueue={() => setQueue([])}
           onSendPrompt={sendPromptToTerminal}
           onNotice={setStatus}
           onOverviewRefresh={refreshOverview}

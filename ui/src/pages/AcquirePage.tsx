@@ -27,6 +27,8 @@ import type {
 interface Props {
   queue: BibRecordDict[];
   onConsumed: () => void;
+  onRemoveQueued: (index: number) => void;
+  onClearQueue: () => void;
   onSendPrompt: (prompt: string) => Promise<void>;
   onNotice: (text: string) => void;
   onOverviewRefresh: () => void;
@@ -74,7 +76,8 @@ const PRESETS: GridPreset[] = [
 ];
 
 export default function AcquirePage(props: Props) {
-  const { queue, onConsumed, onSendPrompt, onNotice, onOverviewRefresh } = props;
+  const { queue, onConsumed, onRemoveQueued, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh } =
+    props;
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
   const [libraryId, setLibraryId] = useState("");
   const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null);
@@ -385,7 +388,9 @@ export default function AcquirePage(props: Props) {
     <div className="page">
       <div className="page-head">
         <h2 className="page-title">下载与补齐</h2>
-        <span className="badge accent">{queue.length} 队列</span>
+        <span className={`badge${queue.length ? " accent" : ""}`}>
+          {queue.length ? `${queue.length} 条待下载` : "队列为空"}
+        </span>
         {snapshot ? <span className="badge">{snapshot.state}</span> : null}
         {snapshot?.job_id ? <span className="badge">#{snapshot.job_id}</span> : null}
       </div>
@@ -415,7 +420,9 @@ export default function AcquirePage(props: Props) {
               </option>
             ))}
           </select>
-          <span className="badge">{queue.length}</span>
+          <span className={`badge${queue.length ? " accent" : ""}`}>
+            {queue.length ? `${queue.length} 条待下载` : "无待下载"}
+          </span>
           <span className="spacer" />
           {error ? <span className="hint-inline err">{error}</span> : null}
           <button
@@ -455,6 +462,57 @@ export default function AcquirePage(props: Props) {
           <span className="spacer" />
           <span className="muted mono">{percent}%</span>
         </div>
+
+        {queue.length ? (
+          <div className="queue-preview" data-testid="download-queue">
+            <div className="queue-head">
+              <span className="card-title">待下载队列（{queue.length} 条）</span>
+              <span className="queue-hint">
+                已就绪，点击上方「开始下载」启动 Stage-2 自动下载
+              </span>
+              <span className="spacer" />
+              <button className="btn" onClick={() => onClearQueue()}>
+                清空队列
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>DOI</th>
+                    <th>标题</th>
+                    <th className="c-year">年份</th>
+                    <th className="c-act" aria-label="移除" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {queue.map((record, index) => (
+                    <tr key={`${record.doi ?? "row"}-${index}`}>
+                      <td className="mono ellip" title={record.doi ?? ""}>
+                        {record.doi || "—"}
+                      </td>
+                      <td className="ellip" title={record.title ?? record.raw_citation ?? ""}>
+                        {record.title || record.raw_citation || "—"}
+                      </td>
+                      <td className="c-year mono">{record.year ?? "—"}</td>
+                      <td className="c-act">
+                        <button
+                          className="queue-remove"
+                          title="从队列移除"
+                          aria-label={`移除 ${record.doi ?? "该条"}`}
+                          onClick={() => onRemoveQueued(index)}
+                        >
+                          ×
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : null}
+
         <div className="progress">
           <div className="progress-fill" style={{ width: `${Math.min(100, percent)}%` }} />
         </div>

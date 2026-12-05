@@ -1,18 +1,29 @@
-"""V3.0 Polish Pass 4：设置页全比例自适应 + 右下角提醒 + 出版商分组。
+"""V3.0 Polish Pass 4 + Pass 5：设置页自适应、右下角 Fluent 卡片、软换行提醒。
 
-覆盖四块，全部离线、零真实弹窗、零真实窗口、零网络：
+覆盖下列各块，全部离线、零真实弹窗、零真实窗口、零网络：
 
 1. 配置：``ui_stage3_notifications`` 的默认值、旧配置兼容与写回；
 2. 终端：``LITMAN_GUI_MANAGED``、``on_output`` 观察者隔离、attention 事件旁路；
 3. 报告：出版商分层/执行顺序、稳定排序、``publisher_groups`` 与 schema 兼容；
 4. 桥接：``[LM_ATTENTION]`` 解析/冷却/清除、置顶与通知的注入点、四个新路由；
 5. 前端契约：设置页宽度、断点、双栏、帮助两列与提醒条所需的选择器都在。
+
+Pass 5 追加：
+
+6. 窄终端把 ``[LM_ATTENTION]`` 折成多行时仍能拼回一条完整逻辑行；
+7. 右下角是滑入的 Win11 Fluent 卡片（不抢焦点、是/否两颗按钮、25 s 自动收）；
+8. ``reason`` 翻译成一句自然中文问句；
+9. Campus Chrome 档案保留会话 Cookie（``restore_on_startup``）；
+10. 「下载与补齐」页直接展示待下载队列，可单条移除、可清空。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -281,9 +292,9 @@ class AttentionParsing(unittest.TestCase):
 
 
 class TrayNotification(unittest.TestCase):
-    """右下角提醒的三个桌面边界：空白文案、点击目标、脚本里的 P/Invoke。
+    """右下角提醒的桌面边界：空白文案、点击目标、脚本里的 P/Invoke。
 
-    全程不创建进程、不显示托盘图标：``subprocess.Popen`` 与两个 Win32 查询
+    全程不创建进程、不显示卡片：``subprocess.Popen`` 与两个 Win32 查询
     都被替换掉，只检查真正会交给 PowerShell 的那份 env 与脚本正文。
     """
 
@@ -316,8 +327,8 @@ class TrayNotification(unittest.TestCase):
                 focus_chrome=focus_chrome)
         return captured
 
-    def test_an_empty_message_never_reaches_showballoontip(self):
-        # BalloonTipText 为空字符串时 WinForms 直接抛异常，提醒会彻底消失。
+    def test_an_empty_message_still_produces_a_readable_card(self):
+        # 空正文会让卡片只剩一条空白；兜底成一句人话，而不是让提醒消失。
         for blank in ("", "   ", "\x00\x07"):
             captured = self._spawn(focus_chrome=False, message=blank)
             self.assertEqual(captured["env"]["LM_NOTIFY_MESSAGE"],
@@ -326,6 +337,11 @@ class TrayNotification(unittest.TestCase):
     def test_a_long_message_is_still_clipped(self):
         captured = self._spawn(focus_chrome=False, message="问" * 900)
         self.assertEqual(len(captured["env"]["LM_NOTIFY_MESSAGE"]), 400)
+
+    def test_both_buttons_get_their_labels_from_the_environment(self):
+        captured = self._spawn(focus_chrome=False)
+        self.assertEqual(captured["env"]["LM_NOTIFY_YES"], "是（回到页面）")
+        self.assertEqual(captured["env"]["LM_NOTIFY_NO"], "否（稍后）")
 
     def test_clicking_the_toast_targets_the_window_handle(self):
         captured = self._spawn(focus_chrome=True)
@@ -352,28 +368,97 @@ class TrayNotification(unittest.TestCase):
         self.assertEqual(captured["env"]["LM_NOTIFY_HWND"], "")
         self.assertTrue(captured["args"])
 
-    def test_the_script_restores_a_minimised_window_with_win32(self):
-        script = stage3_bridge._NOTIFY_SCRIPT
-        # 目标窗口经环境变量传入，绝不拼进脚本正文。
-        self.assertIn("$env:LM_NOTIFY_HWND", script)
-        self.assertIn("Add-Type -TypeDefinition", script)
-        # 点击后先用 SW_RESTORE(9) 还原，再抬到最前。
-        self.assertIn("ShowWindow($h, 9)", script)
-        self.assertIn("AllowSetForegroundWindow(-1)", script)
-        self.assertIn("BringWindowToTop($h)", script)
-        self.assertIn("SetForegroundWindow($h)", script)
-        # Microsoft.VisualBasic 的 AppActivate 需要额外程序集、也还原不了最小化窗口。
-        self.assertNotIn("Interaction]::AppActivate", script)
-        self.assertNotIn("Add-Type -AssemblyName Microsoft.VisualBasic", script)
-
-    def test_the_script_still_disposes_the_tray_icon(self):
-        script = stage3_bridge._NOTIFY_SCRIPT
-        self.assertIn("$notify.Dispose()", script)
-        self.assertIn("$notify.Visible = $false", script)
-
     def test_the_hwnd_is_passed_as_a_64_bit_handle(self):
         # 64 位 HWND 不保证落在 Int32 范围内，脚本侧必须按 int64 解析。
         self.assertIn("[IntPtr][int64]$env:LM_NOTIFY_HWND", stage3_bridge._NOTIFY_SCRIPT)
+
+
+class NotifyCardScript(unittest.TestCase):
+    """托盘气泡换成了右下角滑入卡片：脚本正文必须满足 Fluent 卡片契约。"""
+
+    def setUp(self) -> None:
+        self.script = stage3_bridge._NOTIFY_SCRIPT
+
+    def test_the_tray_balloon_is_gone_for_good(self):
+        # Win11 专注助手会把气泡压成托盘里一个蓝色感叹号，等于没有提醒。
+        self.assertNotIn("NotifyIcon", self.script)
+        self.assertNotIn("ShowBalloonTip", self.script)
+        self.assertNotIn("BalloonTip", self.script)
+
+    def test_the_card_is_borderless_topmost_and_off_the_taskbar(self):
+        self.assertIn("FormBorderStyle]::None", self.script)
+        self.assertIn("TopMost = $true", self.script)
+        self.assertIn("ShowInTaskbar = $false", self.script)
+        self.assertIn("ClientSize = New-Object System.Drawing.Size(384, 158)", self.script)
+
+    def test_it_never_steals_the_keyboard_focus(self):
+        self.assertIn("ShowWithoutActivation", self.script)
+        # WS_EX_NOACTIVATE / WS_EX_TOOLWINDOW / WS_EX_TOPMOST
+        self.assertIn("0x08000000", self.script)
+        self.assertIn("0x00000080", self.script)
+        self.assertIn("0x00000008", self.script)
+        self.assertIn("protected override CreateParams CreateParams", self.script)
+
+    def test_the_fluent_palette_and_font_are_used(self):
+        self.assertIn("#202020", self.script)
+        self.assertIn("#4CC2FF", self.script)
+        self.assertIn("#0078D4", self.script)
+        self.assertIn("Microsoft YaHei UI", self.script)
+
+    def test_every_piece_of_text_travels_via_the_environment(self):
+        for name in ("LM_NOTIFY_TITLE", "LM_NOTIFY_MESSAGE", "LM_NOTIFY_YES",
+                     "LM_NOTIFY_NO", "LM_NOTIFY_HWND"):
+            self.assertIn("$env:%s" % name, self.script)
+
+    def test_the_yes_button_restores_chrome_then_closes(self):
+        # 点击「是」：先 SW_RESTORE(9) 还原最小化窗口，再抬到最前，再滑出。
+        self.assertIn("[LmNotifyWin]::ShowWindow($h, 9)", self.script)
+        self.assertIn("[LmNotifyWin]::AllowSetForegroundWindow(-1)", self.script)
+        self.assertIn("[LmNotifyWin]::BringWindowToTop($h)", self.script)
+        self.assertIn("[LmNotifyWin]::SetForegroundWindow($h)", self.script)
+        self.assertIn("$script:yes.add_Click({ & $script:bringForward; & $script:dismiss })",
+                      self.script)
+        # Microsoft.VisualBasic 的 AppActivate 需要额外程序集、也还原不了最小化窗口。
+        self.assertNotIn("Interaction]::AppActivate", self.script)
+        self.assertNotIn("Add-Type -AssemblyName Microsoft.VisualBasic", self.script)
+
+    def test_the_no_button_and_a_plain_click_just_dismiss(self):
+        self.assertIn("$script:no.add_Click({ & $script:dismiss })", self.script)
+        self.assertIn("$script:card.add_Click({ & $script:dismiss })", self.script)
+
+    def test_it_slides_in_and_out_then_ends_the_process(self):
+        self.assertIn("$script:slideIn", self.script)
+        self.assertIn("$script:slideOut", self.script)
+        self.assertIn("$script:remaining = 25", self.script)
+        self.assertIn("$script:hover", self.script, "悬停时必须暂停倒计时")
+        self.assertIn("[System.Windows.Forms.Application]::Exit()", self.script)
+        self.assertIn("$script:form.Dispose()", self.script)
+
+    def test_the_script_is_valid_powershell(self):
+        exe = shutil.which("powershell.exe") or shutil.which("powershell")
+        if os.name != "nt" or not exe:  # pragma: no cover - 仅在 Windows 校验
+            self.skipTest("需要 Windows PowerShell 才能做 AST 校验")
+        code = ("$e=$null;$t=$null;"
+                "[void][System.Management.Automation.Language.Parser]::ParseFile("
+                "$env:LM_AST_PATH,[ref]$t,[ref]$e);"
+                "if ($e -and $e.Count -gt 0) {"
+                "  $e | ForEach-Object { Write-Output $_.Message }; exit 1"
+                "};"
+                "Write-Output 'AST_OK'; exit 0")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notify.ps1"
+            # 带 BOM：PowerShell 5.1 的 ParseFile 才不会把中文注释当 ANSI 读。
+            path.write_text(self.script, encoding="utf-8-sig")
+            env = dict(os.environ)
+            env["LM_AST_PATH"] = str(path)
+            try:
+                done = subprocess.run(
+                    [exe, "-NoProfile", "-NonInteractive", "-Command", code],
+                    env=env, capture_output=True, text=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
+                self.skipTest("PowerShell 不可用：%s" % exc)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("AST_OK", done.stdout)
 
 
 class _Recorder:
@@ -418,7 +503,8 @@ class BridgeAttention(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(attention["active"])
         self.assertEqual((attention["publisher"], attention["count"]), ("wiley", 2))
         args, kwargs = self.notifier.calls[0]
-        self.assertIn("wiley", args[0])
+        self.assertIn("Wiley", args[0], "标题用人看得懂的出版商名，不是小写机器名")
+        self.assertIn("人机验证", args[1])
         self.assertTrue(kwargs["focus_chrome"], "提醒必须可点击置顶")
 
     async def test_the_same_publisher_is_cooled_down(self):
@@ -499,7 +585,272 @@ class BridgeAttention(unittest.IsolatedAsyncioTestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 5. 前端契约
+# 6. 窄终端软换行：[LM_ATTENTION] 折成多行仍要能解析
+# --------------------------------------------------------------------------- #
+
+
+class WrappedAttention(unittest.IsolatedAsyncioTestCase):
+    """真实设备截图：60 列宽的右侧终端把一行标记折成了 2–4 行。
+
+    单行匹配会丢掉 ``count`` / ``reason`` / ``message``，只剩一个 publisher。
+    桥接必须把续行拼回一条逻辑行再解析。
+    """
+
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = init_portable_root(Path(self._tmp.name) / "portable").root
+        self.notifier = _Recorder()
+        self.bridge = Stage3Bridge(self.root, notifier=self.notifier)
+
+    async def asyncTearDown(self) -> None:
+        self.notifier.fired.clear()
+        self._tmp.cleanup()
+
+    def _attention(self) -> dict:
+        return self.bridge.attention_snapshot()
+
+    def test_a_line_split_across_two_chunks_is_stitched(self):
+        self.bridge.observe_terminal_output(
+            "tab", "[LM_ATTENTION] publisher=nature,science,unknown\r\n")
+        self.assertFalse(self._attention()["active"], "半个句子不应该先弹一次")
+        self.bridge.observe_terminal_output(
+            "tab", "count=5 reason=login,captcha | nature/science 需要登录\r\n")
+        state = self._attention()
+        self.assertTrue(state["active"])
+        self.assertEqual(state["publisher"], "nature,science,unknown")
+        self.assertEqual(state["count"], 5)
+        self.assertEqual(state["reason"], "login,captcha")
+        self.assertEqual(state["message"], "nature/science 需要登录")
+
+    def test_a_line_split_inside_one_chunk_is_stitched(self):
+        self.bridge.observe_terminal_output(
+            "tab",
+            "[LM_ATTENTION] publisher=wiley\r\n"
+            "count=3 reason=captcha\r\n"
+            "| wiley 有 3 篇卡在验证\r\n")
+        state = self._attention()
+        self.assertEqual((state["count"], state["reason"]), (3, "captcha"))
+        self.assertIn("卡在验证", state["message"])
+
+    def test_a_complete_line_fires_without_a_trailing_newline(self):
+        # 旧行为必须保留：一次输出就是一行完整句子时，不许多等一块。
+        self.bridge.observe_terminal_output(
+            "tab", "[LM_ATTENTION] publisher=acs count=2 reason=login | 需要登录")
+        self.assertTrue(self._attention()["active"])
+        self.assertEqual(self._attention()["count"], 2)
+
+    def test_a_bare_marker_still_raises_the_banner(self):
+        self.bridge.observe_terminal_output("tab", "[LM_ATTENTION]")
+        state = self._attention()
+        self.assertTrue(state["active"])
+        self.assertEqual(state["publisher"], "unknown")
+
+    def test_the_four_line_ceiling_never_swallows_the_alert(self):
+        chunk = (
+            "[LM_ATTENTION] publisher=elsevier\r\n"
+            "count=4\r\n"
+            "reason=terms\r\n"
+            "| 需要确认条款\r\n"
+            "还有一句尾巴不该被吞掉\r\n"
+        )
+        self.bridge.observe_terminal_output("tab", chunk)
+        state = self._attention()
+        self.assertTrue(state["active"], "封顶后必须落地，不能一直等")
+        self.assertEqual(state["count"], 4)
+        self.assertEqual(state["reason"], "terms")
+
+    def test_a_blank_line_closes_the_logical_line(self):
+        self.bridge.observe_terminal_output(
+            "tab", "[LM_ATTENTION] publisher=springer\r\n\ncount=1 reason=login\r\n")
+        self.assertTrue(self._attention()["active"])
+        self.assertEqual(self._attention()["publisher"], "springer")
+
+    def test_a_new_paragraph_marker_stops_the_accumulation(self):
+        self.bridge.observe_terminal_output(
+            "tab",
+            "[LM_ATTENTION] publisher=ieee\r\n"
+            "✓ 已跳过 ieee\r\n"
+            "count=9 reason=captcha\r\n")
+        state = self._attention()
+        self.assertTrue(state["active"])
+        self.assertEqual(state["publisher"], "ieee")
+        self.assertEqual(state["count"], 0, "✓ 之后的内容属于下一段，不能拼进来")
+
+    def test_a_half_written_physical_line_waits_for_its_tail(self):
+        self.bridge.observe_terminal_output(
+            "tab", "[LM_ATTENTION] publisher=oup count=2 reason=lo")
+        self.assertFalse(self._attention()["active"])
+        self.bridge.observe_terminal_output("tab", "gin | 需要机构登录\r\n")
+        state = self._attention()
+        self.assertTrue(state["active"])
+        self.assertEqual((state["count"], state["reason"]), (2, "login"))
+        self.assertEqual(state["message"], "需要机构登录")
+
+    def test_two_markers_in_one_chunk_are_both_parsed(self):
+        self.bridge.observe_terminal_output(
+            "tab",
+            "[LM_ATTENTION] publisher=wiley count=1 reason=captcha | a\r\n"
+            "[LM_ATTENTION] publisher=acs count=2 reason=login | b\r\n")
+        deadline = time.monotonic() + 2.0
+        while len(self.notifier.calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(self.notifier.calls), 2)
+
+
+# --------------------------------------------------------------------------- #
+# 7. reason -> 一句自然中文问句
+# --------------------------------------------------------------------------- #
+
+
+class AttentionQuestion(unittest.IsolatedAsyncioTestCase):
+    def test_captcha_asks_about_the_human_check(self):
+        self.assertEqual(stage3_bridge.attention_question("wiley", "captcha"),
+                         "Wiley 弹出了人机验证，是否回到页面完成验证？")
+
+    def test_login_asks_about_the_institution_login(self):
+        for reason in ("login", "sso", "login,sso"):
+            self.assertEqual(stage3_bridge.attention_question("wiley", reason),
+                             "Wiley 需要机构登录，是否回到页面完成登录？", reason)
+
+    def test_terms_asks_about_the_terms(self):
+        self.assertEqual(stage3_bridge.attention_question("wiley", "terms"),
+                         "Wiley 需要确认使用条款，是否回到页面确认？")
+
+    def test_a_combination_falls_back_to_the_generic_question(self):
+        for reason in ("login,captcha", "captcha,terms", "blocked", "", "unknown"):
+            self.assertEqual(
+                stage3_bridge.attention_question("wiley", reason),
+                "Wiley 需要人工完成登录或人机验证，是否回到页面处理？", reason)
+
+    def test_publisher_tokens_become_human_names(self):
+        self.assertEqual(stage3_bridge.display_publisher("nature,science,unknown"),
+                         "Nature、Science、未知出版商")
+        self.assertEqual(stage3_bridge.display_publisher("taylor_francis"),
+                         "Taylor & Francis")
+        self.assertEqual(stage3_bridge.display_publisher("some_new_press"),
+                         "some_new_press", "不认识的出版商原样显示，不猜")
+        self.assertEqual(stage3_bridge.display_publisher(""), "未知出版商")
+
+    async def test_the_toast_carries_the_question_and_the_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = init_portable_root(Path(tmp) / "portable").root
+            recorder = _Recorder()
+            bridge = Stage3Bridge(root, notifier=recorder)
+            bridge.observe_terminal_output(
+                "tab", "[LM_ATTENTION] publisher=wiley count=3 reason=captcha | 卡住")
+            self.assertTrue(recorder.fired.wait(2.0))
+            title, message = recorder.calls[0][0][:2]
+            self.assertEqual(title, "需要人工处理 · Wiley（3 篇）")
+            self.assertEqual(message, "Wiley 弹出了人机验证，是否回到页面完成验证？")
+            self.assertTrue(recorder.calls[0][1]["focus_chrome"])
+
+
+# --------------------------------------------------------------------------- #
+# 8. Campus Chrome 档案：保留机构会话
+# --------------------------------------------------------------------------- #
+
+
+class ProfileSessionRestore(unittest.TestCase):
+    def test_restore_on_startup_is_forced_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            (profile / "Default").mkdir(parents=True)
+            prefs = profile / "Default" / "Preferences"
+            prefs.write_text(json.dumps({
+                "profile": {"exit_type": "Crashed"},
+                "session": {"restore_on_startup": 0, "startup_urls": ["https://x"]},
+                "download": {"default_directory": "D:/old"},
+            }), encoding="utf-8")
+            written = stage3_bridge.prepare_profile(profile, Path(tmp) / "staging")
+            payload = json.loads(written.read_text(encoding="utf-8"))
+            self.assertEqual(payload["session"]["restore_on_startup"], 1)
+            self.assertEqual(payload["session"]["startup_urls"], ["https://x"],
+                             "会话设置里其它键不得被动")
+            self.assertEqual(payload["profile"]["exit_type"], "Normal")
+            self.assertEqual(Path(payload["download"]["default_directory"]),
+                             Path(tmp) / "staging")
+
+    def test_the_login_credentials_files_are_left_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            default = profile / "Default"
+            default.mkdir(parents=True)
+            cookies = default / "Cookies"
+            login = default / "Login Data"
+            cookies.write_bytes(b"SQLite format 3\x00cookies")
+            login.write_bytes(b"SQLite format 3\x00login")
+            stage3_bridge.prepare_profile(profile, Path(tmp) / "staging")
+            self.assertEqual(cookies.read_bytes(), b"SQLite format 3\x00cookies")
+            self.assertEqual(login.read_bytes(), b"SQLite format 3\x00login")
+
+    def test_the_launch_flags_ask_chrome_to_restore_the_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = stage3_bridge.ChromeLaunchPlan(
+                mode="builtin", port=9333, profile_dir=root / "profile",
+                download_dir=root / "staging", browser=Path("chrome.exe"),
+                family="chrome")
+            captured: dict = {}
+
+            class _FakeProc:
+                pid = 1
+
+            def _fake_popen(args, **kwargs):
+                captured["argv"] = list(args)
+                return _FakeProc()
+
+            with mock.patch.object(stage3_bridge.subprocess, "Popen", _fake_popen):
+                stage3_bridge._default_launch(plan)
+            argv = captured["argv"]
+            self.assertIn("--restore-last-session", argv)
+            self.assertIn("--user-data-dir=%s" % (root / "profile"), argv)
+            # 端口仍是我们自己的调试端口，绝不动 9222。
+            self.assertIn("--remote-debugging-port=9333", argv)
+
+
+# --------------------------------------------------------------------------- #
+# 9. 「下载与补齐」直接展示待下载队列
+# --------------------------------------------------------------------------- #
+
+
+class QueuePreviewContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
+        cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
+        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+
+    def test_the_page_takes_the_two_queue_callbacks(self):
+        self.assertIn("onRemoveQueued: (index: number) => void", self.acquire)
+        self.assertIn("onClearQueue: () => void", self.acquire)
+        self.assertIn("onRemoveQueued={", self.app)
+        self.assertIn("onClearQueue={", self.app)
+
+    def test_the_control_badge_shows_the_pending_count(self):
+        self.assertIn("条待下载", self.acquire)
+        self.assertIn('queue.length ? " accent" : ""', self.acquire)
+
+    def test_the_stage2_card_renders_the_queue_table(self):
+        self.assertIn("待下载队列（", self.acquire)
+        self.assertIn("download-queue", self.acquire)
+        self.assertIn("已就绪，点击上方「开始下载」启动 Stage-2 自动下载", self.acquire)
+        self.assertIn("清空队列", self.acquire)
+        self.assertIn("queue.map(", self.acquire)
+        self.assertIn("record.year", self.acquire)
+
+    def test_a_row_can_be_removed_on_its_own(self):
+        self.assertIn("onClick={() => onRemoveQueued(index)}", self.acquire)
+        self.assertIn("queue-remove", self.acquire)
+
+    def test_the_preview_has_styles_and_scrolls(self):
+        self.assertIn(".queue-preview {", self.css)
+        self.assertIn(".queue-remove {", self.css)
+        start = self.css.index(".queue-preview .table-wrap {")
+        self.assertIn("overflow: auto", self.css[start:start + 160])
+
+
+# --------------------------------------------------------------------------- #
+# 10. 前端契约
 # --------------------------------------------------------------------------- #
 
 

@@ -250,6 +250,11 @@ def prepare_profile(profile_dir: Path, download_dir: Path) -> Path | None:
     # Forced, not defaulted: a profile left behind by a killed Chrome keeps
     # exit_type="Crashed" and greets the user with a restore bubble.
     _section(payload, "profile")["exit_type"] = "Normal"
+    # 机构 SSO（CARSI / 校园统一认证）的登录态活在会话 Cookie 里。Chrome 默认
+    # 不恢复上次会话，关一次窗口就得重新登录一次；打开 restore_on_startup 让
+    # 它把 Cookies / Login Data 一并带回来。只写这一个键，绝不重建或覆盖既有
+    # Cookies、Login Data 文件 —— 那是用户已经登录成功的凭证。
+    _section(payload, "session")["restore_on_startup"] = 1
     try:
         prefs.parent.mkdir(parents=True, exist_ok=True)
         prefs.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -282,6 +287,7 @@ def _default_launch(plan: ChromeLaunchPlan) -> LaunchHandle:
             "--user-data-dir=%s" % plan.profile_dir,
             "--no-first-run",
             "--no-default-browser-check",
+            "--restore-last-session",
             "--disable-features=Translate,MediaRouter",
             "--disable-background-networking",
             "about:blank",
@@ -369,9 +375,32 @@ ATTENTION_MARKER = "[LM_ATTENTION]"
 ATTENTION_COOLDOWN = 15.0
 MAX_NOTIFY_TITLE = 120
 MAX_NOTIFY_MESSAGE = 400
+# 窄终端会把一行 [LM_ATTENTION] 折成多行：最多接 4 段续行就必须落地，
+# 不能因为等一个永远不来的句号而把提醒吞掉。
+ATTENTION_WRAP_LINES = 4
+ATTENTION_PARAGRAPH_MARKS = ("✓", "✔", ">", "•", "→", "…", "——")
+ATTENTION_CARRY_LIMIT = 400
 
 _ATTENTION_LINE = re.compile(r"\[LM_ATTENTION\](?P<body>[^\r\n]*)")
 _ATTENTION_KV = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s|]*)")
+
+
+def _attention_is_complete(line: str) -> bool:
+    """``|`` 之后还有正文，才算一句能交给用户看的话。"""
+    _, separator, tail = (line or "").partition("|")
+    return bool(separator) and bool(tail.strip())
+
+
+def _attention_is_bare(line: str) -> bool:
+    """只有标记、没有任何键值：伙伴脚本的最小输出，也照样弹提醒。"""
+    body = (line or "").split(ATTENTION_MARKER, 1)[-1]
+    return "=" not in body and "|" not in body
+
+
+def _attention_breaks_paragraph(line: str) -> bool:
+    """空行或 TUI 的段落符号表示上一条逻辑行已经结束。"""
+    stripped = (line or "").strip()
+    return not stripped or stripped.startswith(ATTENTION_PARAGRAPH_MARKS)
 
 
 def _clip(text, limit: int) -> str:
@@ -530,77 +559,253 @@ def _default_focus_chrome(port: int, profile_dir=None) -> dict:
 _NOTIFY_SCRIPT = r"""
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+
 $script:hwnd = [IntPtr]::Zero
 if ($env:LM_NOTIFY_HWND) {
   # int64：HWND 在 64 位上不保证落在 Int32 范围里。
   try { $script:hwnd = [IntPtr][int64]$env:LM_NOTIFY_HWND } catch { $script:hwnd = [IntPtr]::Zero }
 }
-# 只有真的存在目标窗口时才编译 P/Invoke，避免每次弹提醒都白付一次编译成本。
+
+# 一次编译两件事：Win32 的还原窗口入口，以及一个不抢键盘焦点的窗体基类。
+# ShowWithoutActivation + WS_EX_NOACTIVATE(0x08000000)：卡片滑入时键盘焦点留在
+# 用户正在敲的地方；WS_EX_TOOLWINDOW(0x00000080)：不占 Alt-Tab；
+# WS_EX_TOPMOST(0x00000008)：浮在普通窗口之上。
 # 不用 Microsoft.VisualBasic 的 AppActivate：它无法还原最小化的窗口。
-if ($script:hwnd -ne [IntPtr]::Zero) {
-  try {
-    Add-Type -TypeDefinition @'
+Add-Type -TypeDefinition @'
 using System;
+using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
 public static class LmNotifyWin {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
 }
-'@
+
+public class LmToastForm : Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008;
+            return cp;
+        }
+    }
+}
+'@ -ReferencedAssemblies System.Windows.Forms, System.Drawing
+
+# 所有文案与窗口句柄都走环境变量：出版商名是数据，不是代码。
+$script:title = $env:LM_NOTIFY_TITLE
+if (-not $script:title) { $script:title = "LiteratureManager" }
+$script:body = $env:LM_NOTIFY_MESSAGE
+if (-not $script:body) { $script:body = "Open LiteratureManager for details." }
+$script:yesText = $env:LM_NOTIFY_YES
+if (-not $script:yesText) { $script:yesText = "Yes" }
+$script:noText = $env:LM_NOTIFY_NO
+if (-not $script:noText) { $script:noText = "No" }
+
+$script:ink = [System.Drawing.ColorTranslator]::FromHtml("#202020")
+$script:accent = [System.Drawing.ColorTranslator]::FromHtml("#4CC2FF")
+$script:primary = [System.Drawing.ColorTranslator]::FromHtml("#0078D4")
+$script:muted = [System.Drawing.ColorTranslator]::FromHtml("#C8C8C8")
+$script:edge = [System.Drawing.ColorTranslator]::FromHtml("#3A3A3A")
+
+$script:form = New-Object LmToastForm
+$script:form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$script:form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$script:form.TopMost = $true
+$script:form.ShowInTaskbar = $false
+$script:form.BackColor = $script:ink
+$script:form.ClientSize = New-Object System.Drawing.Size(384, 158)
+$script:form.Text = "LiteratureManager"
+
+$script:card = New-Object System.Windows.Forms.Panel
+$script:card.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:card.BackColor = $script:ink
+$script:card.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:form.Controls.Add($script:card)
+
+$script:bar = New-Object System.Windows.Forms.Panel
+$script:bar.Dock = [System.Windows.Forms.DockStyle]::Top
+$script:bar.Height = 3
+$script:bar.BackColor = $script:accent
+$script:card.Controls.Add($script:bar)
+
+$script:titleLabel = New-Object System.Windows.Forms.Label
+$script:titleLabel.AutoSize = $false
+$script:titleLabel.Location = New-Object System.Drawing.Point(18, 18)
+$script:titleLabel.Size = New-Object System.Drawing.Size(348, 24)
+$script:titleLabel.BackColor = [System.Drawing.Color]::Transparent
+$script:titleLabel.ForeColor = [System.Drawing.Color]::White
+$script:titleLabel.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10.5, [System.Drawing.FontStyle]::Bold)
+$script:titleLabel.Text = $script:title
+$script:titleLabel.AutoEllipsis = $true
+$script:card.Controls.Add($script:titleLabel)
+
+$script:msgLabel = New-Object System.Windows.Forms.Label
+$script:msgLabel.AutoSize = $false
+$script:msgLabel.Location = New-Object System.Drawing.Point(18, 46)
+$script:msgLabel.Size = New-Object System.Drawing.Size(348, 54)
+$script:msgLabel.BackColor = [System.Drawing.Color]::Transparent
+$script:msgLabel.ForeColor = $script:muted
+$script:msgLabel.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
+$script:msgLabel.Text = $script:body
+$script:card.Controls.Add($script:msgLabel)
+
+$script:yes = New-Object System.Windows.Forms.Button
+$script:yes.Text = $script:yesText
+$script:yes.Location = New-Object System.Drawing.Point(232, 108)
+$script:yes.Size = New-Object System.Drawing.Size(134, 32)
+$script:yes.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$script:yes.FlatAppearance.BorderSize = 0
+$script:yes.BackColor = $script:primary
+$script:yes.ForeColor = [System.Drawing.Color]::White
+$script:yes.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
+$script:yes.Cursor = [System.Windows.Forms.Cursors]::Hand
+$script:card.Controls.Add($script:yes)
+
+$script:no = New-Object System.Windows.Forms.Button
+$script:no.Text = $script:noText
+$script:no.Location = New-Object System.Drawing.Point(128, 108)
+$script:no.Size = New-Object System.Drawing.Size(96, 32)
+$script:no.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$script:no.FlatAppearance.BorderSize = 0
+$script:no.BackColor = $script:edge
+$script:no.ForeColor = $script:muted
+$script:no.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
+$script:no.Cursor = [System.Windows.Forms.Cursors]::Hand
+$script:card.Controls.Add($script:no)
+
+$script:area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$script:targetX = $script:area.Right - $script:form.Width - 16
+$script:targetY = $script:area.Bottom - $script:form.Height - 16
+$script:startX = $script:area.Right + 8
+$script:form.Location = New-Object System.Drawing.Point($script:startX, $script:targetY)
+
+$script:closing = $false
+$script:hover = $false
+$script:remaining = 25
+$script:frame = 0
+$script:outFrame = 0
+
+$script:bringForward = {
+  $h = $script:hwnd
+  if ($h -eq [IntPtr]::Zero) { return }
+  try {
+    [LmNotifyWin]::ShowWindow($h, 9) | Out-Null
+    [LmNotifyWin]::AllowSetForegroundWindow(-1) | Out-Null
+    [LmNotifyWin]::BringWindowToTop($h) | Out-Null
+    [LmNotifyWin]::SetForegroundWindow($h) | Out-Null
   } catch { }
 }
-$notify = New-Object System.Windows.Forms.NotifyIcon
-$notify.Icon = [System.Drawing.SystemIcons]::Information
-$notify.BalloonTipTitle = $env:LM_NOTIFY_TITLE
-$notify.BalloonTipText = $env:LM_NOTIFY_MESSAGE
-$notify.Visible = $true
-$script:clicked = $false
-$notify.add_BalloonTipClicked({
-  $script:clicked = $true
-  $h = $script:hwnd
-  if ($h -ne [IntPtr]::Zero -and ('LmNotifyWin' -as [type])) {
-    try {
-      [LmNotifyWin]::ShowWindow($h, 9) | Out-Null
-      [LmNotifyWin]::AllowSetForegroundWindow(-1) | Out-Null
-      [LmNotifyWin]::BringWindowToTop($h) | Out-Null
-      [LmNotifyWin]::SetForegroundWindow($h) | Out-Null
-    } catch { }
+
+$script:countdown = New-Object System.Windows.Forms.Timer
+$script:countdown.Interval = 1000
+$script:countdown.add_Tick({
+  if ($script:hover) { return }
+  $script:remaining--
+  if ($script:remaining -le 0) { & $script:dismiss }
+})
+
+$script:slideOut = New-Object System.Windows.Forms.Timer
+$script:slideOut.Interval = 15
+$script:slideOut.add_Tick({
+  $script:countdown.Stop()
+  $script:outFrame++
+  $p = [Math]::Min(1.0, $script:outFrame / 12.0)
+  $x = [int]($script:targetX + ($script:startX - $script:targetX) * ($p * $p))
+  $script:form.Location = New-Object System.Drawing.Point($x, $script:targetY)
+  if ($p -ge 1.0) {
+    $script:slideOut.Stop()
+    $script:form.Hide()
+    [System.Windows.Forms.Application]::Exit()
   }
 })
-$notify.ShowBalloonTip(8000)
-$deadline = (Get-Date).AddSeconds(12)
-while (-not $script:clicked -and (Get-Date) -lt $deadline) {
-  [System.Windows.Forms.Application]::DoEvents()
-  Start-Sleep -Milliseconds 200
+
+$script:dismiss = {
+  if ($script:closing) { return }
+  $script:closing = $true
+  $script:slideIn.Stop()
+  $script:countdown.Stop()
+  $script:slideOut.Start()
 }
-$notify.Visible = $false
-$notify.Dispose()
+
+$script:slideIn = New-Object System.Windows.Forms.Timer
+$script:slideIn.Interval = 15
+$script:slideIn.add_Tick({
+  $script:frame++
+  $p = [Math]::Min(1.0, $script:frame / 15.0)
+  $eased = 1.0 - [Math]::Pow(1.0 - $p, 3.0)
+  $x = [int]($script:startX + ($script:targetX - $script:startX) * $eased)
+  $script:form.Location = New-Object System.Drawing.Point($x, $script:targetY)
+  if ($p -ge 1.0) {
+    $script:slideIn.Stop()
+    if (-not $script:closing) { $script:countdown.Start() }
+  }
+})
+
+$script:yes.add_Click({ & $script:bringForward; & $script:dismiss })
+$script:no.add_Click({ & $script:dismiss })
+$script:form.add_Click({ & $script:dismiss })
+$script:titleLabel.add_Click({ & $script:dismiss })
+$script:msgLabel.add_Click({ & $script:dismiss })
+$script:bar.add_Click({ & $script:dismiss })
+$script:card.add_Click({ & $script:dismiss })
+
+# 鼠标停在卡片里就不倒计时：正在读的时候不该被抢走。
+$script:hoverOn = { $script:hover = $true }
+$script:hoverOff = { $script:hover = $false }
+$script:watchHover = {
+  param($node)
+  $node.add_MouseEnter($script:hoverOn)
+  $node.add_MouseLeave($script:hoverOff)
+  foreach ($kid in $node.Controls) { & $script:watchHover $kid }
+}
+& $script:watchHover $script:form
+
+$script:form.Show()
+$script:form.BringToFront()
+$script:slideIn.Start()
+[System.Windows.Forms.Application]::Run($script:form)
+
+$script:slideIn.Stop()
+$script:countdown.Stop()
+$script:slideOut.Stop()
+$script:form.Dispose()
 """
 
 
 def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None,
                     focus_chrome: bool = False):
-    """Fire-and-forget toast in the notification area; never blocks the caller.
+    """Fire-and-forget Win11 Fluent card in the bottom-right corner.
+
+    The tray balloon is gone on purpose: under Windows 11 Focus Assist and the
+    hidden-icon tray it collapsed to an anonymous blue "!" users never noticed.
+    This helper instead shows a borderless topmost card that slides in from the
+    right edge in ~220 ms, never takes the keyboard focus, and slides out again
+    on click, on "no", or after 25 s.
 
     The text travels as **environment variables**, never interpolated into the
-    PowerShell source: a publisher name is data, not code. The helper waits at
-    most 12 s and always disposes the tray icon, so a failed click cannot leave
-    a ghost icon behind.
+    PowerShell source: a publisher name is data, not code. The child process
+    owns exactly one window and exits when that window is gone, so a failure can
+    leave neither a tray icon nor a zombie process behind.
 
     When ``focus_chrome`` is set we resolve the *window handle* up front (same
     port -> PID -> main window chain the explicit "bring Chrome forward" button
-    uses) and hand it over as ``LM_NOTIFY_HWND``. Clicking then restores and
-    raises that exact window, including a minimised one.
+    uses) and hand it over as ``LM_NOTIFY_HWND``. The primary button then
+    restores and raises that exact window, including a minimised one.
     """
     if os.name != "nt":
         return None
     exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     env = dict(os.environ)
     env["LM_NOTIFY_TITLE"] = _clip(title, MAX_NOTIFY_TITLE) or "LiteratureManager"
-    # 空字符串会让 ShowBalloonTip 直接抛异常，必须兜底成一句人话。
+    # 空正文会让卡片只剩一条空白，必须兜底成一句人话。
     env["LM_NOTIFY_MESSAGE"] = _clip(message, MAX_NOTIFY_MESSAGE) or "请查看 LiteratureManager"
+    env["LM_NOTIFY_YES"] = "是（回到页面）"
+    env["LM_NOTIFY_NO"] = "否（稍后）"
     env["LM_NOTIFY_PID"] = ""
     env["LM_NOTIFY_HWND"] = ""
     if focus_chrome and port:
@@ -622,10 +827,66 @@ def _default_notify(title: str, message: str, *, port: int = 0, profile_dir=None
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# -- attention -> 人话 ------------------------------------------------------- #
+
+# Stage-3 报的是机器名（wiley、taylor_francis…），卡片上写给人看要体面一点。
+PUBLISHER_DISPLAY = {
+    "wiley": "Wiley",
+    "elsevier": "Elsevier",
+    "nature": "Nature",
+    "science": "Science",
+    "springer": "Springer",
+    "acs": "ACS",
+    "taylor_francis": "Taylor & Francis",
+    "pnas": "PNAS",
+    "ieee": "IEEE",
+    "acm": "ACM",
+    "aps": "APS",
+    "rsc": "RSC",
+    "oup": "Oxford Academic",
+    "cup": "Cambridge Core",
+    "sage": "Sage",
+    "iop": "IOP",
+    "jstor": "JSTOR",
+    "unknown": "未知出版商",
+}
+
+_CAPTCHA_REASONS = {"captcha"}
+_LOGIN_REASONS = {"login", "sso"}
+_TERMS_REASONS = {"terms"}
+
+
+def display_publisher(raw) -> str:
+    """``nature,science,unknown`` -> ``Nature、Science、未知出版商``."""
+    names = [part.strip() for part in str(raw or "").split(",") if part.strip()]
+    if not names:
+        return PUBLISHER_DISPLAY["unknown"]
+    return "、".join(PUBLISHER_DISPLAY.get(name.casefold(), name) for name in names)
+
+
+def attention_question(publisher, reason) -> str:
+    """Turn ``reason=login,captcha`` into one natural Chinese question.
+
+    The four branches mirror the only things Stage-3 ever asks a human to do:
+    clear a captcha, sign in through the institution, accept terms, or a mix
+    that we cannot name more precisely.
+    """
+    who = display_publisher(publisher)
+    tokens = {token.strip().casefold() for token in str(reason or "").split(",")
+              if token.strip()}
+    core = tokens & (_CAPTCHA_REASONS | _LOGIN_REASONS | _TERMS_REASONS)
+    if core == _CAPTCHA_REASONS:
+        return "%s 弹出了人机验证，是否回到页面完成验证？" % who
+    if core and core <= _LOGIN_REASONS:
+        return "%s 需要机构登录，是否回到页面完成登录？" % who
+    if core == _TERMS_REASONS:
+        return "%s 需要确认使用条款，是否回到页面确认？" % who
+    return "%s 需要人工完成登录或人机验证，是否回到页面处理？" % who
+
+
 # --------------------------------------------------------------------------- #
 # database helpers (always run off the event loop, always short-lived)
 # --------------------------------------------------------------------------- #
-
 
 def _config_for(root: Path) -> PortableConfig:
     paths = init_portable_root(root)
@@ -693,6 +954,10 @@ class Stage3Bridge:
         self._attention: dict | None = None
         self._attention_seen: dict[tuple[str, str], float] = {}
         self._attention_lock = threading.Lock()
+        # 窄终端把一行折成多段：正在攒的那条逻辑行，以及上一块没写完的半行。
+        self._attention_pending: dict[str, list[str]] = {}
+        self._attention_carry: dict[str, str] = {}
+        self._attention_wrap_lock = threading.Lock()
 
     # -- shared state ------------------------------------------------------
 
@@ -760,13 +1025,84 @@ class Stage3Bridge:
         return self.attention_snapshot()
 
     def observe_terminal_output(self, sid: str, chunk: str) -> None:
-        """Terminal hook: pick ``[LM_ATTENTION]`` lines out of a live Stage-3 run."""
-        if not chunk or ATTENTION_MARKER not in chunk:
+        """Terminal hook: pick ``[LM_ATTENTION]`` lines out of a live Stage-3 run.
+
+        The real-device bug this fixes: a 60-column right-hand terminal wraps
+
+            [LM_ATTENTION] publisher=nature,science,unknown
+            count=5 reason=login,captcha | …
+
+        into several physical lines, so a single-line match lost ``count``,
+        ``reason`` and the message. A marker line that is not yet a finished
+        sentence is therefore buffered together with its continuation lines and
+        only parsed once it has a ``|`` plus a body, or when a blank line, a new
+        TUI paragraph, or the 4-line ceiling says "that was all of it".
+        """
+        if not chunk:
             return
-        for line in strip_ansi(chunk).splitlines():
-            parsed = parse_attention_line(line)
+        text = strip_ansi(chunk)
+        with self._attention_wrap_lock:
+            waiting = self._attention_pending.get(sid)
+            if (ATTENTION_MARKER not in text and not waiting
+                    and not self._attention_carry.get(sid)):
+                return
+            combined = self._attention_carry.pop(sid, "") + text
+            lines = combined.split("\n")
+            if lines and lines[-1] == "":
+                # 末尾那个空串只是这一块结尾的换行，不是空行，不能当段落结束。
+                lines.pop()
+            tail = ""
+            if not combined.endswith("\n"):
+                tail = lines.pop() if lines else ""
+                # 已经写完的一行（有 | 且有正文，或只有裸标记）不该等下一块。
+                probe = " ".join((waiting or []) + ([tail.strip()] if tail.strip() else []))
+                if tail and (_attention_is_complete(probe)
+                             or (not waiting and _attention_is_bare(tail))):
+                    lines.append(tail)
+                    tail = ""
+                elif len(tail) > ATTENTION_CARRY_LIMIT:  # pragma: no cover - 防御性
+                    tail = tail[-ATTENTION_CARRY_LIMIT:]
+            if tail:
+                self._attention_carry[sid] = tail
+
+            buffered: list[str] = list(waiting or [])
+            flushed: list[dict] = []
+            for raw in lines:
+                line = raw.rstrip("\r")
+                if buffered:
+                    if _attention_breaks_paragraph(line):
+                        flushed.append(self._finish_attention(sid, buffered))
+                        buffered = []
+                        if not line.strip():
+                            continue
+                    else:
+                        buffered.append(line.strip())
+                        if (len(buffered) >= ATTENTION_WRAP_LINES
+                                or _attention_is_complete(" ".join(buffered))):
+                            flushed.append(self._finish_attention(sid, buffered))
+                            buffered = []
+                        continue
+                if ATTENTION_MARKER not in line:
+                    continue
+                if _attention_is_complete(line) or _attention_is_bare(line):
+                    flushed.append(self._finish_attention(sid, [line.strip()]))
+                else:
+                    buffered = [line.strip()]
+            if buffered and _attention_is_complete(" ".join(buffered)):
+                flushed.append(self._finish_attention(sid, buffered))
+                buffered = []
+            if buffered:
+                self._attention_pending[sid] = buffered
+            else:
+                self._attention_pending.pop(sid, None)
+        for parsed in flushed:
             if parsed is not None:
                 self._note_attention(parsed, sid)
+
+    def _finish_attention(self, sid: str, buffered: list[str]) -> dict | None:
+        """Join the wrapped pieces back into one logical line and parse it."""
+        self._attention_pending.pop(sid, None)
+        return parse_attention_line(" ".join(part for part in buffered if part))
 
     def _note_attention(self, parsed: dict, sid: str) -> bool:
         key = (parsed["publisher"], parsed["reason"])
@@ -811,10 +1147,11 @@ class Stage3Bridge:
             port, profile_dir = 0, ""
         publisher = state.get("publisher") or "unknown"
         count = int(state.get("count") or 0)
-        title = "需要人工处理 · %s" % publisher
-        message = ("%d 篇需要人工处理（%s）%s"
-                   % (count, state.get("reason") or "unknown",
-                      ("\n" + state["message"]) if state.get("message") else ""))
+        who = display_publisher(publisher)
+        title = "需要人工处理 · %s" % who
+        if count > 0:
+            title = "需要人工处理 · %s（%d 篇）" % (who, count)
+        message = attention_question(publisher, state.get("reason"))
 
         def _run() -> None:
             try:

@@ -172,9 +172,9 @@ export default function SettingsShell(props: Props) {
     setNotifyStatus("");
     try {
       await api.post("/api/stage3/notify", {
-        title: "LiteratureManager",
-        message: "需要人工处理时，会像这样在右下角提醒你；点一下可置顶 Chrome。",
-        kind: "info",
+        title: "需要人工处理 · Wiley（测试）",
+        message: "Wiley 弹出了人机验证，是否回到页面完成验证？",
+        kind: "human_action",
       });
       setNotifyStatus("已发送，请看右下角");
     } catch {

@@ -107,6 +107,14 @@ def _default_execute(db, paths, config, library_id, records, **kwargs):
     return execute_bib_records(db, paths, config, library_id, records, **kwargs)
 
 
+def _default_lookup_doi(doi: str, *, config: PortableConfig | None = None) -> dict:
+    """按 DOI 取权威书目：Crossref 优先、OpenAlex 兜底（与 Stage-1 同一条路）。"""
+    from litman.pipeline.orchestrator import _metadata_from_registry
+
+    proxy_url = getattr(config, "proxy_url", None) if config is not None else None
+    return _metadata_from_registry(doi, proxy_url=proxy_url)
+
+
 def _default_open_db(portable_root: Path):
     from litman.db import Database
 
@@ -160,12 +168,15 @@ class PipelineManager:
     """Owns the single in-flight Stage-2 run and its live progress snapshot."""
 
     def __init__(self, portable_root: Path | str, *, config: PortableConfig | None = None,
-                 discover_fn=None, execute_fn=None, open_db_fn=None) -> None:
+                 discover_fn=None, execute_fn=None, open_db_fn=None,
+                 lookup_doi_fn=None) -> None:
         self.root = Path(portable_root).expanduser().resolve()
         self.config = config or PortableConfig()
         self._discover_fn = discover_fn or _default_discover
         self._execute_fn = execute_fn or _default_execute
         self._open_db_fn = open_db_fn or _default_open_db
+        self._lookup_doi_fn = lookup_doi_fn or (
+            lambda doi: _default_lookup_doi(doi, config=self.config))
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -197,6 +208,39 @@ class PipelineManager:
         return self._discover_fn(input_path, paths=paths, config=self.config,
                                  use_grobid=bool(use_grobid), use_llm=bool(use_llm),
                                  offline=bool(offline))
+
+    # -- single-DOI lookup (no DB, no lock) --------------------------------
+
+    def lookup_doi(self, doi: str) -> dict:
+        """给一条人工核实用：只查注册接口，绝不写库、绝不下载。
+
+        返回值只保留前端实际要显示的切片；``found`` 完全由"注册接口给没给标题
+        或作者"决定，绝不编造任何字段（ADR-0002）。
+        """
+        metadata = self._lookup_doi_fn(doi) or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        title = str(metadata.get("title") or "").strip()
+        authors = [str(name).strip() for name in (metadata.get("authors") or [])
+                   if str(name).strip()]
+        year = metadata.get("year")
+        found = bool(title or authors)
+        return {
+            "ok": True,
+            "doi": doi,
+            "found": found,
+            "metadata": {
+                "title": title,
+                "first_author_family": str(
+                    metadata.get("first_author_family") or "").strip(),
+                "authors": authors,
+                "year": year if isinstance(year, int) else None,
+                "journal": str(metadata.get("journal") or "").strip(),
+                "volume": str(metadata.get("volume") or "").strip(),
+                "pages": str(metadata.get("pages") or "").strip(),
+                "kind": str(metadata.get("kind") or "").strip(),
+            },
+        }
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -617,6 +661,33 @@ async def _discover(request: web.Request) -> web.Response:
             _drop(staged, manager.root)
 
 
+async def _lookup_doi(request: web.Request) -> web.Response:
+    """``POST /api/discover/lookup-doi`` —— 人工核实时按 DOI 重查书目。
+
+    只读注册接口：不写库、不下载、不排队，因此和 ``/api/discover`` 一样不受
+    Stage-2 的 DB 锁影响。非法 DOI 一律 400 ``E_BAD_DOI``，前端不该靠猜。
+    """
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    from litman.pipeline.orchestrator import doi_of_line
+
+    raw = payload.get("doi")
+    doi = doi_of_line(raw) if isinstance(raw, str) else None
+    if not doi:
+        return _json({"ok": False, "error": "E_BAD_DOI",
+                      "detail": str(raw or "")[:160]}, 400)
+    try:
+        result = await asyncio.to_thread(manager.lookup_doi, doi)
+    except Exception as exc:  # noqa: BLE001 - 网络异常不该拖垮整个 UI
+        return _json({"ok": False, "error": "E_LOOKUP_FAILED",
+                      "detail": "%s: %s" % (type(exc).__name__, exc)}, 502)
+    return _json(result)
+
+
 async def _libraries(request: web.Request) -> web.Response:
     """Library list, released immediately; a busy DB degrades instead of hanging."""
     manager: PipelineManager = request.app[PIPELINE]
@@ -724,6 +795,7 @@ def add_routes(app: web.Application, manager: PipelineManager,
     app[GUARD_KEY] = guard
     router = app.router
     router.add_post("/api/discover", _discover)
+    router.add_post("/api/discover/lookup-doi", _lookup_doi)
     router.add_get("/api/libraries", _libraries)
     router.add_post("/api/pipeline/start", _pipeline_start)
     router.add_post("/api/pipeline/stop", _pipeline_stop)

@@ -119,6 +119,25 @@ export interface DiscoverPayload {
   warnings: string[];
 }
 
+/** 单条 DOI 的注册接口查询结果（`POST /api/discover/lookup-doi`）。 */
+export interface LookupMetadata {
+  title: string;
+  first_author_family: string;
+  authors: string[];
+  year: number | null;
+  journal: string;
+  volume: string;
+  pages: string;
+  kind: string;
+}
+
+export interface LookupPayload {
+  ok: boolean;
+  doi: string;
+  found: boolean;
+  metadata: LookupMetadata;
+}
+
 export interface LibraryEntry {
   id: string;
   name: string;
@@ -420,6 +439,16 @@ export interface Stage3ExportPayload {
   staging_dir: string;
   staging_pdf_count: number;
   manifest_path: string;
+}
+
+/** `POST /api/stage3/resume`：人工验证完验证码/登录后，第二轮的提示词。 */
+export interface Stage3ResumePayload {
+  ok: boolean;
+  prompt: string;
+  manifest_path: string;
+  staging_dir: string;
+  chrome_running: boolean;
+  port: number;
 }
 
 export interface Stage3ImportPayload {

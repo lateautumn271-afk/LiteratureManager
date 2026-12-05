@@ -41,6 +41,121 @@ class KeepAliveError(RuntimeError):
     """池层面的终态错误（重定向过多等）。"""
 
 
+# ---- 重定向作用域的 Cookie 传播 ------------------------------------------ #
+# 为什么需要：SpringerLink 在校园网里对 ``/content/pdf/<doi>.pdf`` 会先 302 到
+# 同主机的一个"设置会话"地址，再用 ``Set-Cookie`` 换来回 ``200 application/pdf``；
+# 不带 Cookie 则被踢到 ``?error=cookies_not_supported``。但跨主机重定向一律剥
+# Cookie 的规则不能放——所以按"同站"判定，且 Cookie 只在**单次请求内**存活。
+#
+# 这些是常见的两段公共后缀：``a.co.uk`` 与 ``b.co.uk`` 不是同站，必须当成第三方。
+_PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "sch.uk",
+    "com.au", "net.au", "org.au", "edu.au",
+    "co.jp", "ac.jp", "or.jp", "ne.jp",
+    "co.nz", "org.nz", "ac.nz",
+    "com.cn", "edu.cn", "org.cn", "net.cn", "gov.cn",
+    "com.br", "com.mx", "com.ar", "com.tw", "com.hk", "com.sg",
+    "co.kr", "ac.kr", "co.za", "com.tr", "com.ua", "co.il", "com.ru",
+})
+
+
+def registrable_suffix(host: str) -> str:
+    """取可注册的两段后缀：``link.springer.com`` → ``springer.com``。"""
+    labels = [part for part in str(host or "").casefold().strip(".").split(".") if part]
+    if len(labels) < 2:
+        return ""
+    return ".".join(labels[-2:])
+
+
+def same_site_hosts(from_host: str, to_host: str) -> bool:
+    """两个主机是否属于同一"站"（同主机，或共享非公共后缀的两段域名）。"""
+    left, right = str(from_host or "").casefold(), str(to_host or "").casefold()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    suffix = registrable_suffix(left)
+    if not suffix or suffix != registrable_suffix(right):
+        return False
+    return suffix not in _PUBLIC_SUFFIXES
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    host, domain = str(host or "").casefold(), str(domain or "").casefold().lstrip(".")
+    if not host or not domain:
+        return False
+    return host == domain or host.endswith("." + domain)
+
+
+def _parse_set_cookie(raw_value: str) -> tuple | None:
+    """``name=value; Path=/; Domain=.springer.com`` → ``(name, value, domain)``。"""
+    head, _, attributes = str(raw_value or "").partition(";")
+    name, separator, value = head.partition("=")
+    name = name.strip()
+    if not separator or not name:
+        return None
+    domain = ""
+    expired = False
+    for attribute in attributes.split(";"):
+        key, _, attribute_value = attribute.partition("=")
+        key = key.strip().casefold()
+        if key == "domain":
+            domain = attribute_value.strip().lstrip(".").casefold()
+        elif key == "max-age" and attribute_value.strip() == "0":
+            expired = True
+    if expired:
+        return None
+    return name, value.strip(), domain
+
+
+def cookies_for_target(raw_headers, *, from_host: str, to_host: str) -> str:
+    """本跳 ``Set-Cookie`` 里属于目标域的 Cookie，拼成 ``Cookie`` 头的值。
+
+    目标与来源同主机时，host-only Cookie（没有 ``Domain`` 属性）也带上；换成同站
+    的兄弟主机（``link.springer.com`` → ``idp.springer.com``）时只带显式声明了
+    ``Domain`` 且匹配目标域的，绝不把 host-only Cookie 送给别的 host。
+    """
+    pairs: list[str] = []
+    seen: set[str] = set()
+    same_host = str(from_host or "").casefold() == str(to_host or "").casefold()
+    for key, value in raw_headers or ():
+        if str(key).casefold() != "set-cookie":
+            continue
+        parsed = _parse_set_cookie(value)
+        if parsed is None:
+            continue
+        name, cookie_value, domain = parsed
+        folded = name.casefold()
+        if folded in seen:
+            continue
+        if domain:
+            if not _host_matches(to_host, domain):
+                continue
+        elif not same_host:
+            continue
+        seen.add(folded)
+        pairs.append("%s=%s" % (name, cookie_value))
+    return "; ".join(pairs)
+
+
+def _carry_cookies(headers: dict, raw_headers, *, from_host: str, to_host: str) -> dict:
+    """把同站 Cookie 合并进下一跳请求头；非同站原样返回（Cookie 已被剥离）。"""
+    if not same_site_hosts(from_host, to_host):
+        return headers
+    carried = cookies_for_target(raw_headers, from_host=from_host, to_host=to_host)
+    if not carried:
+        return headers
+    existing = ""
+    for key, value in headers.items():
+        if str(key).casefold() == "cookie":
+            existing = str(value)
+            break
+    merged = {key: value for key, value in headers.items()
+              if str(key).casefold() != "cookie"}
+    merged["Cookie"] = ("%s; %s" % (existing, carried)) if existing else carried
+    return merged
+
+
 def _recoverable_errors() -> tuple:
     errors = [http.client.RemoteDisconnected, http.client.BadStatusLine,
               BrokenPipeError, ConnectionResetError, ConnectionAbortedError]
@@ -146,7 +261,9 @@ class KeepAlivePool:
         merged.update({str(k): str(v) for k, v in (headers or {}).items()})
         current = url
         for _hop in range(MAX_REDIRECTS + 1):
-            status, resp_headers, body = self._request_once(current, merged, timeout, max_bytes)
+            raw_headers: list = []
+            status, resp_headers, body = self._request_once(
+                current, merged, timeout, max_bytes, raw_headers)
             location = resp_headers.get("location") or ""
             if status in _REDIRECT_CODES and location:
                 target = urllib.parse.urljoin(current, location)
@@ -155,13 +272,17 @@ class KeepAlivePool:
                 if (new_scheme, new_host, new_port) != (old_scheme, old_host, old_port):
                     merged = {k: v for k, v in merged.items()
                               if k.lower() not in SENSITIVE_REDIRECT_HEADERS}
+                # 同站重定向把本跳 Set-Cookie 带过去（单次请求作用域）；
+                # 非同站时上面的剥离已经生效，这里不会再写回任何 Cookie。
+                merged = _carry_cookies(merged, raw_headers,
+                                        from_host=old_host, to_host=new_host)
                 current = target
                 continue
             return status, resp_headers, body
         raise KeepAliveError("重定向超过 %d 次：%s" % (MAX_REDIRECTS, url))
 
     def _request_once(self, url: str, headers: dict, timeout: float,
-                      max_bytes: int | None) -> tuple:
+                      max_bytes: int | None, raw_headers: list | None = None) -> tuple:
         parts, scheme, host, port = _split(url)
         if scheme not in ("http", "https"):
             raise KeepAliveError("只支持 http/https：%s" % url)
@@ -185,7 +306,12 @@ class KeepAlivePool:
                 conn.request("GET", request_target, headers=headers)
                 response = conn.getresponse()
                 body = response.read(max_bytes) if max_bytes else response.read()
-                resp_headers = {k.casefold(): v for k, v in response.getheaders()}
+                raw_list = response.getheaders()
+                if raw_headers is not None:
+                    # 原始头列表必须保留重复项：``dict`` 合并会把多条 Set-Cookie
+                    # 压成一条，Cookie 传播就只剩最后一个。
+                    raw_headers.extend(raw_list)
+                resp_headers = {k.casefold(): v for k, v in raw_list}
                 # `read(max_bytes)` 只取前 max_bytes：正文没读完就还池，剩余字节会
                 # 被下一次请求当成"响应头"读走，整条连接从此错位（假 BadStatusLine /
                 # 直接返回上一份 HTML）。所以"读完"是还池的必要条件，不只是 will_close。
@@ -235,6 +361,8 @@ class KeepAlivePool:
                 if (new_scheme, new_host, new_port) != (old_scheme, old_host, old_port):
                     merged = {k: v for k, v in merged.items()
                               if k.lower() not in SENSITIVE_REDIRECT_HEADERS}
+                merged = _carry_cookies(merged, getattr(stream, "raw_headers", ()),
+                                        from_host=old_host, to_host=new_host)
                 current = target
                 continue
             return stream
@@ -305,7 +433,9 @@ class _PooledStream:
         self._conn = conn
         self._response = response
         self.status = getattr(response, "status", 200)
-        self.headers = _Headers(response.getheaders())
+        # 原始头列表（保留重复项）：重定向时按它传播同站 Cookie。
+        self.raw_headers = list(response.getheaders())
+        self.headers = _Headers(self.raw_headers)
         self._read_failed = False
         self._closed = False
 

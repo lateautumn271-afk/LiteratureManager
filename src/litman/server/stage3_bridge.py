@@ -367,10 +367,35 @@ def stage3_prompt(*, manifest: Path, staging: Path, port: int) -> str:
             % (port, manifest, staging))
 
 
+#: Pass 2 的默认口径：不点名出版商时就说"剩下的全部"。
+RESUME_PUBLISHERS_FALLBACK = "清单里仍未落盘的全部出版商"
+
+
+def stage3_resume_prompt(*, manifest: Path, staging: Path, port: int,
+                         publishers: str = "") -> str:
+    """人工验证完验证码/登录之后，第二轮的提示词（Pass 2）。
+
+    和 ``stage3_prompt`` 一样必须单行（Ink TUI 里换行就是回车）。区别只有两点：
+    已经落盘的文件不再重下、已经过手的那一步不再交给模型去"想办法"。
+    本函数只生成一句话，**不做任何自动点击、自动等待或验证绕过**。
+    """
+    who = str(publishers or "").strip() or RESUME_PUBLISHERS_FALLBACK
+    return ("使用 campus-literature-download 技能做第二轮补齐（Pass 2）："
+            "先看 %s 的 publisher_groups，跳过 %s 里已经存在同名 PDF 的条目；"
+            "本轮重点重试：%s；"
+            "验证码与机构登录已经由我在 Chrome 里人工完成，"
+            "用校园网 Chrome 调试端口 127.0.0.1:%d 继续打开这些 landing_url，"
+            "PDF 仍存到 %s，文件名仍用 suggested_filename；"
+            "若又出现新的人机验证或条款确认，仍然记录该条并跳过，不要自动点击、不要等待、不要反复重试；"
+            "跑完后集中列出仍需人工处理的出版商与篇数，并在最后单独输出一行 "
+            "[LM_ATTENTION] publisher=<出版商> count=<篇数> reason=<login|terms|captcha|blocked> | <一句话说明>；"
+            "完成后我点『批量校验归档』。"
+            % (manifest, staging, who, port, staging))
+
+
 # --------------------------------------------------------------------------- #
 # attention: Stage-3 output -> desktop toast + in-app banner
 # --------------------------------------------------------------------------- #
-
 ATTENTION_MARKER = "[LM_ATTENTION]"
 ATTENTION_COOLDOWN = 15.0
 MAX_NOTIFY_TITLE = 120
@@ -904,6 +929,10 @@ PUBLISHER_DISPLAY = {
     "sage": "Sage",
     "iop": "IOP",
     "jstor": "JSTOR",
+    "aip": "AIP",
+    "aps_physiology": "APS Physiology",
+    "annual_reviews": "Annual Reviews",
+    "nejm": "NEJM",
     "unknown": "未知出版商",
 }
 
@@ -1337,6 +1366,44 @@ class Stage3Bridge:
                       "staging_pdf_count": status["staging_pdf_count"],
                       "manifest_path": status["manifest_path"]})
 
+    async def resume(self, request: web.Request) -> web.Response:
+        """把"我已经人工验证完了"变成第二轮提示词，交回终端。
+
+        这里刻意什么都不自己干：不点 Chrome、不碰验证码、不监听页面。人工在
+        Chrome 里过完那一关之后，只有"再给模型一句话"这一步需要自动化。
+        """
+        status = _status_safe(self)
+        try:
+            payload = await _read_json(request)
+        except BridgeInputError as exc:
+            return _json({"ok": False, "error": exc.code}, 400)
+
+        raw_manifest = str(payload.get("manifest")
+                           or status.get("manifest_path") or "").strip()
+        if not raw_manifest:
+            return _json({"ok": False, "error": "E_MANIFEST_MISSING",
+                          "detail": "还没有导出未完成清单"}, 400)
+        manifest = Path(raw_manifest).expanduser()
+        if not manifest.is_file():
+            return _json({"ok": False, "error": "E_MANIFEST_MISSING",
+                          "detail": str(manifest)}, 400)
+
+        raw_staging = str(payload.get("staging")
+                          or status.get("staging_dir") or "").strip()
+        staging = (Path(raw_staging).expanduser() if raw_staging
+                   else self.root / STAGING_DIRNAME)
+        port = int(status.get("chrome_port") or 9333)
+        publishers = str(payload.get("publishers") or "").strip()
+        return _json({
+            "ok": True,
+            "prompt": stage3_resume_prompt(manifest=manifest, staging=staging,
+                                           port=port, publishers=publishers),
+            "manifest_path": str(manifest),
+            "staging_dir": str(staging),
+            "chrome_running": bool(status.get("chrome_running")),
+            "port": port,
+        })
+
     async def launch_chrome(self, request: web.Request) -> web.Response:
         status = _status_safe(self)
         port = int(status["chrome_port"])
@@ -1602,6 +1669,7 @@ def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     router = app.router
     router.add_get("/api/stage3/unresolved", bridge.unresolved)
     router.add_post("/api/stage3/export", bridge.export)
+    router.add_post("/api/stage3/resume", bridge.resume)
     router.add_post("/api/stage3/launch-chrome", bridge.launch_chrome)
     router.add_post("/api/stage3/import", bridge.import_staging)
     router.add_post("/api/stage3/focus-chrome", bridge.focus_chrome)

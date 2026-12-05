@@ -238,6 +238,12 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
         {error ? <span className="hint-inline err">{error}</span> : null}
       </div>
 
+      {/* 两个页面都叫"核实"，很容易互相找错门：这里说清楚谁管哪一段。 */}
+      <p className="stage-note">
+        阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、
+        审批请求与作业报告。
+      </p>
+
       <ModuleGrid
         page="review"
         presets={PRESETS}

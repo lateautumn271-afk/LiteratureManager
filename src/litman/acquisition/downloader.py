@@ -45,6 +45,10 @@ ELSEVIER_INSTTOKEN_ENVS = ("ELSEVIER_INSTTOKEN", "ELSEVIER_INST_TOKEN")
 WILEY_TDM_MIN_INTERVAL = 10.0
 # Elsevier 建议 <= 4 req/s。
 ELSEVIER_TDM_MIN_INTERVAL = 0.25
+# 校园网直连（Springer / Nature）：请求打的是学校出口 IP，宁可慢。1.5s/篇对
+# 「几十篇待补齐」是分钟级，但能保证不把整个机构的访问配额一次用光。
+CAMPUS_DIRECT_HOSTS = ("link.springer.com", "www.nature.com")
+CAMPUS_DIRECT_MIN_INTERVAL = 1.5
 # 落地页轻提取的大小上限（只读，不落盘）。
 PEEK_LIMIT = 256 * 1024
 RESUMABLE_INTERRUPTIONS = {"TRANSFER_INTERRUPTED"}
@@ -159,6 +163,8 @@ class StreamDownloader:
             intervals[host] = WILEY_TDM_MIN_INTERVAL
         for host in self._elsevier_tdm_hosts:
             intervals[host] = ELSEVIER_TDM_MIN_INTERVAL
+        for host in CAMPUS_DIRECT_HOSTS:
+            intervals[host] = CAMPUS_DIRECT_MIN_INTERVAL
         for host, seconds in (host_min_intervals or {}).items():
             intervals[str(host).strip().casefold()] = float(seconds)
         self._host_min_intervals = intervals

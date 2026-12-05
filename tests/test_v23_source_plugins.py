@@ -62,7 +62,7 @@ DOI_ALPHA = "10.1234/alpha"
 TITLE_ALPHA = "Chromatin assembly pathways in dividing cells"
 BUILTIN_NAMES = ("openalex_content", "europepmc", "unpaywall", "openaire", "openalex",
                  "semantic_scholar", "core", "bhl", "internet_archive",
-                 "wiley_tdm", "elsevier_tdm")
+                 "wiley_tdm", "elsevier_tdm", "campus_direct")
 
 
 # --------------------------------------------------------------------------- #

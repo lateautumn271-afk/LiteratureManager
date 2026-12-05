@@ -2503,3 +2503,109 @@
 .import-failures .card-head {
   margin-bottom: 6px;
 }
+
+/* ---------------------------------------------- V3.0 Wave 3: 人工核实 ---- */
+
+/* 行内操作列：确认 / 撤销 / 核对都留在这一行，不给表格再加一行高度。 */
+.table .c-ops {
+  width: 176px;
+}
+
+.row-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.btn.tiny {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  gap: 4px;
+  border-radius: var(--lm-radius-sm);
+}
+
+.btn.tiny.subtle.is-on {
+  color: var(--lm-accent);
+  background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
+}
+
+/* 展开中的那一行要"钉住"，否则下面的核对面板看起来像另一条记录。 */
+.table tbody tr.is-open td {
+  background: color-mix(in srgb, var(--lm-accent) 8%, transparent);
+}
+
+.table tbody tr.review-row:hover td {
+  background: transparent;
+}
+
+.table tbody tr.review-row > td {
+  padding: 0;
+  white-space: normal;
+}
+
+.review-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 8px 10px;
+  padding: 10px 12px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 30%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 5%, var(--lm-bg-card));
+}
+
+.review-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.review-label {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--lm-fg-muted);
+}
+
+/* 原始引文可能是一整段杂乱文本：要能读、要能选、要能复制。 */
+.review-raw {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  font-family: var(--lm-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 132px;
+  overflow: auto;
+  user-select: text;
+}
+
+.review-meta {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--lm-fg);
+}
+
+/* 状态芯片与档位芯片之间留一道浅分隔：两套口径混在一个 chips 里会看错。 */
+.chip-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--lm-border);
+  flex: 0 0 auto;
+}
+
+/* 页面级一句话说明：只在需要区分两个"核实"入口时出现，不抢标题的位置。 */
+.stage-note {
+  margin: 2px 0 10px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--lm-fg-muted);
+}

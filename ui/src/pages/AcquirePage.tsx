@@ -9,6 +9,7 @@ import {
   Play,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Square,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
@@ -22,6 +23,7 @@ import type {
   Stage3ExportPayload,
   Stage3ImportPayload,
   Stage3Payload,
+  Stage3ResumePayload,
 } from "../types";
 
 interface Props {
@@ -306,6 +308,8 @@ export default function AcquirePage(props: Props) {
     else setError("剪贴板不可用");
   }, [exported, onNotice]);
 
+  /** 人工在 Chrome 里过完验证码/登录后，只要一句话就能让模型接着跑。
+      这里不点 Chrome、不碰验证码——自动化到"再发一句提示词"为止。 */
   const runImport = useCallback(async () => {
     if (!libraryId) {
       setError("请选择目标库");
@@ -362,6 +366,27 @@ export default function AcquirePage(props: Props) {
     }
   }, [loadStage3]);
 
+  /** 人工在 Chrome 里过完验证码/登录后，只要一句话就能让模型接着跑。
+      这里不点 Chrome、不碰验证码——自动化到"再发一句提示词"为止。 */
+  const resumePass2 = useCallback(async (publishers = "") => {
+    setBusy("resume");
+    setError("");
+    try {
+      const payload = await api.post<Stage3ResumePayload>("/api/stage3/resume", {
+        publishers,
+      });
+      await onSendPrompt(payload.prompt);
+      onNotice("已发送第二轮补齐提示词");
+      await clearAttention();
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "继续补齐失败";
+      setError(message);
+      onNotice(`继续补齐失败：${message}`);
+    } finally {
+      setBusy("");
+    }
+  }, [onSendPrompt, onNotice, clearAttention]);
+
   const percent = snapshot?.progress.percent ?? 0;
   const counts = snapshot?.counts ?? {};
   const items = useMemo(() => (snapshot?.items ?? []).slice(-80).reverse(), [snapshot]);
@@ -384,7 +409,9 @@ export default function AcquirePage(props: Props) {
           ? "3/3 等待 CodeBuddy 就绪并送入提示词…"
           : busy === "import"
             ? "正在校验并归档 staging_browser 中的 PDF…"
-            : "";
+            : busy === "resume"
+              ? "正在生成第二轮补齐提示词并送入终端…"
+              : "";
   const pipelineLabel =
     snapshot?.state === "STOPPING"
       ? "正在停止 Stage-2…"
@@ -624,6 +651,14 @@ export default function AcquirePage(props: Props) {
             <button className="btn" onClick={() => void focusChrome()}>
               <Pin size={12} /> 置顶 Chrome
             </button>
+            <button
+              className="btn primary"
+              disabled={busy === "resume"}
+              title="我已在该 Chrome 里人工完成验证码/登录，让模型接着补齐剩下的条目"
+              onClick={() => void resumePass2()}
+            >
+              <ShieldCheck size={12} /> 已验证，继续补齐
+            </button>
             <button className="btn" onClick={() => void clearAttention()}>
               已处理
             </button>
@@ -652,6 +687,16 @@ export default function AcquirePage(props: Props) {
           <button className="btn" disabled={busy === "oneclick"} onClick={() => void oneClick()}>
             <Download size={13} /> 一键校园网补齐
           </button>
+          {(stage3?.unresolved_count ?? 0) > 0 && stage3?.chrome_running ? (
+            <button
+              className="btn"
+              disabled={busy === "resume"}
+              title="按清单再补一轮：已落盘的跳过，只重试仍需人工的出版商"
+              onClick={() => void resumePass2()}
+            >
+              <RefreshCw size={13} /> 继续补齐
+            </button>
+          ) : null}
           <span className="spacer" />
           <label className="toggle" title="允许单页 PDF 归档">
             <input

@@ -1,18 +1,28 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useMemo, useRef, useState } from "react";
 import {
   CheckCheck,
   ClipboardPaste,
+  Copy,
   Download,
+  ExternalLink,
   FileText,
   Filter,
+  RefreshCw,
   Search,
+  SearchCheck,
+  ShieldCheck,
+  Undo2,
   Upload,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
-import type { BibRecordDict, DiscoverPayload } from "../types";
+import type {
+  BibRecordDict,
+  DiscoverPayload,
+  LookupPayload,
+} from "../types";
 
 interface Props {
   onQueue: (records: BibRecordDict[]) => void;
@@ -31,6 +41,9 @@ const STATUS_CLASS: Record<Status, string> = {
   review: "badge warn",
   not_found: "badge",
 };
+
+/** 芯片顺序固定：DIRECT（引文自带）→ A（自动）→ B（人工/模型）→ C（未定）。 */
+const TIER_ORDER: ReadonlyArray<string> = ["DIRECT", "A", "B", "C"];
 
 const PRESETS: GridPreset[] = [
   {
@@ -72,6 +85,31 @@ function looksLikePath(text: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\") || value.startsWith("/");
 }
 
+/** 「https://doi.org/10.x/y」「doi:10.x/y」→「10.x/y」；核对面板的输入框只收裸 DOI。 */
+function stripDoiPrefix(raw: string): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "")
+    .replace(/^doi:\s*/i, "")
+    .trim();
+}
+
+/** 与后端 `dofe.is_doi` 同形状：看不懂的就别送去联网查询。 */
+const DOI_SHAPE = /^10\.\d{4,9}\/\S{1,255}$/;
+
+function isDoiLike(raw: string): boolean {
+  return DOI_SHAPE.test(stripDoiPrefix(raw));
+}
+
+/** 默认勾选＝后端已经确认过且带 DOI 的条目；待核实的必须人工过手。 */
+function defaultSelection(rows: BibRecordDict[]): Set<number> {
+  const picked = new Set<number>();
+  rows.forEach((record, index) => {
+    if (record.confirmation_status === "confirmed" && record.doi) picked.add(index);
+  });
+  return picked;
+}
+
 export default function DiscoverPage({ onQueue }: Props) {
   const [text, setText] = useState("");
   const [filePath, setFilePath] = useState("");
@@ -82,10 +120,23 @@ export default function DiscoverPage({ onQueue }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<DiscoverPayload | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+
+  /* 结果行是可编辑的（人工确认 / 撤销 / 补 DOI），但原始快照要留着才撤销得回来。 */
+  const [records, setRecords] = useState<BibRecordDict[]>([]);
+  const [pristine, setPristine] = useState<BibRecordDict[]>([]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
   const [tier, setTier] = useState("all");
+  const [status, setStatus] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
   const [dropping, setDropping] = useState(false);
+
+  /* 核对面板：一次只展开一条，草稿 DOI 与查询结果跟着它走。 */
+  const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const [draftDoi, setDraftDoi] = useState("");
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookup, setLookup] = useState<LookupPayload | null>(null);
+  const [note, setNote] = useState("");
+
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const pickFile = (next: File | null) => {
@@ -98,6 +149,15 @@ export default function DiscoverPage({ onQueue }: Props) {
     setFile(null);
     setFilePath(value);
     setError("");
+  };
+
+  const resetDerived = () => {
+    setTier("all");
+    setStatus("all");
+    setQuery("");
+    setOpenIndex(null);
+    setLookup(null);
+    setNote("");
   };
 
   const parse = useCallback(async () => {
@@ -133,18 +193,16 @@ export default function DiscoverPage({ onQueue }: Props) {
         });
       }
       setResult(payload);
-      setTier("all");
-      setQuery("");
-      setSelected(
-        new Set(
-          payload.records
-            .filter((record) => record.confirmation_status === "confirmed" && record.doi)
-            .map((record) => String(record.doi)),
-        ),
-      );
+      setRecords(payload.records);
+      setPristine(payload.records);
+      setSelected(defaultSelection(payload.records));
+      resetDerived();
     } catch (caught) {
       setResult(null);
+      setRecords([]);
+      setPristine([]);
       setSelected(new Set());
+      resetDerived();
       setError(caught instanceof Error ? caught.message : "解析失败");
     } finally {
       setBusy(false);
@@ -180,54 +238,184 @@ export default function DiscoverPage({ onQueue }: Props) {
     pickFile(null);
     setFilePath("");
     setResult(null);
+    setRecords([]);
+    setPristine([]);
     setSelected(new Set());
     setError("");
-    setQuery("");
-    setTier("all");
+    resetDerived();
   };
 
+  /* 统计一律从当前 records 现算：后端给的 counts/tier_counts 是解析那一刻的
+     快照，人工确认后不跟着变，芯片上就会出现「已确认 7」但表里只有 6 行。 */
+  const counts = useMemo(() => {
+    const out = { total: records.length, confirmed: 0, review: 0, not_found: 0 };
+    for (const record of records) {
+      if (record.confirmation_status === "review") out.review += 1;
+      else if (record.confirmation_status === "not_found") out.not_found += 1;
+      else out.confirmed += 1;
+    }
+    return out;
+  }, [records]);
+
+  const tierCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const record of records) {
+      const key = record.tier ?? "C";
+      out[key] = (out[key] ?? 0) + 1;
+    }
+    return out;
+  }, [records]);
+
+  const tiers = useMemo(() => {
+    const known = TIER_ORDER.filter((name) => tierCounts[name]);
+    const extra = Object.keys(tierCounts).filter((name) => !TIER_ORDER.includes(name));
+    return [...known, ...extra];
+  }, [tierCounts]);
+
   const rows = useMemo(() => {
-    const records = result?.records ?? [];
     const needle = query.trim().toLowerCase();
-    return records.filter((record) => {
-      if (tier !== "all" && (record.tier ?? "C") !== tier) return false;
-      if (!needle) return true;
-      return `${record.doi ?? ""} ${record.title ?? ""}`.toLowerCase().includes(needle);
+    const out: Array<{ record: BibRecordDict; index: number }> = [];
+    records.forEach((record, index) => {
+      if (tier !== "all" && (record.tier ?? "C") !== tier) return;
+      if (status !== "all" && record.confirmation_status !== status) return;
+      if (needle) {
+        const hay = `${record.doi ?? ""} ${record.title ?? ""} ${record.raw_citation ?? ""}`
+          .toLowerCase();
+        if (!hay.includes(needle)) return;
+      }
+      out.push({ record, index });
     });
-  }, [result, tier, query]);
+    return out;
+  }, [records, tier, status, query]);
 
   const selectable = (record: BibRecordDict) =>
     record.confirmation_status === "confirmed" && Boolean(record.doi);
 
-  const toggle = (record: BibRecordDict) => {
-    const key = String(record.doi);
+  const toggle = (index: number) => {
     setSelected((current) => {
       const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
       return next;
     });
   };
 
   const selectAllConfirmed = () => {
-    setSelected(
-      new Set(
-        (result?.records ?? [])
-          .filter(selectable)
-          .map((record) => String(record.doi)),
-      ),
-    );
+    setSelected(defaultSelection(records));
+  };
+
+  /** 人工判定：状态→confirmed、来源→human、档位→B，并顺手勾上（下一步就是入队）。 */
+  const confirmRow = (index: number) => {
+    setRecords((current) => current.map((record, i) => (i === index
+      ? { ...record, confirmation_status: "confirmed", decided_by: "human", tier: "B" }
+      : record)));
+    setSelected((current) => new Set(current).add(index));
+    setNote("已标记为人工确认");
+  };
+
+  /** 撤销＝回滚到解析那一刻的这条原始记录，不猜「上一版」。 */
+  const undoRow = (index: number) => {
+    const source = pristine[index];
+    if (!source) return;
+    setRecords((current) => current.map((record, i) => (i === index ? { ...source } : record)));
+    setSelected((current) => {
+      const next = new Set(current);
+      if (selectable(source)) next.add(index);
+      else next.delete(index);
+      return next;
+    });
+    setLookup(null);
+    setDraftDoi(stripDoiPrefix(source.doi ?? ""));
+    setNote("已撤销人工确认");
+  };
+
+  const toggleReview = (index: number) => {
+    if (openIndex === index) {
+      setOpenIndex(null);
+      setNote("");
+      return;
+    }
+    setOpenIndex(index);
+    setDraftDoi(stripDoiPrefix(records[index]?.doi ?? ""));
+    setLookup(null);
+    setNote("");
+  };
+
+  const copyDoi = async (doi: string) => {
+    try {
+      await navigator.clipboard.writeText(doi);
+      setNote("已复制 DOI");
+    } catch {
+      setNote("无法写入剪贴板，请手动选中复制");
+    }
+  };
+
+  /** 联网只查注册接口（Crossref→OpenAlex），查到什么就填什么，查不到留白。 */
+  const lookupRow = async (index: number) => {
+    const doi = stripDoiPrefix(draftDoi);
+    if (!isDoiLike(doi)) {
+      setNote("DOI 形状不合法：应以 10.xxxx/ 开头");
+      return;
+    }
+    setLookupBusy(true);
+    setNote("");
+    try {
+      const payload = await api.post<LookupPayload>("/api/discover/lookup-doi", { doi });
+      setLookup(payload);
+      if (!payload.found) {
+        setNote("注册接口没有返回书目，仍需人工核对");
+        return;
+      }
+      const meta = payload.metadata;
+      setRecords((current) => current.map((record, i) => {
+        if (i !== index) return record;
+        const patched: BibRecordDict = { ...record, doi: payload.doi };
+        if (meta.title) patched.title = meta.title;
+        if (meta.first_author_family) patched.first_author_family = meta.first_author_family;
+        if (meta.authors.length) patched.authors = meta.authors;
+        if (typeof meta.year === "number") patched.year = meta.year;
+        if (meta.journal) patched.journal = meta.journal;
+        if (meta.volume) patched.volume = meta.volume;
+        if (meta.pages) patched.pages = meta.pages;
+        if (meta.kind) patched.kind = meta.kind;
+        return patched;
+      }));
+      setNote("已按注册接口补全书目");
+    } catch (caught) {
+      setLookup(null);
+      setNote(caught instanceof ApiError
+        ? `查询失败：${caught.message}`
+        : "查询失败：网络不可用");
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  /** 人工核实落定：合法 DOI 就顺手写回去，然后确认＋勾选。 */
+  const markVerified = (index: number) => {
+    const doi = stripDoiPrefix(draftDoi);
+    setRecords((current) => current.map((record, i) => {
+      if (i !== index) return record;
+      return {
+        ...record,
+        ...(isDoiLike(doi) ? { doi } : {}),
+        confirmation_status: "confirmed",
+        decided_by: "human",
+        tier: "B",
+      };
+    }));
+    setSelected((current) => new Set(current).add(index));
+    setNote("已核实并勾选");
   };
 
   const queue = useCallback(() => {
-    const records = (result?.records ?? []).filter(
-      (record) => selectable(record) && selected.has(String(record.doi)),
+    const picked = records.filter(
+      (record, index) => selected.has(index) && selectable(record),
     );
-    if (!records.length) return;
-    onQueue(records);
-  }, [result, selected, onQueue]);
+    if (!picked.length) return;
+    onQueue(picked);
+  }, [records, selected, onQueue]);
 
-  const tiers = Object.keys(result?.tier_counts ?? {});
   const hasLocalInput = Boolean(file || filePath.trim());
   const stageText = [
     hasLocalInput
@@ -393,10 +581,10 @@ export default function DiscoverPage({ onQueue }: Props) {
       <div className="card grow">
           <div className="card-head">
             <span className="card-title">解析结果</span>
-            <span className="badge">{result.counts.total}</span>
-            <span className="badge ok">{result.counts.confirmed}</span>
-            <span className="badge warn">{result.counts.review}</span>
-            <span className="badge">{result.counts.not_found}</span>
+            <span className="badge">{counts.total}</span>
+            <span className="badge ok">{counts.confirmed}</span>
+            <span className="badge warn">{counts.review}</span>
+            <span className="badge">{counts.not_found}</span>
             <span className="spacer" />
             <button className="btn subtle" onClick={selectAllConfirmed}>
               <CheckCheck size={13} /> 全选已确认
@@ -407,10 +595,43 @@ export default function DiscoverPage({ onQueue }: Props) {
             <Filter size={13} className="muted" />
             <div className="chips">
               <button
-                className={`chip${tier === "all" ? " is-active" : ""}`}
-                onClick={() => setTier("all")}
+                className={`chip${status === "all" ? " is-active" : ""}`}
+                onClick={() => setStatus("all")}
+                title="不按状态筛选"
               >
                 全部
+                <span className="chip-n">{counts.total}</span>
+              </button>
+              <button
+                className={`chip${status === "confirmed" ? " is-active" : ""}`}
+                onClick={() => setStatus("confirmed")}
+              >
+                已确认
+                <span className="chip-n">{counts.confirmed}</span>
+              </button>
+              <button
+                className={`chip${status === "review" ? " is-active" : ""}`}
+                onClick={() => setStatus("review")}
+              >
+                待核实
+                <span className="chip-n">{counts.review}</span>
+              </button>
+              <button
+                className={`chip${status === "not_found" ? " is-active" : ""}`}
+                onClick={() => setStatus("not_found")}
+              >
+                未找到
+                <span className="chip-n">{counts.not_found}</span>
+              </button>
+            </div>
+            <span className="chip-sep" />
+            <div className="chips">
+              <button
+                className={`chip${tier === "all" ? " is-active" : ""}`}
+                onClick={() => setTier("all")}
+                title="不按档位筛选"
+              >
+                全档
               </button>
               {tiers.map((name) => (
                 <button
@@ -419,7 +640,7 @@ export default function DiscoverPage({ onQueue }: Props) {
                   onClick={() => setTier(name)}
                 >
                   {name}
-                  <span className="chip-n">{result.tier_counts[name]}</span>
+                  <span className="chip-n">{tierCounts[name]}</span>
                 </button>
               ))}
             </div>
@@ -446,41 +667,188 @@ export default function DiscoverPage({ onQueue }: Props) {
                   <th>DOI</th>
                   <th>标题</th>
                   <th className="c-year">年</th>
+                  <th className="c-ops">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((record, index) => {
-                  const key = String(record.doi);
+                {rows.map(({ record, index }) => {
                   const canPick = selectable(record);
-                  const status = record.confirmation_status as Status;
+                  const statusKey = record.confirmation_status as Status;
+                  const isOpen = openIndex === index;
+                  const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
                   return (
-                    <tr key={`${key}-${index}`} className={canPick ? "" : "is-muted"}>
-                      <td className="c-check">
-                        <input
-                          type="checkbox"
-                          checked={canPick && selected.has(key)}
-                          disabled={!canPick}
-                          title={canPick ? "" : "未确认或无 DOI，不可入队"}
-                          onChange={() => toggle(record)}
-                        />
-                      </td>
-                      <td className="c-num">{index + 1}</td>
-                      <td className="c-tier">
-                        <span className="badge tier">{record.tier ?? "C"}</span>
-                      </td>
-                      <td className="c-status">
-                        <span className={STATUS_CLASS[status] ?? "badge"}>
-                          {STATUS_LABEL[status] ?? status}
-                        </span>
-                      </td>
-                      <td className="mono ellip" title={record.doi ?? ""}>
-                        {record.doi ?? "—"}
-                      </td>
-                      <td className="ellip" title={record.title ?? ""}>
-                        {record.title || record.raw_citation || "—"}
-                      </td>
-                      <td className="c-year">{record.year ?? ""}</td>
-                    </tr>
+                    <Fragment key={`row-${index}`}>
+                      <tr
+                        className={
+                          `${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`
+                        }
+                      >
+                        <td className="c-check">
+                          <input
+                            type="checkbox"
+                            checked={canPick && selected.has(index)}
+                            disabled={!canPick}
+                            title={canPick ? "" : "未确认或无 DOI，不可入队"}
+                            onChange={() => toggle(index)}
+                          />
+                        </td>
+                        <td className="c-num">{index + 1}</td>
+                        <td className="c-tier">
+                          <span className="badge tier">{record.tier ?? "C"}</span>
+                        </td>
+                        <td className="c-status">
+                          <span className={STATUS_CLASS[statusKey] ?? "badge"}>
+                            {STATUS_LABEL[statusKey] ?? statusKey}
+                          </span>
+                        </td>
+                        <td className="mono ellip" title={record.doi ?? ""}>
+                          {record.doi ?? "—"}
+                        </td>
+                        <td className="ellip" title={record.title ?? ""}>
+                          {record.title || record.raw_citation || "—"}
+                        </td>
+                        <td className="c-year">{record.year ?? ""}</td>
+                        <td className="c-ops">
+                          <div className="row-ops">
+                            {record.decided_by === "human" ? (
+                              <>
+                                <span className="badge ok" title="由人工核实确认">
+                                  已确认 · 人工
+                                </span>
+                                <button
+                                  className="icon-btn mini"
+                                  title="撤销人工确认，回到解析结果"
+                                  onClick={() => undoRow(index)}
+                                >
+                                  <Undo2 size={12} />
+                                </button>
+                              </>
+                            ) : record.confirmation_status === "review" ? (
+                              <button
+                                className="btn tiny"
+                                disabled={!canConfirm}
+                                title={canConfirm
+                                  ? "人工确认这条 DOI（档位记为 B）"
+                                  : "先补一个合法 DOI 才能确认"}
+                                onClick={() => confirmRow(index)}
+                              >
+                                <ShieldCheck size={12} /> 确认
+                              </button>
+                            ) : null}
+                            <button
+                              className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
+                              title="展开原始引文、改 DOI、联网核对"
+                              onClick={() => toggleReview(index)}
+                            >
+                              <SearchCheck size={12} /> 核对
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      {isOpen ? (
+                        <tr className="review-row">
+                          <td colSpan={8}>
+                            <div className="review-panel">
+                              <div className="review-block">
+                                <span className="review-label">原始引文</span>
+                                <p className="review-raw">
+                                  {record.raw_citation || "（该条目没有留下原始引文）"}
+                                </p>
+                              </div>
+                              <div className="review-block">
+                                <span className="review-label">DOI</span>
+                                <div className="toolbar">
+                                  <label className="search is-grow">
+                                    <Search size={13} />
+                                    <input
+                                      className="input bare mono"
+                                      placeholder="10.xxxx/xxxxx"
+                                      value={draftDoi}
+                                      spellCheck={false}
+                                      onChange={(event) => setDraftDoi(event.target.value)}
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Enter") {
+                                          event.preventDefault();
+                                          void lookupRow(index);
+                                        }
+                                      }}
+                                    />
+                                  </label>
+                                  <button
+                                    className="btn tiny"
+                                    disabled={lookupBusy}
+                                    onClick={() => void lookupRow(index)}
+                                  >
+                                    <RefreshCw size={12} /> 联网拉取书目
+                                  </button>
+                                  <button
+                                    className="btn tiny subtle"
+                                    disabled={!stripDoiPrefix(draftDoi)}
+                                    onClick={() => void copyDoi(stripDoiPrefix(draftDoi))}
+                                  >
+                                    <Copy size={12} /> 复制 DOI
+                                  </button>
+                                  <button
+                                    className="btn tiny subtle"
+                                    disabled={!isDoiLike(draftDoi)}
+                                    onClick={() => window.open(
+                                      `https://doi.org/${stripDoiPrefix(draftDoi)}`,
+                                      "_blank",
+                                      "noopener",
+                                    )}
+                                  >
+                                    <ExternalLink size={12} /> doi.org
+                                  </button>
+                                </div>
+                              </div>
+                              {lookup?.found ? (
+                                <div className="review-block">
+                                  <span className="review-label">注册接口</span>
+                                  <p className="review-meta">
+                                    <strong>{lookup.metadata.title || "（无标题）"}</strong>
+                                    <br />
+                                    {[
+                                      lookup.metadata.authors.join(", "),
+                                      lookup.metadata.journal,
+                                      lookup.metadata.year,
+                                      lookup.metadata.volume
+                                        ? `vol. ${lookup.metadata.volume}`
+                                        : "",
+                                      lookup.metadata.pages,
+                                      lookup.metadata.kind,
+                                    ].filter(Boolean).join(" · ") || "（无作者/期刊信息）"}
+                                  </p>
+                                </div>
+                              ) : null}
+                              {lookup && !lookup.found ? (
+                                <div className="review-block">
+                                  <span className="review-label">注册接口</span>
+                                  <p className="review-meta">
+                                    {lookup.doi} 查不到，请核对 DOI 或原始引文后再确认
+                                  </p>
+                                </div>
+                              ) : null}
+                              <div className="toolbar">
+                                {note ? <span className="hint-inline">{note}</span> : null}
+                                <span className="spacer" />
+                                <button
+                                  className="btn tiny subtle"
+                                  onClick={() => setOpenIndex(null)}
+                                >
+                                  收起
+                                </button>
+                                <button
+                                  className="btn tiny primary"
+                                  onClick={() => markVerified(index)}
+                                >
+                                  <ShieldCheck size={12} /> 标记为已核实并勾选
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -496,6 +864,7 @@ export default function DiscoverPage({ onQueue }: Props) {
 
           <div className="toolbar">
             <span className="badge">{selected.size} 已选</span>
+            {note ? <span className="hint-inline">{note}</span> : null}
             <span className="spacer" />
             <button className="btn primary" disabled={!selected.size} onClick={queue}>
               <Download size={13} /> 送入下载队列 ({selected.size})

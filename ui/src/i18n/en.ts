@@ -729,4 +729,13 @@ export const EN: Record<string, string> = {
   "展开命令、参数与环境变量": "Show command, arguments and environment variables",
   "先保存或撤销改动，再收起": "Save or undo the changes before collapsing",
   "交给 PATH 探测": "Detected from PATH",
+  // -- V3.1 Wave 9：计划跳过 / 执行反馈 / 锁冲突文案 --
+  "{kind}动作已完成 · 共执行 {n} 项": "{kind} finished · {n} action(s) applied",
+  "全部 {n} 个文件已按规范归位，无需移动": "All {n} files are already in place — nothing to move.",
+  "已归位 {n}": "{n} already in place",
+  "已跳过无变化": "Skipped (unchanged)",
+  "操作失败": "Action failed",
+  "入库扫描正在进行，稍等一下再试": "An adoption scan is running. Try again in a moment.",
+  "下载批次正在运行，稍等一下再试": "A download batch is running. Try again in a moment.",
+  "数据库正被其它任务占用，稍等一下再试": "The database is busy with another task. Try again in a moment.",
 };

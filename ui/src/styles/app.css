@@ -1056,6 +1056,38 @@
   color: #d13438;
 }
 
+/* V3.1-W9：执行完成横幅。顶栏提示会淡出，这一条留到用户自己关掉——
+   15k 库上点完「确认审批并执行」，用户需要一个不会被错过的确认。 */
+.apply-done {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 2px;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, #35c46a 42%, transparent);
+  border-radius: var(--lm-radius-sm);
+  background: color-mix(in srgb, #35c46a 12%, transparent);
+  color: #0f7b3d;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.apply-done > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apply-done .icon-btn {
+  margin-left: auto;
+  flex: none;
+}
+
+:root[data-theme="dark"] .apply-done {
+  color: #7ee2a8;
+}
+
 .input.area {
   width: 100%;
   resize: vertical;
@@ -1618,6 +1650,17 @@
 
 .modal-body .table {
   width: 100%;
+}
+
+/* V3.1-W9：/apply 失败时留在弹窗里的那行红字——贴着吸底条，永远可见。 */
+.modal-error {
+  flex: none;
+  margin: 0;
+  padding: 4px 18px 10px;
+  background: var(--lm-bg-card);
+  border-top: 1px solid color-mix(in srgb, #d13438 30%, transparent);
+  white-space: normal;
+  word-break: break-word;
 }
 
 /* 底部操作条吸底：滚到第 900 条时勾选框仍在原地，不会被"滚回去找按钮"打败。 */

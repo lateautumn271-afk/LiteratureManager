@@ -2,7 +2,7 @@
 
 V3.0-M3. Four rules, in the order they matter:
 
-* **Every handler goes through :func:`db_access.short_db`.** The portable lock is
+* **Every handler goes through :func:`db_access.short_db`; pure reads go through :func:`db_access.short_readonly_db`.**
   taken for one request and released before the response leaves — the embedded
   terminal may call ``export`` at any moment and must never see ``E_DB_LOCKED``
   because a browser tab is idle.
@@ -397,7 +397,7 @@ def _works_payload(root_key: Path, library_id: str, query: str, state: str,
     ``present``/``missing`` keep the exact full-library check, because those two
     filters exist precisely to answer "which rows lost their file".
     """
-    with db_access.short_db(root_key) as database:
+    with db_access.short_readonly_db(root_key) as database:
         library = database.get_library(library_id)
         if library is None:
             return None
@@ -454,7 +454,7 @@ def _open_file_payload(root_key: Path, library_id: str, rel_path: str,
                        opener: Callable[[str], None]) -> tuple:
     """Sync body of :func:`_open_file` — the opener call plus its `stat` checks."""
     try:
-        with db_access.short_db(root_key) as database:
+        with db_access.short_readonly_db(root_key) as database:
             library = database.get_library(library_id)
     except DatabaseError as exc:
         return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
@@ -580,7 +580,7 @@ def _absorb_hints(index: dict, rows) -> None:
 def _browse_payload(root_key: Path, library_id: str, raw_path) -> tuple:
     """Sync body of :func:`_browse` — one ``scandir`` plus one scoped query."""
     try:
-        with db_access.short_db(root_key) as database:
+        with db_access.short_readonly_db(root_key) as database:
             library = database.get_library(library_id)
             if library is None:
                 return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
@@ -670,7 +670,7 @@ def _open_dir_payload(root_key: Path, library_id: str, raw_path,
                       opener: Callable[[str], None]) -> tuple:
     """Sync body of :func:`_open_dir`."""
     try:
-        with db_access.short_db(root_key) as database:
+        with db_access.short_readonly_db(root_key) as database:
             library = database.get_library(library_id)
     except DatabaseError as exc:
         return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
@@ -925,9 +925,10 @@ class AdoptManager:
         from ..db import Database
 
         database = None
-        # A long batch owns the portable lock: tell short-lived readers to fail
-        # fast instead of trying to open a second connection in this process.
-        db_access.set_stage2_busy(True)
+        # V3.1 Wave 9: an adoption scan is *not* a Stage-2 batch. Its own flag
+        # lets read-only handlers open a mode=ro connection and keep browsing
+        # while the scan walks 15k PDFs — and keeps the error message honest.
+        db_access.set_adopt_busy(True)
         try:
             database = Database(portable_root)
             result = run_adoption(
@@ -956,7 +957,7 @@ class AdoptManager:
         finally:
             if database is not None:
                 database.close()
-            db_access.set_stage2_busy(False)
+            db_access.set_adopt_busy(False)
             with self._lock:
                 self._state["running"] = False
                 self._state["phase"] = "done"
@@ -967,7 +968,7 @@ class AdoptManager:
 def _probe_payload(root_key: Path, library_id: str) -> tuple:
     """Sync body of :func:`_unindexed_probe` — a bounded walk, on a worker thread."""
     try:
-        with db_access.short_db(root_key) as database:
+        with db_access.short_readonly_db(root_key) as database:
             library = database.get_library(library_id)
             if library is None:
                 return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
@@ -1047,7 +1048,7 @@ async def _adopt_start(request: web.Request) -> web.Response:
             return _json({"ok": False, "error": "E_ADOPT_WORKERS",
                           "detail": "workers must be 1..12"}, 400)
     manager: AdoptManager = request.app[ADOPT]
-    if manager.busy() or db_access.stage2_busy():
+    if manager.busy() or db_access.any_batch_busy():
         return _json({"ok": False, "error": "E_ADOPT_BUSY",
                       "detail": "another batch already owns the database"}, 409)
 

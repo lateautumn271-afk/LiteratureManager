@@ -17,8 +17,9 @@ import {
   Sparkles,
   Trash2,
   Type,
+  X,
 } from "lucide-react";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
@@ -42,6 +43,30 @@ interface Props {
 }
 
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
+
+/**
+ * V3.1-W9：锁冲突的原文（``stage-2 batch is running``）是写给日志看的。
+ * 一次入库扫描 + 页面浏览同时发生时，用户该看到的是"正在扫描，稍等"，
+ * 而不是一句英文断言；其它错误原样透出，免得把真正的失败也糊掉。
+ */
+function friendlyError(
+  caught: unknown,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): string {
+  const code = caught instanceof ApiError ? caught.code : "";
+  const detail = caught instanceof Error ? caught.message : String(caught);
+  const text = `${code} ${detail}`.toLowerCase();
+  if (code === "E_ADOPT_BUSY" || text.includes("adoption scan is running")) {
+    return t("入库扫描正在进行，稍等一下再试");
+  }
+  if (text.includes("stage-2 batch is running")) {
+    return t("下载批次正在运行，稍等一下再试");
+  }
+  if (code === "E_DB_LOCKED") {
+    return t("数据库正被其它任务占用，稍等一下再试");
+  }
+  return detail || t("操作失败");
+}
 
 /** Rows per page. 6,316 works at 300/page was still a 300-row DOM and a slow
  *  first paint; 100 keeps a page under 10 ms and the pager does the rest. */
@@ -132,6 +157,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [planStep, setPlanStep] = useState("");
   const [applyOpen, setApplyOpen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
+  // V3.1-W9：执行失败的原因必须留在对话框里；成功则必须在维护卡里留一条
+  // 不可忽视的绿条——顶栏提示 4 秒就淡出，用户往往正好错过。
+  const [applyError, setApplyError] = useState("");
+  const [applyResult, setApplyResult] = useState<
+    { kind: string; count: number; skippedUnchanged: number } | null
+  >(null);
   const [mode, setMode] = useState<"works" | "browse">("works");
   const [browsePath, setBrowsePath] = useState("");
   const [browse, setBrowse] = useState<LibraryBrowsePayload | null>(null);
@@ -182,8 +213,10 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       );
     } catch (caught) {
       if (reqId !== reqIdRef.current) return;
-      setData(null);
-      setError(caught instanceof Error ? caught.message : t("读取失败"));
+      // 只有"换库"才该清空：旧表格属于上一个库，留着会张冠李戴。
+      // 同一个库的暂时性锁冲突/网络抖动，保留屏幕上已有的表，只报原因。
+      setData((prev) => (prev && prev.library.id === libId ? prev : null));
+      setError(friendlyError(caught, t));
     } finally {
       if (reqId === reqIdRef.current) setBusy(false);
     }
@@ -194,6 +227,23 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       setError(caught instanceof Error ? caught.message : t("读取库失败")),
     );
   }, [loadLibraries]);
+
+  // V3.1-W9：页面刷新后如果后台还有入库扫描在跑，必须立刻把进度条与「中止」
+  // 显示出来——否则用户只看到一张"空库"，会重新点一次入库，两个扫描抢锁。
+  useEffect(() => {
+    let alive = true;
+    void api
+      .get<AdoptStatus>("/api/libraries/adopt/status")
+      .then((payload) => {
+        if (!alive || !payload.running) return;
+        setAdoptStatus(payload);
+        setAdoptOpen(true);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -266,7 +316,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
         setAdoptStatus(payload.status);
         setAdoptOpen(true);
       } catch (caught) {
-        setAdoptError(caught instanceof Error ? caught.message : t("启动入库失败"));
+        setAdoptError(friendlyError(caught, t) || t("启动入库失败"));
       }
     },
     [libId, adoptEnrich, adoptResolve],
@@ -315,6 +365,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   useEffect(() => {
     setBrowsePath("");
     setBrowse(null);
+    // 完成横幅描述的是上一个库的动作，换库即失效。
+    setApplyResult(null);
+    setApplyError("");
   }, [libId]);
 
   const selected: LibraryWork | null = useMemo(
@@ -387,6 +440,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       setPlanBusy(true);
       setPlanStep(t("正在扫描并生成{kind}计划（只读，不改动文件）…", { kind: t(KIND_LABEL[kind]) }));
       setError("");
+      // 新计划让上一次的完成横幅失效：它描述的是另一批动作。
+      setApplyResult(null);
+      setApplyError("");
       try {
         const payload = await api.post<PlanPayload>(
           `/api/libraries/${encodeURIComponent(libId)}/plan`,
@@ -395,9 +451,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
         setPlan(payload);
         setApplyOpen(false);
         setConfirmed(false);
+        const skipped = payload.summary.skipped_unchanged ?? 0;
         onNotice(payload.summary.total
           ? t("{kind} · {n} 项", { kind: t(KIND_LABEL[kind]), n: payload.summary.total })
-          : t("无动作"));
+          : skipped > 0
+            ? t("全部 {n} 个文件已按规范归位，无需移动", { n: skipped })
+            : t("无动作"));
       } catch (caught) {
         setPlan(null);
         setError(caught instanceof Error ? caught.message : t("生成计划失败"));
@@ -416,6 +475,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       kind: t(KIND_LABEL[plan.kind] ?? plan.kind), n: plan.summary.total,
     }));
     setError("");
+    setApplyError("");
     try {
       const summary = t("{kind} · {n} 项 · {sha}", {
       kind: t(KIND_LABEL[plan.kind] ?? plan.kind),
@@ -426,19 +486,29 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
         `/api/libraries/${encodeURIComponent(libId)}/apply`,
         { plan_sha256: plan.plan_sha256, confirm_summary: summary },
       );
+      const finishedKind = plan.kind;
+      const skippedUnchanged = plan.summary.skipped_unchanged ?? 0;
       setPlan(null);
       setApplyOpen(false);
       setConfirmed(false);
-      onNotice(t("已执行 · {n} 项", { n: payload.count }));
+      // 关掉弹窗后，确认必须出现在用户视线正落在的地方：维护卡里的绿条。
+      setApplyResult({ kind: finishedKind, count: payload.count, skippedUnchanged });
+      onNotice(t("{kind}动作已完成 · 共执行 {n} 项", {
+        kind: t(KIND_LABEL[finishedKind] ?? finishedKind), n: payload.count,
+      }));
       await loadWorks();
+      if (mode === "browse") await loadBrowse();
       onChanged();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : t("执行失败"));
+      const message = friendlyError(caught, t);
+      // 弹窗还开着，原因就显示在弹窗里；页面上的错误条留给取消之后。
+      setApplyError(message);
+      setError(message);
     } finally {
       setBusy(false);
       setPlanStep("");
     }
-  }, [plan, confirmed, libId, loadWorks, onChanged, onNotice]);
+  }, [plan, confirmed, libId, loadWorks, loadBrowse, mode, onChanged, onNotice]);
 
   const rootPath =
     data?.library.root_path ||
@@ -1057,11 +1127,40 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
         </div>
         {planStep && !applyOpen ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
 
+        {applyResult ? (
+          <div className="apply-done">
+            <span>
+              ✓{" "}
+              {t("{kind}动作已完成 · 共执行 {n} 项", {
+                kind: t(KIND_LABEL[applyResult.kind] ?? applyResult.kind),
+                n: applyResult.count,
+              })}
+            </span>
+            {applyResult.skippedUnchanged > 0 ? (
+              <span className="badge ok">
+                {t("已归位 {n}", { n: applyResult.skippedUnchanged })}
+              </span>
+            ) : null}
+            <button
+              className="icon-btn mini"
+              title={t("关闭")}
+              onClick={() => setApplyResult(null)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ) : null}
+
         {plan ? (
           <>
             <div className="toolbar">
               <span className="badge accent">{t(KIND_LABEL[plan.kind] ?? plan.kind)}</span>
               <span className="badge">{plan.summary.total} {t("动作")}</span>
+              {(plan.summary.skipped_unchanged ?? 0) > 0 ? (
+                <span className="badge ok">
+                  {t("已归位 {n}", { n: plan.summary.skipped_unchanged })}
+                </span>
+              ) : null}
               <span className="badge mono" title={plan.plan_sha256}>
                 {sha12(plan.plan_sha256)}
               </span>
@@ -1078,7 +1177,10 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               <button
                 className="btn primary"
                 disabled={!plan.summary.total}
-                onClick={() => setApplyOpen(true)}
+                onClick={() => {
+                  setApplyError("");
+                  setApplyOpen(true);
+                }}
               >
                 <FileSearch size={13} /> {t("审批并执行")}
               </button>
@@ -1256,6 +1358,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               onCancel={() => setApplyOpen(false)}
               onSubmit={() => void applyPlan()}
               onNotice={onNotice}
+              error={applyError}
             />,
             document.body,
           )

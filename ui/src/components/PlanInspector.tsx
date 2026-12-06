@@ -53,6 +53,8 @@ interface Props {
   onCancel: () => void;
   onSubmit: () => void;
   onNotice?: (message: string) => void;
+  /** V3.1-W9：``/apply`` 失败的原文——必须留在对话框里，不能藏在遮罩后面。 */
+  error?: string;
 }
 
 function sha12(value: string): string {
@@ -87,6 +89,7 @@ export function PlanInspector({
   onCancel,
   onSubmit,
   onNotice,
+  error,
 }: Props) {
   const t = useT();
   const [tab, setTab] = useState<Tab>("actions");
@@ -263,6 +266,12 @@ export function PlanInspector({
               <span className="summary-key">{t("需人工")}</span>
               <span className="summary-val mono">{plan.review_required.length}</span>
             </span>
+            {(plan.summary.skipped_unchanged ?? 0) > 0 ? (
+              <span className="summary-item">
+                <span className="summary-key">{t("已跳过无变化")}</span>
+                <span className="summary-val mono">{plan.summary.skipped_unchanged}</span>
+              </span>
+            ) : null}
           </div>
           {openError ? <p className="hint-inline err ellip">{openError}</p> : null}
         </header>
@@ -453,6 +462,8 @@ export function PlanInspector({
             ) : null}
           </>
         )}
+
+        {error ? <p className="hint-inline err modal-error">{error}</p> : null}
 
         <footer className="modal-foot">
           {planStep ? <span className="hint-inline ellip">{planStep}</span> : null}

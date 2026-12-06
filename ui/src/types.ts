@@ -310,6 +310,14 @@ export interface PlanReviewItem {
   doi?: string | null;
 }
 
+/** V3.1-W9：已经在规范路径上的文件不产生动作，只在这里计数。 */
+export interface PlanSummary {
+  total: number;
+  by_type: Record<string, number>;
+  bytes: number;
+  skipped_unchanged?: number;
+}
+
 export interface PlanPayload {
   ok: boolean;
   kind: "dedup" | "organize";
@@ -318,7 +326,7 @@ export interface PlanPayload {
   library_root?: string;
   plan_sha256: string;
   plan_path: string;
-  summary: { total: number; by_type: Record<string, number>; bytes: number };
+  summary: PlanSummary;
   review_required: PlanReviewItem[];
   actions: PlanAction[];
   recursive: boolean;

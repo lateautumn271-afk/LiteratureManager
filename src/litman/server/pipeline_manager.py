@@ -258,6 +258,11 @@ class PipelineManager:
             if self._state in (RUNNING, STOPPING) or (
                     self._thread is not None and self._thread.is_alive()):
                 raise PipelineBusy()
+            # V3.1 Wave 9: an adoption scan holds the same portable lock. Refuse
+            # here, before the thread starts, so the two never race for it — and
+            # the caller gets an accurate code instead of a mid-run E_DB_LOCKED.
+            if db_access.adopt_busy():
+                raise PipelineBusy()
             self._state = RUNNING
             self._stop.clear()
             self._job_id = None
@@ -692,7 +697,9 @@ async def _libraries(request: web.Request) -> web.Response:
     """Library list, released immediately; a busy DB degrades instead of hanging."""
     manager: PipelineManager = request.app[PIPELINE]
     try:
-        with db_access.short_db(manager.root) as database:
+        # V3.1-W9: the library list is a pure read — an adopt scan must not
+        # blank it (the old short_db path answered "stage-2 batch is running").
+        with db_access.short_readonly_db(manager.root) as database:
             rows = [dict(row) for row in database.list_libraries()]
     except db_access.DatabaseError as exc:
         status = 409 if exc.code == "E_DB_LOCKED" else 503

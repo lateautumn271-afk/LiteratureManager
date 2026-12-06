@@ -234,6 +234,7 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
 
     actions = []
     review = []
+    skipped_unchanged = 0
     for path in sorted(candidates):
         rel = str(path.relative_to(root)).replace(os.sep, "/")
         link = registry.get(rel)
@@ -257,6 +258,16 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
             review.append({"path": str(path), "reason": exc.code})
             continue
         destination = root / naming.directory / naming.filename
+        # 已经在规范位置：不产生自我 MOVE（15k 库上这才是绝大多数），并且要在
+        # ``sha256_of`` 之前就跳过——那一步要读整个文件，是最贵的。
+        # Windows 上 ``resolve()`` 会把大小写规整成磁盘上的真实名字，所以只用它
+        # 做 POSIX 的兜底；Windows 以相对路径逐字比较，大小写改名仍会产出动作。
+        same_file = rel == naming.relative_path
+        if not same_file and os.name != "nt":
+            same_file = path.resolve() == destination.resolve()
+        if same_file:
+            skipped_unchanged += 1
+            continue
         actions.append({
             "op_type": "MOVE",
             "source_path": str(path),
@@ -267,6 +278,8 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
         })
     plan = build_plan(db, library_id, "organize", actions, recursive=recursive)
     plan["review_required"] = review
+    # 纯附加元数据：summary 里多一个计数，不改变已有键（审批哈希仍然精确）。
+    plan.setdefault("summary", {})["skipped_unchanged"] = skipped_unchanged
     plan["plan_sha256"] = compute_plan_sha256(plan)
     return plan
 

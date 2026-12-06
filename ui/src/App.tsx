@@ -79,7 +79,11 @@ export default function App() {
 
   const loadOverview = useCallback(async () => {
     try {
-      setOverview(await api.get<Overview>("/api/overview"));
+      const payload = await api.get<Overview>("/api/overview");
+      // V3.1-W9：锁冲突时后端返回 200 + ``{ok:false}``。直接 setOverview 会把
+      // 顶栏的"15k 文献"抹成"0 文献 · 0 文件"，用户以为库空了。只有真正的
+      // 快照才允许覆盖。
+      if (payload && payload.ok) setOverview(payload);
     } catch {
       /* a Stage-2 run owns the DB; the acquire page streams progress instead */
     }

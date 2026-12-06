@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..db import DatabaseError
 from ..validation.pdf_tech import sha256_of
 
 PLAN_VERSION = "lm.archive.plan.v1"
@@ -163,6 +165,13 @@ def apply_plan(db, plan: dict, approval_id: str) -> dict:
         if target is not None and action["op_type"] == "REPLACE":
             _verify_sha(target, action["expected_target_sha256"])
 
+        # MOVE 绝不覆盖已存在的目标：计划生成后可能有人放了同名文件（TOCTOU），
+        # 计划本身也可能被手工改过。在写操作记录之前拒绝，不留脏 op。
+        # REPLACE 不走这里——它带着 expected_target_sha256，替换是它的语义。
+        if (action["op_type"] == "MOVE" and target is not None and target.exists()
+                and target.resolve() != source.resolve()):
+            raise PlanError("E_TARGET_EXISTS", "target already exists: %s" % target)
+
         op_id = db.prepare_file_operation(action["op_type"], plan["library_id"], str(target or source),
                                           source_sha256=action["expected_source_sha256"],
                                           expected_sha256=action["expected_target_sha256"])
@@ -176,7 +185,20 @@ def apply_plan(db, plan: dict, approval_id: str) -> dict:
                 new_rel = _rel(target, root)
                 os.replace(source, target)
                 if action["op_type"] == "MOVE":
-                    db.move_file_record(plan["library_id"], old_rel, new_rel)
+                    try:
+                        db.move_file_record(plan["library_id"], old_rel, new_rel)
+                    except (sqlite3.IntegrityError, DatabaseError) as exc:
+                        # 磁盘已动、库没动：尽力把文件放回去（仅当目标在、源已空），
+                        # 标记待核对，然后以可读的 409 交出去，绝不漏成 500。
+                        try:
+                            if target.exists() and not source.exists():
+                                os.replace(target, source)
+                        except OSError:
+                            pass
+                        db.commit_file_operation(op_id, status="NEEDS_RECONCILIATION")
+                        raise PlanError(
+                            "E_TARGET_EXISTS",
+                            "target is already registered: %s" % new_rel) from exc
         except OSError as exc:
             db.commit_file_operation(op_id, status="NEEDS_RECONCILIATION")
             raise PlanError("E_OP_FAILED", "%s: %s" % (action["op_type"], exc)) from exc
@@ -185,6 +207,18 @@ def apply_plan(db, plan: dict, approval_id: str) -> dict:
                          "target": str(target) if target else None})
 
     return {"executed": executed, "count": len(executed), "plan_sha256": plan["plan_sha256"]}
+
+
+def _norm_path_key(path: Path) -> str:
+    """比较用的绝对路径键：Windows 折叠大小写与斜杠，其余平台保留原样。"""
+    resolved = str(Path(path).resolve())
+    return os.path.normcase(resolved) if os.name == "nt" else resolved
+
+
+def _norm_rel_key(rel: str) -> str:
+    """比较用的相对路径键：统一正斜杠，Windows 再折叠大小写。"""
+    text = str(rel or "").replace("\\", "/")
+    return text.casefold() if os.name == "nt" else text
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -235,6 +269,11 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
     actions = []
     review = []
     skipped_unchanged = 0
+    # 目标碰撞防护（Wave 10）：三张表分别回答"磁盘上有没有"、"库里有没有
+    # 另一条记录占着"、"本次计划里是不是已经有人要去"。
+    registered_rels = {_norm_rel_key(link["rel_path"]) for link in registry.values()}
+    planned_targets: set = set()
+    planned_rels: set = set()
     for path in sorted(candidates):
         rel = str(path.relative_to(root)).replace(os.sep, "/")
         link = registry.get(rel)
@@ -268,6 +307,24 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
         if rel == naming.relative_path or path.resolve() == destination.resolve():
             skipped_unchanged += 1
             continue
+        # 目标已存在 / 已被占用 / 本次计划内重复：一律不生成 MOVE。覆盖别人的
+        # 文件是数据丢失，而两条动作同去一处会让 apply 走到 UNIQUE 约束上。
+        dest_key = _norm_path_key(destination)
+        dest_rel_key = _norm_rel_key(naming.relative_path)
+        src_rel_key = _norm_rel_key(rel)
+        collision = (
+            (destination.exists()
+             and _norm_path_key(destination) != _norm_path_key(path))
+            or (dest_rel_key in registered_rels and dest_rel_key != src_rel_key)
+            or dest_key in planned_targets
+            or dest_rel_key in planned_rels
+        )
+        if collision:
+            review.append({"path": str(path), "reason": "E_TARGET_EXISTS",
+                           "target": str(destination)})
+            continue
+        planned_targets.add(dest_key)
+        planned_rels.add(dest_rel_key)
         actions.append({
             "op_type": "MOVE",
             "source_path": str(path),

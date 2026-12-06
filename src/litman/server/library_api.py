@@ -134,7 +134,7 @@ def _plan_error_status(code: str) -> int:
                 "E_APPROVAL_LIBRARY_MISMATCH", "E_APPROVAL_CONSUMED", "E_APPROVAL_EXPIRED",
                 "E_APPROVAL_UNKNOWN", "E_PLAN_TAMPERED", "E_PLAN_MISSING"):
         return 400
-    if code in ("E_TARGET_DRIFT", "E_OP_FAILED"):
+    if code in ("E_TARGET_DRIFT", "E_OP_FAILED", "E_TARGET_EXISTS"):
         return 409
     return 400
 

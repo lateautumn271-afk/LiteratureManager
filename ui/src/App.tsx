@@ -132,8 +132,13 @@ export default function App() {
 
   useEffect(() => {
     if (!themes?.theme) return;
-    applyTheme(themes.theme, systemDark);
-  }, [themes, systemDark]);
+    applyTheme(themes.theme, systemDark, {
+      contrast: settings?.ui_contrast,
+      fontFamily: settings?.ui_font_family,
+      fontSize: settings?.ui_font_size,
+      overrides: settings?.ui_theme_overrides,
+    });
+  }, [themes, systemDark, settings]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

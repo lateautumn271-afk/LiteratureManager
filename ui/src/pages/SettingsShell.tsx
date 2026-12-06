@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -210,6 +210,19 @@ export default function SettingsShell(props: Props) {
   };
 
   const suggested = diagnostics?.suggested_paths ?? null;
+  // 外观改动必须"立刻看到、稍后保存"：拖取色器时不能整页转圈。
+  const appearance = useRef<Partial<UiSettings>>({});
+  const appearanceTimer = useRef(0);
+  const applyAppearance = (patch: Partial<UiSettings>) => {
+    appearance.current = { ...appearance.current, ...patch };
+    setDraft((prev) => ({ ...prev, ...patch }));
+    window.clearTimeout(appearanceTimer.current);
+    appearanceTimer.current = window.setTimeout(() => {
+      onSave(appearance.current);
+      appearance.current = {};
+    }, 400);
+  };
+
   const dirty = Object.keys(draft).length > 0;
   const title = useMemo(
     () => t(SECTIONS.find((item) => item.id === section)?.label ?? "设置"),
@@ -288,6 +301,14 @@ export default function SettingsShell(props: Props) {
               payload={themes}
               systemDark={systemDark}
               busy={busy}
+              prefs={{
+                ui_contrast: (value("ui_contrast") || "default") as UiSettings["ui_contrast"],
+                ui_font_family: (value("ui_font_family") || "system") as UiSettings["ui_font_family"],
+                ui_font_size: Number(value("ui_font_size") || 14),
+                ui_theme_overrides: (draft.ui_theme_overrides
+                  ?? settings?.ui_theme_overrides ?? {}),
+              }}
+              onPrefs={applyAppearance}
               onSelect={onSelectTheme}
               onReload={onReloadThemes}
               onTemplate={onTemplate}

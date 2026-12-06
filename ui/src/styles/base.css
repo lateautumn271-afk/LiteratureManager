@@ -27,6 +27,8 @@
   --lm-font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
     "PingFang SC", system-ui, -apple-system, sans-serif;
   --lm-mono: "Cascadia Mono", "Consolas", "Sarasa Mono SC", monospace;
+  /* 外观工作台（V3.1 Wave 10）：theme.ts 直接写这两个变量；这里的值只是兜底。 */
+  --lm-font-size: 14px;
 
   color-scheme: light;
 }
@@ -67,8 +69,10 @@ body,
 }
 
 body {
-  font-family: var(--lm-font);
-  font-size: 14px;
+  font-family: var(--lm-font,
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC",
+    system-ui, -apple-system, sans-serif);
+  font-size: var(--lm-font-size, 14px);
   line-height: 1.45;
   color: var(--lm-fg);
   background: var(--lm-bg);
@@ -129,6 +133,28 @@ a {
   border-radius: var(--lm-radius-sm);
 }
 
+/* ------------------------------------------------- high contrast (W10) --
+   高对比度不是换一套颜色，而是把"靠透明度维系的层次"改成靠**实色**。
+   border / focus 环都从 --lm-fg、--lm-accent 现算，所以深色主题和浅色主题
+   同时成立——不给任何一套单独写死颜色。 */
+:root[data-contrast="high"] {
+  --lm-border: color-mix(in srgb, var(--lm-fg) 42%, transparent);
+}
+
+:root[data-contrast="high"] ::selection {
+  background: color-mix(in srgb, var(--lm-accent) 48%, transparent);
+}
+
+:root[data-contrast="high"] :focus-visible {
+  outline: 3px solid var(--lm-accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 1px var(--lm-fg);
+}
+
+:root[data-contrast="high"] :disabled {
+  opacity: 0.72;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -148,4 +174,22 @@ a {
 
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* V3.1-W10：字号与字体栈由外观设置写入根变量；无设置时保持 14px 原样。 */
+body {
+  font-size: var(--lm-font-size, 14px);
+  font-family: var(--lm-font, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+}
+
+/* 高对比度：边框与焦点环必须比默认更"硬"，否则只是一个更吵的普通主题。 */
+:root[data-contrast="high"] {
+  --lm-border: color-mix(in srgb, var(--lm-fg) 42%, transparent);
+}
+
+:root[data-contrast="high"] button:focus-visible,
+:root[data-contrast="high"] input:focus-visible,
+:root[data-contrast="high"] select:focus-visible {
+  outline: 2px solid var(--lm-accent);
+  outline-offset: 2px;
 }

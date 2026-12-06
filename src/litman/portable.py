@@ -52,6 +52,19 @@ UI_THEME_BUILTINS = ("win11-system", "win11-light", "win11-dark")
 # V3.0 Wave 4：界面语言。``auto`` 由前端按 ``navigator.language`` 解析。
 UI_LANGUAGES = ("auto", "zh-CN", "en")
 UI_LANGUAGE_DEFAULT = "auto"
+
+# V3.1 Wave 10：外观工作台的偏好。全部带默认值 → 旧 settings.json 原样可用。
+UI_CONTRASTS = ("default", "high")
+UI_CONTRAST_DEFAULT = "default"
+UI_FONT_FAMILIES = ("system", "segoe", "yahei", "inter", "mono")
+UI_FONT_FAMILY_DEFAULT = "system"
+UI_FONT_SIZE_DEFAULT = 14
+UI_FONT_SIZE_MIN = 12
+UI_FONT_SIZE_MAX = 16
+#: 只有这三个令牌允许被用户覆盖；其余令牌一律由前端按亮度/对比度**派生**，
+#: 免得一个手滑的 ``--lm-shadow`` 让整个界面失去层次。
+UI_THEME_OVERRIDE_KEYS = ("--lm-bg", "--lm-fg", "--lm-accent")
+_UI_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _UI_LANGUAGE_ALIASES = {
     "auto": "auto",
     "zh": "zh-CN", "zh-cn": "zh-CN", "zh_cn": "zh-CN", "zh-hans": "zh-CN",
@@ -249,6 +262,82 @@ def normalize_ui_language(value) -> str:
         raise PortableError("E_CONFIG_UI_LANGUAGE",
                             "ui_language must be one of %s" % (UI_LANGUAGES,))
     return resolved
+
+
+def normalize_ui_contrast(value) -> str:
+    """``default`` 或 ``high``；空值取默认，其余一律报错而不是静默改写。"""
+    contrast = str(value or "").strip().casefold()
+    if not contrast:
+        return UI_CONTRAST_DEFAULT
+    if contrast not in UI_CONTRASTS:
+        raise PortableError("E_CONFIG_UI_CONTRAST",
+                            "ui_contrast must be one of %s" % (UI_CONTRASTS,))
+    return contrast
+
+
+def normalize_ui_font_family(value) -> str:
+    """字体族只认这五个枚举名：真正的字体栈写在前端，配置里绝不落字体串。"""
+    family = str(value or "").strip().casefold()
+    if not family:
+        return UI_FONT_FAMILY_DEFAULT
+    if family not in UI_FONT_FAMILIES:
+        raise PortableError("E_CONFIG_UI_FONT_FAMILY",
+                            "ui_font_family must be one of %s" % (UI_FONT_FAMILIES,))
+    return family
+
+
+def normalize_ui_font_size(value) -> int:
+    """12..16 px 的整数；``"15"`` 这种手写字符串也照收。"""
+    if isinstance(value, bool):
+        raise PortableError("E_CONFIG_UI_FONT_SIZE",
+                            "ui_font_size must be an int in %d..%d"
+                            % (UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX))
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_UI_FONT_SIZE",
+                            "ui_font_size must be an int in %d..%d"
+                            % (UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX)) from None
+    if not UI_FONT_SIZE_MIN <= size <= UI_FONT_SIZE_MAX:
+        raise PortableError("E_CONFIG_UI_FONT_SIZE",
+                            "ui_font_size must be in %d..%d"
+                            % (UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX))
+    return size
+
+
+def _normalize_hex_color(key: str, value) -> str:
+    if not isinstance(value, str):
+        raise PortableError("E_CONFIG_UI_THEME_OVERRIDES",
+                            "%s must be a #RGB or #RRGGBB string" % key)
+    text = value.strip()
+    if not _UI_HEX_COLOR.match(text):
+        raise PortableError("E_CONFIG_UI_THEME_OVERRIDES",
+                            "%s must be a #RGB or #RRGGBB colour" % key)
+    body = text[1:].casefold()
+    if len(body) == 3:
+        body = "".join(ch * 2 for ch in body)
+    return "#" + body
+
+
+def normalize_ui_theme_overrides(value) -> dict:
+    """用户自定义的三个颜色令牌，键与值都是白名单。
+
+    只允许 ``--lm-bg`` / ``--lm-fg`` / ``--lm-accent``：这是"三色定调"。
+    其余令牌由前端按 WCAG 相对亮度本地派生，所以配置里出现它们就是错误。
+    """
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise PortableError("E_CONFIG_UI_THEME_OVERRIDES",
+                            "ui_theme_overrides must be an object")
+    clean: dict = {}
+    for key, raw in value.items():
+        if not isinstance(key, str) or key.strip() not in UI_THEME_OVERRIDE_KEYS:
+            raise PortableError(
+                "E_CONFIG_UI_THEME_OVERRIDES",
+                "override key %r must be one of %s" % (key, UI_THEME_OVERRIDE_KEYS))
+        clean[key.strip()] = _normalize_hex_color(key.strip(), raw)
+    return clean
 
 
 def normalize_chrome_port(value) -> int:
@@ -550,6 +639,11 @@ class PortableConfig:
     ui_stage3_notifications: bool = True
     # V3.0 Wave 4：界面语言。auto = 跟随系统。
     ui_language: str = UI_LANGUAGE_DEFAULT
+    # V3.1 Wave 10：外观工作台（对比度 / 字体 / 字号 / 三色覆盖）。
+    ui_contrast: str = UI_CONTRAST_DEFAULT
+    ui_font_family: str = UI_FONT_FAMILY_DEFAULT
+    ui_font_size: int = UI_FONT_SIZE_DEFAULT
+    ui_theme_overrides: dict = field(default_factory=dict)
     # V3.1 Wave 7：可扩展 Agent 引擎。空 agents = 只用内置预设 + 旧字段。
     default_agent_id: str = "codebuddy"
     agents: list = field(default_factory=list)
@@ -581,6 +675,10 @@ class PortableConfig:
         # falls back to the default (on) rather than silently disabling alerts.
         self.ui_stage3_notifications = _truthy_bool(self.ui_stage3_notifications, True)
         self.ui_language = normalize_ui_language(self.ui_language)
+        self.ui_contrast = normalize_ui_contrast(self.ui_contrast)
+        self.ui_font_family = normalize_ui_font_family(self.ui_font_family)
+        self.ui_font_size = normalize_ui_font_size(self.ui_font_size)
+        self.ui_theme_overrides = normalize_ui_theme_overrides(self.ui_theme_overrides)
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
         # Re-normalising here is what refuses a secret that was poked straight
@@ -644,6 +742,10 @@ class PortableConfig:
             "campus_chrome_port": self.campus_chrome_port,
             "ui_stage3_notifications": bool(self.ui_stage3_notifications),
             "ui_language": self.ui_language,
+            "ui_contrast": self.ui_contrast,
+            "ui_font_family": self.ui_font_family,
+            "ui_font_size": self.ui_font_size,
+            "ui_theme_overrides": dict(self.ui_theme_overrides),
             "default_agent_id": self.default_agent_id,
             "agents": [dict(entry) for entry in self.agents],
             "grobid_base": self.grobid_base,
@@ -677,6 +779,12 @@ class PortableConfig:
             ui_stage3_notifications=data.get("ui_stage3_notifications", True),
             # 旧配置里写了个看不懂的语言值时回退 auto，绝不因此让程序起不来。
             ui_language=_safe_ui_language(data.get("ui_language", UI_LANGUAGE_DEFAULT)),
+            ui_contrast=_safe_ui_contrast(data.get("ui_contrast", UI_CONTRAST_DEFAULT)),
+            ui_font_family=_safe_ui_font_family(
+                data.get("ui_font_family", UI_FONT_FAMILY_DEFAULT)),
+            ui_font_size=_safe_ui_font_size(data.get("ui_font_size", UI_FONT_SIZE_DEFAULT)),
+            # 手改坏的三色覆盖直接丢弃整份，绝不因为一个错键就打不开界面。
+            ui_theme_overrides=_safe_ui_theme_overrides(data.get("ui_theme_overrides")),
             default_agent_id=data.get("default_agent_id", "codebuddy"),
             agents=list(data.get("agents") or []),
             # 手改过的 settings.json 里写了个远程地址时回退默认，绝不因此拒绝启动。
@@ -700,6 +808,34 @@ def _safe_grobid_base(value) -> str:
         return normalize_grobid_base(value)
     except PortableError:
         return DEFAULT_GROBID_BASE
+
+
+def _safe_ui_contrast(value) -> str:
+    try:
+        return normalize_ui_contrast(value)
+    except PortableError:
+        return UI_CONTRAST_DEFAULT
+
+
+def _safe_ui_font_family(value) -> str:
+    try:
+        return normalize_ui_font_family(value)
+    except PortableError:
+        return UI_FONT_FAMILY_DEFAULT
+
+
+def _safe_ui_font_size(value) -> int:
+    try:
+        return normalize_ui_font_size(value)
+    except PortableError:
+        return UI_FONT_SIZE_DEFAULT
+
+
+def _safe_ui_theme_overrides(value) -> dict:
+    try:
+        return normalize_ui_theme_overrides(value)
+    except PortableError:
+        return {}
 
 
 def find_sensitive(data, path="") -> list:

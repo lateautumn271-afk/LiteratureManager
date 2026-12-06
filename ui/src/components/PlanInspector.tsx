@@ -39,6 +39,7 @@ const REASON_LABEL: Record<string, string> = {
   E_AUTHOR_INVALID: "作者名无效（如 DOI 或编号）",
   E_PATH_TOO_LONG: "目标路径超出长度上限",
   E_TEMPLATE: "命名模板不受支持",
+  E_TARGET_EXISTS: "目标路径已存在同名文件（已跳过以避免覆盖）",
 };
 
 const TABS = ["actions", "review"] as const;
@@ -417,7 +418,12 @@ export function PlanInspector({
                     {reviewRows.map((item, index) => (
                       <tr key={`${item.path ?? item.work_id ?? index}-${safeReviewPage}`}>
                         <td className="mono ellip" title={item.path ?? ""}>
-                          {relativeTo(item.path ?? "", root) || "—"}
+                          <div>{relativeTo(item.path ?? "", root) || "—"}</div>
+                          {item.target ? (
+                            <div className="review-target ellip" title={item.target}>
+                              → {relativeTo(item.target, root)}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="c-op">
                           <span className="badge warn">

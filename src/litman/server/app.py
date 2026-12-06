@@ -49,6 +49,11 @@ UI_SETTING_KEYS = (
     "campus_chrome_port",
     "ui_stage3_notifications",
     "ui_language",
+    # V3.1 Wave 10：外观工作台（对比度 / 字体 / 字号 / 三色覆盖）。
+    "ui_contrast",
+    "ui_font_family",
+    "ui_font_size",
+    "ui_theme_overrides",
     # V3.1 Wave 8：GROBID 外挂的地址、启动脚本与自动启动开关。
     "grobid_base",
     "grobid_launch_cmd",

@@ -39,6 +39,11 @@ export interface UiSettings {
   campus_chrome_port: number;
   ui_stage3_notifications: boolean;
   ui_language: "auto" | "zh-CN" | "en";
+  /** V3.1 Wave 10：外观工作台。三色覆盖由前端派生其余令牌。 */
+  ui_contrast: "default" | "high";
+  ui_font_family: "system" | "segoe" | "yahei" | "inter" | "mono";
+  ui_font_size: number;
+  ui_theme_overrides: Record<string, string>;
   /** V3.1 Wave 8：GROBID 外挂。地址只接受回环，启动脚本可选。 */
   grobid_base: string;
   grobid_launch_cmd: string;
@@ -306,6 +311,8 @@ export interface PlanReviewItem {
   reason: string;
   /** 可选的补充说明（多副本冲突时是另一条的路径）。 */
   detail?: string;
+  /** V3.1-W10：E_TARGET_EXISTS 时被占用的目标路径。 */
+  target?: string;
   title?: string | null;
   doi?: string | null;
 }

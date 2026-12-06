@@ -247,7 +247,8 @@ class ThemeTests(unittest.TestCase):
         self.assertIn("win11-system", ids)
         self.assertIn("win11-light", ids)
         self.assertIn("win11-dark", ids)
-        self.assertEqual(tuple(ids[:3]), BUILTIN_IDS)
+        # Wave 10 added presets after the three core ids; the first three stay fixed.
+        self.assertEqual(tuple(ids[:3]), BUILTIN_IDS[:3])
         system = registry.get("win11-system")
         self.assertTrue(system["system_auto"])
         self.assertIn("tokens_dark", system)
@@ -262,7 +263,8 @@ class ThemeTests(unittest.TestCase):
         self.assertFalse(theme["builtin"])
         self.assertEqual(theme["tokens"]["--lm-accent"], "#ff8800")
         self.assertIn("border-radius", theme["css"])
-        self.assertEqual(len(registry.summaries()), 4)
+        # All built-ins plus the one external pack.
+        self.assertEqual(len(registry.summaries()), len(BUILTIN_IDS) + 1)
 
     def test_malicious_css_is_rejected(self):
         self._write_pack("bad-import", self._manifest("bad-import"),

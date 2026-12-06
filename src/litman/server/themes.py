@@ -37,8 +37,14 @@ _TOKEN_KEY = re.compile(r"^--lm-[a-z0-9-]{1,48}$")
 # Anything able to reach the network, run script, or escape the declaration.
 _TOKEN_FORBIDDEN = ("url(http", "url(https", "url(//", "expression(", "javascript:",
                     ";", "<", ">", "\\")
+# 规则级禁词：只在剥离合法注释之后检查——主题作者有权利在注释里解释"不要写
+# url(http://…)"，我们不该因此拒绝一个毫无问题的包。
 _CSS_FORBIDDEN = ("@import", "url(http://", "url(https://", "url(//", "javascript:",
-                  "expression(", "<script", "</style")
+                  "expression(")
+# HTML 逃逸向量：必须在**原文**上查，注释也不例外。`/* </style><script> */`
+# 一旦被浏览器当成注释剥离，标签就活过来了。
+_CSS_HTML_FORBIDDEN = ("<script", "</style")
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
 _THEME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 MAX_JSON_BYTES = 128 * 1024
@@ -107,6 +113,179 @@ BUILTIN_THEMES: tuple[dict, ...] = (
         "backdrop": "mica",
         "system_auto": False,
         "tokens": dict(_DARK_TOKENS),
+    },
+    # ---------------------------------------------------------- Wave 10 ----
+    # 社区配色内置化：值与键集与 win11-* 完全一致（bg / bg-layer / bg-card /
+    # bg-subtle / fg / fg-muted / accent / accent-fg / border / shadow /
+    # terminal-bg / terminal-fg / terminal-cursor）。全部是本地 hex/rgba，
+    # 不含任何 url() 或外部引用——主题包是数据，不是代码。
+    {
+        "id": "dracula",
+        "name": "Dracula 德古拉",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#282a36",
+            "--lm-bg-layer": "rgba(40, 42, 54, 0.74)",
+            "--lm-bg-card": "rgba(52, 54, 70, 0.88)",
+            "--lm-bg-subtle": "#343746",
+            "--lm-fg": "#f8f8f2",
+            "--lm-fg-muted": "#b8bbca",
+            "--lm-accent": "#bd93f9",
+            "--lm-accent-fg": "#1f1b2e",
+            "--lm-border": "rgba(248, 248, 242, 0.12)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.50)",
+            "--lm-terminal-bg": "#21222c",
+            "--lm-terminal-fg": "#f8f8f2",
+            "--lm-terminal-cursor": "#50fa7b",
+        },
+    },
+    {
+        "id": "nord",
+        "name": "Nord 北境",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#2e3440",
+            "--lm-bg-layer": "rgba(46, 52, 64, 0.74)",
+            "--lm-bg-card": "rgba(59, 66, 82, 0.88)",
+            "--lm-bg-subtle": "#3b4252",
+            "--lm-fg": "#eceff4",
+            "--lm-fg-muted": "#b3bccb",
+            "--lm-accent": "#88c0d0",
+            "--lm-accent-fg": "#1b2430",
+            "--lm-border": "rgba(236, 239, 244, 0.12)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.46)",
+            "--lm-terminal-bg": "#272c36",
+            "--lm-terminal-fg": "#e5e9f0",
+            "--lm-terminal-cursor": "#88c0d0",
+        },
+    },
+    {
+        "id": "tokyo-night",
+        "name": "Tokyo Night 东京夜",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#1a1b26",
+            "--lm-bg-layer": "rgba(26, 27, 38, 0.74)",
+            "--lm-bg-card": "rgba(36, 40, 59, 0.88)",
+            "--lm-bg-subtle": "#24283b",
+            "--lm-fg": "#c0caf5",
+            "--lm-fg-muted": "#9aa3c7",
+            "--lm-accent": "#7aa2f7",
+            "--lm-accent-fg": "#14151f",
+            "--lm-border": "rgba(192, 202, 245, 0.13)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.52)",
+            "--lm-terminal-bg": "#16161e",
+            "--lm-terminal-fg": "#c0caf5",
+            "--lm-terminal-cursor": "#7dcfff",
+        },
+    },
+    {
+        "id": "catppuccin-mocha",
+        "name": "Catppuccin 摩卡",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#1e1e2e",
+            "--lm-bg-layer": "rgba(30, 30, 46, 0.74)",
+            "--lm-bg-card": "rgba(49, 50, 68, 0.88)",
+            "--lm-bg-subtle": "#313244",
+            "--lm-fg": "#cdd6f4",
+            "--lm-fg-muted": "#a6adc8",
+            "--lm-accent": "#cba6f7",
+            "--lm-accent-fg": "#181825",
+            "--lm-border": "rgba(205, 214, 244, 0.13)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.52)",
+            "--lm-terminal-bg": "#181825",
+            "--lm-terminal-fg": "#cdd6f4",
+            "--lm-terminal-cursor": "#89dceb",
+        },
+    },
+    {
+        "id": "one-dark",
+        "name": "One Dark 暗色",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "dark",
+        "backdrop": "mica",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#21252b",
+            "--lm-bg-layer": "rgba(33, 37, 43, 0.74)",
+            "--lm-bg-card": "rgba(44, 49, 58, 0.88)",
+            "--lm-bg-subtle": "#2c313a",
+            "--lm-fg": "#d7dae0",
+            "--lm-fg-muted": "#9aa0aa",
+            "--lm-accent": "#61afef",
+            "--lm-accent-fg": "#13181f",
+            "--lm-border": "rgba(215, 218, 224, 0.12)",
+            "--lm-shadow": "0 2px 12px rgba(0, 0, 0, 0.50)",
+            "--lm-terminal-bg": "#1b1f24",
+            "--lm-terminal-fg": "#d7dae0",
+            "--lm-terminal-cursor": "#98c379",
+        },
+    },
+    {
+        "id": "github-light",
+        "name": "GitHub 浅色",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "light",
+        "backdrop": "solid",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#ffffff",
+            "--lm-bg-layer": "rgba(255, 255, 255, 0.78)",
+            "--lm-bg-card": "rgba(246, 248, 250, 0.94)",
+            "--lm-bg-subtle": "#f0f3f6",
+            "--lm-fg": "#1f2328",
+            "--lm-fg-muted": "#59636e",
+            "--lm-accent": "#0969da",
+            "--lm-accent-fg": "#ffffff",
+            "--lm-border": "rgba(31, 35, 40, 0.12)",
+            "--lm-shadow": "0 2px 8px rgba(31, 35, 40, 0.10)",
+            "--lm-terminal-bg": "#f6f8fa",
+            "--lm-terminal-fg": "#1f2328",
+            "--lm-terminal-cursor": "#0969da",
+        },
+    },
+    {
+        "id": "solarized-light",
+        "name": "Solarized 浅色",
+        "version": "1.0.0",
+        "author": "LiteratureManager",
+        "base": "light",
+        "backdrop": "solid",
+        "system_auto": False,
+        "tokens": {
+            "--lm-bg": "#fdf6e3",
+            "--lm-bg-layer": "rgba(253, 246, 227, 0.78)",
+            "--lm-bg-card": "rgba(238, 232, 213, 0.92)",
+            "--lm-bg-subtle": "#eee8d5",
+            "--lm-fg": "#073642",
+            "--lm-fg-muted": "#586e75",
+            "--lm-accent": "#268bd2",
+            "--lm-accent-fg": "#ffffff",
+            "--lm-border": "rgba(7, 54, 66, 0.14)",
+            "--lm-shadow": "0 2px 8px rgba(7, 54, 66, 0.12)",
+            "--lm-terminal-bg": "#002b36",
+            "--lm-terminal-fg": "#eee8d5",
+            "--lm-terminal-cursor": "#2aa198",
+        },
     },
 )
 
@@ -190,8 +369,13 @@ def validate_theme_payload(payload: Any, *, expected_id: str | None = None) -> d
 
 def validate_theme_css(text: str) -> str:
     lowered = text.casefold()
-    for needle in _CSS_FORBIDDEN:
+    for needle in _CSS_HTML_FORBIDDEN:
         if needle in lowered:
+            raise ThemeError("E_THEME_CSS_INJECTION", "theme.css contains %r" % needle)
+    # 未闭合的 ``/*`` 不会被替换，剩余文本仍按规则检查——宁可误报也不放过。
+    stripped = _CSS_COMMENT.sub("", text).casefold()
+    for needle in _CSS_FORBIDDEN:
+        if needle in stripped:
             raise ThemeError("E_THEME_CSS_INJECTION", "theme.css contains %r" % needle)
     return text
 
@@ -380,7 +564,7 @@ def _template_manifest(theme_id: str) -> dict:
 def _template_css(theme_id: str) -> str:
     return (
         "/* %s — 可选样式补充。\n"
-        " * 只允许本地规则：禁止 @import、禁止 url(http://...) 与 javascript:。\n"
+        " * 只允许本地规则：禁止远程样式引入、外链资源与脚本协议。\n"
         " * 选中的主题会把 tokens 写成 :root 上的 CSS 变量，这里可直接引用。\n"
         " */\n"
         "/* 例：\n"

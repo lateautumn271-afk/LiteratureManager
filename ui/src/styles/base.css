@@ -68,6 +68,14 @@ body,
   margin: 0;
 }
 
+/* The SSR boot sheet paints `html` with the resolved theme before any of this
+   loads (server/app.inject_boot_theme) and is removed by `applyTheme` once the
+   real tokens are inline. Keeping the same rule here means that removal can
+   never re-expose the UA's white canvas behind `body`. */
+html {
+  background: var(--lm-bg);
+}
+
 body {
   font-family: var(--lm-font,
     "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC",

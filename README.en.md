@@ -68,8 +68,8 @@ No installer, no account, no `%APPDATA%` writes — the app and all of its data 
 
    | Executable | Purpose |
    |---|---|
-   | `LiteratureManagerUI.exe` | **Desktop window** with no console window — the one to use day to day |
-   | `LiteratureManager.exe` | No arguments = the same GUI; `--tui` = Textual terminal UI; with a subcommand = the CLI |
+   | `LiteratureManager.exe` | **Desktop window** with no console window — the one to use day to day |
+   | `litman-cli.exe` | Command-line tool for terminals, scripts, CodeBuddy / Codex; running it with no arguments also opens the window |
 
 3. Three steps, zero configuration:
    - **① Create a library**: Libraries → “Register library”, give it a name and an empty folder (e.g. a new folder under `D:\LiteratureManager\data`).
@@ -142,8 +142,8 @@ docker run --rm -p 127.0.0.1:8070:8070 lfoppiano/grobid:0.8.1
 
 ```text
 D:\LiteratureManager\
-├─ LiteratureManagerUI.exe      # Desktop window (double-click, no console)
-├─ LiteratureManager.exe        # Same program: GUI / --tui / CLI subcommands
+├─ LiteratureManager.exe        # Desktop window (double-click, no console)
+├─ litman-cli.exe               # CLI: litman-cli.exe where --json, every subcommand
 ├─ _internal\                   # Runtime dependencies (do not edit)
 ├─ web\                         # Packaged UI assets
 ├─ config\                      # settings.json and other user config

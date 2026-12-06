@@ -1,7 +1,7 @@
 """Short-lived database access for the GUI (V3.0-M1).
 
 The GUI must never sit on ``data/.litman.lock``: the embedded terminal runs
-``CodeBuddy`` which may call ``LiteratureManager.exe export`` or
+``CodeBuddy`` which may call ``litman-cli.exe export`` or
 ``manual-import`` at any moment, and those commands take the same lock. So every
 request opens its own :class:`Database`, reads, and closes immediately.
 
@@ -97,7 +97,12 @@ def short_db(portable_root: Path | str):
     if _ADOPT_BUSY.is_set():
         raise DatabaseError("E_DB_LOCKED", "adoption scan is running")
     with _OPEN_GUARD:
-        database = Database(portable_root)
+        # ``verify=False``: opening a connection must not run ``PRAGMA
+        # quick_check`` on the request thread. On a 100 MB database that was
+        # 2.87 s of the very first page load; the app now does the same check on
+        # a background thread at startup and reports it over /api/health.
+        # CLI commands and tests keep ``verify="auto"`` (the Database default).
+        database = Database(portable_root, verify=False)
         try:
             yield database
         finally:

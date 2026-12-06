@@ -2,6 +2,8 @@ import type { ActiveTheme } from "./types";
 
 export const SYSTEM_QUERY = "(prefers-color-scheme: dark)";
 const STYLE_ID = "lm-theme-plugin-css";
+/** Server-rendered first-paint sheet (see `server/app.inject_boot_theme`). */
+const BOOT_STYLE_ID = "lm-boot-theme";
 
 /** 外观工作台偏好（V3.1 Wave 10）。全部可选 → 老调用点原样可用。 */
 export interface ThemePrefs {
@@ -223,6 +225,10 @@ export function applyTheme(
     document.head.appendChild(style);
   }
   style.textContent = theme.css ?? "";
+
+  // 首帧样式已完成使命：真实令牌已经以元素内联样式写在 <html> 上（优先级高于
+  // 任何样式表），留着只会和主题插件 CSS 抢同一条级联。幂等，每次调用都清。
+  document.getElementById(BOOT_STYLE_ID)?.remove();
   return base;
 }
 

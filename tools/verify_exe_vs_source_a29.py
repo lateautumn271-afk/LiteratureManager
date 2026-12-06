@@ -27,7 +27,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "dist" / "LiteratureManager" / "LiteratureManager.exe"
+#: Wave 11 renamed the pair by function: the console binary is the CLI, the
+#: windowed one is the desktop app. This script only ever drives the CLI.
+CLI_EXE = ROOT / "dist" / "LiteratureManager" / "litman-cli.exe"
+GUI_EXE = ROOT / "dist" / "LiteratureManager" / "LiteratureManager.exe"
+EXE = CLI_EXE  # backwards-compatible alias for the older call sites below
 SAMPLE_DOIS = ROOT / "docs" / "examples" / "sample_dois.txt"
 DOI = "10.7717/peerj.4375"
 TITLE = "Structural variation of the human genome"
@@ -217,7 +221,11 @@ def _finder_data_dirs(paths) -> list:
 
 def verify() -> dict:
     if not EXE.is_file():
-        raise SystemExit("EXE not found: %s (run tools/build_portable_exe.py first)" % EXE)
+        raise SystemExit("CLI executable not found: %s (run tools/build_portable_exe.py "
+                         "first)" % EXE)
+    if not GUI_EXE.is_file():
+        raise SystemExit("desktop executable not found: %s (a Wave 11 build must ship "
+                         "both executables)" % GUI_EXE)
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -255,10 +263,18 @@ def verify() -> dict:
                             "source_error": left["error"], "exe_error": right["error"]})
 
     digest = hashlib.sha256(EXE.read_bytes()).hexdigest()
+    gui_digest = hashlib.sha256(GUI_EXE.read_bytes()).hexdigest()
     return {
         "exe": str(EXE),
         "exe_bytes": EXE.stat().st_size,
         "exe_sha256": digest,
+        "gui_exe": str(GUI_EXE),
+        "gui_exe_bytes": GUI_EXE.stat().st_size,
+        "gui_exe_sha256": gui_digest,
+        "gui_present": True,
+        # The old windowed name must be gone: shipping both is exactly the
+        # "first-time user clicks the black box" failure Wave 11 removed.
+        "no_legacy_ui_exe": not (GUI_EXE.parent / "LiteratureManagerUI.exe").exists(),
         "steps": len(EXPECT),
         "passed": passed,
         "comparisons": comparisons,
@@ -278,7 +294,9 @@ def main(argv=None) -> int:
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     print(text)
-    return 0 if report["passed"] == report["steps"] and report["no_doi_finder_data"] else 1
+    clean = (report["passed"] == report["steps"] and report["no_doi_finder_data"]
+             and report["no_legacy_ui_exe"])
+    return 0 if clean else 1
 
 
 if __name__ == "__main__":

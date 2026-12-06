@@ -1,8 +1,12 @@
-"""A-30: large-scale synthetic scan benchmark for litman.indexer.
+"""A-30: large-scale synthetic scan benchmark for the adoption walker.
+
+Wave 11 removed ``litman.indexer`` (the v1 scanner). The walker that actually
+runs today is ``litman.adoption.adopt._walk_library`` — the same depth-first,
+symlink-free traversal the GUI's adopt scan uses — so this benchmark now measures
+that one instead of a module nobody calls.
 
 Everything is generated inside a TemporaryDirectory; no real library is touched.
-Reports measured numbers only — no invented SLO. If the scan hits
-``Budget.max_seconds`` the report says so instead of pretending it finished.
+Reports measured numbers only — no invented SLO.
 
 Usage:
     python tools/benchmark_scan_a30.py --files 2000 --out docs/benchmark.json
@@ -23,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from litman.indexer import Budget, ScanRefused, scan_index  # noqa: E402
+from litman.adoption.adopt import _walk_library  # noqa: E402
 
 MINIMAL_PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
 AUTHORS = ["Bo", "Ch", "Da", "Fe", "Ga", "He", "Ji", "Ka", "Li", "Ma",
@@ -54,15 +58,21 @@ def build_tree(root: Path, files: int) -> dict:
 def run_once(root: Path) -> dict:
     tracemalloc.start()
     started = time.perf_counter()
+    error = None
+    rows = 0
+    stopped = None
     try:
-        run = scan_index(str(root), budget=Budget(), list_only=False)
-        rows = sum(1 for _ in run)
-        stopped = getattr(run, "stopped_reason", None)
-        error = None
-    except ScanRefused as exc:
-        rows, stopped, error = 0, "SCAN_REFUSED", str(exc)
+        found, ignored, part_files = _walk_library(root, [])
+        rows = len(found)
+        if ignored or part_files:
+            stopped = ", ".join("%s=%d" % (key, value)
+                                for key, value in sorted(ignored.items()))
+            if part_files:
+                stopped = (stopped + ", " if stopped else "") + ".part=%d" % part_files
+    except OSError as exc:  # a walk that cannot read a directory must not pretend
+        stopped, error = "WALK_FAILED", str(exc)
     elapsed = time.perf_counter() - started
-    current, peak = tracemalloc.get_traced_memory()
+    _current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     return {"seconds": round(elapsed, 4), "rows": rows, "stopped_reason": stopped,
             "error": error, "peak_bytes": peak}
@@ -87,7 +97,11 @@ def benchmark(files: int = 2000, *, keep: bool = False) -> dict:
         "second_scan": second,
         "slowdown_ratio": round(second["seconds"] / first["seconds"], 3) if first["seconds"] else None,
         "budget_truncated": bool(first["stopped_reason"]),
-        "budget_max_seconds": Budget().max_seconds,
+        # The adoption walker has no wall-clock budget: it prunes by rule
+        # (hidden dirs, other library roots, non-PDF suffixes) and never stops
+        # halfway. Reporting ``None`` is honest; inventing a number would not be.
+        "budget_max_seconds": None,
+        "scanner": "litman.adoption.adopt._walk_library",
         "python": platform.python_version(),
         "platform": platform.platform(),
         "note": "synthetic corpus in a temporary directory; no real library touched",

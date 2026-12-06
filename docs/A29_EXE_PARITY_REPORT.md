@@ -1,5 +1,10 @@
 # A-29 源码版 vs Windows EXE 行为对比报告
 
+> **v3.1 Wave 11 更新**：本报告的历史数字来自 v2.4.0 打包。自 Wave 11 起，被对比的命令行产物更名为
+> `dist/LiteratureManager/litman-cli.exe`（`console=True`），桌面主程序为
+> `dist/LiteratureManager/LiteratureManager.exe`（`console=False`）；`tools/verify_exe_vs_source_a29.py`
+> 已改为对比前者，并额外断言后者存在、旧的 `LiteratureManagerUI.exe` 不再产出。
+
 **脚本：** `tools/build_portable_exe.py`、`tools/verify_exe_vs_source_a29.py`
 **执行日期：** 2026-11-28（v2.4.0 重打包复跑）
 **结论：** **9/9 步一致**（退出码 + 关键 JSON 字段），四套目录零 `.doi_finder_data/`

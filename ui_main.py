@@ -1,9 +1,15 @@
-"""Entry point for ``LiteratureManagerUI.exe`` — the windowed twin.
+"""Entry point for ``LiteratureManager.exe`` — the windowed desktop app.
 
-PyInstaller produces two executables from the same portable tree: the console
-``LiteratureManager.exe`` for scripts, terminals and CodeBuddy, and this one for
-a double-click with no black console window flashing behind the app. Both share
-a single ``_internal/`` directory, so the suite is still a copy-and-go folder.
+PyInstaller produces two executables from the same portable tree:
+
+* ``LiteratureManager.exe`` (this file) — ``console=False``: a double-click opens
+  the Win11 window and nothing else. No black console flashing behind the app,
+  so a first-time user cannot mistake it for a broken program;
+* ``litman-cli.exe`` (``main.py``) — ``console=True``: a real stdout/stderr for
+  terminals, scripts, CodeBuddy and Codex, plus every CLI subcommand.
+
+Both share a single ``_internal/`` directory, so the suite is still a
+copy-and-go folder.
 
 Kept deliberately tiny: make ``src`` importable in a source checkout, then hand
 ``sys.argv[1:]`` to :func:`litman.gui.launcher.main`.

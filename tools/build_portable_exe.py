@@ -1,18 +1,25 @@
 """Build the Windows portable suite (A-29) with PyInstaller.
 
-Two executables, one directory, one ``_internal``:
+Two executables, one directory, one ``_internal`` — named by *what they are*,
+not by an adjective a first-time user cannot decode:
 
-* ``LiteratureManager.exe``  — ``console=True``, entry ``main.py``: scripts,
-  terminals and CodeBuddy keep a real stdout/stderr and every CLI flag.
-* ``LiteratureManagerUI.exe`` — ``console=False``, entry ``ui_main.py``: a plain
-  double-click opens the Win11 window with no black console flashing.
+* ``LiteratureManager.exe`` — ``console=False``, entry ``ui_main.py``: the desktop
+  app. A double-click opens the Win11 window and nothing else; no black console
+  flashes behind it (Wave 11 renamed this from ``LiteratureManagerUI.exe`` and
+  gave the pedestrian name to the program people actually double-click).
+* ``litman-cli.exe`` — ``console=True``, entry ``main.py``: the command-line tool
+  for terminals, scripts, CodeBuddy and Codex. Real stdout/stderr, every flag.
 
 The static frontend is **not** frozen into ``_internal``: it is mirrored to
 ``dist/LiteratureManager/web`` so a theme/CSS fix can be shipped by copying one
 folder (see ``tools/sync_portable_web.ps1``) without rebuilding any binary.
 
 Non-``.py`` resources must be added explicitly: ``package-data`` has no effect on
-a frozen bundle, and a missing ``schema.sql`` fails at startup, not at build time.
+a frozen bundle, and a missing ``schema_v1.sql`` fails at startup, not at build
+time. ``EXCLUDES`` is equally explicit: the analysis happily drags in the whole
+scientific Python stack (scipy 49 MB + numpy 26 MB + pandas 13 MB + PIL 13 MB)
+because some dependency's metadata mentions it. Nothing under ``src/litman``
+imports any of them, so they are dropped by name.
 """
 
 from __future__ import annotations
@@ -26,15 +33,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "LiteratureManager"
-UI_APP_NAME = "LiteratureManagerUI"
+CLI_NAME = "litman-cli"
 UI_DIR = ROOT / "ui"
 WEB_SOURCE = UI_DIR / "dist"
 
 # source -> destination inside the bundle (Windows uses ';' as the separator)
 DATA = (
-    (ROOT / "src" / "litman" / "store" / "schema.sql", "litman/store"),
     (ROOT / "src" / "litman" / "db" / "schema_v1.sql", "litman/db"),
-    (ROOT / "src" / "litman" / "tui" / "workbench.tcss", "litman/tui"),
     # The vendored downloader is not an importable package: intake/doi.py appends
     # this directory to sys.path at runtime, so it must ship as data as well.
     (ROOT / "src" / "litman" / "_vendor", "litman/_vendor"),
@@ -42,8 +47,17 @@ DATA = (
 
 #: Imported lazily inside functions, so static analysis alone may miss them.
 HIDDEN_IMPORTS = (
-    "aiohttp", "sqlite3", "pymupdf", "textual",
+    "aiohttp", "sqlite3", "pymupdf",
     "webview", "clr_loader", "pythonnet", "bottle", "proxy_tools", "winpty",
+)
+
+#: Nothing under ``src/litman`` imports these. They arrive only because some
+#: dependency's own metadata mentions them, and together they were 119 MB of a
+#: 240 MB bundle. ``pymupdf`` is deliberately absent: PDF validation needs it.
+EXCLUDES = (
+    "scipy", "numpy", "pandas", "PIL", "Pillow", "sqlalchemy", "matplotlib",
+    "tkinter", "_tkinter", "textual", "rich", "pytest", "IPython", "notebook",
+    "jupyter", "pygments", "markdown_it", "linkify_it", "uc_micro", "tree_sitter",
 )
 
 SPEC_TEMPLATE = '''# -*- mode: python ; coding: utf-8 -*-
@@ -57,6 +71,7 @@ SRC = os.path.join(ROOT, "src")
 
 datas = {datas!r}
 hiddenimports = list({hiddenimports!r}) + collect_submodules("litman")
+EXCLUDES = list({excludes!r})
 
 binaries = []
 try:
@@ -72,7 +87,7 @@ def _merge_tocs(*tocs):
 
     PyInstaller's ``MERGE`` would also deduplicate, but it rewrites the loser
     into a cross-executable dependency, which gives even onedir builds onefile
-    semantics: the UI would unpack a Python runtime into %TEMP% on every start.
+    semantics: the GUI would unpack a Python runtime into %TEMP% on every start.
     Deduplicating the TOCs and feeding both EXEs to a single ``COLLECT`` keeps
     one real ``_internal/`` without that cost.
     """
@@ -86,34 +101,7 @@ def _merge_tocs(*tocs):
     return merged
 
 
-main_analysis = Analysis(
-    [os.path.join(ROOT, "main.py")],
-    pathex=[SRC],
-    binaries=binaries,
-    datas=datas,
-    hiddenimports=hiddenimports,
-    hookspath=[],
-    hooksconfig={{}},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-)
-main_pyz = PYZ(main_analysis.pure)
-
-main_exe = EXE(
-    main_pyz,
-    main_analysis.scripts,
-    [],
-    exclude_binaries=True,
-    name={app_name!r},
-    debug=False,
-    strip=False,
-    upx=False,
-    console=True,
-    disable_windowed_traceback=False,
-)
-
-ui_analysis = Analysis(
+gui_analysis = Analysis(
     [os.path.join(ROOT, "ui_main.py")],
     pathex=[SRC],
     binaries=binaries,
@@ -122,17 +110,18 @@ ui_analysis = Analysis(
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],
-    excludes=[],
+    excludes=EXCLUDES,
     noarchive=False,
 )
-ui_pyz = PYZ(ui_analysis.pure)
+gui_pyz = PYZ(gui_analysis.pure)
 
-ui_exe = EXE(
-    ui_pyz,
-    ui_analysis.scripts,
+# LiteratureManager.exe — the desktop app. Double-click, window, no console.
+gui_exe = EXE(
+    gui_pyz,
+    gui_analysis.scripts,
     [],
     exclude_binaries=True,
-    name={ui_app_name!r},
+    name={app_name!r},
     debug=False,
     strip=False,
     upx=False,
@@ -140,23 +129,45 @@ ui_exe = EXE(
     disable_windowed_traceback=False,
 )
 
+cli_analysis = Analysis(
+    [os.path.join(ROOT, "main.py")],
+    pathex=[SRC],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={{}},
+    runtime_hooks=[],
+    excludes=EXCLUDES,
+    noarchive=False,
+)
+cli_pyz = PYZ(cli_analysis.pure)
+
+# litman-cli.exe — the CLI. Real stdout/stderr, every subcommand.
+cli_exe = EXE(
+    cli_pyz,
+    cli_analysis.scripts,
+    [],
+    exclude_binaries=True,
+    name={cli_name!r},
+    debug=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+)
+
 # Single COLLECT: both executables sit next to one shared `_internal/`.
 coll = COLLECT(
-    main_exe,
-    _merge_tocs(main_analysis.binaries, ui_analysis.binaries),
-    _merge_tocs(main_analysis.datas, ui_analysis.datas),
-    ui_exe,
+    gui_exe,
+    cli_exe,
+    _merge_tocs(gui_analysis.binaries, cli_analysis.binaries),
+    _merge_tocs(gui_analysis.datas, cli_analysis.datas),
     strip=False,
     upx=False,
     name={app_name!r},
 )
 '''
-
-
-def _has(module: str) -> bool:
-    import importlib.util
-
-    return importlib.util.find_spec(module) is not None
 
 
 def _npm() -> str:
@@ -191,8 +202,9 @@ def write_spec(spec_path: Path) -> Path:
         root=str(ROOT),
         datas=[(str(source), dest) for source, dest in DATA],
         hiddenimports=list(HIDDEN_IMPORTS),
+        excludes=list(EXCLUDES),
         app_name=APP_NAME,
-        ui_app_name=UI_APP_NAME,
+        cli_name=CLI_NAME,
     )
     spec_path.write_text(text, encoding="utf-8", newline="\n")
     return spec_path
@@ -229,19 +241,22 @@ def build(*, clean: bool = False, want_ui: bool = False) -> dict:
         raise SystemExit("PyInstaller failed with exit code %d" % completed.returncode)
 
     dist_dir = ROOT / "dist" / APP_NAME
-    exe = dist_dir / (APP_NAME + ".exe")
-    ui_exe = dist_dir / (UI_APP_NAME + ".exe")
-    for required in (exe, ui_exe):
+    gui_exe = dist_dir / (APP_NAME + ".exe")
+    cli_exe = dist_dir / (CLI_NAME + ".exe")
+    for required in (gui_exe, cli_exe):
         if not required.is_file():
             raise SystemExit("expected executable not found: %s" % required)
+    leaked = dist_dir / "LiteratureManagerUI.exe"
+    if leaked.exists():
+        raise SystemExit("stale executable still present: %s" % leaked)
     if not (dist_dir / "_internal").is_dir():
         raise SystemExit("expected shared _internal directory missing: %s" % dist_dir)
 
     result = {
-        "exe": str(exe),
-        "bytes": exe.stat().st_size,
-        "ui_exe": str(ui_exe),
-        "ui_bytes": ui_exe.stat().st_size,
+        "gui_exe": str(gui_exe),
+        "gui_bytes": gui_exe.stat().st_size,
+        "cli_exe": str(cli_exe),
+        "cli_bytes": cli_exe.stat().st_size,
         "seconds": round(time.time() - started, 1),
     }
     result.update(sync_web(dist_dir))
@@ -257,10 +272,10 @@ def main(argv=None) -> int:
                         help="强制先执行 npm run build（即使 ui/dist 已存在）")
     args = parser.parse_args(argv)
     result = build(clean=args.clean, want_ui=args.build_ui)
-    print("built: %(exe)s (%(bytes)d bytes)" % result)
-    print("built: %(ui_exe)s (%(ui_bytes)d bytes)" % result)
+    print("built: %(gui_exe)s (%(gui_bytes)d bytes)" % result)
+    print("built: %(cli_exe)s (%(cli_bytes)d bytes)" % result)
     print("web:   %(web)s (%(web_files)d files, %(web_bytes)d bytes)" % result)
-    print("total: %(folder_bytes)d bytes in %(seconds)ss" % result)
+    print("total: %(folder_bytes)d bytes in %(seconds)s s" % result)
     return 0
 
 

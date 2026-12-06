@@ -156,24 +156,28 @@ def _system_prefers_dark() -> bool:
 
 
 def _initial_theme(handle) -> tuple:
-    """``(base, backdrop)`` for the very first title-bar paint.
+    """``(base, backdrop, bg_hex)`` for the very first paint of the window.
 
-    Read straight from the registry the server already loaded, before WebView2
-    has parsed a byte of HTML. ``ui/src/theme.ts`` resolves a light-base theme
-    to dark when the OS prefers dark, so the native frame follows the same rule
-    — otherwise the frame and the page disagree for a frame or two.
+    Read from the live registry before WebView2 has parsed a byte of HTML, and
+    resolved with the *same* function the server uses for the SSR ``<style>``
+    (``server.themes.resolve_effective_theme``). ``bg_hex`` becomes
+    ``webview.create_window(background_color=...)``: without it the native
+    surface shows pywebview's default ``#202020`` grey for a frame, which on a
+    Dracula (``#282a36``) or Solarized (``#fdf6e3``) theme is a visible flash.
     """
-    from litman.server.app import THEMES
+    from litman.server.app import CONFIG, PREFERS_DARK, THEMES
+    from litman.server.themes import resolve_effective_theme
 
     backdrop = "mica"
+    fallback = "#202020" if _system_prefers_dark() else "#f3f3f3"
     try:
         active = handle.app[THEMES].active()
         backdrop = str(active.get("backdrop") or "mica")
-        if str(active.get("base") or "").strip().casefold() == "dark":
-            return "dark", backdrop
+        resolved = resolve_effective_theme(active, handle.app[CONFIG],
+                                          prefers_dark=handle.app[PREFERS_DARK])
+        return str(resolved["base"]), backdrop, str(resolved["bg_hex"])
     except Exception:  # noqa: BLE001 - a missing registry must not block the window
-        return ("dark" if _system_prefers_dark() else "light"), backdrop
-    return ("dark" if _system_prefers_dark() else "light"), backdrop
+        return ("dark" if _system_prefers_dark() else "light"), backdrop, fallback
 
 
 def _theme_watch(handle, hwnd: int, stop: threading.Event) -> None:
@@ -210,9 +214,10 @@ def _run_webview(handle, portable_root: Path | str) -> int:  # pragma: no cover 
 
     from litman.gui import dwm
 
+    base, backdrop, bg_hex = _initial_theme(handle)
     window = webview.create_window(
         TITLE, handle.url, width=WINDOW_WIDTH, height=WINDOW_HEIGHT,
-        min_size=MIN_SIZE, background_color="#202020", text_select=True)
+        min_size=MIN_SIZE, background_color=bg_hex, text_select=True)
     stop = threading.Event()
 
     def _on_start(win) -> None:
@@ -220,7 +225,6 @@ def _run_webview(handle, portable_root: Path | str) -> int:  # pragma: no cover 
         if hwnd:
             # Paint the frame in the theme the app is actually about to render,
             # not a hardcoded light: this is what removes the white flash.
-            base, backdrop = _initial_theme(handle)
             dwm.apply_theme(hwnd, base=base, backdrop=backdrop)
         threading.Thread(target=_theme_watch, args=(handle, hwnd, stop),
                          name="litman-dwm", daemon=True).start()

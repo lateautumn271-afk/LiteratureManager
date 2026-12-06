@@ -25,12 +25,6 @@ try:
 except ImportError:  # pragma: no cover
     pymupdf = None
 
-try:
-    import textual  # noqa: F401
-    HAS_TEXTUAL = True
-except Exception:  # noqa: BLE001
-    HAS_TEXTUAL = False
-
 from litman import cli  # noqa: E402
 from litman.acquisition import builtin_sources  # noqa: E402
 from litman.acquisition import source_registry as reg  # noqa: E402
@@ -739,124 +733,6 @@ class ExamplePluginTests(unittest.TestCase):
         self.assertEqual(report["manifest"]["name"], "my_repo")
         self.assertEqual(report["manifest"]["optional_env"], ["MY_REPO_BASE_URL"])
         self.assertFalse(report["manifest"]["builtin"])
-
-
-# --------------------------------------------------------------------------- #
-# 8. TUI 页签 5：来源模块管理
-# --------------------------------------------------------------------------- #
-@contextlib.asynccontextmanager
-async def _running_app(root):
-    from litman.tui.app import LitmanApp
-
-    with mock.patch("litman.discovery.pdf_grobid.is_alive", return_value=False):
-        app = LitmanApp(root)
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            yield app, pilot
-
-
-@unittest.skipUnless(HAS_TEXTUAL, "textual extra is not installed")
-class SettingsSourceManagerTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.base = Path(self._tmp.name)
-        self.root = self.base / "portable"
-        saved = doi_storage._ROOT_STATE["root"]
-        self.addCleanup(lambda: doi_storage._ROOT_STATE.__setitem__("root", saved))
-
-    async def _open(self, pilot_actions=None):
-        return _running_app(self.root)
-
-    def _rows(self, app):
-        view = app.query_one("#pane-settings-view")
-        return view._source_rows()
-
-    async def test_table_lists_stub_builtins_and_import_flow(self):
-        async with _running_app(self.root) as (app, pilot):
-            app.action_tab("pane-settings")
-            await pilot.pause()
-            view = app.query_one("#pane-settings-view")
-            table = view.query_one("#source-modules-table")
-            self.assertGreaterEqual(table.row_count, 8, "至少 scihub + 7 个内置源")
-            names = [row["name"] for row in self._rows(app)]
-            self.assertEqual(names[0], "scihub")
-            self.assertFalse(self._rows(app)[0]["effective_enabled"])
-
-            example = SOURCE / "docs" / "examples" / "custom_source_example.py"
-            view.query_one("#plugin-file-input").value = str(example)
-            ok, message = view.validate_plugin()
-            self.assertTrue(ok, message)
-            self.assertIn("校验通过", str(view.query_one("#source-modules-status").render()))
-
-            ok, message = view.import_plugin()
-            self.assertTrue(ok, message)
-            self.assertIn("my_repo", [row["name"] for row in self._rows(app)])
-            self.assertEqual(app.config.enabled_custom_sources, [],
-                             "导入后必须默认停用")
-            await pilot.press("q")
-
-    async def test_enable_disable_remove_selected_custom_source(self):
-        async with _running_app(self.root) as (app, pilot):
-            app.action_tab("pane-settings")
-            await pilot.pause()
-            view = app.query_one("#pane-settings-view")
-            example = SOURCE / "docs" / "examples" / "custom_source_example.py"
-            view.query_one("#plugin-file-input").value = str(example)
-            self.assertTrue(view.import_plugin()[0])
-
-            rows = self._rows(app)
-            index = [row["name"] for row in rows].index("my_repo")
-            view.query_one("#source-modules-table").move_cursor(row=index)
-            await pilot.pause()
-
-            ok, message = view.toggle_source(True)
-            self.assertTrue(ok, message)
-            self.assertIn("my_repo", app.config.enabled_custom_sources)
-
-            ok, message = view.toggle_source(False)
-            self.assertTrue(ok, message)
-            self.assertNotIn("my_repo", app.config.enabled_custom_sources)
-
-            ok, message = view.remove_source()
-            self.assertTrue(ok, message)
-            self.assertNotIn("my_repo", [row["name"] for row in self._rows(app)])
-            await pilot.press("q")
-
-    async def test_enable_scihub_is_refused_from_ui(self):
-        async with _running_app(self.root) as (app, pilot):
-            app.action_tab("pane-settings")
-            await pilot.pause()
-            view = app.query_one("#pane-settings-view")
-            view.query_one("#source-modules-table").move_cursor(row=0)
-            await pilot.pause()
-            ok, message = view.toggle_source(True)
-            self.assertFalse(ok)
-            self.assertIn("E_POLICY_LOCKED", message)
-            self.assertFalse(app.config.enabled_custom_sources)
-            await pilot.press("q")
-
-    async def test_saving_regular_settings_keeps_source_switches(self):
-        async with _running_app(self.root) as (app, pilot):
-            app.action_tab("pane-settings")
-            await pilot.pause()
-            view = app.query_one("#pane-settings-view")
-
-            # 模拟用户先调好来源开关（内存 + 磁盘）
-            app.config.disabled_sources = ["bhl"]
-            app.config.enabled_custom_sources = ["my_repo"]
-            view.query_one("#proxy-url-input").value = ""
-            view.query_one("#temp-max-input").value = "120"
-
-            ok, message = view.apply_settings()
-            self.assertTrue(ok, message)
-            self.assertEqual(app.config.disabled_sources, ["bhl"],
-                             "保存代理/配额绝不能清空来源开关")
-            self.assertEqual(app.config.enabled_custom_sources, ["my_repo"])
-            saved = load_config(app.paths)
-            self.assertEqual(saved.disabled_sources, ["bhl"])
-            self.assertEqual(saved.enabled_custom_sources, ["my_repo"])
-            await pilot.press("q")
 
 
 if __name__ == "__main__":

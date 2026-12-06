@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import threading
@@ -32,7 +33,111 @@ STALE_LOCK_SECONDS = 6 * 3600
 #: value means "run schema_v1.sql once"; at or above it means "the DDL already
 #: happened", which is what keeps a per-request open from re-executing the whole
 #: script on every HTTP call.
-SCHEMA_VERSION = 2
+#:
+#: v3 (Wave 11) adds two things that are *migrations*, not just DDL:
+#:   * ``files.mtime_ns`` — an ALTER on databases created before the column
+#:     existed (the schema file has carried it since v2, but old files did not);
+#:   * ``works_fts`` — one FTS5 row per work, kept in sync by triggers so even
+#:     raw SQL paths (adoption, migration, enrichment) cannot desynchronise it.
+SCHEMA_VERSION = 3
+
+#: The FTS index row for a work: doi / title / first author / authors / journal /
+#: year / every linked rel_path. ``work_id`` is UNINDEXED because it is metadata,
+#: and the rowid is the work id so a resync is one ``INSERT OR REPLACE``.
+FTS_TABLE = "works_fts"
+
+_FTS_DDL_COLUMNS = ("work_id UNINDEXED, doi, title, first_author_family, authors,"
+                    " journal, year, rel_paths")
+_FTS_COLUMNS = ("work_id, doi, title, first_author_family, authors,"
+                " journal, year, rel_paths")
+
+_FTS_VALUES = (
+    "new.id, new.id, new.doi, new.title, new.first_author_family,"
+    " CASE WHEN json_valid(new.bib_json)"
+    "      THEN json_extract(new.bib_json, '$.authors') END,"
+    " CASE WHEN json_valid(new.bib_json)"
+    "      THEN json_extract(new.bib_json, '$.journal') END,"
+    " CASE WHEN json_valid(new.bib_json)"
+    "      THEN CAST(json_extract(new.bib_json, '$.year') AS TEXT) END,"
+    " (SELECT group_concat(f.rel_path, ' ') FROM work_files wf"
+    "  JOIN files f ON f.id = wf.file_id WHERE wf.work_id = new.id)")
+
+_FTS_SELECT = (
+    "w.id, w.id, w.doi, w.title, w.first_author_family,"
+    " CASE WHEN json_valid(w.bib_json)"
+    "      THEN json_extract(w.bib_json, '$.authors') END,"
+    " CASE WHEN json_valid(w.bib_json)"
+    "      THEN json_extract(w.bib_json, '$.journal') END,"
+    " CASE WHEN json_valid(w.bib_json)"
+    "      THEN CAST(json_extract(w.bib_json, '$.year') AS TEXT) END,"
+    " (SELECT group_concat(f.rel_path, ' ') FROM work_files wfx"
+    "  JOIN files f ON f.id = wfx.file_id WHERE wfx.work_id = w.id)")
+
+#: DDL for the index and its six triggers. Every write path — the Database API,
+#: adopt.py's raw SQL, enrich.py's DOI re-resolution — goes through SQLite, so
+#: triggers cover them all; no caller has to remember to call ``sync_work_fts``.
+FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
+    {ddl_columns},
+    tokenize='unicode61 remove_diacritics 2');
+
+CREATE TRIGGER IF NOT EXISTS works_fts_ai AFTER INSERT ON works BEGIN
+    INSERT OR REPLACE INTO works_fts(rowid, {columns}) VALUES ({values});
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_au AFTER UPDATE ON works BEGIN
+    INSERT OR REPLACE INTO works_fts(rowid, {columns}) VALUES ({values});
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_ad AFTER DELETE ON works BEGIN
+    DELETE FROM works_fts WHERE rowid = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_wf_ai AFTER INSERT ON work_files BEGIN
+    INSERT OR REPLACE INTO works_fts(rowid, {columns})
+    SELECT {select} FROM works w WHERE w.id = new.work_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_wf_ad AFTER DELETE ON work_files BEGIN
+    INSERT OR REPLACE INTO works_fts(rowid, {columns})
+    SELECT {select} FROM works w WHERE w.id = old.work_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_files_au AFTER UPDATE OF rel_path ON files BEGIN
+    INSERT OR REPLACE INTO works_fts(rowid, {columns})
+    SELECT {select} FROM works w
+    JOIN work_files wf2 ON wf2.work_id = w.id WHERE wf2.file_id = new.id;
+END;
+""".format(ddl_columns=_FTS_DDL_COLUMNS, columns=_FTS_COLUMNS,
+           values=_FTS_VALUES, select=_FTS_SELECT)
+
+#: Rebuild the whole index from ``works``. Used by the v3 migration only.
+FTS_REBUILD_SQL = (
+    "INSERT INTO works_fts(rowid, %s) SELECT %s FROM works w;" % (_FTS_COLUMNS, _FTS_SELECT))
+
+#: Re-sync one work; the trigger body, callable from Python for tests/repair.
+FTS_UPSERT_SQL = (
+    "INSERT OR REPLACE INTO works_fts(rowid, %s) SELECT %s FROM works w WHERE w.id = ?;"
+    % (_FTS_COLUMNS, _FTS_SELECT))
+
+_FTS5_SUPPORTED: bool | None = None
+
+
+def fts5_available() -> bool:
+    """True when this SQLite build can create FTS5 virtual tables (cached)."""
+    global _FTS5_SUPPORTED
+    if _FTS5_SUPPORTED is None:
+        probe = None
+        try:
+            probe = sqlite3.connect(":memory:")
+            probe.execute("CREATE VIRTUAL TABLE _lm_probe USING fts5(x)")
+            _FTS5_SUPPORTED = True
+        except sqlite3.Error:
+            _FTS5_SUPPORTED = False
+        finally:
+            if probe is not None:
+                probe.close()
+    return bool(_FTS5_SUPPORTED)
 
 #: Tables that must exist before ``user_version`` is trusted. A database that
 #: claims version 2 but lost its tables (truncated, half-restored) still gets
@@ -318,12 +423,16 @@ class Database:
             raise DatabaseError("E_DB_DIR", "cannot create %s" % self.path.parent) from exc
         self._lock = threading.RLock()
         self._healthy = False
+        self.fts_available = False
         if lock:
             self._acquire_lock()
         try:
             self._conn = self._open()
             self._verify()
             self._apply_schema()
+            # One catalog read, cached for the life of this connection: the
+            # search path must not pay for it on every request.
+            self.fts_available = self._fts_present()
             self._healthy = True
         except Exception:
             self.close()
@@ -504,11 +613,7 @@ class Database:
                                 "quick_check reported %r" % (row[0] if row else None,))
 
     def _schema_is_current(self) -> bool:
-        try:
-            row = self._conn.execute("PRAGMA user_version").fetchone()
-            version = int(row[0]) if row is not None else 0
-        except (sqlite3.Error, TypeError, ValueError):
-            return False
+        version = self._user_version()
         if version < SCHEMA_VERSION:
             return False
         try:
@@ -516,7 +621,89 @@ class Database:
                 "SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
         except sqlite3.DatabaseError:
             return False
-        return CORE_TABLES.issubset(names)
+        if not CORE_TABLES.issubset(names):
+            return False
+        # A v3 store owns an FTS index. On a SQLite built without FTS5 the
+        # contract is "LIKE search, no index" and this stays True — otherwise
+        # every open would re-run the migration and re-copy the database.
+        if fts5_available() and FTS_TABLE not in names:
+            return False
+        return True
+
+    def _user_version(self) -> int:
+        try:
+            row = self._conn.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error:
+            return 0
+        try:
+            return int(row[0]) if row is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _fts_present(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (FTS_TABLE,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None
+
+    def _backup_before_v3(self) -> Path | None:
+        """Copy the pre-migration database once, before any DDL touches it.
+
+        ``backups/pre-v3-<UTC stamp>.sqlite3``: two runs in the same second keep
+        the first copy (the second would be a *post*-migration file, which is
+        worse than useless under that name). A WAL checkpoint first, so the copy
+        contains every committed page rather than a stale main file.
+        """
+        try:
+            if not self.path.is_file() or self.path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        directory = self.root / "backups"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DatabaseError("E_DB_BACKUP", "cannot create %s" % directory) from exc
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = directory / ("pre-v3-%s.sqlite3" % stamp)
+        if target.exists():
+            return target
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass  # a DELETE-journal database simply has nothing to checkpoint
+        try:
+            shutil.copy2(self.path, target)
+        except OSError as exc:
+            raise DatabaseError("E_DB_BACKUP", "cannot copy %s" % self.path.name) from exc
+        return target
+
+    def _ensure_mtime_column(self) -> None:
+        try:
+            columns = {str(row[1]) for row in self._conn.execute("PRAGMA table_info(files)")}
+        except sqlite3.Error:
+            return
+        if columns and "mtime_ns" not in columns:
+            self._conn.execute("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")
+
+    def _ensure_fts(self, *, rebuild: bool) -> None:
+        if not fts5_available():
+            return
+        try:
+            self._conn.executescript(FTS_SQL)
+        except sqlite3.OperationalError as exc:
+            # Only "this build has no FTS5" is survivable — search then runs on
+            # the LIKE path. Anything else is a real DDL bug and must not leave
+            # a silently unsynchronised index behind.
+            if "fts5" not in str(exc).casefold():
+                raise
+            return
+        if rebuild:
+            self.rebuild_fts()
+        self.fts_available = True
 
     def _apply_schema(self) -> None:
         """Run the DDL once per database, then record ``PRAGMA user_version``.
@@ -524,14 +711,52 @@ class Database:
         Re-executing 160 lines of ``CREATE ... IF NOT EXISTS`` on every request
         was pure overhead: ``user_version`` plus a catalog check answers the
         same question with two reads.
+
+        For a populated store below v3 this is a *migration*, so it backs the
+        file up first and only then adds the column / index. A fresh or empty
+        database skips the backup: there is nothing to lose.
         """
         try:
             if self._schema_is_current():
                 return
+            previous = self._user_version()
+            rebuild = previous < SCHEMA_VERSION or not self._fts_present()
+            if previous < SCHEMA_VERSION:
+                self._backup_before_v3()
             self._conn.executescript(schema_sql())
+            self._ensure_mtime_column()
+            self._ensure_fts(rebuild=rebuild)
             self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
+        except DatabaseError:
+            raise
         except sqlite3.Error as exc:
             raise DatabaseError("E_DB_SCHEMA", str(exc)) from exc
+
+    # -- FTS maintenance ---------------------------------------------------
+
+    def sync_work_fts(self, work_id: int) -> bool:
+        """Re-index exactly one work (the trigger body, in Python).
+
+        Triggers already cover every write, so this exists for repairs and for
+        callers that built a work row through a path SQLite cannot see (a test
+        fixture writing a JSON snapshot, for instance).
+        """
+        if not self._fts_present():
+            return False
+        with self.tx():
+            self._conn.execute("DELETE FROM works_fts WHERE rowid = ?", (int(work_id),))
+            self._conn.execute(FTS_UPSERT_SQL, (int(work_id),))
+        return True
+
+    def rebuild_fts(self) -> int:
+        """Drop and repopulate ``works_fts`` from ``works``; returns rows indexed."""
+        if not self._fts_present():
+            return 0
+        with self.tx():
+            self._conn.execute("DELETE FROM works_fts")
+            self._conn.execute(FTS_REBUILD_SQL)
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM works_fts").fetchone()
+        return int(row["n"] or 0) if row is not None else 0
 
     def close(self) -> None:
         conn = getattr(self, "_conn", None)

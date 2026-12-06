@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 from litman.portable import (
+    PortableConfig,
     PortableError,
     init_portable_root,
     load_config,
@@ -290,6 +292,237 @@ BUILTIN_THEMES: tuple[dict, ...] = (
 )
 
 BUILTIN_IDS = tuple(theme["id"] for theme in BUILTIN_THEMES)
+
+
+# --------------------------------------------------------------------------- #
+# 首帧主题（Wave 11）：服务端算好 :root 变量，浏览器画第一帧时就已经是正确配色。
+#
+# 与 ui/src/theme.ts 是**同一套算法**的两次实现：前端在 applyTheme 时写内联样式，
+# 服务端在返回 index.html 时把同样的值写进 <style id="lm-boot-theme">。两边的
+# 派生规则必须逐字一致，否则用户会先看到 A 配色再跳到 B——这正是"闪烁"。
+# 纯 CSS/HTML 属性，不增加任何内联 <script>，CSP 的 script-src 'self' 保持严格。
+# --------------------------------------------------------------------------- #
+
+FONT_STACKS = {
+    "system": '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", '
+              '"PingFang SC", system-ui, -apple-system, sans-serif',
+    "segoe": '"Segoe UI", "Segoe UI Variable Text", "Microsoft YaHei UI", '
+             'system-ui, sans-serif',
+    "yahei": '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", '
+             '"Segoe UI", system-ui, sans-serif',
+    "inter": '"Inter", "Segoe UI Variable Text", "Segoe UI", '
+             '"Microsoft YaHei UI", system-ui, sans-serif',
+    "mono": '"Cascadia Mono", Consolas, "Sarasa Mono SC", ui-monospace, monospace',
+}
+
+FONT_SIZE_MIN = 12
+FONT_SIZE_MAX = 16
+
+_HEX6 = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_HEX3 = re.compile(r"^#?([0-9a-fA-F]{3})$")
+#: 一个值要么整段是安全字符，要么整条不写进 CSS。分号/花括号/尖括号是逃逸
+#: 向量，``url(`` 是外链向量——主题包我们已经在 validate 时拒过一次，这里是
+#: 第二道闸（render_boot_style 也可能被测试或未来的调用方直接喂 dict）。
+_UNSAFE_CSS = (";", "{", "}", "<", ">", "\\", "url(", "expression(", "javascript:",
+               "@import", "</style")
+
+
+def system_prefers_dark() -> bool:
+    """Windows ``AppsUseLightTheme``; ``True`` when the answer is unknown.
+
+    Same rule as ``gui/launcher._system_prefers_dark``: a wrong guess in the dark
+    direction is invisible, a wrong guess in the light direction is a white flash.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return int(value) == 0
+    except (OSError, ValueError, ImportError):
+        return True
+
+
+def parse_hex(value) -> tuple | None:
+    text = str(value or "").strip()
+    six = _HEX6.match(text)
+    if six:
+        body = six.group(1)
+        return (int(body[0:2], 16), int(body[2:4], 16), int(body[4:6], 16))
+    three = _HEX3.match(text)
+    if three:
+        body = three.group(1)
+        return (int(body[0] * 2, 16), int(body[1] * 2, 16), int(body[2] * 2, 16))
+    return None
+
+
+def _clamp(value: float) -> int:
+    return max(0, min(255, int(round(value))))
+
+
+def to_hex(rgb) -> str:
+    return "#%02x%02x%02x" % (_clamp(rgb[0]), _clamp(rgb[1]), _clamp(rgb[2]))
+
+
+def _mix(a, b, weight: float):
+    t = max(0.0, min(1.0, weight))
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
+
+
+_WHITE = (255, 255, 255)
+_BLACK = (0, 0, 0)
+_INK = (11, 13, 16)
+
+
+def relative_luminance(rgb) -> float:
+    """WCAG 2.1 relative luminance — the same numbers the frontend uses."""
+    def channel(value: float) -> float:
+        v = _clamp(value) / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+
+
+def contrast_ratio(a, b) -> float:
+    la, lb = relative_luminance(a), relative_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def is_dark(rgb) -> bool:
+    return relative_luminance(rgb) < 0.35
+
+
+def _rgba(rgb, alpha: float) -> str:
+    return "rgba(%d, %d, %d, %s)" % (_clamp(rgb[0]), _clamp(rgb[1]), _clamp(rgb[2]),
+                                     ("%g" % alpha))
+
+
+def _readable_on(rgb) -> str:
+    return "#ffffff" if contrast_ratio(rgb, _WHITE) >= contrast_ratio(rgb, _INK) else "#0b0d10"
+
+
+def resolve_effective_theme(theme: dict, config: PortableConfig, *,
+                            prefers_dark: bool | None = None) -> dict:
+    """The token map actually in force, plus the resolved base/contrast/bg.
+
+    Mirrors ``ui/src/theme.ts`` (``resolveTokens`` → ``deriveTokens`` →
+    ``resolveBase``) so the server-rendered first frame and the React app that
+    replaces it can never disagree about a single colour.
+    """
+    prefers_dark = system_prefers_dark() if prefers_dark is None else bool(prefers_dark)
+    theme = theme or {}
+    base = str(theme.get("base") or "light").strip().casefold()
+    if base not in BASES:
+        base = "light"
+
+    tokens = {key: value for key, value in (theme.get("tokens") or {}).items()
+              if isinstance(key, str) and isinstance(value, str)}
+    tokens_dark = theme.get("tokens_dark")
+    if isinstance(tokens_dark, dict) and (base == "dark" or prefers_dark):
+        tokens.update({key: value for key, value in tokens_dark.items()
+                       if isinstance(key, str) and isinstance(value, str)})
+
+    # resolveBase: a dark base stays dark; a light base follows the OS.
+    resolved = "dark" if base == "dark" or prefers_dark else "light"
+
+    overrides = getattr(config, "ui_theme_overrides", None) or {}
+    bg = parse_hex(overrides.get("--lm-bg")) if isinstance(overrides, dict) else None
+    if bg:
+        dark = is_dark(bg)
+        resolved = "dark" if dark else "light"
+        tokens["--lm-bg"] = to_hex(bg)
+        if dark:
+            tokens["--lm-bg-layer"] = _rgba(bg, 0.74)
+            tokens["--lm-bg-card"] = _rgba(_mix(bg, _WHITE, 0.1), 0.9)
+            tokens["--lm-bg-subtle"] = to_hex(_mix(bg, _WHITE, 0.07))
+            tokens["--lm-terminal-bg"] = to_hex(_mix(bg, _BLACK, 0.18))
+        else:
+            tokens["--lm-bg-layer"] = _rgba(bg, 0.8)
+            tokens["--lm-bg-card"] = _rgba(_mix(bg, _WHITE, 0.88), 0.94)
+            tokens["--lm-bg-subtle"] = to_hex(_mix(bg, _BLACK, 0.05))
+            tokens["--lm-terminal-bg"] = to_hex(_mix(bg, _WHITE, 0.45))
+
+    fg = parse_hex(overrides.get("--lm-fg")) if isinstance(overrides, dict) else None
+    if fg:
+        on_dark = is_dark(bg) if bg else resolved == "dark"
+        tokens["--lm-fg"] = to_hex(fg)
+        tokens["--lm-fg-muted"] = to_hex(_mix(fg, bg if bg else (_BLACK if on_dark else _WHITE),
+                                             0.36))
+        tokens["--lm-terminal-fg"] = to_hex(fg)
+        tokens["--lm-border"] = _rgba(fg, 0.14 if on_dark else 0.16)
+
+    accent = parse_hex(overrides.get("--lm-accent")) if isinstance(overrides, dict) else None
+    if accent:
+        tokens["--lm-accent"] = to_hex(accent)
+        tokens["--lm-accent-fg"] = _readable_on(accent)
+        tokens["--lm-terminal-cursor"] = to_hex(accent)
+
+    family = getattr(config, "ui_font_family", "system") or "system"
+    tokens["--lm-font"] = FONT_STACKS.get(family, FONT_STACKS["system"])
+    try:
+        size = int(getattr(config, "ui_font_size", 14))
+    except (TypeError, ValueError):
+        size = 14
+    tokens["--lm-font-size"] = "%dpx" % max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, size))
+
+    parsed_bg = parse_hex(tokens.get("--lm-bg"))
+    if parsed_bg is None:
+        tokens["--lm-bg"] = "#202020" if resolved == "dark" else "#f3f3f3"
+        parsed_bg = parse_hex(tokens["--lm-bg"])
+
+    return {
+        "id": str(theme.get("id") or ""),
+        "base": resolved,
+        "contrast": "high" if getattr(config, "ui_contrast", "default") == "high" else "default",
+        "backdrop": str(theme.get("backdrop") or "mica"),
+        "font_family": family,
+        "font_size": size,
+        "bg_hex": to_hex(parsed_bg),
+        "tokens": tokens,
+    }
+
+
+def _safe_declaration(name: str, value: str) -> str | None:
+    if not _TOKEN_KEY.match(name):
+        return None
+    text = str(value or "").strip()
+    if not text or len(text) > 400:
+        return None
+    lowered = text.casefold()
+    for needle in _UNSAFE_CSS:
+        if needle in lowered:
+            return None
+    return "%s: %s;" % (name, text)
+
+
+def render_boot_style(theme: dict, config: PortableConfig, *,
+                      prefers_dark: bool | None = None) -> tuple:
+    """``(css_text, resolved_base, contrast, bg_hex)`` for the SSR ``<style>``.
+
+    The CSS is a plain ``:root`` block plus one ``html`` rule that paints the
+    real background: the Vite template's hardcoded ``html { background: #f3f3f3 }``
+    sits earlier in ``<head>``, so this later sheet wins with no ``!important``
+    and no script. Only whitelisted, injection-checked declarations are emitted;
+    a token that fails the check is dropped, never escaped-and-hoped-for.
+    """
+    resolved = resolve_effective_theme(theme, config, prefers_dark=prefers_dark)
+    lines = []
+    for name, value in resolved["tokens"].items():
+        declaration = _safe_declaration(name, value)
+        if declaration:
+            lines.append("  " + declaration)
+    css = ":root {\n%s\n}\n" % "\n".join(sorted(lines))
+    css += ("html {\n  background: %s;\n  color-scheme: %s;\n}\n"
+            % (resolved["bg_hex"], resolved["base"]))
+    extra = theme.get("css") if isinstance(theme, dict) else ""
+    if extra:
+        # Already through validate_theme_css at load time; re-checked here so a
+        # hand-built dict cannot smuggle a </style> into the document head.
+        css += validate_theme_css(str(extra))
+    return css, resolved["base"], resolved["contrast"], resolved["bg_hex"]
 
 
 class ThemeError(RuntimeError):

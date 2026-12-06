@@ -173,33 +173,6 @@ def cmd_intake(args) -> int:
     return EXIT_OK
 
 
-def cmd_scan(args) -> int:
-    if not args.read_only:
-        _emit({"ok": False, "error": "E_READ_ONLY_REQUIRED",
-               "detail": "scan requires --read-only"}, args.json)
-        return EXIT_USAGE
-    from litman.indexer import Budget, ScanRefused, scan_index
-
-    root = Path(args.library_path).expanduser()
-    if not root.is_dir():
-        _emit({"ok": False, "error": "E_ROOT_MISSING", "detail": str(root)}, args.json)
-        return EXIT_INVALID
-    try:
-        run = scan_index(str(root), budget=Budget(), list_only=True)
-        entries = []
-        for item in run:
-            entries.append(str(getattr(item, "path", item)))
-        stopped = getattr(run, "stopped_reason", None)
-    except ScanRefused as exc:
-        _emit({"ok": False, "error": str(getattr(exc, "code", "E_SCAN_REFUSED")),
-               "detail": str(exc)}, args.json)
-        return EXIT_INVALID
-    _emit({"ok": True, "root": str(root.resolve()), "read_only": True,
-           "files": len(entries), "stopped_reason": stopped,
-           "sample": entries[:20]}, args.json)
-    return EXIT_OK
-
-
 def _open_db(args):
     from litman.db import Database
     return Database(Path(args.portable_root).expanduser().resolve())
@@ -344,11 +317,6 @@ def cmd_db_integrity(args) -> int:
     ok = report.get("integrity") == "ok"
     _emit({"ok": ok, **report}, args.json)
     return EXIT_OK if ok else EXIT_INVALID
-
-
-def cmd_tui(args) -> int:
-    from litman.tui.launcher import run
-    return run(getattr(args, "portable_root", None))
 
 
 def cmd_ui(args) -> int:
@@ -875,12 +843,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument("--json", action="store_true")
     p_intake.set_defaults(func=cmd_intake)
 
-    p_scan = sub.add_parser("scan", help="read-only directory scan")
-    p_scan.add_argument("--library-path", required=True)
-    p_scan.add_argument("--read-only", action="store_true")
-    p_scan.add_argument("--json", action="store_true")
-    p_scan.set_defaults(func=cmd_scan)
-
     p_library = sub.add_parser("library", help="register or list libraries")
     library_sub = p_library.add_subparsers(dest="library_command", required=True)
     p_lib_add = library_sub.add_parser("add", help="register library metadata only")
@@ -1096,10 +1058,6 @@ def build_parser() -> argparse.ArgumentParser:
         action_parser.add_argument("--name", required=True)
         action_parser.add_argument("--json", action="store_true")
         action_parser.set_defaults(func=action_func)
-
-    p_tui = sub.add_parser("tui", help="start the Textual workbench")
-    p_tui.add_argument("--portable-root", default=None)
-    p_tui.set_defaults(func=cmd_tui)
 
     p_ui = sub.add_parser("ui", help="start the Win11 desktop GUI (local-only server)")
     p_ui.add_argument("--portable-root", default=None)

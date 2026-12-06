@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
   Compass,
@@ -9,7 +9,7 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { api } from "./api";
-import TerminalDock, { type TerminalHandle } from "./components/TerminalDock";
+import type { TerminalHandle } from "./components/TerminalDock";
 import AcquirePage from "./pages/AcquirePage";
 import DiscoverPage from "./pages/DiscoverPage";
 import LibraryPage from "./pages/LibraryPage";
@@ -49,6 +49,26 @@ function initialNav(): NavId {
   return NAV.some((item) => item.id === raw) ? (raw as NavId) : "discover";
 }
 
+// ---------------------------------------------------------------- lazy dock --
+// The terminal is ~290 kB of xterm plus its stylesheet, and most sessions never
+// open it. Wave 11 makes it a separate chunk: the first paint ships the shell
+// only, and the chunk is fetched the first time the dock is needed.
+const loadTerminalDock = () => import("./components/TerminalDock");
+const LazyTerminalDock = lazy(loadTerminalDock);
+
+/** Wait until the lazy chunk has mounted and published its imperative handle. */
+async function waitForTerminalHandle(
+  ref: { current: TerminalHandle | null },
+  timeoutMs = 8000,
+): Promise<TerminalHandle | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (ref.current) return ref.current;
+    await new Promise((resolve) => window.setTimeout(resolve, 25));
+  }
+  return ref.current;
+}
+
 export default function App() {
   const [nav, setNav] = useState<NavId>(initialNav);
   const [attention, setAttention] = useState<Stage3Attention | null>(null);
@@ -59,6 +79,9 @@ export default function App() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [termOpen, setTermOpen] = useState(false);
+  // Mounted on the first open and kept mounted afterwards: closing the dock must
+  // not tear down live PTY tabs, only hide them.
+  const [dockMounted, setDockMounted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [queue, setQueue] = useState<BibRecordDict[]>([]);
@@ -225,12 +248,21 @@ export default function App() {
 
   const sendPromptToTerminal = useCallback(async (prompt: string) => {
     setTermOpen(true);
+    // Kick the chunk off first: `termOpen` alone only renders the Suspense
+    // fallback, so the handle is not there yet. Waiting for it is what makes the
+    // Stage-3 handoff work on a cold window where the dock never opened before.
+    void loadTerminalDock();
+    const handle = await waitForTerminalHandle(terminalRef);
     // V3.1-W7: hands the prompt to the user's *default* engine, whatever it is.
     // ``lang`` (not the ``t`` closure) is the dependency so the error text stays
     // in the current language without a new callback identity on every render.
-    const sessionId = await terminalRef.current?.openAgent(prompt);
+    const sessionId = await handle?.openAgent(prompt);
     if (!sessionId) throw new Error(makeT(lang)("终端不可用"));
   }, [lang]);
+
+  useEffect(() => {
+    if (termOpen) setDockMounted(true);
+  }, [termOpen]);
 
   const refreshOverview = useCallback(() => {
     void loadOverview();
@@ -405,17 +437,21 @@ export default function App() {
             </div>
           </div>
 
-          <TerminalDock
-            ref={terminalRef}
-            open={termOpen}
-            dock={dock}
-            onDockChange={(next) => void saveSettings({ ui_terminal_dock: next })}
-            onClose={() => setTermOpen(false)}
-            onRequestOpen={() => setTermOpen(true)}
-            themeKey={themes?.active ?? "win11-system"}
-            onNotice={setStatus}
-            onAttention={(next) => setAttention(next as Stage3Attention)}
-          />
+          {dockMounted ? (
+            <Suspense fallback={null}>
+              <LazyTerminalDock
+                ref={terminalRef}
+                open={termOpen}
+                dock={dock}
+                onDockChange={(next) => void saveSettings({ ui_terminal_dock: next })}
+                onClose={() => setTermOpen(false)}
+                onRequestOpen={() => setTermOpen(true)}
+                themeKey={themes?.active ?? "win11-system"}
+                onNotice={setStatus}
+                onAttention={(next) => setAttention(next as Stage3Attention)}
+              />
+            </Suspense>
+          ) : null}
         </div>
       </div>
 

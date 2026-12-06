@@ -1,5 +1,9 @@
 # LiteratureManager v3.0.0 (First Public Release)
 
+> **v3.1 Wave 11 更名说明 / Renamed in v3.1 Wave 11**
+> 从 v3.1 Wave 11 起，两个可执行文件按功能命名：`LiteratureManager.exe` 是桌面窗口（`console=False`，双击即开、无黑框），`litman-cli.exe` 是命令行工具（`console=True`）。下文写于 v3.0.0 发布当时，其中的 `LiteratureManagerUI.exe` 即今日的 `LiteratureManager.exe`，文中 `LiteratureManager.exe --tui` 所指的 TUI 工作台已在 Wave 11 移除。
+> Since v3.1 Wave 11 the pair is named by function: `LiteratureManager.exe` is the windowed desktop app (`console=False`, double-click, no console) and `litman-cli.exe` is the CLI (`console=True`). The text below is the original v3.0.0 note: its `LiteratureManagerUI.exe` is today's `LiteratureManager.exe`, and the `--tui` workbench it mentions was removed in Wave 11.
+
 本地优先的文献管理器首个公开版本：**免安装、便携、可审计**，把「找到 → 拿到 → 验过 → 归档」做成一条三阶段流水线。
 The first public release of a local-first literature manager: **portable, auditable**, turning “find → fetch → verify → archive” into one three-stage pipeline.
 

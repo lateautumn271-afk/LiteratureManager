@@ -484,56 +484,5 @@ class PrefetchConcurrencyConfigTests(unittest.TestCase):
         self.assertEqual(PortableConfig.from_dict(legacy).prefetch_concurrency, 4)
 
 
-# --------------------------------------------------------------------------- #
-# 6. TUI：查源并发度可保存，且不会顺手清掉来源开关
-# --------------------------------------------------------------------------- #
-try:
-    from textual.widgets import Input as _TInput  # noqa: F401
-    HAS_TEXTUAL = True
-except ImportError:  # pragma: no cover
-    HAS_TEXTUAL = False
-
-
-@unittest.skipUnless(HAS_TEXTUAL, "textual extra is not installed")
-class SettingsPrefetchConcurrencyTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.base = Path(self._tmp.name)
-        self.root = self.base / "portable"
-        saved = doi_storage._ROOT_STATE["root"]
-        self.addCleanup(lambda: doi_storage._ROOT_STATE.__setitem__("root", saved))
-
-    async def test_saves_concurrency_and_keeps_source_switches(self):
-        from litman.portable import load_config
-        from litman.tui.app import LitmanApp
-
-        with mock.patch("litman.discovery.pdf_grobid.is_alive", return_value=False):
-            app = LitmanApp(self.root)
-            async with app.run_test() as pilot:
-                await pilot.pause()
-                app.action_tab("pane-settings")
-                await pilot.pause()
-                view = app.query_one("#pane-settings-view")
-
-                app.config.disabled_sources = ["bhl"]
-                app.config.enabled_custom_sources = ["my_repo"]
-                view.query_one("#prefetch-concurrency-input").value = "6"
-                ok, message = view.apply_settings()
-                self.assertTrue(ok, message)
-                self.assertEqual(app.config.prefetch_concurrency, 6)
-                self.assertEqual(app.config.disabled_sources, ["bhl"])
-                self.assertEqual(app.config.enabled_custom_sources, ["my_repo"])
-                self.assertEqual(load_config(app.paths).prefetch_concurrency, 6)
-
-                # 越界值必须被拒绝，且不写坏已有配置
-                view.query_one("#prefetch-concurrency-input").value = "9"
-                ok, message = view.apply_settings()
-                self.assertFalse(ok)
-                self.assertIn("E_CONFIG_PREFETCH_CONCURRENCY", message)
-                self.assertEqual(app.config.prefetch_concurrency, 6)
-                await pilot.press("q")
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -23,68 +23,6 @@ CORE_TABLES = {
 }
 
 
-class StoreSchemaEmbedded(unittest.TestCase):
-    def test_schema_loads_and_creates_real_tables(self):
-        from litman.store import connect, create_schema, schema_sql
-
-        self.assertGreater(len(schema_sql()), 10_000, "embedded schema must be the real one")
-        with tempfile.TemporaryDirectory() as tmp:
-            conn = connect(str(Path(tmp) / "store.db"))
-            try:
-                pragmas = create_schema(conn)
-                tables = {row[0] for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'")}
-                self.assertEqual(pragmas["journal_mode"], "wal")
-                self.assertTrue({"import_batch", "import_event", "task", "evidence"} <= tables)
-            finally:
-                conn.close()
-
-    def test_single_transaction_task_flow(self):
-        from litman.store import connect, create_schema, tx
-
-        with tempfile.TemporaryDirectory() as tmp:
-            conn = connect(str(Path(tmp) / "store.db"))
-            try:
-                create_schema(conn)
-                with tx(conn):
-                    conn.execute(
-                        "INSERT INTO import_batch (batch_id, source_path, queue_sha256,"
-                        " queue_schema, authoritative, imported_at)"
-                        " VALUES ('b1','queue.json', ?, 'lm.queue.v1', 0, '2026-01-01T00:00:00Z')",
-                        ("c" * 64,))
-                    conn.execute(
-                        "INSERT INTO doi_identity (doi_key, first_seen_item_id,"
-                        " first_seen_batch_id, created_at)"
-                        " VALUES ('10.1234/alpha','item-1','b1','2026-01-01T00:00:00Z')")
-                    conn.execute(
-                        "INSERT INTO task (doi_key, state, origin_batch_id, created_at, updated_at)"
-                        " VALUES ('10.1234/alpha','QUEUED','b1','2026-01-01T00:00:00Z',"
-                        "'2026-01-01T00:00:00Z')")
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM task").fetchone()[0], 1)
-
-                # A failure inside the block must leave no trace at all.
-                with self.assertRaises(RuntimeError):
-                    with tx(conn):
-                        conn.execute(
-                            "INSERT INTO doi_identity (doi_key, first_seen_item_id,"
-                            " first_seen_batch_id, created_at)"
-                            " VALUES ('10.1234/beta','item-2','b1','2026-01-01T00:00:00Z')")
-                        conn.execute(
-                            "INSERT INTO task (doi_key, state, origin_batch_id, created_at,"
-                            " updated_at) VALUES ('10.1234/beta','QUEUED','b1',"
-                            "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
-                        raise RuntimeError("boom")
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM task").fetchone()[0], 1)
-                self.assertEqual(conn.execute("SELECT COUNT(*) FROM doi_identity").fetchone()[0], 1)
-
-                # The frozen schema refuses unlogged state transitions by trigger.
-                import sqlite3 as _sqlite3
-                with self.assertRaises(_sqlite3.IntegrityError):
-                    conn.execute("UPDATE task SET state='CLAIMED', claimed_by='worker-1'")
-            finally:
-                conn.close()
-
-
 class ProductSchema(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

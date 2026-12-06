@@ -11,7 +11,9 @@
    ``None``，绝不把异常抛回界面。
 3. **不会无限长大**。单文件超过 5 MiB 轮转一份 ``.1``，留最近两轮足够定位问题。
 
-调用方：`tui/app.py` 的打开/切换/登记，以及各后台 worker 的 `except` 分支。
+调用方：`pipeline/orchestrator.py` 的收尾事件、`acquisition/source_registry.py`
+的来源审计，以及各后台 worker 的 `except` 分支。（v3.1 Wave 11 删除了 TUI
+工作台，本模块本身与界面无关，只写 `<便携根>/logs/litman.log`。）
 """
 
 from __future__ import annotations

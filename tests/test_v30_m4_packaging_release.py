@@ -4,7 +4,7 @@
 
 1. **版本只在一个地方长大**：``__init__`` / ``pyproject`` / ``--version`` 三处
    必须同时是 ``3.0.0``，避免打包出来的 EXE 自称旧版本；
-2. **三个入口各走各的门**：无参数开窗、``--tui`` 进 TUI、其余原样交给 CLI；
+2. **两个入口各走各的门**：无参数开窗、其余原样交给 CLI；
    frozen 时前端目录是 ``<exe 所在目录>/web``，开发时仍是 ``<repo>/ui/dist``；
 3. **数据源诊断不再误报**：就绪的来源不把等价别名标成「缺失」，
    Elsevier 只缺机构 Token 时缺口指向 ``ELSEVIER_INSTTOKEN``，
@@ -13,7 +13,8 @@
    不存在的目录 404，打开目录只经注入的 opener；
 5. **同步脚本的红线**：``themes`` 是第 8 个受保护目录，界面同步脚本只动 ``web\\``；
 6. **打包工具产出单一 COLLECT**：两个 EXE 共用一个 ``_internal``，
-   静态前端是 ``web/`` 而不是冻进 ``_internal``。
+   静态前端是 ``web/`` 而不是冻进 ``_internal``；Wave 11 起按功能命名：
+   ``LiteratureManager.exe``（GUI，无控制台）与 ``litman-cli.exe``（CLI）。
 
 全程离线：没有下载、没有真实资源管理器、没有注册表读取（注入替身）、不重新打包。
 """
@@ -137,7 +138,7 @@ class WebDirResolution(unittest.TestCase):
             self.assertEqual(self.launcher.default_web_dir(), fake_exe.parent / "web")
 
     def test_frozen_path_does_not_reuse_ui_dist_layout(self):
-        fake_exe = Path(tempfile.gettempdir()) / "lm_m4_portable2" / "LiteratureManagerUI.exe"
+        fake_exe = Path(tempfile.gettempdir()) / "lm_m4_portable2" / "litman-cli.exe"
         with mock.patch.object(sys, "frozen", True, create=True), \
                 mock.patch.object(sys, "executable", str(fake_exe)):
             resolved = self.launcher.default_web_dir()
@@ -159,19 +160,6 @@ class EntryDispatch(unittest.TestCase):
             self.assertEqual(self.entry.main([]), 0)
         self.assertEqual(calls, [str(Path("D:/Portable"))])
 
-    def test_tui_flag_keeps_the_textual_workbench(self):
-        with mock.patch("litman.tui.launcher.run", return_value=0) as run, \
-                mock.patch("litman.portable.default_portable_root",
-                           return_value=Path("D:/Portable")):
-            self.assertEqual(self.entry.main(["--tui"]), 0)
-        run.assert_called_once_with(str(Path("D:/Portable")))
-
-    def test_tui_flag_accepts_explicit_root(self):
-        with mock.patch("litman.tui.launcher.run", return_value=0) as run:
-            self.assertEqual(
-                self.entry.main(["--tui", "--portable-root", "E:/Papers"]), 0)
-        run.assert_called_once_with("E:/Papers")
-
     def test_other_arguments_are_forwarded_verbatim(self):
         argv = ["sources", "list", "--offline"]
         with mock.patch("litman.cli.main", return_value=7) as cli_main:
@@ -181,7 +169,7 @@ class EntryDispatch(unittest.TestCase):
     def test_ui_entry_point_forwards_to_the_gui_launcher(self):
         with mock.patch("litman.gui.launcher.main", return_value=0) as gui_main, \
                 mock.patch.object(sys, "argv",
-                                  ["LiteratureManagerUI.exe", "--browser", "--web-dir", "X"]):
+                                  ["LiteratureManager.exe", "--browser", "--web-dir", "X"]):
             with self.assertRaises(SystemExit) as raised:
                 runpy.run_path(str(REPO / "ui_main.py"), run_name="__main__")
         self.assertEqual(raised.exception.code, 0)
@@ -527,8 +515,20 @@ class PackagingTool(unittest.TestCase):
 
     def test_data_covers_every_non_python_resource(self):
         names = {source.name for source, _dest in self.tool.DATA}
-        for expected in ("schema.sql", "schema_v1.sql", "workbench.tcss", "_vendor"):
+        for expected in ("schema_v1.sql", "_vendor"):
             self.assertIn(expected, names, "打包清单缺少 %s" % expected)
+        # Wave 11：store/ 与 tui/ 已整体删除，清单里不能再指向不存在的文件。
+        for gone in ("schema.sql", "workbench.tcss"):
+            self.assertNotIn(gone, names, "%s 已随模块删除" % gone)
+
+    def test_excludes_drop_the_dead_scientific_stack(self):
+        excluded = set(self.tool.EXCLUDES)
+        for name in ("scipy", "numpy", "pandas", "PIL", "Pillow", "sqlalchemy",
+                     "matplotlib", "tkinter", "textual", "rich", "pytest", "IPython",
+                     "notebook", "jupyter", "pygments", "markdown_it", "linkify_it",
+                     "uc_micro", "tree_sitter"):
+            self.assertIn(name, excluded, "排除清单缺少 %s" % name)
+        self.assertNotIn("pymupdf", excluded, "PDF 校验/抽取依赖不能被排除")
 
     def test_spec_builds_two_executables_in_one_collect(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -537,12 +537,14 @@ class PackagingTool(unittest.TestCase):
         self.assertIn("main.py", text)
         self.assertIn("ui_main.py", text)
         self.assertIn("'LiteratureManager'", text)
-        self.assertIn("'LiteratureManagerUI'", text)
+        self.assertIn("'litman-cli'", text)
+        self.assertNotIn("'LiteratureManagerUI'", text)
         self.assertEqual(text.count("COLLECT("), 1,
                          "只能有一个 COLLECT：两个 EXE 必须共用一个 _internal")
         self.assertIn("console=True", text)
         self.assertIn("console=False", text)
         self.assertIn("exclude_binaries=True", text)
+        self.assertIn("excludes=EXCLUDES", text)
 
     def test_spec_names_both_entry_scripts_relative_to_the_repo(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -25,6 +25,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -258,6 +259,71 @@ def _search_clause(query: str, library_id: str) -> tuple:
     return _WORK_SEARCH, [pattern] * 6 + [library_id, pattern]
 
 
+#: FTS5 clause for one prepared MATCH expression. ``rowid`` is the work id, so
+#: the subquery is index-only; the outer join keeps the per-library scoping.
+_FTS_CLAUSE = "w.id IN (SELECT rowid FROM works_fts WHERE works_fts MATCH ?)"
+
+
+def _fts_query(query: str) -> str | None:
+    """Turn a user query into a safe FTS5 expression, or ``None`` to skip FTS.
+
+    Each whitespace-separated term becomes a quoted phrase with a prefix ``*``
+    (implicit AND). Quoting is what makes ``OR`` / ``NEAR`` / ``-`` / ``:``
+    literal instead of syntax; a term with no alphanumeric character at all
+    (``-``, ``***``) cannot be a token, so the caller keeps the LIKE clause.
+    """
+    terms = []
+    for raw in str(query or "").split():
+        cleaned = raw.replace('"', "").replace("\x00", "")
+        if not cleaned:
+            continue
+        if not any(character.isalnum() for character in cleaned):
+            return None
+        terms.append('"%s"*' % cleaned)
+    return " ".join(terms) or None
+
+
+def _fts_ready(database) -> bool:
+    conn = getattr(database, "_conn", None)
+    if conn is None:
+        return False
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'works_fts'"
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _count_with(database, library_id: str, clause: str, params: list) -> int:
+    sql = ("SELECT COUNT(DISTINCT wf.work_id) AS n FROM work_files wf"
+           " JOIN works w ON w.id = wf.work_id WHERE wf.library_id = ?")
+    if clause:
+        sql += " AND " + clause
+    row = database._conn.execute(sql, [library_id] + params).fetchone()
+    return int(row["n"] or 0) if row is not None else 0
+
+
+def _choose_search(database, library_id: str, query: str) -> tuple:
+    """``(clause, params, total)`` — FTS when it can answer, LIKE when it cannot.
+
+    The index is a *prefix* index: ``"alpha"*`` finds ``alphabet`` but nothing
+    finds ``lpha``. So an FTS hit is used only when it actually returns rows;
+    zero hits fall through to the original LIKE clause, which is what keeps
+    every pre-Wave-11 search (``10.1000``-style DOI prefixes, mid-word
+    fragments, punctuation) behaving exactly as before.
+    """
+    if not query:
+        return "", [], None
+    expression = _fts_query(query)
+    if expression and _fts_ready(database):
+        total = _count_with(database, library_id, _FTS_CLAUSE, [expression])
+        if total:
+            return _FTS_CLAUSE, [expression], total
+    clause, params = _search_clause(query, library_id)
+    return clause, params, _count_with(database, library_id, clause, params)
+
+
 def _count_works(database, library_id: str, query: str) -> int:
     clause, params = _search_clause(query, library_id)
     sql = ("SELECT COUNT(DISTINCT wf.work_id) AS n FROM work_files wf"
@@ -301,10 +367,9 @@ def _missing_works(database, library_id: str, root: Path):
     return sum(1 for exists in present.values() if not exists)
 
 
-def _page_of(database, library_id: str, root: Path, query: str,
+def _page_of(database, library_id: str, root: Path, clause: str, params: list,
              limit: int, offset: int) -> list:
     """``LIMIT/OFFSET`` in SQL, then ``stat`` only the files on this page."""
-    clause, params = _search_clause(query, library_id)
     sql = ("SELECT w.id AS id, LOWER(COALESCE(w.first_author_family, '')) AS k_author,"
            " %s AS k_year, LOWER(COALESCE(w.title, '')) AS k_title"
            " FROM work_files wf JOIN works w ON w.id = wf.work_id"
@@ -421,8 +486,9 @@ def _works_payload(root_key: Path, library_id: str, query: str, state: str,
 
         file_total = _count_links(database, library_id)
         works_total = _count_works(database, library_id, "")
-        total = works_total if not query else _count_works(database, library_id, query)
-        items = _page_of(database, library_id, root, query, limit, offset)
+        clause, params, matched = _choose_search(database, library_id, query)
+        total = works_total if not query else int(matched or 0)
+        items = _page_of(database, library_id, root, clause, params, limit, offset)
         missing = _missing_works(database, library_id, root)
         return {"ok": True, "library": library, "total": total,
                 "counts": {"works": works_total, "files": file_total, "missing": missing},

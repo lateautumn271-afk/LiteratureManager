@@ -13,7 +13,6 @@ dependencies = []
 litman = "litman.cli:main"
 
 [project.optional-dependencies]
-tui = ["textual>=8.0"]
 pdf = ["PyMuPDF>=1.24"]
 
 [tool.setuptools]
@@ -26,5 +25,4 @@ where = ["src"]
 #   python -m unittest discover -s tests -v
 
 [tool.setuptools.package-data]
-"litman" = ["store/*.sql", "db/*.sql"]
-"litman.tui" = ["*.tcss"]
+"litman" = ["db/*.sql"]

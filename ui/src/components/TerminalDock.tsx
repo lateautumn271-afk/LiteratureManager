@@ -2,6 +2,8 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRe
 import { createPortal } from "react-dom";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
+// 随组件一起懒加载：主首屏不再为"可能永不打开"的终端付 290 kB 的代价。
+import "@xterm/xterm/css/xterm.css";
 import { Check, ChevronDown, Plus, SquareTerminal, X } from "lucide-react";
 import { api, wsUrl } from "../api";
 import type { AgentsPayload, TerminalSession } from "../types";

@@ -12,14 +12,18 @@ import asyncio
 import json
 import mimetypes
 import os
+import re
 import shutil
+import sqlite3
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
 
 from litman import __version__
+from litman.db.database import DB_FILENAME
 from litman.portable import (
     BUILTIN_AGENT_PRESETS,
     PortableConfig,
@@ -38,7 +42,13 @@ from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipel
 from .pty_manager import TerminalError, TerminalManager
 from .review_sources_api import add_routes as add_review_source_routes
 from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
-from .themes import ThemeError, ThemeRegistry, themes_root
+from .themes import (
+    ThemeError,
+    ThemeRegistry,
+    render_boot_style,
+    system_prefers_dark,
+    themes_root,
+)
 
 UI_SETTING_KEYS = (
     "ui_theme",
@@ -65,6 +75,15 @@ PORTABLE_ROOT = web.AppKey("portable_root", Path)
 WEB_DIR = web.AppKey("web_dir", object)
 THEMES = web.AppKey("themes", ThemeRegistry)
 TERMINALS = web.AppKey("terminals", TerminalManager)
+#: ``{"status": "pending"|"ok"|"error", "detail": ""}`` — filled by the cold-start
+#: integrity probe thread, never by a request handler.
+DB_INTEGRITY = web.AppKey("db_integrity", dict)
+DB_INTEGRITY_THREAD = web.AppKey("db_integrity_thread", object)
+#: Wave 11: the effective config, so the window shell can paint the real
+#: background colour before WebView2 has parsed a byte of HTML.
+CONFIG = web.AppKey("config", object)
+#: Resolved once at startup: the OS light/dark preference the SSR style follows.
+PREFERS_DARK = web.AppKey("prefers_dark", object)
 # V3.0 Wave 4：环境自检的两个可注入探针（离线测试必须完全确定）。
 GROBID_PROBE = web.AppKey("grobid_probe", object)
 WHICH_FN = web.AppKey("which_fn", object)
@@ -116,9 +135,91 @@ async def _read_json(request: web.Request) -> dict:
     return payload
 
 
+#: How long a shutdown waits for the cold-start integrity probe. The probe is a
+#: read-only ``PRAGMA quick_check``; on a 100 MB database that is ~3 s, and the
+#: window is already closing, so waiting is the polite thing to do.
+INTEGRITY_JOIN_SECONDS = 30.0
+
+_HTML_TAG = re.compile(r"<html\b([^>]*)>", re.I)
+_HEAD_CLOSE = re.compile(r"</head\s*>", re.I)
+_HTML_THEME_ATTRS = re.compile(r"\s+data-(?:theme|contrast|theme-id)=\"[^\"]*\"", re.I)
+_BOOT_STYLE = re.compile(r"<style\s+id=\"lm-boot-theme\">.*?</style>\s*", re.I | re.S)
+
+
+def _scrub_root(text: str, root: Path) -> str:
+    """Never let a SQLite error message carry the user's absolute path out."""
+    try:
+        return str(text).replace(str(root), "<portable>")
+    except Exception:  # noqa: BLE001 - a scrubber must never raise
+        return str(text)
+
+
+def probe_db_integrity(root: Path, state: dict) -> None:
+    """Read-only ``PRAGMA quick_check`` on a throwaway connection.
+
+    Runs on a daemon thread at startup: the GUI opens ``Database`` once per
+    request with ``verify=False``, so this is the only place the expensive check
+    happens. It never takes ``.litman.lock`` — ``mode=ro`` cannot corrupt
+    anything and must work while a batch owns the write lock.
+    """
+    path = Path(root) / "data" / DB_FILENAME
+    conn = None
+    try:
+        if not path.is_file():
+            state.update({"status": "ok", "detail": "no database yet"})
+            return
+        conn = sqlite3.connect("file:%s?mode=ro" % path.as_posix(), uri=True,
+                               timeout=2.0, check_same_thread=False)
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        ok = row is not None and str(row[0]) == "ok"
+        state.update({"status": "ok" if ok else "error",
+                      "detail": "" if ok else _scrub_root(row[0] if row else "", root)})
+    except sqlite3.Error as exc:
+        state.update({"status": "error", "detail": _scrub_root(exc, root)})
+    except OSError as exc:
+        state.update({"status": "error", "detail": _scrub_root(exc, root)})
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _start_integrity_probe(app: web.Application, root: Path) -> None:
+    state = {"status": "pending", "detail": ""}
+    app[DB_INTEGRITY] = state
+    thread = threading.Thread(target=probe_db_integrity, args=(root, state),
+                              name="litman-db-integrity", daemon=True)
+    app[DB_INTEGRITY_THREAD] = thread
+    thread.start()
+
+
+def inject_boot_theme(html: str, css: str, base: str, contrast: str) -> str:
+    """Put the SSR theme into ``index.html``: ``data-*`` on ``<html>`` + one style.
+
+    Deliberately attribute-and-stylesheet only. The token still arrives through a
+    ``<meta>`` tag (``auth.inject_token``), so ``script-src 'self'`` stays byte
+    for byte what ADR-0002 shipped.
+    """
+    base = "dark" if str(base).casefold() == "dark" else "light"
+    contrast = "high" if str(contrast).casefold() == "high" else "default"
+    html = _BOOT_STYLE.sub("", html)  # idempotent: re-injecting replaces, never stacks
+    match = _HTML_TAG.search(html)
+    if match:
+        attrs = _HTML_THEME_ATTRS.sub("", match.group(1))
+        html = (html[:match.start()]
+                + '<html%s data-theme="%s" data-contrast="%s">' % (attrs, base, contrast)
+                + html[match.end():])
+    block = '<style id="lm-boot-theme">\n%s</style>\n' % css
+    close = _HEAD_CLOSE.search(html)
+    if close:
+        return html[:close.start()] + block + html[close.start():]
+    return html + block
+
+
 class ServerHandle:
     """A running loopback server: runner + guard + port + owned PTY tabs."""
-
     def __init__(self, runner: web.AppRunner, guard: AccessGuard, port: int,
                  app: web.Application) -> None:
         self.runner = runner
@@ -159,7 +260,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                env_refresher=None,
                grobid_probe=None,
                which_fn=None,
-               grobid_starter=None) -> web.Application:
+               grobid_starter=None,
+               prefers_dark: bool | None = None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
@@ -189,6 +291,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[GUARD] = guard
     app[PORTABLE_ROOT] = root
     app[WEB_DIR] = Path(web_dir).expanduser().resolve() if web_dir else None
+    app[CONFIG] = config
+    app[PREFERS_DARK] = system_prefers_dark() if prefers_dark is None else bool(prefers_dark)
     app[THEMES] = ThemeRegistry(root)
     app[GROBID_PROBE] = grobid_probe or _default_grobid_probe
     app[WHICH_FN] = which_fn or shutil.which
@@ -238,10 +342,17 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 
     def _sync_config(next_config: PortableConfig) -> None:
         """A settings save must reach the live managers, not just settings.json."""
+        app[CONFIG] = next_config
         terminals.config = next_config
         pipeline.config = next_config
 
     app[SYNC_CONFIG] = _sync_config
+
+    # Cold-start integrity probe: ``short_db`` opens with ``verify=False`` so the
+    # first HTTP request never pays for a full ``quick_check`` (2.87 s on the
+    # 100 MB library). The result lands in ``/api/health`` /
+    # ``/api/diagnostics`` as pending → ok/error.
+    _start_integrity_probe(app, root)
 
     # Stage-4 shell: library browsing / two-phase plans, review desk, sources.
     add_library_routes(app, root, opener=opener)
@@ -251,6 +362,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 
     async def _cleanup(_app: web.Application) -> None:
         _app[TERMINALS].close_all()
+        thread = _app.get(DB_INTEGRITY_THREAD)
+        if isinstance(thread, threading.Thread) and thread.is_alive():
+            thread.join(INTEGRITY_JOIN_SECONDS)
         await asyncio.to_thread(_app[PIPELINE].shutdown)
 
     app.on_cleanup.append(_cleanup)
@@ -272,6 +386,7 @@ async def _health(request: web.Request) -> web.Response:
         "portable_root": str(root),
         "web_dir": str(app[WEB_DIR] or ""),
         "db_locked": db_access.db_locked(root),
+        "db_integrity": dict(app[DB_INTEGRITY]),
         "active_theme": active["id"],
         "theme_base": active["base"],
         "backdrop": active["backdrop"],
@@ -333,7 +448,8 @@ async def _diagnostics(request: web.Request) -> web.Response:
         },
         "sources": dict(sources, anchor=SOURCES_ANCHOR),
         "libraries_count": libraries,
-        "db": {"ok": bool(overview.get("ok")), "error": str(overview.get("error") or "")},
+        "db": {"ok": bool(overview.get("ok")), "error": str(overview.get("error") or ""),
+               "integrity": dict(app[DB_INTEGRITY])},
         "suggested_paths": suggested,
         # V3.1 Wave 7: which engines the user could actually open right now.
         # Names and booleans only — never a command line, never an env value.
@@ -457,6 +573,13 @@ async def _themes_select(request: web.Request) -> web.Response:
         theme = registry.select(theme_id)
     except ThemeError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    # The boot style reads ``app[CONFIG]``; a theme change must not leave the
+    # next page load painting yesterday's contrast/font/overrides.
+    try:
+        request.app[SYNC_CONFIG](load_config(init_portable_root(
+            request.app[PORTABLE_ROOT])))
+    except (PortableError, OSError):
+        pass
     return _json({"ok": True, "theme": {"id": theme["id"], "name": theme["name"],
                                         "base": theme["base"],
                                         "backdrop": theme["backdrop"],
@@ -809,6 +932,10 @@ async def _static_or_index(request: web.Request) -> web.StreamResponse:
             return _file_response(candidate)
 
     html = inject_token(_index_html(web_dir), request.app[GUARD].token)
+    themes: ThemeRegistry = request.app[THEMES]
+    css, base, contrast, _bg = render_boot_style(
+        themes.active(), request.app[CONFIG], prefers_dark=request.app[PREFERS_DARK])
+    html = inject_boot_theme(html, css, base, contrast)
     return web.Response(text=html, content_type="text/html", charset="utf-8",
                         headers={"Cache-Control": "no-store",
                                  "Content-Security-Policy": CSP_POLICY,
@@ -837,13 +964,15 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                        terminal_manager: TerminalManager | None = None,
                        pipeline_manager: PipelineManager | None = None,
                        stage3_bridge: Stage3Bridge | None = None,
-                       opener=None, env_refresher=None) -> ServerHandle:
+                       opener=None, env_refresher=None,
+                       prefers_dark: bool | None = None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
     app = create_app(portable_root, web_dir, guard=guard, config=config,
                      terminal_manager=terminal_manager,
                      pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge,
-                     opener=opener, env_refresher=env_refresher)
+                     opener=opener, env_refresher=env_refresher,
+                     prefers_dark=prefers_dark)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)

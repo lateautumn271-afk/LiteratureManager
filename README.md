@@ -68,8 +68,8 @@
 
    | 可执行文件 | 用途 |
    |---|---|
-   | `LiteratureManagerUI.exe` | **桌面窗口**（无黑色控制台窗口），日常使用就点它 |
-   | `LiteratureManager.exe` | 无参数 = 打开同一 GUI；`--tui` = Textual 终端界面；带子命令 = 走 CLI |
+   | `LiteratureManager.exe` | **桌面窗口**（无黑色控制台窗口），日常使用就点它 |
+   | `litman-cli.exe` | 命令行工具：终端、脚本、CodeBuddy / Codex 调用；无参数时也会打开同一个窗口 |
 
 3. 三步新手流程（零配置即可跑通）：
    - **① 建库**：「文献库」→「登记库」，填名称 + 一个空目录（如在 `D:\LiteratureManager\data` 下新建）。
@@ -142,8 +142,8 @@ docker run --rm -p 127.0.0.1:8070:8070 lfoppiano/grobid:0.8.1
 
 ```text
 D:\LiteratureManager\
-├─ LiteratureManagerUI.exe      # 桌面窗口（双击即用，无控制台）
-├─ LiteratureManager.exe        # 同一程序的入口：GUI / --tui / CLI 子命令
+├─ LiteratureManager.exe        # 桌面窗口（双击即用，无控制台）
+├─ litman-cli.exe               # 命令行：litman-cli.exe where --json 等全部子命令
 ├─ _internal\                   # 运行时依赖（请勿手动改动）
 ├─ web\                         # 打包好的界面资源
 ├─ config\                      # settings.json 等用户配置

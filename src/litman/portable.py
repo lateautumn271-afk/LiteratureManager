@@ -68,6 +68,15 @@ DEFAULT_CODEBUDDY_CONFIG_DIR = ""
 DEFAULT_CAMPUS_LIT_DIR = ""
 DEFAULT_CAMPUS_CHROME_PORT = 9333
 
+#: GROBID 外挂（V3.1 Wave 8）。地址只允许回环：PDF 正文不能发到外网主机。
+DEFAULT_GROBID_BASE = "http://127.0.0.1:8070"
+DEFAULT_GROBID_LAUNCH_CMD = ""
+DEFAULT_GROBID_AUTO_START = False
+
+_GROBID_LOOPBACK_HOSTS = frozenset(
+    {"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
+_HTTP_SCHEME = re.compile(r"^https?://", re.I)
+
 
 def normalize_source_names(values) -> list:
     """小写、去空、保序去重；非法名字直接丢弃（配置不应因一行脏数据整份失效）。"""
@@ -253,6 +262,29 @@ def normalize_chrome_port(value) -> int:
     if not 1024 <= port <= 65535:
         raise PortableError("E_CONFIG_CHROME_PORT", "campus_chrome_port must be 1024..65535")
     return port
+
+
+def normalize_grobid_base(value) -> str:
+    """GROBID 服务地址：空值取默认，非回环一律拒绝（PDF 正文不出本机）。"""
+    text = str(value or "").strip()
+    if not text:
+        return DEFAULT_GROBID_BASE
+    if not _HTTP_SCHEME.match(text):
+        raise PortableError("E_CONFIG_GROBID_BASE",
+                            "grobid_base must start with http:// or https://")
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").strip().casefold()
+    except ValueError:
+        raise PortableError("E_CONFIG_GROBID_BASE", "grobid_base is not a valid URL") from None
+    if parts.username or parts.password:
+        raise PortableError("E_CONFIG_GROBID_BASE",
+                            "grobid_base must not embed credentials")
+    if host not in _GROBID_LOOPBACK_HOSTS:
+        raise PortableError(
+            "E_CONFIG_GROBID_BASE",
+            "grobid_base must be a loopback address (127.0.0.1 / localhost / ::1)")
+    return text.rstrip("/") or DEFAULT_GROBID_BASE
 
 
 def _truthy_bool(value, default: bool) -> bool:
@@ -521,6 +553,10 @@ class PortableConfig:
     # V3.1 Wave 7：可扩展 Agent 引擎。空 agents = 只用内置预设 + 旧字段。
     default_agent_id: str = "codebuddy"
     agents: list = field(default_factory=list)
+    # V3.1 Wave 8：GROBID 外挂。地址只允许回环；启动脚本可选，默认不自动启动。
+    grobid_base: str = DEFAULT_GROBID_BASE
+    grobid_launch_cmd: str = DEFAULT_GROBID_LAUNCH_CMD
+    grobid_auto_start: bool = DEFAULT_GROBID_AUTO_START
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -551,6 +587,10 @@ class PortableConfig:
         # into ``config.agents`` after construction (see normalize_agent_entry).
         self.agents = normalize_agents(self.agents)
         self.default_agent_id = self._normalize_default_agent()
+        self.grobid_base = normalize_grobid_base(self.grobid_base)
+        self.grobid_launch_cmd = str(self.grobid_launch_cmd or "").strip()
+        self.grobid_auto_start = _truthy_bool(self.grobid_auto_start,
+                                              DEFAULT_GROBID_AUTO_START)
 
     def _normalize_default_agent(self) -> str:
         wanted = str(self.default_agent_id or "").strip().casefold()
@@ -606,6 +646,9 @@ class PortableConfig:
             "ui_language": self.ui_language,
             "default_agent_id": self.default_agent_id,
             "agents": [dict(entry) for entry in self.agents],
+            "grobid_base": self.grobid_base,
+            "grobid_launch_cmd": self.grobid_launch_cmd,
+            "grobid_auto_start": bool(self.grobid_auto_start),
         }
 
     @classmethod
@@ -636,6 +679,10 @@ class PortableConfig:
             ui_language=_safe_ui_language(data.get("ui_language", UI_LANGUAGE_DEFAULT)),
             default_agent_id=data.get("default_agent_id", "codebuddy"),
             agents=list(data.get("agents") or []),
+            # 手改过的 settings.json 里写了个远程地址时回退默认，绝不因此拒绝启动。
+            grobid_base=_safe_grobid_base(data.get("grobid_base", DEFAULT_GROBID_BASE)),
+            grobid_launch_cmd=data.get("grobid_launch_cmd", DEFAULT_GROBID_LAUNCH_CMD),
+            grobid_auto_start=data.get("grobid_auto_start", DEFAULT_GROBID_AUTO_START),
         )
 
 
@@ -645,6 +692,14 @@ def _safe_ui_language(value) -> str:
         return normalize_ui_language(value)
     except PortableError:
         return UI_LANGUAGE_DEFAULT
+
+
+def _safe_grobid_base(value) -> str:
+    """读配置专用：远程/畸形地址回退默认回环，把校验留给显式保存。"""
+    try:
+        return normalize_grobid_base(value)
+    except PortableError:
+        return DEFAULT_GROBID_BASE
 
 
 def find_sensitive(data, path="") -> list:

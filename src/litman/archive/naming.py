@@ -40,6 +40,34 @@ def fold_author(name: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
+#: A DOI at the head of the field: ``10.1666/0094-8373(2003)029`` and friends.
+_AUTHOR_DOI_RE = re.compile(r"^10\.\d{4,9}", re.IGNORECASE)
+#: Characters that never occur in a family name but do occur in identifiers.
+_AUTHOR_BAD_CHARS_RE = re.compile(r"[\d_\[\]/\\]")
+_AUTHOR_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+def is_valid_author_name(author: str) -> bool:
+    """Can this be a first author's family name at all?
+
+    Rejects identifiers that used to slip through when a filename was parsed as
+    ``Author (Year) Title``: a SICI DOI such as
+    ``10.1666_0094-8373(2003)029_0468_clofrt_2.0.co;2`` produced the folder
+    ``10`` and a file name beginning with the DOI. Hyphens, apostrophes,
+    particles, diacritics and CJK are fine — none of them needs a digit.
+    """
+    text = str(author or "").strip()
+    if not text:
+        return False
+    if _AUTHOR_DOI_RE.match(text):
+        return False
+    if _AUTHOR_BAD_CHARS_RE.search(text):
+        return False
+    if _AUTHOR_URL_RE.search(text):
+        return False
+    return any(ch.isalpha() for ch in text)
+
+
 def sanitize_component(text: str, *, fallback: str = "untitled") -> str:
     cleaned = ILLEGAL.sub(" ", fold_author(text)).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -53,7 +81,14 @@ def sanitize_component(text: str, *, fallback: str = "untitled") -> str:
 
 def classify_directory(author: str) -> str:
     """First two letters of the folded family name, e.g. Zhang -> Zh."""
-    folded = "".join(ch for ch in fold_author(author) if ch.isalnum())
+    text = str(author or "").strip()
+    if not text:
+        raise NamingError("E_AUTHOR_MISSING", "author field has no usable characters")
+    if not is_valid_author_name(text):
+        # Refusing here is what keeps ``plan_organize`` from creating a ``10/``
+        # folder: the caller turns this into ``review_required``.
+        raise NamingError("E_AUTHOR_INVALID", "author field is not a name: %s" % text[:60])
+    folded = "".join(ch for ch in fold_author(text) if ch.isalnum())
     if not folded:
         raise NamingError("E_AUTHOR_MISSING", "author field has no usable characters")
     head = folded[:DIR_CHARS]
@@ -62,9 +97,17 @@ def classify_directory(author: str) -> str:
 
 def resolve_author(target, *, editor: str | None = None, institution: str | None = None) -> str:
     """First author, then editor/institution as documented fallbacks; never invented."""
+    rejected = ""
     for candidate in (target.first_author_family, editor, institution):
-        if candidate and str(candidate).strip():
-            return str(candidate).strip()
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        if is_valid_author_name(text):
+            return text
+        rejected = rejected or text
+    if rejected:
+        raise NamingError("E_AUTHOR_INVALID",
+                          "author field is not a name: %s" % rejected[:60])
     raise NamingError("E_AUTHOR_MISSING",
                       "no first author, editor or institution; refusing to invent one")
 

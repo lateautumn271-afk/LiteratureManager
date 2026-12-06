@@ -688,4 +688,45 @@ export const EN: Record<string, string> = {
     "Why is an env var containing a token refused for an agent?",
   "settings.json 是明文文件，会跟着便携目录被备份或发给别人。密钥类变量（名称含 token / key / secret / password / credential）一律拒绝写入，请改在系统环境变量里设置；App 会直接继承系统环境变量。":
     "settings.json is a plain-text file that travels with the portable directory when it is backed up or shared. Variables that look like credentials (name containing token / key / secret / password / credential) are never written; set them in the OS environment instead — the app inherits it directly.",
+
+  // ---- Wave 8: DOI author guard, plan reasons, GROBID, compact agent rows ----
+  "作者名无效（如 DOI 或编号）": "Author field is not a name (DOI or identifier)",
+  "检测": "Check",
+  "服务地址": "Service address",
+  "只接受本机回环地址；PDF 正文不会发到外部主机":
+    "Loopback only — PDF text never leaves this machine",
+  "启动脚本 / 程序路径": "Launch script / program path",
+  "留空表示只检测不启动；支持 .bat / .cmd / .ps1 / .exe":
+    "Leave empty to only check status; .bat / .cmd / .ps1 / .exe are supported",
+  "开启 GROBID 时自动启动": "Start automatically when GROBID is enabled",
+  "发现 GROBID 没开且配置了启动脚本时，自动在后台拉起":
+    "When GROBID is off and a launch script is configured, start it in the background",
+  "启动": "Start",
+  "在后台静默启动，不会弹黑窗": "Starts silently in the background — no console window",
+  "先填写启动脚本路径": "Fill in the launch script path first",
+  "先保存设置再启动": "Save the settings before starting",
+  "已连接": "Connected",
+  "检测中…": "Checking…",
+  "先保存设置再检测": "Save the settings before checking",
+  "未连接": "Not connected",
+  "正在启动": "Starting",
+  "GROBID 已就绪": "GROBID is ready",
+  "GROBID 正在启动": "GROBID is starting",
+  "GROBID 未连接": "GROBID is not connected",
+  "尚未检测": "Not checked yet",
+  "GROBID 已经在运行": "GROBID is already running",
+  "已在后台启动，稍等一下再点「检测」":
+    "Started in the background — wait a moment, then click Check",
+  "正在后台启动 GROBID…（首次启动要几十秒）":
+    "Starting GROBID in the background… (the first run takes a while)",
+  "GROBID 未打开：PDF 会退回内置解析器，字段可能不全":
+    "GROBID is not running: PDFs fall back to the built-in parser and fields may be incomplete",
+  "启动 GROBID": "Start GROBID",
+  "配置启动途径": "Configure how it starts",
+  "重新检测": "Check again",
+  "编辑": "Edit",
+  "收起这一项的配置": "Collapse this engine's settings",
+  "展开命令、参数与环境变量": "Show command, arguments and environment variables",
+  "先保存或撤销改动，再收起": "Save or undo the changes before collapsing",
+  "交给 PATH 探测": "Detected from PATH",
 };

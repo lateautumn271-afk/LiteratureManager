@@ -5,11 +5,13 @@ import {
   CircleHelp,
   KeyRound,
   Palette,
+  Play,
+  RefreshCw,
   Save,
   SlidersHorizontal,
   Wand2,
 } from "lucide-react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import AgentsCard from "../components/AgentsCard";
 import { useI18n } from "../i18n";
 import HelpPage from "./HelpPage";
@@ -17,6 +19,7 @@ import SettingsSources from "./SettingsSources";
 import ThemePage from "./ThemePage";
 import type {
   DiagnosticsPayload,
+  GrobidStatus,
   Health,
   SettingsSection,
   ThemesPayload,
@@ -73,6 +76,12 @@ export default function SettingsShell(props: Props) {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsPayload | null>(null);
   const [probeNote, setProbeNote] = useState("");
 
+  /* V3.1 Wave 8：GROBID 的实时状态。服务默认关着，所以卡片一进来就先探一次，
+     用户不用点任何按钮就知道"在不在"。 */
+  const [grobid, setGrobid] = useState<GrobidStatus | null>(null);
+  const [grobidBusy, setGrobidBusy] = useState(false);
+  const [grobidNote, setGrobidNote] = useState("");
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -100,9 +109,44 @@ export default function SettingsShell(props: Props) {
     }
   };
 
+  const loadGrobid = async (): Promise<GrobidStatus | null> => {
+    try {
+      const next = await api.get<GrobidStatus>("/api/grobid/status");
+      setGrobid(next);
+      return next;
+    } catch {
+      return null;
+    }
+  };
+
   useEffect(() => {
     void loadDiagnostics();
+    void loadGrobid();
   }, []);
+
+  /**
+   * 启动读的是**磁盘上的**设置：刚改完还没保存的路径，服务端根本不知道。
+   * 所以按钮在 dirty 时禁用，而不是让人点了才看到 E_GROBID_NO_CMD。
+   */
+  const startGrobid = async () => {
+    setGrobidBusy(true);
+    setGrobidNote("");
+    try {
+      const next = await api.post<GrobidStatus>("/api/grobid/start", {});
+      setGrobid(next);
+      setGrobidNote(
+        next.already_running
+          ? t("GROBID 已经在运行")
+          : t("已在后台启动，稍等一下再点「检测」"),
+      );
+    } catch (exc) {
+      setGrobidNote(
+        exc instanceof ApiError ? `${exc.code} · ${exc.message}` : String(exc),
+      );
+    } finally {
+      setGrobidBusy(false);
+    }
+  };
 
   /** 只填空白项：用户手填过的非空值一律不覆盖。 */
   const fillSuggested = async () => {
@@ -329,11 +373,6 @@ export default function SettingsShell(props: Props) {
                   {probeNote ? <span className="field-hint">{probeNote}</span> : null}
                 </div>
 
-                {/* V3.1 Wave 7：引擎注册表独立成卡——它管的是"能不能打开"，
-                    上面那张卡管的是"CodeBuddy 装在哪"，混在一起会让人以为
-                    只有 CodeBuddy 一种引擎。 */}
-                <AgentsCard onNotice={onNotice} onOpenHelp={onOpenHelp} />
-
                 <div className="card">
                   <div className="card-head">
                     <span className="card-title">{t("终端")}</span>
@@ -415,7 +454,118 @@ export default function SettingsShell(props: Props) {
                     </span>
                   </div>
                 </div>
+
+                {/* V3.1 Wave 8：GROBID 不只是一个地址——用户在界面上要能看见它
+                    在不在、能不能一键拉起来，否则「可选外挂」就变成了「靠猜」。 */}
+                <div className="card">
+                  <div className="card-head">
+                    <span className="card-title">GROBID</span>
+                    <span className="spacer" />
+                    <span
+                      className={`dot ${
+                        !grobid ? "" : grobid.available ? "ok" : grobid.starting ? "warn" : "err"
+                      }`}
+                      title={grobid?.detail || undefined}
+                    />
+                    <span className="hint-inline">
+                      {!grobid
+                        ? t("检测中…")
+                        : grobid.available
+                          ? t("已连接")
+                          : grobid.starting
+                            ? t("正在启动")
+                            : t("未连接")}
+                    </span>
+                    <button
+                      className="icon-btn mini"
+                      title={dirty ? t("先保存设置再检测") : t("检测")}
+                      disabled={grobidBusy || dirty}
+                      onClick={() => void loadGrobid()}
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                    <button
+                      className="icon-btn mini"
+                      title={t("查看 GROBID 配置教程")}
+                      onClick={() => onOpenHelp("grobid-setup")}
+                    >
+                      <CircleHelp size={12} />
+                    </button>
+                  </div>
+
+                  <label className="field">
+                    <span className="field-label">{t("服务地址")}</span>
+                    <input
+                      className="input mono"
+                      value={String(value("grobid_base"))}
+                      placeholder="http://127.0.0.1:8070"
+                      spellCheck={false}
+                      onChange={(event) => set("grobid_base", event.target.value)}
+                    />
+                    <span className="field-hint">
+                      {t("只接受本机回环地址；PDF 正文不会发到外部主机")}
+                    </span>
+                  </label>
+
+                  <label className="field">
+                    <span className="field-label">{t("启动脚本 / 程序路径")}</span>
+                    <input
+                      className="input mono"
+                      value={String(value("grobid_launch_cmd"))}
+                      placeholder="<PortableRoot>\\tools\\grobid\\start-grobid.bat"
+                      spellCheck={false}
+                      onChange={(event) => set("grobid_launch_cmd", event.target.value)}
+                    />
+                    <span className="field-hint">
+                      {t("留空表示只检测不启动；支持 .bat / .cmd / .ps1 / .exe")}
+                    </span>
+                  </label>
+
+                  <div className="field">
+                    <span className="field-label">{t("开启 GROBID 时自动启动")}</span>
+                    <div className="field-row">
+                      <button
+                        className={`switch${value("grobid_auto_start") === true ? " is-on" : ""}`}
+                        role="switch"
+                        aria-checked={value("grobid_auto_start") === true}
+                        title={t("发现 GROBID 没开且配置了启动脚本时，自动在后台拉起")}
+                        onClick={() =>
+                          set("grobid_auto_start", value("grobid_auto_start") !== true)
+                        }
+                      >
+                        <span className="knob" />
+                      </button>
+                      <span className="hint-inline">
+                        {value("grobid_auto_start") === true ? t("已开启") : t("已关闭")}
+                      </span>
+                      <span className="spacer" />
+                      <button
+                        className="btn tiny"
+                        disabled={
+                          grobidBusy
+                          || dirty
+                          || !String(value("grobid_launch_cmd") || "").trim()
+                        }
+                        title={
+                          dirty
+                            ? t("先保存设置再启动")
+                            : String(value("grobid_launch_cmd") || "").trim()
+                              ? t("在后台静默启动，不会弹黑窗")
+                              : t("先填写启动脚本路径")
+                        }
+                        onClick={() => void startGrobid()}
+                      >
+                        <Play size={11} /> {t("启动")}
+                      </button>
+                    </div>
+                    {grobidNote ? <span className="field-hint">{grobidNote}</span> : null}
+                  </div>
+                </div>
               </div>
+
+              {/* V3.1 Wave 8：Agent 引擎是"多行表单"，塞进 2×2 网格会让同一行
+                  差出几百像素的空白。它自己占满一整行。 */}
+              <AgentsCard onNotice={onNotice} onOpenHelp={onOpenHelp} />
             </div>
           ) : null}
 

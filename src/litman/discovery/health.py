@@ -18,7 +18,10 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT_GROBID_BASE = "http://127.0.0.1:8070"
+# 地址默认值只有一处定义：配置层（portable）。这里复用它，避免两处各写一个
+# 字符串、改了一处忘了另一处。
+from litman.portable import DEFAULT_GROBID_BASE
+
 DEFAULT_GROBID_TIMEOUT = 1.5
 
 # GROBID 的存活探针；200 + 非空 body 视为可用。

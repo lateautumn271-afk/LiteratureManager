@@ -140,6 +140,8 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
   const [payload, setPayload] = useState<AgentsPayload | null>(null);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState("");
+  // 默认全部收起：四个内置引擎的命令/参数/环境变量一次铺开会把设置页撑到几屏。
+  const [openIds, setOpenIds] = useState<Set<string>>(new Set());
   const [drafts, setDrafts] = useState<Record<string, AgentDraft>>({});
   const [addOpen, setAddOpen] = useState(false);
   const [addDraft, setAddDraft] = useState<AgentDraft>(EMPTY_DRAFT);
@@ -172,6 +174,15 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
         ?? (agents.find((agent) => agent.id === agentId) ? toDraft(
           agents.find((agent) => agent.id === agentId)!) : { ...EMPTY_DRAFT, id: agentId });
       return { ...current, [agentId]: { ...base, ...patch } };
+    });
+  };
+
+  const toggleOpen = (agentId: string) => {
+    setOpenIds((current) => {
+      const next = new Set(current);
+      if (next.has(agentId)) next.delete(agentId);
+      else next.add(agentId);
+      return next;
     });
   };
 
@@ -326,8 +337,17 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
           const draft = draftFor(agent);
           const dirty = dirtyIds.has(agent.id);
           const busy = busyId === agent.id;
+          // 正在编辑、有未保存改动、或正在请求时都保持展开：把用户刚改的东西
+          // 折叠起来，是最容易丢数据的一种"贴心"。
+          const open = openIds.has(agent.id) || dirty || busy;
+          const command = agent.effective_command || agent.detected_command;
           return (
-            <div className={`agent-row${agent.is_default ? " is-default" : ""}`} key={agent.id}>
+            <div
+              className={`agent-row${agent.is_default ? " is-default" : ""}${
+                open ? " is-open" : ""
+              }`}
+              key={agent.id}
+            >
               <div className="agent-head">
                 <span className="agent-name">
                   {agent.name}
@@ -337,7 +357,6 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
                   ) : null}
                 </span>
                 <span className="agent-id mono">{agent.id}</span>
-                <span className="spacer" />
                 <span
                   className={`dot ${agent.installed ? "ok" : "warn"}`}
                   title={agent.installed ? t("已找到命令") : t("未找到命令，可手动指定")}
@@ -345,18 +364,38 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
                 <span className="hint-inline">
                   {agent.installed ? t("就绪") : t("未找到命令")}
                 </span>
+                <span className="agent-cmd mono ellip" title={command || ""}>
+                  {command || t("交给 PATH 探测")}
+                </span>
+                {dirty ? <span className="badge warn">{t("未保存")}</span> : null}
                 {agent.is_default ? null : (
                   <button
                     className="btn tiny subtle"
                     disabled={busy || !agent.installed || !agent.enabled}
-                    title={agent.installed
-                      ? t("之后工具栏「Agent」按钮会打开这一个引擎")
-                      : t("先填上命令或让它出现在 PATH 上，才能设为默认")}
+                    title={
+                      agent.installed
+                        ? t("之后工具栏「Agent」按钮会打开这一个引擎")
+                        : t("先填上命令或让它出现在 PATH 上，才能设为默认")
+                    }
                     onClick={() => void makeDefault(agent.id)}
                   >
                     <Star size={11} /> {t("设为默认")}
                   </button>
                 )}
+                <button
+                  className="btn tiny subtle"
+                  disabled={busy || (open && dirty)}
+                  title={
+                    open && dirty
+                      ? t("先保存或撤销改动，再收起")
+                      : open
+                        ? t("收起这一项的配置")
+                        : t("展开命令、参数与环境变量")
+                  }
+                  onClick={() => toggleOpen(agent.id)}
+                >
+                  {open ? t("收起") : t("编辑")}
+                </button>
                 {agent.builtin ? null : (
                   <button
                     className="btn tiny subtle"
@@ -368,90 +407,92 @@ export default function AgentsCard({ onNotice, onOpenHelp }: Props) {
                 )}
               </div>
 
-              {agent.detected_command ? (
-                <p className="field-hint mono ellip" title={agent.detected_command}>
-                  {t("PATH 探测：{path}", { path: agent.detected_command })}
-                </p>
+              {open ? (
+                <div className="agent-form">
+                  <div className="agent-form-grid">
+                    <label className="field">
+                      <span className="field-label">{t("命令或完整路径")}</span>
+                      <input
+                        className="input mono"
+                        value={draft.command}
+                        placeholder={
+                          agent.builtin
+                            ? t("留空表示从 PATH 自动探测")
+                            : t("例如 <PortableRoot>\\tools\\my-agent\\agent.exe")
+                        }
+                        spellCheck={false}
+                        onChange={(event) =>
+                          patchDraft(agent.id, { command: event.target.value })
+                        }
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span className="field-label">{t("工作目录")}</span>
+                      <input
+                        className="input mono"
+                        value={draft.cwd}
+                        placeholder={t("留空表示用 campus-lit 目录或便携根目录")}
+                        spellCheck={false}
+                        onChange={(event) => patchDraft(agent.id, { cwd: event.target.value })}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{t("启动参数")}</span>
+                    <RowEditor
+                      rows={draft.args.map((value, index) => ({ key: String(index), value }))}
+                      onChange={(rows) =>
+                        patchDraft(agent.id, { args: rows.map((row) => row.value) })
+                      }
+                      keyPlaceholder="#"
+                      valuePlaceholder={t("例如 --model")}
+                      addLabel={t("添加参数")}
+                      mono
+                    />
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{t("环境变量")}</span>
+                    <RowEditor
+                      rows={draft.env}
+                      onChange={(rows) => patchDraft(agent.id, { env: rows })}
+                      keyPlaceholder={agent.env_hint || "KEY"}
+                      valuePlaceholder={t("值")}
+                      addLabel={t("添加变量")}
+                      mono
+                    />
+                    <span className="field-hint">
+                      {t("只放配置路径这类非敏感值：settings.json 是明文，密钥请用系统环境变量。")}
+                    </span>
+                  </div>
+
+                  <div className="field-row">
+                    <span className="spacer" />
+                    <button
+                      className="btn tiny"
+                      disabled={!dirty}
+                      onClick={() =>
+                        setDrafts((current) => {
+                          const copy = { ...current };
+                          delete copy[agent.id];
+                          return copy;
+                        })
+                      }
+                    >
+                      {t("撤销")}
+                    </button>
+                    <button
+                      className="btn tiny primary"
+                      disabled={!dirty || busy}
+                      onClick={() => void save(agent.id, false)}
+                    >
+                      {t("保存这一项")}
+                    </button>
+                  </div>
+                </div>
               ) : null}
-
-              <label className="field">
-                <span className="field-label">{t("命令或完整路径")}</span>
-                <input
-                  className="input mono"
-                  value={draft.command}
-                  placeholder={
-                    agent.builtin
-                      ? t("留空表示从 PATH 自动探测")
-                      : t("例如 <PortableRoot>\\tools\\my-agent\\agent.exe")
-                  }
-                  spellCheck={false}
-                  onChange={(event) => patchDraft(agent.id, { command: event.target.value })}
-                />
-              </label>
-
-              <div className="field">
-                <span className="field-label">{t("启动参数")}</span>
-                <RowEditor
-                  rows={draft.args.map((value, index) => ({ key: String(index), value }))}
-                  onChange={(rows) =>
-                    patchDraft(agent.id, { args: rows.map((row) => row.value) })
-                  }
-                  keyPlaceholder="#"
-                  valuePlaceholder={t("例如 --model")}
-                  addLabel={t("添加参数")}
-                  mono
-                />
-              </div>
-
-              <div className="field">
-                <span className="field-label">{t("环境变量")}</span>
-                <RowEditor
-                  rows={draft.env}
-                  onChange={(rows) => patchDraft(agent.id, { env: rows })}
-                  keyPlaceholder={agent.env_hint || "KEY"}
-                  valuePlaceholder={t("值")}
-                  addLabel={t("添加变量")}
-                  mono
-                />
-                <span className="field-hint">
-                  {t("只放配置路径这类非敏感值：settings.json 是明文，密钥请用系统环境变量。")}
-                </span>
-              </div>
-
-              <label className="field">
-                <span className="field-label">{t("工作目录")}</span>
-                <input
-                  className="input mono"
-                  value={draft.cwd}
-                  placeholder={t("留空表示用 campus-lit 目录或便携根目录")}
-                  spellCheck={false}
-                  onChange={(event) => patchDraft(agent.id, { cwd: event.target.value })}
-                />
-              </label>
-
-              <div className="field-row">
-                <span className="spacer" />
-                <button
-                  className="btn tiny"
-                  disabled={!dirty}
-                  onClick={() =>
-                    setDrafts((current) => {
-                      const copy = { ...current };
-                      delete copy[agent.id];
-                      return copy;
-                    })
-                  }
-                >
-                  {t("撤销")}
-                </button>
-                <button
-                  className="btn tiny primary"
-                  disabled={!dirty || busy}
-                  onClick={() => void save(agent.id, false)}
-                >
-                  {t("保存这一项")}
-                </button>
-              </div>
             </div>
           );
         })}

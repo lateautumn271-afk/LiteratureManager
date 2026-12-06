@@ -480,9 +480,12 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
     # PDF / 自由引文文本：先构造 Session。
     session = Session()
     if kind == "pdf":
+        # 显式参数 → 设置页里的回环地址 → load_pdf 自带默认值。以前只有显式
+        # 参数一条路，用户在界面上改了端口等于没改。
+        base = grobid_base or getattr(config, "grobid_base", None)
         import_result = doi_pdf_source.load_pdf(
             input_path, use_grobid=use_grobid,
-            **({"base": grobid_base} if grobid_base else {}))
+            **({"base": base} if base else {}))
         if import_result.status != "ok":
             raise ValueError("%s: %s" % (import_result.status, import_result.message))
         grobid_used = use_grobid and not import_result.degraded

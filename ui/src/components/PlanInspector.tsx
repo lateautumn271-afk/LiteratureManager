@@ -36,6 +36,7 @@ type OpFilter = (typeof OP_FILTERS)[number];
 const REASON_LABEL: Record<string, string> = {
   E_NOT_REGISTERED: "未登记到本库（先做一次入库扫描）",
   E_AUTHOR_MISSING: "缺第一作者，无法安全命名",
+  E_AUTHOR_INVALID: "作者名无效（如 DOI 或编号）",
   E_PATH_TOO_LONG: "目标路径超出长度上限",
   E_TEMPLATE: "命名模板不受支持",
 };
@@ -296,9 +297,7 @@ export function PlanInspector({
                     className={`chip${opFilter === name ? " is-active" : ""}`}
                     onClick={() => setOpFilter(name)}
                   >
-                    {name === "ALL"
-                      ? t("全部 {n}", { n: total })
-                      : t(OP_LABEL[name] ?? name)}
+                    {name === "ALL" ? t("全部") : t(OP_LABEL[name] ?? name)}
                     {name !== "ALL" ? (
                       <span className="chip-n">{opCounts[name] ?? 0}</span>
                     ) : (

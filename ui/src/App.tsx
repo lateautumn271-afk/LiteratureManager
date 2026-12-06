@@ -266,6 +266,7 @@ export default function App() {
       <div className="pane" hidden={nav !== "discover"}>
         <DiscoverPage
           onOpenHelp={openHelp}
+          onOpenSettings={openSettings}
           onQueue={(records) => {
             setQueue(records);
             setNav("download");

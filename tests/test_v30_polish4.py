@@ -891,9 +891,15 @@ class SettingsLayoutContract(unittest.TestCase):
         self.assertIn("flex-wrap: wrap", block)
 
     def test_general_page_uses_a_responsive_grid(self):
-        self.assertIn("repeat(auto-fit, minmax(340px, 1fr))", self.css)
+        # V3.1 Wave 8: `auto-fit + 340px` 在 1080p/2K/4K 全屏下会铺出 3–5 列，
+        # 四张卡只占一半宽度、右边一大片空白。固定两列才永远是整齐的 2×2，
+        # 窄容器仍回落单列。
+        start = self.css.index(".settings-grid {")
+        block = self.css[start:self.css.index("}", start)]
+        self.assertIn("repeat(2, minmax(0, 1fr))", block)
+        self.assertIn("align-items: stretch", block)
         self.assertIn('className="settings-grid"', self.shell)
-        self.assertIn("@container (max-width: 760px)", self.css)
+        self.assertIn("@container (max-width: 860px)", self.css)
 
     def test_terminal_card_has_the_toggle_and_a_test_button(self):
         self.assertIn("ui_stage3_notifications", self.shell)

@@ -39,6 +39,27 @@ export interface UiSettings {
   campus_chrome_port: number;
   ui_stage3_notifications: boolean;
   ui_language: "auto" | "zh-CN" | "en";
+  /** V3.1 Wave 8：GROBID 外挂。地址只接受回环，启动脚本可选。 */
+  grobid_base: string;
+  grobid_launch_cmd: string;
+  grobid_auto_start: boolean;
+}
+
+/** `GET /api/grobid/status` —— 本机 GROBID 的实时状态（只读，不含任何路径隐私）。 */
+export interface GrobidStatus {
+  ok: boolean;
+  available: boolean;
+  base: string;
+  detail: string;
+  launch_cmd: string;
+  launch_configured: boolean;
+  auto_start: boolean;
+  starting: boolean;
+  log_path: string;
+  /** 仅 `POST /api/grobid/start` 的响应会带这三个标记。 */
+  started?: boolean;
+  already_running?: boolean;
+  already_starting?: boolean;
 }
 
 /** `GET /api/diagnostics` —— 帮助页「环境自检」的唯一数据源（只读、不回密钥）。 */

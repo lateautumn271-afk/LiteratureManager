@@ -142,7 +142,43 @@ def strip_reference_section(text: str, limit: int = FRONT_TEXT_LIMIT) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def _clean_author_prefix(raw: str) -> str | None:
+#: A stem that *is* a DOI, not a name. SICI-era publishers wrote the DOI into
+#: the filename with ``/`` flattened to ``_``:
+#: ``10.1666_0094-8373(2003)029_0468_clofrt_2.0.co;2``. The parenthesised year
+#: inside it looks exactly like ``Author (Year) Title`` to the pattern below, so
+#: this has to be caught before any of that runs.
+_DOI_LIKE_STEM_RE = re.compile(r"^(?:10\.\d{4,9}[_/\-\s]|doi[_:\s-]*10\.\d{4,9})",
+                               re.IGNORECASE)
+
+#: Characters that cannot appear in a family name but do appear in DOIs, SICI
+#: numbers and file-system rubble: digits, ``_``, slashes, square brackets.
+_NOT_A_NAME_RE = re.compile(r"[\d_\[\]/\\]")
+#: URL schemes and identifier prefixes that mean "this is an identifier".
+_IDENTIFIER_RE = re.compile(r"(?:https?://|\b10\.\d{4,9}\b|^\s*doi\s*:|\barxiv\s*:)",
+                            re.IGNORECASE)
+
+
+def _is_doi_like_stem(text: str) -> bool:
+    return bool(_DOI_LIKE_STEM_RE.match(str(text or "").strip()))
+
+
+def _looks_like_author(candidate: str) -> bool:
+    """Keep real family names, drop identifiers.
+
+    Hyphens (``Jean-Luc``), apostrophes (``O'Brien``), particles
+    (``van der Berg``), diacritics (``Müller``), CJK (``张三``) and trailing
+    initials (``Smith J.``) all survive: none of them needs a digit, an
+    underscore, a slash or a bracket.
+    """
+    text = str(candidate or "").strip()
+    if not text:
+        return False
+    if _NOT_A_NAME_RE.search(text) or _IDENTIFIER_RE.search(text):
+        return False
+    return any(ch.isalpha() for ch in text)
+
+
+def _author_candidate(raw: str) -> str | None:
     text = _ET_AL_RE.sub("", str(raw or "")).strip(" \t,.;:")
     text = re.sub(r"\s+", " ", text)
     if not text or len(text) > 80:
@@ -165,6 +201,14 @@ def _clean_author_prefix(raw: str) -> str | None:
     return extract_first_author_family(text)
 
 
+def _clean_author_prefix(raw: str) -> str | None:
+    """The parsed family name, or ``None`` when it is really an identifier."""
+    candidate = _author_candidate(raw)
+    if candidate is None:
+        return None
+    return candidate if _looks_like_author(candidate) else None
+
+
 def _year_of(value: str) -> int | None:
     text = str(value or "").strip().strip("()[]")
     match = re.search(r"\b((?:18|19|20|21)\d{2})\b", text)
@@ -184,6 +228,12 @@ def parse_filename_identity(stem: str) -> dict:
     text = str(stem or "").strip()
     result = {"first_author_family": None, "year": None, "title": None, "matched": False}
     if not text:
+        return result
+
+    if _is_doi_like_stem(text):
+        # A DOI is not "Author (Year) Title": parsing it would manufacture an
+        # author such as ``029_0468_clofrt_2.0.co;2`` and then a ``10`` folder
+        # (ADR-0002: never invent an author). The DOI reader handles these.
         return result
 
     parenthesised = _PAREN_YEAR_RE.match(text)

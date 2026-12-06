@@ -1639,16 +1639,16 @@
 
 /* --------------------------------------------------- Agent 引擎设置卡 (W7) -- */
 
-/* 每个引擎一行"卡中卡"：左侧名字+状态，右侧操作。内置的没有「移除」（它永远
-   存在，只能改），自定义的才有——删掉一个内置预设没有任何语义。 */
+/* 每个引擎一行"卡中卡"：左侧名字+状态+命令摘要，右侧操作。内置的没有「移除」
+   （它永远存在，只能改），自定义的才有——删掉一个内置预设没有任何语义。 */
 .agent-card {
-  grid-column: 1 / -1;
+  min-width: 0;
 }
 
 .agent-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   margin: 4px 0 10px;
 }
 
@@ -1656,10 +1656,14 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 8px 12px;
   border: 1px solid var(--lm-border);
   border-radius: var(--lm-radius-sm);
   background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+.agent-row.is-open {
+  padding-bottom: 12px;
 }
 
 .agent-row.is-default {
@@ -1673,6 +1677,7 @@
   gap: 8px;
   min-width: 0;
   flex-wrap: wrap;
+  row-gap: 6px;
 }
 
 .agent-name {
@@ -1688,6 +1693,38 @@
   font-size: 11px;
   color: var(--lm-fg-muted);
   opacity: 0.85;
+}
+
+/* 命令摘要吃掉中间所有空白：一行读完"打开的是哪个程序"，太长就省略。 */
+.agent-cmd {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  opacity: 0.9;
+}
+
+/* 展开后的表单：和标题之间用一条虚线分开，视觉上明确"这是同一项的详情"。 */
+.agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--lm-border);
+}
+
+/* 命令与工作目录并排：1600px 宽屏下让两个单行输入框各占一半，
+   而不是拉成两条跨屏的长条。 */
+.agent-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+@container (max-width: 860px) {
+  .agent-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* 参数 / 环境变量的行编辑器：两列等宽 + 一个删除按钮，最后一行是「添加」。 */
@@ -2268,7 +2305,8 @@
 .grid-body {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  grid-auto-rows: 112px;
+  /* auto 而不是固定 112px：有自适应高度的卡片时，行要能长高，否则内容溢出。 */
+  grid-auto-rows: minmax(112px, auto);
   gap: 16px;
   align-items: stretch;
   min-width: 0;
@@ -2280,6 +2318,9 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* 普通卡片仍然精确等于它占的行高：内部滚动条的位置才可预测。
+     数值必须与 ROW_UNIT / GAP（ModuleGrid.tsx）保持一致。 */
+  height: calc(var(--row-span, 1) * 112px + (var(--row-span, 1) - 1) * 16px);
 }
 
 .grid-cell-body {
@@ -2305,9 +2346,28 @@
   max-height: none;
 }
 
-/* A single toolbar row in a 112px cell would hug the top edge. */
+/* A single toolbar row in a 112px cell would hug the top edge.
+   ``safe center``：内容放得下就居中，放不下就退化成 start —— 普通的 center
+   在 flex 负溢出时会把顶部内容推到滚动区域外，永远滚不到。 */
 .grid-cell-body > .card.tight {
-  justify-content: center;
+  justify-content: safe center;
+}
+
+/* 自适应高度卡片（目前是库选择/搜索工具栏）：展开「扫描入库」「登记库」或
+   未入库横幅时整块长高，把下面的文献表往下推，而不是在自己内部挤出一条
+   几像素高的滚动条。 */
+.grid-cell.is-auto-height {
+  height: auto;
+  min-height: 112px;
+}
+
+.grid-cell.is-auto-height > .grid-cell-body {
+  overflow: visible;
+}
+
+.grid-cell.is-auto-height > .grid-cell-body > .card {
+  overflow: visible;
+  justify-content: safe center;
 }
 
 /* 分栏预设里输入卡被拉高时，多出来的高度应该给文本框，而不是留一块空白。 */
@@ -2393,6 +2453,7 @@
   .grid-cell {
     grid-column: 1 / -1 !important;
     grid-row: auto !important;
+    height: auto;
   }
 
   .grid-cell-body {
@@ -2484,11 +2545,12 @@
 
 /* ══════════════════════════════════════════════════════ V3.0-P4 settings ══ */
 
-/* 常规页：卡片按 340px 最小宽度自动铺列，等高对齐；窄容器回落单列。 */
+/* 常规页：固定两列。auto-fit + 340px 在 1080p/2K/4K 全屏下会铺出 3–5 列，
+   四张卡只占一半宽度、右边一大片空白；两列才永远是整齐的 2×2。 */
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
   align-items: stretch;
 }
 
@@ -2498,7 +2560,7 @@
   min-width: 0;
 }
 
-@container (max-width: 760px) {
+@container (max-width: 860px) {
   .settings-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2852,6 +2914,27 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* GROBID 未就绪时的提示条：说明文字可以换行（不省略），按钮永远在右边。
+   ``.onboard-strip`` 是单行省略的，长句子会被截成"GROBID 未打开：PDF 会…"，
+   在一个要用户做决定的提示里，那等于没说。 */
+.grobid-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--lm-fg) 22%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+  font-size: 12px;
+  color: var(--lm-fg);
+}
+
+.grobid-strip > .grobid-text {
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 /* 紧凑的 `?`：不抢开关和复制按钮的位置，所以只占一个 20px 的方块。 */

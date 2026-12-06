@@ -32,6 +32,7 @@ from litman.portable import (
 )
 from . import db_access
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
+from .grobid_manager import GrobidManager, GrobidStartError
 from .library_api import add_routes as add_library_routes
 from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
 from .pty_manager import TerminalError, TerminalManager
@@ -48,6 +49,10 @@ UI_SETTING_KEYS = (
     "campus_chrome_port",
     "ui_stage3_notifications",
     "ui_language",
+    # V3.1 Wave 8：GROBID 外挂的地址、启动脚本与自动启动开关。
+    "grobid_base",
+    "grobid_launch_cmd",
+    "grobid_auto_start",
 )
 
 GUARD = web.AppKey("guard", AccessGuard)
@@ -58,6 +63,9 @@ TERMINALS = web.AppKey("terminals", TerminalManager)
 # V3.0 Wave 4：环境自检的两个可注入探针（离线测试必须完全确定）。
 GROBID_PROBE = web.AppKey("grobid_probe", object)
 WHICH_FN = web.AppKey("which_fn", object)
+# V3.1 Wave 8：GROBID 的状态机与"静默拉起"。starter 可注入，测试里不真起进程。
+GROBID_MANAGER = web.AppKey("grobid_manager", object)
+GROBID_STARTER = web.AppKey("grobid_starter", object)
 #: Set in ``create_app``; one place that pushes a freshly saved config into the
 #: live managers, so the agent API cannot forget the terminal or the pipeline.
 SYNC_CONFIG = web.AppKey("sync_config", object)
@@ -145,7 +153,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                opener=None,
                env_refresher=None,
                grobid_probe=None,
-               which_fn=None) -> web.Application:
+               which_fn=None,
+               grobid_starter=None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
@@ -159,6 +168,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     ``grobid_probe`` / ``which_fn`` exist for ``GET /api/diagnostics``: an
     offline test must be able to answer "is GROBID alive" and "is there a
     codebuddy binary on PATH" without touching the network or the real PATH.
+    ``grobid_starter`` does the same for ``POST /api/grobid/start``: tests get a
+    fake process object instead of a real JVM.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -176,6 +187,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[THEMES] = ThemeRegistry(root)
     app[GROBID_PROBE] = grobid_probe or _default_grobid_probe
     app[WHICH_FN] = which_fn or shutil.which
+    app[GROBID_STARTER] = grobid_starter
+    app[GROBID_MANAGER] = GrobidManager(root, starter=grobid_starter)
+
     terminals = terminal_manager or TerminalManager(root, config)
     app[TERMINALS] = terminals
     pipeline = pipeline_manager or PipelineManager(root, config=config)
@@ -209,6 +223,10 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     r.add_post("/api/agents", _agents_upsert)
     r.add_post("/api/agents/default", _agents_default)
     r.add_delete("/api/agents/{agent_id}", _agents_delete)
+    # V3.1 Wave 8: GROBID 的状态与静默启动。两者都会阻塞（探测 1.5s、起进程
+    # 可能几百毫秒），所以handler 内部一律 to_thread。
+    r.add_get("/api/grobid/status", _grobid_status)
+    r.add_post("/api/grobid/start", _grobid_start)
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
@@ -272,7 +290,7 @@ async def _diagnostics(request: web.Request) -> web.Response:
     except PortableError:
         config = PortableConfig()
 
-    grobid = await asyncio.to_thread(app[GROBID_PROBE])
+    grobid = await asyncio.to_thread(_grobid_probe_for(app, config))
     if not isinstance(grobid, dict):
         grobid = {}
     cli = _path_probe(config.codebuddy_cli_path, kind="file")
@@ -295,7 +313,7 @@ async def _diagnostics(request: web.Request) -> web.Response:
         "portable_root": str(root),
         "grobid": {
             "available": bool(grobid.get("available")),
-            "base": str(grobid.get("base") or "http://127.0.0.1:8070"),
+            "base": str(grobid.get("base") or config.grobid_base),
             "optional": True,
             "anchor": GROBID_ANCHOR,
         },
@@ -322,14 +340,25 @@ async def _diagnostics(request: web.Request) -> web.Response:
     })
 
 
-def _default_grobid_probe() -> dict:
+def _default_grobid_probe(base: str | None = None) -> dict:
     from litman.discovery.health import detect_grobid_status
 
     try:
-        return detect_grobid_status()
+        return detect_grobid_status(base) if base else detect_grobid_status()
     except Exception:  # noqa: BLE001 - a broken probe must not 500 the help page
-        return {"available": False, "base": "http://127.0.0.1:8070", "detail": "",
-                "optional": True}
+        return {"available": False, "base": base or "", "detail": "", "optional": True}
+
+
+def _grobid_probe_for(app: web.Application, config: PortableConfig):
+    """把"探测"绑定到用户配置的地址，得到一个 0 参可调用对象。
+
+    只有出厂探针会被重新绑定：测试注入的 ``grobid_probe=lambda: {...}`` 必须继续
+    以原样（0 参）被调用，否则一整套离线用例会突然 TypeError。
+    """
+    probe = app[GROBID_PROBE]
+    if probe is _default_grobid_probe:
+        return lambda: _default_grobid_probe(config.grobid_base)
+    return probe
 
 
 def _path_probe(value, *, kind: str) -> dict:
@@ -503,6 +532,36 @@ def _agents_state(request: web.Request) -> tuple:
     """``(paths, config)`` freshly read from disk — the config file is the truth."""
     paths = init_portable_root(request.app[PORTABLE_ROOT])
     return paths, load_config(paths)
+
+
+def _guarded_config(app: web.Application) -> PortableConfig:
+    """只读端点用：settings.json 坏了也要能回答"当前是什么状态"。"""
+    paths = init_portable_root(app[PORTABLE_ROOT])
+    try:
+        return load_config(paths)
+    except PortableError:
+        return PortableConfig()
+
+
+async def _grobid_status(request: web.Request) -> web.Response:
+    app = request.app
+    config = _guarded_config(app)
+    manager: GrobidManager = app[GROBID_MANAGER]
+    payload = await asyncio.to_thread(manager.status, config,
+                                      _grobid_probe_for(app, config))
+    return _json(dict(payload, ok=True))
+
+
+async def _grobid_start(request: web.Request) -> web.Response:
+    app = request.app
+    config = _guarded_config(app)
+    manager: GrobidManager = app[GROBID_MANAGER]
+    try:
+        payload = await asyncio.to_thread(manager.start, config,
+                                          _grobid_probe_for(app, config))
+    except GrobidStartError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    return _json(payload)
 
 
 def _agents_view(config: PortableConfig, request: web.Request) -> dict:

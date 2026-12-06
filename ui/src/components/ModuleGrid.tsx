@@ -26,6 +26,12 @@ export interface GridModule {
   title: string;
   minW?: number;
   minH?: number;
+  /**
+   * Let this card grow past its row span instead of scrolling inside it.
+   * Meant for toolbars that expand panels (scan / register / banners): the whole
+   * page should move down, not the card grow a 40px scrollbar.
+   */
+  autoHeight?: boolean;
   node: ReactNode;
 }
 
@@ -313,13 +319,20 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
           const size = current.sizes[id] ?? { w: COLS, h: 1 };
           // A lone module always fills the row, whatever the preset said.
           const span = modules.length === 1 ? { w: COLS, h: size.h } : size;
-          const style: CSSProperties = { gridColumn: `span ${span.w}`, gridRow: `span ${span.h}` };
+          // ``--row-span`` feeds the CSS height calc: a normal cell keeps the
+          // exact height of the rows it spans, an auto-height cell ignores it.
+          const style = {
+            gridColumn: `span ${span.w}`,
+            gridRow: `span ${span.h}`,
+            "--row-span": span.h,
+          } as CSSProperties;
+          const autoHeight = Boolean(module.autoHeight) && !editing;
           return (
             <section
               key={id}
-              className={`grid-cell${dragging === id ? " is-dragging" : ""}${
-                resizing === id ? " is-resizing" : ""
-              }`}
+              className={`grid-cell${autoHeight ? " is-auto-height" : ""}${
+                dragging === id ? " is-dragging" : ""
+              }${resizing === id ? " is-resizing" : ""}`}
               style={style}
               draggable={editing}
               onDragStart={(event) => {

@@ -614,6 +614,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             title: t("库选择与搜索"),
             minW: 4,
             minH: 1,
+            // 展开「登记库」/「扫描入库」或未入库横幅时这块会长高：让它把下面的
+            // 文献表整体往下推，而不是把按钮压进 112px 里再挤出一条滚动条。
+            autoHeight: true,
             node: (
       <div className="card tight">
         <div className="toolbar">

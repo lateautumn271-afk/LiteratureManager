@@ -135,6 +135,47 @@ def open_browser_window(url: str, *, wait: bool = True) -> int:
         return 0
 
 
+def _system_prefers_dark() -> bool:
+    """Windows ``AppsUseLightTheme``; ``True`` when the answer is unknown.
+
+    Defaulting to dark is deliberate: a light titlebar flashing over a dark page
+    is the exact artefact this function exists to remove, and a wrong guess in
+    the dark direction is invisible on a dark desktop.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return int(value) == 0
+    except (OSError, ValueError, ImportError):
+        return True
+
+
+def _initial_theme(handle) -> tuple:
+    """``(base, backdrop)`` for the very first title-bar paint.
+
+    Read straight from the registry the server already loaded, before WebView2
+    has parsed a byte of HTML. ``ui/src/theme.ts`` resolves a light-base theme
+    to dark when the OS prefers dark, so the native frame follows the same rule
+    — otherwise the frame and the page disagree for a frame or two.
+    """
+    from litman.server.app import THEMES
+
+    backdrop = "mica"
+    try:
+        active = handle.app[THEMES].active()
+        backdrop = str(active.get("backdrop") or "mica")
+        if str(active.get("base") or "").strip().casefold() == "dark":
+            return "dark", backdrop
+    except Exception:  # noqa: BLE001 - a missing registry must not block the window
+        return ("dark" if _system_prefers_dark() else "light"), backdrop
+    return ("dark" if _system_prefers_dark() else "light"), backdrop
+
+
 def _theme_watch(handle, hwnd: int, stop: threading.Event) -> None:
     """Follow ``/api/health`` so the title bar matches the selected theme."""
     from litman.gui import dwm
@@ -150,7 +191,12 @@ def _theme_watch(handle, hwnd: int, stop: threading.Event) -> None:
                 headers={"X-Litman-Token": handle.token})
             with opener.open(request, timeout=3) as response:
                 data = json.loads(response.read().decode("utf-8"))
-            state = (data.get("theme_base", "light"), data.get("backdrop", "mica"))
+            raw_base = str(data.get("theme_base") or "").strip().casefold()
+            # Same resolution as ``_initial_theme`` / theme.ts: a light-base
+            # theme still means dark when the OS prefers dark. Without this the
+            # first poll would undo the dark frame we just painted.
+            base = "dark" if raw_base == "dark" or _system_prefers_dark() else "light"
+            state = (base, data.get("backdrop", "mica"))
             if state != last:
                 dwm.apply_theme(hwnd, base=state[0], backdrop=state[1])
                 last = state
@@ -172,7 +218,10 @@ def _run_webview(handle, portable_root: Path | str) -> int:  # pragma: no cover 
     def _on_start(win) -> None:
         hwnd = dwm.window_handle(win)
         if hwnd:
-            dwm.apply_theme(hwnd, base="light", backdrop="mica")
+            # Paint the frame in the theme the app is actually about to render,
+            # not a hardcoded light: this is what removes the white flash.
+            base, backdrop = _initial_theme(handle)
+            dwm.apply_theme(hwnd, base=base, backdrop=backdrop)
         threading.Thread(target=_theme_watch, args=(handle, hwnd, stop),
                          name="litman-dwm", daemon=True).start()
 

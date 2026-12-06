@@ -212,7 +212,10 @@ export interface LibraryWorksPayload {
   ok: boolean;
   library: LibraryEntry;
   total: number;
-  counts: { works: number; files: number; missing: number };
+  /** ``missing`` is ``null`` on a large library: counting it would mean one
+   *  ``stat`` per file, so the server reports ``missing_checked: false``. */
+  counts: { works: number; files: number; missing: number | null };
+  missing_checked?: boolean;
   limit: number;
   offset: number;
   items: LibraryWork[];

@@ -360,7 +360,9 @@ def _suggested_paths(root: Path, which_fn) -> dict:
 
 
 async def _overview(request: web.Request) -> web.Response:
-    payload = db_access.safe_overview(request.app[PORTABLE_ROOT])
+    # Counting 15k works/files opens the DB and reads three tables: on the event
+    # loop that stalled every other request behind it (Wave 6).
+    payload = await asyncio.to_thread(db_access.safe_overview, request.app[PORTABLE_ROOT])
     return _json(payload)
 
 

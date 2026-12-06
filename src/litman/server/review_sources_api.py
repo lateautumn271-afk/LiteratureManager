@@ -23,6 +23,7 @@ the response is written.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -83,10 +84,14 @@ async def _read_json(request: web.Request) -> dict:
     return payload
 
 
+def _db_status(error: DatabaseError) -> int:
+    return 409 if error.code == "E_DB_LOCKED" else 503
+
+
 def _db_failure(error: DatabaseError) -> web.Response:
     return _json({"ok": False, "error": error.code, "detail": error.detail,
                   "busy": error.code == "E_DB_LOCKED"},
-                 409 if error.code == "E_DB_LOCKED" else 503)
+                 _db_status(error))
 
 
 def _sanitize_proxy(url: str | None) -> tuple:
@@ -181,7 +186,7 @@ def _registry_env(names) -> dict:
     return found
 
 
-def _refresh_env(request: web.Request, names) -> list:
+def _refresh_env(app: web.Application, names) -> list:
     """Fill *empty* ``os.environ`` entries from the registry; never overwrite.
 
     A value the process already holds wins unconditionally — the user may have
@@ -193,7 +198,7 @@ def _refresh_env(request: web.Request, names) -> list:
     applied: list = []
     if not names:
         return applied
-    reader = request.app[ENV_REFRESHER]
+    reader = app[ENV_REFRESHER]
     if not callable(reader):
         return applied
     try:
@@ -298,12 +303,8 @@ def _item_matches(item: dict, state: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-async def _jobs(request: web.Request) -> web.Response:
-    try:
-        limit = max(1, min(200, int(request.query.get("limit") or 20)))
-    except ValueError:
-        limit = 20
-    root_key: Path = request.app[ROOT]
+def _jobs_payload(root_key: Path, limit: int) -> tuple:
+    """Sync body of :func:`_jobs` — one DB open per call, on a worker thread."""
     try:
         with db_access.short_db(root_key) as database:
             rows = database._conn.execute(
@@ -319,27 +320,37 @@ async def _jobs(request: web.Request) -> web.Response:
                     "by_state": summary["by_state"],
                 })
     except DatabaseError as exc:
-        return _db_failure(exc)
-    return _json({"ok": True, "jobs": jobs})
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    return 200, {"ok": True, "jobs": jobs}
 
 
-async def _review_items(request: web.Request) -> web.Response:
-    state = (request.query.get("state") or "all").strip()
-    if state not in REVIEW_STATES:
-        return _json({"ok": False, "error": "E_REVIEW_STATE", "detail": state}, 400)
+async def _jobs(request: web.Request) -> web.Response:
+    try:
+        limit = max(1, min(200, int(request.query.get("limit") or 20)))
+    except ValueError:
+        limit = 20
+    status, body = await asyncio.to_thread(_jobs_payload, request.app[ROOT], limit)
+    return _json(body, status)
 
-    root_key: Path = request.app[ROOT]
+
+def _review_payload(root_key: Path, state: str, job_id_raw) -> tuple:
+    """Sync body of :func:`_review_items`.
+
+    Stats the library's archived files for every unresolved item, so it belongs
+    on a worker thread: on a 15k-file library it blocked the loop for seconds.
+    """
     try:
         with db_access.short_db(root_key) as database:
-            job_id = _resolve_job_id(database, request.query.get("job_id"))
+            job_id = _resolve_job_id(database, job_id_raw)
             if job_id is None:
-                return _json({"ok": False, "error": "E_JOB_MISSING",
-                              "detail": "no job has been created yet"}, 404)
+                return 404, {"ok": False, "error": "E_JOB_MISSING",
+                             "detail": "no job has been created yet"}
             job = database._conn.execute(
                 "SELECT id, library_id, kind, stage, state FROM jobs WHERE id = ?",
                 (job_id,)).fetchone()
             if job is None:
-                return _json({"ok": False, "error": "E_JOB_MISSING", "detail": str(job_id)}, 404)
+                return 404, {"ok": False, "error": "E_JOB_MISSING", "detail": str(job_id)}
 
             library_id = job["library_id"]
             library = database.get_library(library_id)
@@ -377,10 +388,11 @@ async def _review_items(request: web.Request) -> web.Response:
                                                   row.get("work_id")),
                 })
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
 
     filtered = [item for item in items if _item_matches(item, state)]
-    return _json({
+    return 200, {
         "ok": True,
         "job_id": job_id,
         "library_id": library_id,
@@ -389,7 +401,16 @@ async def _review_items(request: web.Request) -> web.Response:
         "counts": {"total": len(items), "by_state": by_state, "by_stage": by_stage,
                    "shown": len(filtered)},
         "items": filtered,
-    })
+    }
+
+
+async def _review_items(request: web.Request) -> web.Response:
+    state = (request.query.get("state") or "all").strip()
+    if state not in REVIEW_STATES:
+        return _json({"ok": False, "error": "E_REVIEW_STATE", "detail": state}, 400)
+    status, body = await asyncio.to_thread(
+        _review_payload, request.app[ROOT], state, request.query.get("job_id"))
+    return _json(body, status)
 
 
 def _report_target(root: Path, job_id: int, fmt: str, output_path) -> Path:
@@ -408,27 +429,21 @@ def _report_target(root: Path, job_id: int, fmt: str, output_path) -> Path:
     return root / "reports" / ("job-%d-%s.%s" % (job_id, fmt, suffix))
 
 
-async def _reports_export(request: web.Request) -> web.Response:
-    payload = await _read_json(request)
-    fmt = str(payload.get("format") or "").strip().casefold()
-    if fmt not in REPORT_FORMATS:
-        return _json({"ok": False, "error": "E_REPORT_FORMAT", "detail": fmt}, 400)
-
-    root_key: Path = request.app[ROOT]
+def _reports_export_payload(root_key: Path, fmt: str, payload: dict) -> tuple:
+    """Sync body of :func:`_reports_export` — writes a report file."""
     try:
         with db_access.short_db(root_key) as database:
             job_id = _resolve_job_id(database, payload.get("job_id"))
             if job_id is None:
-                return _json({"ok": False, "error": "E_JOB_MISSING",
-                              "detail": "no job has been created yet"}, 404)
+                return 404, {"ok": False, "error": "E_JOB_MISSING",
+                             "detail": "no job has been created yet"}
             if database._conn.execute("SELECT 1 FROM jobs WHERE id = ?",
                                       (job_id,)).fetchone() is None:
-                return _json({"ok": False, "error": "E_JOB_MISSING",
-                              "detail": str(job_id)}, 404)
+                return 404, {"ok": False, "error": "E_JOB_MISSING", "detail": str(job_id)}
             try:
                 target = _report_target(root_key, job_id, fmt, payload.get("output_path"))
             except PortableError as exc:
-                return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+                return 400, {"ok": False, "error": exc.code, "detail": exc.detail}
             try:
                 if fmt == "unresolved":
                     result = export_unresolved_manifest(database, job_id, target)
@@ -437,14 +452,25 @@ async def _reports_export(request: web.Request) -> web.Response:
                 else:
                     result = export_job_report(database, job_id, fmt=fmt, output_path=target)
             except (OSError, ValueError, KeyError) as exc:
-                return _json({"ok": False, "error": "E_REPORT_FAILED",
-                              "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+                return 500, {"ok": False, "error": "E_REPORT_FAILED",
+                             "detail": "%s: %s" % (type(exc).__name__, exc)}
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
 
     body = {"ok": True, "format": fmt, "job_id": job_id}
     body.update({key: value for key, value in result.items() if key != "job_id"})
-    return _json(body)
+    return 200, body
+
+
+async def _reports_export(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    fmt = str(payload.get("format") or "").strip().casefold()
+    if fmt not in REPORT_FORMATS:
+        return _json({"ok": False, "error": "E_REPORT_FORMAT", "detail": fmt}, 400)
+    status, body = await asyncio.to_thread(
+        _reports_export_payload, request.app[ROOT], fmt, payload)
+    return _json(body, status)
 
 
 async def _reports_open_dir(request: web.Request) -> web.Response:
@@ -498,21 +524,21 @@ def _declared_env_names(entries) -> list:
     return names
 
 
-async def _sources(request: web.Request) -> web.Response:
-    root_key: Path = request.app[ROOT]
+def _sources_payload(app: web.Application, root_key: Path, refresh: bool) -> tuple:
+    """Sync body of :func:`_sources` — reads the config file and the registry."""
     try:
         paths, config = _paths_and_config(root_key)
     except PortableError as exc:
-        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 500)
+        return 500, {"ok": False, "error": exc.code, "detail": exc.detail}
 
     entries = source_registry.list_sources(paths, config)
     refreshed_env: list = []
-    if _truthy(request.query.get("refresh_env")):
+    if refresh:
         # Two passes on purpose: the first tells us which names matter, the second
         # recomputes ``missing_env`` after the refresh. Only the explicit refresh
         # pays for this, so the default poll stays a single cheap listing.
         names = _declared_env_names(entries)
-        refreshed_env = _refresh_env(request, names)
+        refreshed_env = _refresh_env(app, names)
         entries = source_registry.list_sources(paths, config)
 
     sources = []
@@ -522,7 +548,7 @@ async def _sources(request: web.Request) -> web.Response:
         item["plugin_path"] = entry.get("file_path") or ""
         item.pop("file_path", None)
         sources.append(item)
-    return _json({
+    return 200, {
         "ok": True,
         "sources": sources,
         "policy_locked": list(POLICY_LOCKED_SOURCES),
@@ -530,7 +556,29 @@ async def _sources(request: web.Request) -> web.Response:
         "config_path": str(paths.settings),
         "env_refreshed": bool(refreshed_env),
         "env_refreshed_names": refreshed_env,
-    })
+    }
+
+
+async def _sources(request: web.Request) -> web.Response:
+    status, body = await asyncio.to_thread(
+        _sources_payload, request.app, request.app[ROOT],
+        _truthy(request.query.get("refresh_env")))
+    return _json(body, status)
+
+
+def _source_toggle_payload(app: web.Application, root_key: Path, name: str,
+                           enabled: bool) -> tuple:
+    """Sync body of :func:`_source_toggle` — rewrites ``settings.json``."""
+    try:
+        paths, config = _paths_and_config(root_key)
+    except PortableError as exc:
+        return 500, {"ok": False, "error": exc.code, "detail": exc.detail}
+
+    new_config, result = source_registry.set_source_enabled(paths, config, name, enabled)
+    if not result.get("ok"):
+        return 400, result
+    _propagate(app, new_config)
+    return 200, {"ok": True, "source": result, "runtime": _runtime_view(new_config)}
 
 
 async def _source_toggle(request: web.Request) -> web.Response:
@@ -542,18 +590,9 @@ async def _source_toggle(request: web.Request) -> web.Response:
     if not isinstance(enabled, bool):
         return _json({"ok": False, "error": "E_SOURCE_FLAG", "detail": "enabled must be bool"},
                      400)
-
-    root_key: Path = request.app[ROOT]
-    try:
-        paths, config = _paths_and_config(root_key)
-    except PortableError as exc:
-        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 500)
-
-    new_config, result = source_registry.set_source_enabled(paths, config, name, enabled)
-    if not result.get("ok"):
-        return _json(result, 400)
-    _propagate(request, new_config)
-    return _json({"ok": True, "source": result, "runtime": _runtime_view(new_config)})
+    status, body = await asyncio.to_thread(
+        _source_toggle_payload, request.app, request.app[ROOT], name, enabled)
+    return _json(body, status)
 
 
 def _sensitive_keys(payload) -> list:
@@ -570,8 +609,8 @@ def _sensitive_keys(payload) -> list:
     return hits
 
 
-def _propagate(request: web.Request, config: PortableConfig) -> None:
-    hook = request.app[CONFIG_HOOK]
+def _propagate(app: web.Application, config: PortableConfig) -> None:
+    hook = app[CONFIG_HOOK]
     if callable(hook):
         hook(config)
 
@@ -609,7 +648,7 @@ async def _runtime_patch(request: web.Request) -> web.Response:
     except PortableError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
 
-    _propagate(request, config)
+    _propagate(request.app, config)
     return _json({"ok": True, "runtime": _runtime_view(config)})
 
 

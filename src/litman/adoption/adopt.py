@@ -430,7 +430,11 @@ def adopt_library(db, portable_root: Path | str, library_id: str,
                          int(bool(probe.has_text_layer)), int(bool(probe.is_image_scan)),
                          json.dumps([] if not probe.corrupt else [probe.detail or "CORRUPT"]),
                          json.dumps(probe.metadata or {}, ensure_ascii=False, sort_keys=True),
-                         (probe.front_text or "")[:5000], stamp))
+                         # Wave 6: the 5,000-char front-matter sample turned a
+                         # 6 MB database into 112 MB for 15k PDFs. Phase A only
+                         # ever reads status/page_count/flags/metadata back, so
+                         # the text column is written empty on purpose.
+                         "", stamp))
 
                 if identity is None:
                     continue

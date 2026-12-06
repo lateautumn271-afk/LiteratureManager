@@ -87,29 +87,37 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
+    // Theme + settings decide the first frame, so they are fetched together and
+    // applied the moment they land (~5 ms). /api/overview counts 15k works and
+    // must never sit in front of them: it is fired independently below.
     (async () => {
       try {
-        const [themePayload, settingsPayload, healthPayload, overviewPayload] =
-          await Promise.all([
-            api.get<ThemesPayload>("/api/themes"),
-            api.get<{ ok: boolean; settings: UiSettings }>("/api/settings/ui"),
-            api.get<Health>("/api/health"),
-            api.get<Overview>("/api/overview"),
-          ]);
+        const [themePayload, settingsPayload] = await Promise.all([
+          api.get<ThemesPayload>("/api/themes"),
+          api.get<{ ok: boolean; settings: UiSettings }>("/api/settings/ui"),
+        ]);
         if (!alive) return;
         setThemes(themePayload);
         setSettings(settingsPayload.settings);
-        setHealth(healthPayload);
-        setOverview(overviewPayload);
       } catch (error) {
         if (!alive) return;
         setFatal(error instanceof Error ? error.message : t("无法连接本地服务"));
       }
     })();
+    // Health only feeds the status dot; its failure must not blank the shell.
+    (async () => {
+      try {
+        const healthPayload = await api.get<Health>("/api/health");
+        if (alive) setHealth(healthPayload);
+      } catch {
+        /* cosmetic */
+      }
+    })();
+    void loadOverview();
     return () => {
       alive = false;
     };
-  }, []);
+  }, [loadOverview]);
 
   useEffect(() => {
     const query = window.matchMedia(SYSTEM_QUERY);

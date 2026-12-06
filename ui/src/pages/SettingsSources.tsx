@@ -121,10 +121,14 @@ export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props)
   }, [draft, dirty, onNotice, onBusy]);
 
   const sources = useMemo(() => payload?.sources ?? [], [payload]);
+  // A first paint with no payload and no error used to look like an empty panel;
+  // say out loud that the sources are still on their way.
+  const loading = payload === null && !error;
 
   return (
     <div className="page">
       {error ? <p className="hint-inline err">{error}</p> : null}
+      {loading ? <p className="hint-inline">{t("正在加载数据源…")}</p> : null}
 
       <div className="settings-sources-layout">
       <div className="card">

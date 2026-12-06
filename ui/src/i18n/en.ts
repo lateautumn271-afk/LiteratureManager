@@ -581,4 +581,10 @@ export const EN: Record<string, string> = {
   "已有的 PDF 文件夹怎么一键入库？": "How do I index an existing PDF folder?",
   "「文献库」里选中库后点「扫描入库」：只读扫描、原地登记，不移动也不改名。可以顺带补齐 DOI 书目或高置信反查缺失 DOI，完成后给出体检报告（含损坏、单页、扫描件与重复分组）。":
     "Select the library under Libraries and click Scan into library: it reads the files in place and registers them without moving or renaming anything. You can also fill in the DOI bibliography or run a high-confidence lookup for missing DOIs; a health report (corrupt, single-page, scans, duplicate groups) is written at the end.",
+
+  /* -------------------------------------------------------------- Wave 6 -- */
+  "上一页": "Previous",
+  "下一页": "Next",
+  "第 {page} / {pages} 页 · 共 {n} 篇": "Page {page} of {pages} · {n} works",
+  "正在加载数据源…": "Loading sources…",
 };

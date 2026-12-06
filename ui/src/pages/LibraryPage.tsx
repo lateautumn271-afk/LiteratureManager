@@ -42,6 +42,10 @@ interface Props {
 
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
 
+/** Rows per page. 6,316 works at 300/page was still a 300-row DOM and a slow
+ *  first paint; 100 keeps a page under 10 ms and the pager does the rest. */
+const PAGE_SIZE = 100;
+
 const PRESETS: GridPreset[] = [
   {
     id: "balanced",
@@ -108,6 +112,10 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
   const [libId, setLibId] = useState("");
   const [data, setData] = useState<LibraryWorksPayload | null>(null);
+  const [offset, setOffset] = useState(0);
+  // Monotonic request id: switching libraries or typing quickly must never let
+  // a slow earlier response overwrite the newer library's rows.
+  const reqIdRef = useRef(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -151,14 +159,20 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       setData(null);
       return;
     }
+    const reqId = reqIdRef.current + 1;
+    reqIdRef.current = reqId;
     setBusy(true);
     setError("");
     try {
-      const params = new URLSearchParams({ limit: "300" });
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(offset),
+      });
       if (debounced) params.set("q", debounced);
       const payload = await api.get<LibraryWorksPayload>(
         `/api/libraries/${encodeURIComponent(libId)}/works?${params.toString()}`,
       );
+      if (reqId !== reqIdRef.current) return; // a newer request already won
       setData(payload);
       setSelectedId((current) =>
         payload.items.some((item) => item.work_id === current)
@@ -166,12 +180,13 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
           : payload.items[0]?.work_id ?? null,
       );
     } catch (caught) {
+      if (reqId !== reqIdRef.current) return;
       setData(null);
       setError(caught instanceof Error ? caught.message : t("读取失败"));
     } finally {
-      setBusy(false);
+      if (reqId === reqIdRef.current) setBusy(false);
     }
-  }, [libId, debounced]);
+  }, [libId, debounced, offset]);
 
   useEffect(() => {
     void loadLibraries().catch((caught) =>
@@ -180,7 +195,10 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   }, [loadLibraries]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(query.trim()), 260);
+    const timer = window.setTimeout(() => {
+      setDebounced(query.trim());
+      setOffset(0); // a new search starts at page 1
+    }, 260);
     return () => window.clearTimeout(timer);
   }, [query]);
 
@@ -302,6 +320,11 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     () => data?.items.find((item) => item.work_id === selectedId) ?? null,
     [data, selectedId],
   );
+
+  // Pager arithmetic lives here so the table and the bar can never disagree.
+  const totalWorks = data?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(totalWorks / PAGE_SIZE));
+  const pageIndex = Math.min(pageCount, Math.floor(offset / PAGE_SIZE) + 1);
 
   const registerLibrary = useCallback(async () => {
     if (!regName.trim() || !regPath.trim()) {
@@ -598,6 +621,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             value={libId}
             onChange={(event) => {
               setLibId(event.target.value);
+              setOffset(0); // page 1 of the newly selected library
               setPlan(null);
               setBrowsePath("");
               setBrowse(null);
@@ -895,6 +919,31 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             ) : null}
             {!libId ? <p className="empty-note">{t("先登记一个库")}</p> : null}
           </div>
+          {libId && totalWorks > 0 ? (
+            <div className="pager">
+              <button
+                type="button"
+                className="btn subtle"
+                disabled={busy || offset <= 0}
+                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+              >
+                {t("上一页")}
+              </button>
+              <span className="pager-status">
+                {t("第 {page} / {pages} 页 · 共 {n} 篇", {
+                  page: pageIndex, pages: pageCount, n: totalWorks,
+                })}
+              </span>
+              <button
+                type="button"
+                className="btn subtle"
+                disabled={busy || offset + PAGE_SIZE >= totalWorks}
+                onClick={() => setOffset(offset + PAGE_SIZE)}
+              >
+                {t("下一页")}
+              </button>
+            </div>
+          ) : null}
         </div>
                   ),
                 },

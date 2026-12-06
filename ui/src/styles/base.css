@@ -31,6 +31,30 @@
   color-scheme: light;
 }
 
+/* Dark fallback tokens, used from the very first stylesheet paint until
+   /api/themes answers. Without this the shell rendered a full white frame on a
+   dark desktop and then flipped — the "flash" Wave 6 removes. Values mirror the
+   builtin win11 dark token set. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lm-bg: #1e1e1e;
+    --lm-bg-layer: rgba(32, 32, 32, 0.72);
+    --lm-bg-card: rgba(43, 43, 43, 0.86);
+    --lm-bg-subtle: #2b2b2b;
+    --lm-fg: #f3f3f3;
+    --lm-fg-muted: #b0b0b0;
+    --lm-accent: #4cc2ff;
+    --lm-accent-fg: #06202e;
+    --lm-border: rgba(255, 255, 255, 0.1);
+    --lm-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    --lm-terminal-bg: #171717;
+    --lm-terminal-fg: #e6e6e6;
+    --lm-terminal-cursor: #4cc2ff;
+
+    color-scheme: dark;
+  }
+}
+
 * {
   box-sizing: border-box;
 }

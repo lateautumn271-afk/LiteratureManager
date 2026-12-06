@@ -4,6 +4,31 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LiteratureManager</title>
+    <!-- First-paint background. Inline styles are permitted by the shipped CSP
+         (style-src 'self' 'unsafe-inline'); scripts are not, so nothing here can
+         run code. The goal is that WebView2 never shows a white sheet before
+         base.css arrives: on a dark desktop the window opens dark with the
+         title bar already dark (see gui/launcher._initial_theme). -->
+    <style>
+      html {
+        background: #f3f3f3;
+        color-scheme: light dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        html {
+          background: #1e1e1e;
+        }
+      }
+      html,
+      body,
+      #root {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: inherit;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>

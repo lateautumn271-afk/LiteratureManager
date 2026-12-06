@@ -28,6 +28,33 @@ DB_FILENAME = "litman.sqlite3"
 LOCK_FILENAME = ".litman.lock"
 STALE_LOCK_SECONDS = 6 * 3600
 
+#: Schema generation owned by this build. ``PRAGMA user_version`` below this
+#: value means "run schema_v1.sql once"; at or above it means "the DDL already
+#: happened", which is what keeps a per-request open from re-executing the whole
+#: script on every HTTP call.
+SCHEMA_VERSION = 2
+
+#: Tables that must exist before ``user_version`` is trusted. A database that
+#: claims version 2 but lost its tables (truncated, half-restored) still gets
+#: the DDL run.
+CORE_TABLES = frozenset({
+    "libraries", "works", "files", "work_files", "jobs", "job_items",
+    "identity_evidence", "validation_cache",
+})
+
+#: Filesystem types where SQLite's WAL shared-memory file is unsafe: the mmap
+#: behind ``-shm`` is not coherent on removable exFAT/FAT32 volumes, and a
+#: detached drive mid-write leaves the database corrupt.
+NO_WAL_FILESYSTEMS = frozenset({"exfat", "fat32", "fat"})
+
+#: DB files already checked by ``PRAGMA quick_check`` in this process, keyed by
+#: normalised path and holding the (size, mtime) signature observed when the
+#: connection closed. The GUI opens the database once per request, so without
+#: this it would scan 100 MB on every single page load. A truncated or replaced
+#: file no longer matches its signature and is checked again.
+_VERIFIED_PATHS: dict = {}
+_VERIFIED_GUARD = threading.Lock()
+
 # Windows 的 PID 会被复用：一个已经退出的 litman 留下的 "36500" 完全可能在十分钟
 # 后变成 smartscreen.exe。所以判活不能只看 PID，还要比进程创建时间。
 PID_REUSE_TOLERANCE_SECONDS = 5.0
@@ -55,6 +82,89 @@ def _now() -> str:
 
 def schema_sql() -> str:
     return resources.files(__package__).joinpath("schema_v1.sql").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# 卷文件系统探测：WAL 在 exFAT/FAT32 上会写出不可信的 -shm，必须换成 DELETE
+# --------------------------------------------------------------------------- #
+
+def _volume_filesystem(db_path: Path) -> str | None:
+    """Filesystem name of the volume holding *db_path*, or ``None`` if unknown.
+
+    Windows-only; every failure path returns ``None`` so a locked-down or
+    unusual environment simply keeps SQLite's default WAL.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        drive = os.path.splitdrive(os.path.abspath(str(db_path)))[0]
+        if not drive:
+            return None
+        root = ctypes.c_wchar_p(drive + os.sep)
+        volume_name = ctypes.create_unicode_buffer(261)
+        fs_name = ctypes.create_unicode_buffer(261)
+        serial = wintypes.DWORD()
+        max_component = wintypes.DWORD()
+        flags = wintypes.DWORD()
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ok = kernel32.GetVolumeInformationW(
+            root, volume_name, 261, ctypes.byref(serial), ctypes.byref(max_component),
+            ctypes.byref(flags), fs_name, 261)
+        if not ok:
+            return None
+        name = (fs_name.value or "").strip()
+        return name or None
+    except Exception:  # noqa: BLE001 - no kernel32/odd path: keep the default
+        return None
+
+
+def _safe_journal_mode(db_path: Path) -> str:
+    """``DELETE`` on removable exFAT/FAT32, ``WAL`` everywhere else.
+
+    On those volumes the ``-shm`` mmap is not coherent and a drive pulled
+    mid-transaction corrupts the database. ``DELETE`` is slower but survives;
+    on NTFS (and anything we cannot identify) WAL stays.
+    """
+    name = _volume_filesystem(db_path)
+    if name and name.strip().casefold() in NO_WAL_FILESYSTEMS:
+        return "DELETE"
+    return "WAL"
+
+
+def _path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _path_signature(path: Path) -> str:
+    """Identity of *one specific file state*: path + byte size + mtime."""
+    key = _path_key(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return key
+    return "%s|%d|%d" % (key, stat.st_size, stat.st_mtime_ns)
+
+
+def _remember_verified(path: Path) -> None:
+    """Called after a healthy connection closes — the file is final by then."""
+    with _VERIFIED_GUARD:
+        _VERIFIED_PATHS[_path_key(path)] = _path_signature(path)
+
+
+def _verified_signature(path: Path) -> str | None:
+    with _VERIFIED_GUARD:
+        return _VERIFIED_PATHS.get(_path_key(path))
+
+
+def _forget_verified(path: Path | None) -> None:
+    """A failed check must not leave the path cached as healthy."""
+    if path is None:
+        return
+    with _VERIFIED_GUARD:
+        _VERIFIED_PATHS.pop(_path_key(path), None)
 
 
 # --------------------------------------------------------------------------- #
@@ -178,26 +288,43 @@ def _own_process_started_at():
 
 
 class Database:
-    """Single connection owner; create one per process, close on exit."""
+    """Single connection owner; create one per process, close on exit.
 
-    def __init__(self, portable_root: Path | str, *, lock: bool = True) -> None:
+    ``verify`` controls how much integrity work an open pays for:
+
+    * ``"auto"`` (default) — ``PRAGMA quick_check`` the first time this process
+      sees a given database *state*, then a one-row ``sqlite_master`` read.
+      The GUI opens the database once per HTTP request; a full check on every
+      one of them was the single biggest source of latency on a 100 MB file.
+    * ``"full"`` / ``True`` — always quick_check.
+    * ``False`` — only the cheap header read (tests that inject a fixture).
+
+    ``Database.integrity_check()`` still runs the full ``PRAGMA integrity_check``
+    whenever the caller asks, so "fast open" never means "we stopped checking".
+    """
+
+    def __init__(self, portable_root: Path | str, *, lock: bool = True,
+                 verify: str | bool = "auto") -> None:
         self.root = Path(portable_root).expanduser().resolve()
         self.path = self.root / "data" / DB_FILENAME
         self._lock_path = self.root / "data" / LOCK_FILENAME
         self._lock_key = _lock_key(self._lock_path)
         self._holds_lock = False
+        self._verify_mode = verify
         self.recovered_stale_lock: str | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise DatabaseError("E_DB_DIR", "cannot create %s" % self.path.parent) from exc
         self._lock = threading.RLock()
+        self._healthy = False
         if lock:
             self._acquire_lock()
         try:
             self._conn = self._open()
             self._verify()
             self._apply_schema()
+            self._healthy = True
         except Exception:
             self.close()
             raise
@@ -321,27 +448,88 @@ class Database:
         except sqlite3.Error as exc:
             raise DatabaseError("E_DB_OPEN", str(exc)) from exc
         conn.row_factory = sqlite3.Row
+        journal_mode = _safe_journal_mode(self.path)
         try:
-            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA journal_mode = %s" % journal_mode)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 5000")
             conn.execute("PRAGMA synchronous = FULL")
+            # 16 MB page cache and in-memory temp tables: the works/browse
+            # queries sort a few thousand rows and must not spill to a temp
+            # file on the same removable drive.
+            conn.execute("PRAGMA cache_size = -16000")
+            conn.execute("PRAGMA temp_store = MEMORY")
         except sqlite3.Error as exc:
             conn.close()
+            # A file that is not a database at all fails on the very first
+            # PRAGMA; reporting that as E_DB_PRAGMA would send the user looking
+            # for a configuration problem instead of a damaged file.
+            message = str(exc).casefold()
+            if "not a database" in message or "malformed" in message:
+                raise DatabaseError("E_DB_CORRUPT", str(exc)) from exc
             raise DatabaseError("E_DB_PRAGMA", str(exc)) from exc
         return conn
 
     def _verify(self) -> None:
+        mode = self._verify_mode
+        if mode is True or (isinstance(mode, str) and mode.strip().casefold() == "full"):
+            self._quick_check()
+            return
+        if mode is False:
+            self._header_read()
+            return
+        cached = _verified_signature(self.path)
+        if cached is not None and cached == _path_signature(self.path):
+            self._header_read()
+        else:
+            self._quick_check()
+
+    def _header_read(self) -> None:
+        """Cheap "is this even a database" probe — one row from the catalog."""
+        try:
+            self._conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.DatabaseError as exc:
+            _forget_verified(self.path)
+            raise DatabaseError("E_DB_CORRUPT", str(exc)) from exc
+
+    def _quick_check(self) -> None:
         try:
             row = self._conn.execute("PRAGMA quick_check").fetchone()
         except sqlite3.DatabaseError as exc:
+            _forget_verified(self.path)
             raise DatabaseError("E_DB_CORRUPT", str(exc)) from exc
         if row is None or row[0] != "ok":
-            raise DatabaseError("E_DB_CORRUPT", "quick_check reported %r" % (row[0] if row else None,))
+            _forget_verified(self.path)
+            raise DatabaseError("E_DB_CORRUPT",
+                                "quick_check reported %r" % (row[0] if row else None,))
+
+    def _schema_is_current(self) -> bool:
+        try:
+            row = self._conn.execute("PRAGMA user_version").fetchone()
+            version = int(row[0]) if row is not None else 0
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
+        if version < SCHEMA_VERSION:
+            return False
+        try:
+            names = {str(item[0]) for item in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        except sqlite3.DatabaseError:
+            return False
+        return CORE_TABLES.issubset(names)
 
     def _apply_schema(self) -> None:
+        """Run the DDL once per database, then record ``PRAGMA user_version``.
+
+        Re-executing 160 lines of ``CREATE ... IF NOT EXISTS`` on every request
+        was pure overhead: ``user_version`` plus a catalog check answers the
+        same question with two reads.
+        """
         try:
+            if self._schema_is_current():
+                return
             self._conn.executescript(schema_sql())
+            self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
         except sqlite3.Error as exc:
             raise DatabaseError("E_DB_SCHEMA", str(exc)) from exc
 
@@ -352,6 +540,12 @@ class Database:
                 conn.close()
             finally:
                 self._conn = None
+        # Record the signature only now: closing checkpoints the WAL, so this is
+        # the first moment the on-disk bytes are final. A failed open never gets
+        # here with ``_healthy`` set, so a damaged file is never cached as good.
+        if self._healthy:
+            self._healthy = False
+            _remember_verified(self.path)
         if self._holds_lock:
             try:
                 self._lock_path.unlink()
@@ -588,11 +782,24 @@ class Database:
 
     # -- integrity ---------------------------------------------------------
 
+    def integrity_check(self) -> str:
+        """Full ``PRAGMA integrity_check`` — always run when asked, never cached.
+
+        ``verify="auto"`` only skips the *quick* check on reopen; a caller that
+        wants the expensive, page-by-page verdict still gets it here.
+        """
+        try:
+            row = self._conn.execute("PRAGMA integrity_check").fetchone()
+        except sqlite3.DatabaseError as exc:
+            _forget_verified(self.path)
+            raise DatabaseError("E_DB_CORRUPT", str(exc)) from exc
+        return str(row[0]) if row is not None else "unknown"
+
     def integrity_report(self) -> dict:
-        row = self._conn.execute("PRAGMA integrity_check").fetchone()
+        row_value = self.integrity_check()
         tables = [r[0] for r in self._conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
-        return {"integrity": row[0] if row else None, "tables": tables,
+        return {"integrity": row_value, "tables": tables,
                 "tables_count": len([t for t in tables if not t.startswith("sqlite_")])}
 
 

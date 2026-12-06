@@ -21,6 +21,7 @@ V3.0-M3. Four rules, in the order they matter:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -52,11 +53,48 @@ OPENER = web.AppKey("library_opener", object)
 ROOT = web.AppKey("library_root", Path)
 ADOPT = web.AppKey("library_adopt", object)
 
-#: The probe is a courtesy check, not a scan: 1.2 s / 2,000 paths, whichever
-#: comes first. Opening a library page must never feel like a disk audit.
-PROBE_BUDGET_SECONDS = 1.2
-PROBE_MAX_PATHS = 2000
+#: The probe is a courtesy check, not a scan: 0.35 s / 400 paths, whichever
+#: comes first, and it runs on a worker thread so the event loop keeps serving.
+PROBE_BUDGET_SECONDS = 0.35
+PROBE_MAX_PATHS = 400
 PROBE_SKIP_DIRS = frozenset({"_imported", "__pycache__", ".git", ".staging", "node_modules"})
+
+#: Below this many links the exact "how many works have no file on disk" is
+#: cheap enough to answer on every request; above it the answer would require
+#: one ``stat`` per file (15k syscalls on a removable drive), so the page
+#: reports ``missing: null`` instead of freezing the UI to count it.
+MISSING_STAT_BUDGET_FILES = 500
+
+#: ``bib_json`` is written by ``_merge_bib`` and therefore always valid JSON, but
+#: a hand-edited or legacy row must not make the list endpoint raise: every read
+#: of the JSON is guarded by ``json_valid`` inside a CASE, which SQLite evaluates
+#: lazily.
+_YEAR_EXPR = (
+    "CASE WHEN json_valid(w.bib_json)"
+    " THEN CASE WHEN typeof(json_extract(w.bib_json, '$.year')) = 'integer'"
+    "           THEN json_extract(w.bib_json, '$.year') ELSE 0 END"
+    " ELSE 0 END")
+
+_WORK_SEARCH = (
+    "(LOWER(COALESCE(w.doi, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(w.title, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(w.first_author_family, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(CASE WHEN json_valid(w.bib_json)"
+    "      THEN json_extract(w.bib_json, '$.journal') END, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(CASE WHEN json_valid(w.bib_json)"
+    "      THEN json_extract(w.bib_json, '$.authors') END, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(CAST(COALESCE(CASE WHEN json_valid(w.bib_json)"
+    "      THEN json_extract(w.bib_json, '$.year') END, '') AS TEXT)) LIKE ? ESCAPE '\\'"
+    " OR EXISTS (SELECT 1 FROM work_files wfx JOIN files fx ON fx.id = wfx.file_id"
+    "            WHERE wfx.work_id = w.id AND wfx.library_id = ?"
+    "            AND LOWER(fx.rel_path) LIKE ? ESCAPE '\\'))")
+
+_WORK_SELECT = (
+    "SELECT w.id AS work_id, w.id AS id, w.doi, w.title, w.first_author_family, w.kind,"
+    " w.bib_json, f.id AS file_id, f.rel_path, f.size_bytes, f.sha256, f.tech_state,"
+    " f.validator_version, wf.is_primary, wf.status"
+    " FROM work_files wf JOIN works w ON w.id = wf.work_id"
+    " JOIN files f ON f.id = wf.file_id")
 
 
 def _json(payload: dict, status: int = 200) -> web.Response:
@@ -142,17 +180,32 @@ def _int_or(value, default: int) -> int:
 
 
 def _work_rows(database, library_id: str, root: Path) -> list:
-    """One grouped read: works + their files, ``exists`` computed from the disk."""
-    rows = database._conn.execute(
-        "SELECT wf.work_id, w.id AS id, w.doi, w.title, w.first_author_family, w.kind,"
-        " w.bib_json, f.id AS file_id, f.rel_path, f.size_bytes, f.sha256, f.tech_state,"
-        " f.validator_version, wf.is_primary, wf.status"
-        " FROM work_files wf JOIN works w ON w.id = wf.work_id"
-        " JOIN files f ON f.id = wf.file_id"
-        " WHERE wf.library_id = ? ORDER BY wf.work_id, wf.is_primary DESC, wf.id",
-        (library_id,)).fetchall()
+    """One grouped read: works + their files, ``exists`` computed from the disk.
 
+    Still the reference implementation for the explicit ``state=present`` /
+    ``state=missing`` filters, where the whole library genuinely has to be
+    checked against the disk. The default ``state=all`` path never calls this.
+    """
+    rows = database._conn.execute(
+        _WORK_SELECT + " WHERE wf.library_id = ?"
+        " ORDER BY wf.work_id, wf.is_primary DESC, wf.id",
+        (library_id,)).fetchall()
+    entries = _rows_to_entries(rows, root)
+    # Stable, human order: author → year → title, all case-insensitive. The
+    # frontend never re-sorts, so paging and the on-screen order always agree.
+    return sorted(
+        entries,
+        key=lambda item: (
+            str(item.get("first_author_family") or "").casefold(),
+            _year_key(item.get("year")),
+            str(item.get("title") or "").casefold(),
+        ))
+
+
+def _rows_to_entries(rows, root: Path) -> list:
+    """Group ``work_files ⋈ works ⋈ files`` rows, preserving their row order."""
     grouped: dict = {}
+    order: list = []
     for row in rows:
         entry = grouped.get(row["work_id"])
         if entry is None:
@@ -169,7 +222,8 @@ def _work_rows(database, library_id: str, root: Path) -> list:
                 "files": [],
             }
             grouped[row["work_id"]] = entry
-        target = root / row["rel_path"]
+            order.append(row["work_id"])
+        target = root / str(row["rel_path"] or "")
         try:
             size = target.stat().st_size
             present = target.is_file()
@@ -185,15 +239,87 @@ def _work_rows(database, library_id: str, root: Path) -> list:
             "is_primary": bool(row["is_primary"]),
             "validation_status": row["tech_state"],
         })
-    # Stable, human order: author → year → title, all case-insensitive. The
-    # frontend never re-sorts, so paging and the on-screen order always agree.
-    return sorted(
-        grouped.values(),
-        key=lambda item: (
-            str(item.get("first_author_family") or "").casefold(),
-            _year_key(item.get("year")),
-            str(item.get("title") or "").casefold(),
-        ))
+    return [grouped[work_id] for work_id in order]
+
+
+def _like_pattern(needle: str) -> str:
+    """Substring match with LIKE metacharacters escaped (ESCAPE '\\')."""
+    escaped = (needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+    return "%" + escaped + "%"
+
+
+def _search_clause(query: str, library_id: str) -> tuple:
+    if not query:
+        return "", []
+    pattern = _like_pattern(query)
+    return _WORK_SEARCH, [pattern] * 6 + [library_id, pattern]
+
+
+def _count_works(database, library_id: str, query: str) -> int:
+    clause, params = _search_clause(query, library_id)
+    sql = ("SELECT COUNT(DISTINCT wf.work_id) AS n FROM work_files wf"
+           " JOIN works w ON w.id = wf.work_id WHERE wf.library_id = ?")
+    if clause:
+        sql += " AND " + clause
+    row = database._conn.execute(sql, [library_id] + params).fetchone()
+    return int(row["n"] or 0) if row is not None else 0
+
+
+def _count_links(database, library_id: str) -> int:
+    row = database._conn.execute(
+        "SELECT COUNT(*) AS n FROM work_files WHERE library_id = ?",
+        (library_id,)).fetchone()
+    return int(row["n"] or 0) if row is not None else 0
+
+
+def _missing_works(database, library_id: str, root: Path):
+    """Exact "works with no file on disk", or ``None`` when too costly to know.
+
+    Only the *page* is allowed to touch the disk on a big library: 6,316 works
+    meant 12,632 ``stat`` calls on a removable exFAT drive before the first row
+    was even rendered. Below the budget the exact number is still cheap, and the
+    GUI keeps showing its "缺文件" badge with no behavioural change.
+    """
+    total = _count_links(database, library_id)
+    if total > MISSING_STAT_BUDGET_FILES:
+        return None
+    rows = database._conn.execute(
+        "SELECT wf.work_id, f.rel_path FROM work_files wf JOIN files f ON f.id = wf.file_id"
+        " WHERE wf.library_id = ?", (library_id,)).fetchall()
+    present: dict = {}
+    for row in rows:
+        exists = present.get(row["work_id"], False)
+        if exists:
+            continue
+        try:
+            present[row["work_id"]] = (root / str(row["rel_path"] or "")).is_file()
+        except OSError:
+            present[row["work_id"]] = False
+    return sum(1 for exists in present.values() if not exists)
+
+
+def _page_of(database, library_id: str, root: Path, query: str,
+             limit: int, offset: int) -> list:
+    """``LIMIT/OFFSET`` in SQL, then ``stat`` only the files on this page."""
+    clause, params = _search_clause(query, library_id)
+    sql = ("SELECT w.id AS id, LOWER(COALESCE(w.first_author_family, '')) AS k_author,"
+           " %s AS k_year, LOWER(COALESCE(w.title, '')) AS k_title"
+           " FROM work_files wf JOIN works w ON w.id = wf.work_id"
+           " WHERE wf.library_id = ?" % _YEAR_EXPR)
+    if clause:
+        sql += " AND " + clause
+    sql += (" GROUP BY w.id ORDER BY k_author ASC, k_year ASC, k_title ASC, w.id ASC"
+            " LIMIT ? OFFSET ?")
+    picked = [int(row["id"]) for row in database._conn.execute(
+        sql, [library_id] + params + [limit, offset]).fetchall()]
+    if not picked:
+        return []
+    rows = database._conn.execute(
+        _WORK_SELECT + " WHERE wf.library_id = ? AND wf.work_id IN (%s)"
+        " ORDER BY wf.is_primary DESC, wf.id" % ",".join("?" * len(picked)),
+        [library_id] + picked).fetchall()
+    by_id = {entry["work_id"]: entry for entry in _rows_to_entries(rows, root)}
+    return [by_id[work_id] for work_id in picked if work_id in by_id]
 
 
 def _year_key(value) -> int:
@@ -223,34 +349,82 @@ def _entry_present(entry: dict) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-async def _create_library(request: web.Request) -> web.Response:
-    payload = await _read_json(request)
-    name = str(payload.get("name") or "").strip()
-    raw_path = str(payload.get("path") or "").strip()
+def _create_library_payload(root_key: Path, name: str, raw_path: str,
+                            requested_id: str) -> tuple:
+    """Sync body of :func:`_create_library` — runs on a worker thread."""
     if not name or not raw_path:
-        return _json({"ok": False, "error": "E_LIBRARY_ARG",
-                      "detail": "name and path are required"}, 400)
+        return 400, {"ok": False, "error": "E_LIBRARY_ARG",
+                     "detail": "name and path are required"}
     try:
         root = Path(raw_path).expanduser().resolve(strict=True)
     except (OSError, RuntimeError):
-        return _json({"ok": False, "error": "E_LIBRARY_PATH",
-                      "detail": "path does not exist"}, 400)
+        return 400, {"ok": False, "error": "E_LIBRARY_PATH",
+                     "detail": "path does not exist"}
     if not root.is_dir():
-        return _json({"ok": False, "error": "E_LIBRARY_PATH",
-                      "detail": "path is not a directory"}, 400)
-    library_id = str(payload.get("id") or "").strip().casefold() or _library_id_from(name)
+        return 400, {"ok": False, "error": "E_LIBRARY_PATH",
+                     "detail": "path is not a directory"}
+    library_id = requested_id.strip().casefold() or _library_id_from(name)
     if not LIBRARY_ID_RE.match(library_id):
-        return _json({"ok": False, "error": "E_LIBRARY_ID", "detail": library_id}, 400)
-
-    root_key: Path = request.app[ROOT]
+        return 400, {"ok": False, "error": "E_LIBRARY_ID", "detail": library_id}
     try:
         with db_access.short_db(root_key) as database:
             library = database.register_library(library_id, name, str(root))
     except DatabaseError as exc:
         if exc.code == "E_LIBRARY_DUPLICATE":
-            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 409)
-        return _db_failure(exc)
-    return _json({"ok": True, "library": library}, 201)
+            return 409, {"ok": False, "error": exc.code, "detail": exc.detail}
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    return 201, {"ok": True, "library": library}
+
+
+async def _create_library(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    status, body = await asyncio.to_thread(
+        _create_library_payload, request.app[ROOT],
+        str(payload.get("name") or "").strip(), str(payload.get("path") or "").strip(),
+        str(payload.get("id") or ""))
+    return _json(body, status)
+
+
+def _works_payload(root_key: Path, library_id: str, query: str, state: str,
+                   limit: int, offset: int):
+    """Sync body of :func:`_library_works` — runs on a worker thread.
+
+    ``state == "all"`` (the GUI default) pages in SQL and only stats the page.
+    ``present``/``missing`` keep the exact full-library check, because those two
+    filters exist precisely to answer "which rows lost their file".
+    """
+    with db_access.short_db(root_key) as database:
+        library = database.get_library(library_id)
+        if library is None:
+            return None
+        root = Path(library["root_path"])
+        if state != "all":
+            entries = _work_rows(database, library_id, root)
+            counts = {
+                "works": len(entries),
+                "files": sum(len(entry["files"]) for entry in entries),
+                "missing": sum(1 for entry in entries if not _entry_present(entry)),
+            }
+            filtered = [entry for entry in entries if _matches(entry, query)]
+            if state == "present":
+                filtered = [entry for entry in filtered if _entry_present(entry)]
+            else:
+                filtered = [entry for entry in filtered if not _entry_present(entry)]
+            return {"ok": True, "library": library, "total": len(filtered),
+                    "counts": counts, "missing_checked": True,
+                    "limit": limit, "offset": offset,
+                    "items": filtered[offset:offset + limit]}
+
+        file_total = _count_links(database, library_id)
+        works_total = _count_works(database, library_id, "")
+        total = works_total if not query else _count_works(database, library_id, query)
+        items = _page_of(database, library_id, root, query, limit, offset)
+        missing = _missing_works(database, library_id, root)
+        return {"ok": True, "library": library, "total": total,
+                "counts": {"works": works_total, "files": file_total, "missing": missing},
+                "missing_checked": missing is not None,
+                "limit": limit, "offset": offset, "items": items}
 
 
 async def _library_works(request: web.Request) -> web.Response:
@@ -262,31 +436,50 @@ async def _library_works(request: web.Request) -> web.Response:
     limit = max(1, min(MAX_LIMIT, _int_or(request.query.get("limit"), DEFAULT_LIMIT)))
     offset = max(0, _int_or(request.query.get("offset"), 0))
 
-    root_key: Path = request.app[ROOT]
+    try:
+        payload = await asyncio.to_thread(
+            _works_payload, request.app[ROOT], library_id, query, state, limit, offset)
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    if payload is None:
+        return _json({"ok": False, "error": "E_LIBRARY_MISSING",
+                      "detail": library_id}, 404)
+    return _json(payload)
+
+
+def _open_file_payload(root_key: Path, library_id: str, rel_path: str,
+                       opener: Callable[[str], None]) -> tuple:
+    """Sync body of :func:`_open_file` — the opener call plus its `stat` checks."""
     try:
         with db_access.short_db(root_key) as database:
             library = database.get_library(library_id)
-            if library is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
-            entries = _work_rows(database, library_id, Path(library["root_path"]))
-            counts = {
-                "works": len(entries),
-                "files": sum(len(entry["files"]) for entry in entries),
-                "missing": sum(1 for entry in entries if not _entry_present(entry)),
-            }
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    if library is None:
+        return 404, {"ok": False, "error": "E_LIBRARY_MISSING"}
 
-    filtered = [entry for entry in entries if _matches(entry, query)]
-    if state == "present":
-        filtered = [entry for entry in filtered if _entry_present(entry)]
-    elif state == "missing":
-        filtered = [entry for entry in filtered if not _entry_present(entry)]
-    page = filtered[offset:offset + limit]
-    return _json({"ok": True, "library": library, "total": len(filtered),
-                  "counts": counts, "limit": limit, "offset": offset,
-                  "items": page})
+    library_root = Path(library["root_path"]).resolve()
+    candidate = Path(rel_path)
+    if candidate.is_absolute() or rel_path.startswith("..") or "/../" in rel_path:
+        return 403, {"ok": False, "error": "E_PATH_ESCAPE", "detail": rel_path}
+    try:
+        target = (library_root / candidate).resolve()
+    except (OSError, RuntimeError):
+        return 400, {"ok": False, "error": "E_PATH_INVALID", "detail": rel_path}
+    if target != library_root and library_root not in target.parents:
+        return 403, {"ok": False, "error": "E_PATH_ESCAPE", "detail": rel_path}
+    if target.suffix.casefold() != ".pdf":
+        return 400, {"ok": False, "error": "E_NOT_PDF", "detail": target.name}
+    if not target.is_file():
+        return 404, {"ok": False, "error": "E_FILE_MISSING", "detail": str(target)}
+
+    try:
+        opener(str(target))
+    except (OSError, RuntimeError) as exc:
+        return 500, {"ok": False, "error": "E_OPEN_FILE", "detail": str(exc),
+                     "path": str(target)}
+    return 200, {"ok": True, "path": str(target), "rel_path": rel_path}
 
 
 async def _open_file(request: web.Request) -> web.Response:
@@ -294,38 +487,10 @@ async def _open_file(request: web.Request) -> web.Response:
     rel_path = str(payload.get("rel_path") or "").strip().replace("\\", "/")
     if not rel_path:
         return _json({"ok": False, "error": "E_PATH_REQUIRED"}, 400)
-
-    root_key: Path = request.app[ROOT]
-    try:
-        with db_access.short_db(root_key) as database:
-            library = database.get_library(request.match_info["lib_id"])
-    except DatabaseError as exc:
-        return _db_failure(exc)
-    if library is None:
-        return _json({"ok": False, "error": "E_LIBRARY_MISSING"}, 404)
-
-    library_root = Path(library["root_path"]).resolve()
-    candidate = Path(rel_path)
-    if candidate.is_absolute() or rel_path.startswith("..") or "/../" in rel_path:
-        return _json({"ok": False, "error": "E_PATH_ESCAPE", "detail": rel_path}, 403)
-    try:
-        target = (library_root / candidate).resolve()
-    except (OSError, RuntimeError):
-        return _json({"ok": False, "error": "E_PATH_INVALID", "detail": rel_path}, 400)
-    if target != library_root and library_root not in target.parents:
-        return _json({"ok": False, "error": "E_PATH_ESCAPE", "detail": rel_path}, 403)
-    if target.suffix.casefold() != ".pdf":
-        return _json({"ok": False, "error": "E_NOT_PDF", "detail": target.name}, 400)
-    if not target.is_file():
-        return _json({"ok": False, "error": "E_FILE_MISSING", "detail": str(target)}, 404)
-
-    opener: Callable[[str], None] = request.app[OPENER]
-    try:
-        opener(str(target))
-    except (OSError, RuntimeError) as exc:
-        return _json({"ok": False, "error": "E_OPEN_FILE", "detail": str(exc),
-                      "path": str(target)}, 500)
-    return _json({"ok": True, "path": str(target), "rel_path": rel_path})
+    status, body = await asyncio.to_thread(
+        _open_file_payload, request.app[ROOT], request.match_info["lib_id"],
+        rel_path, request.app[OPENER])
+    return _json(body, status)
 
 
 def _resolve_relative_dir(library_root: Path, raw: str) -> tuple:
@@ -356,14 +521,46 @@ def _resolve_relative_dir(library_root: Path, raw: str) -> tuple:
     return "/".join(parts), target, None
 
 
-def _file_index(database, library_id: str) -> dict:
-    """``rel_path`` -> bibliographic hint, used to mark already-archived PDFs."""
-    rows = database._conn.execute(
-        "SELECT f.rel_path, wf.work_id, w.doi, w.title, w.bib_json"
-        " FROM work_files wf JOIN works w ON w.id = wf.work_id"
-        " JOIN files f ON f.id = wf.file_id"
-        " WHERE wf.library_id = ?", (library_id,)).fetchall()
+#: One SQL statement can carry at most ~999 bound values; 500 leaves headroom.
+_HINT_CHUNK = 500
+
+
+def _browse_hints(database, library_id: str, rel_paths: list) -> dict:
+    """``rel_path`` -> bibliographic hint for **only** the paths asked about.
+
+    The old version loaded every ``work_files`` row in the library (6,316 of
+    them) to decorate a folder that usually holds fewer than 200 files. Now the
+    query is scoped to the entries ``os.scandir`` just returned.
+    """
     index: dict = {}
+    if not rel_paths:
+        return index
+    forward = [rel for rel in rel_paths]
+    for start in range(0, len(forward), _HINT_CHUNK):
+        chunk = forward[start:start + _HINT_CHUNK]
+        rows = database._conn.execute(
+            "SELECT f.rel_path, wf.work_id, w.doi, w.title, w.bib_json"
+            " FROM work_files wf JOIN works w ON w.id = wf.work_id"
+            " JOIN files f ON f.id = wf.file_id"
+            " WHERE wf.library_id = ? AND f.rel_path IN (%s)" % ",".join("?" * len(chunk)),
+            [library_id] + chunk).fetchall()
+        _absorb_hints(index, rows)
+    # Legacy rows may still carry Windows separators; ask for those by name
+    # instead of scanning the library with REPLACE(), which would defeat the index.
+    legacy = [rel.replace("/", "\\") for rel in rel_paths if "/" in rel]
+    for start in range(0, len(legacy), _HINT_CHUNK):
+        chunk = legacy[start:start + _HINT_CHUNK]
+        rows = database._conn.execute(
+            "SELECT f.rel_path, wf.work_id, w.doi, w.title, w.bib_json"
+            " FROM work_files wf JOIN works w ON w.id = wf.work_id"
+            " JOIN files f ON f.id = wf.file_id"
+            " WHERE wf.library_id = ? AND f.rel_path IN (%s)" % ",".join("?" * len(chunk)),
+            [library_id] + chunk).fetchall()
+        _absorb_hints(index, rows)
+    return index
+
+
+def _absorb_hints(index: dict, rows) -> None:
     for row in rows:
         rel = str(row["rel_path"] or "").replace("\\", "/")
         if not rel or rel in index:
@@ -375,68 +572,68 @@ def _file_index(database, library_id: str) -> dict:
             "title": row["title"],
             "year": bib.get("year"),
         }
-    return index
 
 
-def _dir_error(code: str, detail: str) -> web.Response:
-    status = 403 if code == "E_PATH_ESCAPE" else 400
-    return _json({"ok": False, "error": code, "detail": detail}, status)
-
-
-async def _browse(request: web.Request) -> web.Response:
-    """Single-level listing. Never recursive: one ``os.scandir`` per request."""
-    library_id = request.match_info["lib_id"]
-    root_key: Path = request.app[ROOT]
+def _browse_payload(root_key: Path, library_id: str, raw_path) -> tuple:
+    """Sync body of :func:`_browse` — one ``scandir`` plus one scoped query."""
     try:
         with db_access.short_db(root_key) as database:
             library = database.get_library(library_id)
             if library is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
-            index = _file_index(database, library_id)
+                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                             "detail": library_id}
+            library_root = Path(library["root_path"]).resolve()
+            rel_path, target, error = _resolve_relative_dir(library_root, raw_path)
+            if error:
+                status = 403 if error == "E_PATH_ESCAPE" else 400
+                return status, {"ok": False, "error": error, "detail": raw_path or ""}
+            if not target.is_dir():
+                return 404, {"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}
+
+            dirs, files, wanted = [], [], []
+            try:
+                with os.scandir(target) as entries:
+                    for entry in entries:
+                        if entry.name.startswith("."):
+                            continue  # .staging and friends are internal, never browsable
+                        child_rel = "%s/%s" % (rel_path, entry.name) if rel_path else entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                dirs.append({"name": entry.name, "rel_path": child_rel})
+                                continue
+                            # A symlink could point anywhere; its target is not this
+                            # library's business, so it is simply not listed.
+                            if entry.is_symlink():
+                                continue
+                            if not entry.name.casefold().endswith(".pdf") or not entry.is_file():
+                                continue
+                            size = entry.stat().st_size
+                        except OSError:
+                            continue
+                        wanted.append(child_rel)
+                        files.append({
+                            "name": entry.name,
+                            "rel_path": child_rel,
+                            "size_bytes": size,
+                            "indexed": False,
+                            "work_id": None,
+                            "doi": None,
+                            "title": None,
+                            "year": None,
+                        })
+            except OSError as exc:
+                return 404, {"ok": False, "error": "E_DIR_MISSING", "detail": str(exc)}
+
+            hints = _browse_hints(database, library_id, wanted)
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
 
-    library_root = Path(library["root_path"]).resolve()
-    rel_path, target, error = _resolve_relative_dir(library_root, request.query.get("path"))
-    if error:
-        return _dir_error(error, request.query.get("path") or "")
-    if not target.is_dir():
-        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}, 404)
-
-    dirs, files = [], []
-    try:
-        with os.scandir(target) as entries:
-            for entry in entries:
-                if entry.name.startswith("."):
-                    continue  # .staging and friends are internal, never browsable
-                child_rel = "%s/%s" % (rel_path, entry.name) if rel_path else entry.name
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        dirs.append({"name": entry.name, "rel_path": child_rel})
-                        continue
-                    # A symlink could point anywhere; its target is not this
-                    # library's business, so it is simply not listed.
-                    if entry.is_symlink():
-                        continue
-                    if not entry.name.casefold().endswith(".pdf") or not entry.is_file():
-                        continue
-                    size = entry.stat().st_size
-                except OSError:
-                    continue
-                hint = index.get(child_rel, {})
-                files.append({
-                    "name": entry.name,
-                    "rel_path": child_rel,
-                    "size_bytes": size,
-                    "indexed": bool(hint),
-                    "work_id": hint.get("work_id"),
-                    "doi": hint.get("doi"),
-                    "title": hint.get("title"),
-                    "year": hint.get("year"),
-                })
-    except OSError as exc:
-        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": str(exc)}, 404)
+    for item in files:
+        hint = hints.get(item["rel_path"])
+        if hint:
+            item.update({"indexed": True, "work_id": hint["work_id"], "doi": hint["doi"],
+                         "title": hint["title"], "year": hint["year"]})
 
     dirs.sort(key=lambda item: item["name"].casefold())
     files.sort(key=lambda item: item["name"].casefold())
@@ -447,7 +644,7 @@ async def _browse(request: web.Request) -> web.Response:
         walked.append(part)
         breadcrumbs.append({"name": part, "rel_path": "/".join(walked)})
 
-    return _json({
+    return 200, {
         "ok": True,
         "library_id": library_id,
         "root_path": str(library_root),
@@ -455,59 +652,70 @@ async def _browse(request: web.Request) -> web.Response:
         "breadcrumbs": breadcrumbs,
         "dirs": dirs,
         "files": files,
-    })
+    }
+
+
+async def _browse(request: web.Request) -> web.Response:
+    """Single-level listing. Never recursive: one ``os.scandir`` per request."""
+    status, body = await asyncio.to_thread(
+        _browse_payload, request.app[ROOT], request.match_info["lib_id"],
+        request.query.get("path"))
+    return _json(body, status)
+
+
+def _open_dir_payload(root_key: Path, library_id: str, raw_path,
+                      opener: Callable[[str], None]) -> tuple:
+    """Sync body of :func:`_open_dir`."""
+    try:
+        with db_access.short_db(root_key) as database:
+            library = database.get_library(library_id)
+    except DatabaseError as exc:
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    if library is None:
+        return 404, {"ok": False, "error": "E_LIBRARY_MISSING"}
+
+    library_root = Path(library["root_path"]).resolve()
+    rel_path, target, error = _resolve_relative_dir(library_root, raw_path)
+    if error:
+        return (403 if error == "E_PATH_ESCAPE" else 400), {
+            "ok": False, "error": error, "detail": str(raw_path or "")}
+    if not target.is_dir():
+        return 404, {"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}
+
+    try:
+        opener(str(target))
+    except (OSError, RuntimeError) as exc:
+        return 500, {"ok": False, "error": "E_OPEN_DIR", "detail": str(exc),
+                     "path": str(target)}
+    return 200, {"ok": True, "path": str(target), "rel_path": rel_path}
 
 
 async def _open_dir(request: web.Request) -> web.Response:
     """Open the library root (or a subdirectory) in the OS file manager."""
     payload = await _read_json(request)
-    root_key: Path = request.app[ROOT]
-    try:
-        with db_access.short_db(root_key) as database:
-            library = database.get_library(request.match_info["lib_id"])
-    except DatabaseError as exc:
-        return _db_failure(exc)
-    if library is None:
-        return _json({"ok": False, "error": "E_LIBRARY_MISSING"}, 404)
-
-    library_root = Path(library["root_path"]).resolve()
-    rel_path, target, error = _resolve_relative_dir(library_root, payload.get("rel_path"))
-    if error:
-        return _dir_error(error, str(payload.get("rel_path") or ""))
-    if not target.is_dir():
-        return _json({"ok": False, "error": "E_DIR_MISSING", "detail": rel_path}, 404)
-
-    opener: Callable[[str], None] = request.app[OPENER]
-    try:
-        opener(str(target))
-    except (OSError, RuntimeError) as exc:
-        return _json({"ok": False, "error": "E_OPEN_DIR", "detail": str(exc),
-                      "path": str(target)}, 500)
-    return _json({"ok": True, "path": str(target), "rel_path": rel_path})
+    status, body = await asyncio.to_thread(
+        _open_dir_payload, request.app[ROOT], request.match_info["lib_id"],
+        payload.get("rel_path"), request.app[OPENER])
+    return _json(body, status)
 
 
-async def _plan(request: web.Request) -> web.Response:
-    payload = await _read_json(request)
-    kind = str(payload.get("kind") or "").strip().casefold()
-    if kind not in PLAN_KINDS:
-        return _json({"ok": False, "error": "E_PLAN_KIND", "detail": kind}, 400)
-    library_id = request.match_info["lib_id"]
-    recursive = bool(payload.get("recursive", False))
-
-    root_key: Path = request.app[ROOT]
+def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool) -> tuple:
+    """Sync body of :func:`_plan` — planning walks the disk, so never on the loop."""
     try:
         with db_access.short_db(root_key) as database:
             if database.get_library(library_id) is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
+                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                             "detail": library_id}
             if kind == "dedup":
                 plan = plan_dedup(database, library_id)
             else:
                 plan = plan_organize(database, library_id, recursive=recursive)
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
     except PlanError as exc:
-        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+        return 400, {"ok": False, "error": exc.code, "detail": exc.detail}
 
     paths = init_portable_root(root_key)
     plan_dir = paths.temp / "ui_plans"
@@ -515,7 +723,7 @@ async def _plan(request: web.Request) -> web.Response:
     plan_path = planner_mod.write_plan(
         plan, plan_dir / ("%s.json" % plan["plan_sha256"][:16]))
 
-    return _json({
+    return 200, {
         "ok": True,
         "kind": kind,
         "library_id": library_id,
@@ -525,7 +733,62 @@ async def _plan(request: web.Request) -> web.Response:
         "review_required": plan.get("review_required", []),
         "actions": plan.get("actions", []),
         "recursive": bool(plan.get("recursive")),
-    })
+    }
+
+
+async def _plan(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    kind = str(payload.get("kind") or "").strip().casefold()
+    if kind not in PLAN_KINDS:
+        return _json({"ok": False, "error": "E_PLAN_KIND", "detail": kind}, 400)
+    status, body = await asyncio.to_thread(
+        _plan_payload, request.app[ROOT], request.match_info["lib_id"], kind,
+        bool(payload.get("recursive", False)))
+    return _json(body, status)
+
+
+def _apply_payload(root_key: Path, library_id: str, plan_sha: str, summary: str) -> tuple:
+    """Sync body of :func:`_apply` — moves files, so it must not block the loop."""
+    paths = init_portable_root(root_key)
+    plan_path = paths.temp / "ui_plans" / ("%s.json" % plan_sha[:16])
+    if not plan_path.is_file():
+        return 400, {"ok": False, "error": "E_PLAN_MISSING", "detail": plan_sha}
+    try:
+        plan = planner_mod.read_plan(plan_path)
+    except (OSError, ValueError, PlanError) as exc:
+        code = getattr(exc, "code", "E_PLAN_INVALID")
+        return 400, {"ok": False, "error": code, "detail": str(exc)}
+    if plan.get("library_id") != library_id:
+        return 400, {"ok": False, "error": "E_PLAN_LIBRARY_MISMATCH",
+                     "detail": library_id}
+    if plan.get("plan_sha256") != plan_sha:
+        return 400, {"ok": False, "error": "E_PLAN_DIGEST"}
+
+    try:
+        with db_access.short_db(root_key) as database:
+            if database.get_library(library_id) is None:
+                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                             "detail": library_id}
+            approval = database.record_plan_approval(plan_sha, library_id, summary)
+            result = apply_plan(database, plan, approval["approval_id"])
+    except DatabaseError as exc:
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    except PlanError as exc:
+        return _plan_error_status(exc.code), {
+            "ok": False, "error": exc.code, "detail": exc.detail, "plan_sha256": plan_sha}
+    finally:
+        # Single-use by construction: the approval was consumed either way.
+        try:
+            plan_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return 200, {"ok": True, "approval_id": approval["approval_id"],
+                 "expires_at": approval["expires_at"],
+                 "plan_sha256": plan_sha, "kind": plan.get("kind"),
+                 "applied": result["executed"], "count": result["count"],
+                 "summary": plan.get("summary", {})}
 
 
 async def _apply(request: web.Request) -> web.Response:
@@ -539,47 +802,9 @@ async def _apply(request: web.Request) -> web.Response:
         return _json({"ok": False, "error": "E_APPROVAL_REQUIRED",
                       "detail": "confirm_summary must describe what the operator approved"}, 400)
 
-    library_id = request.match_info["lib_id"]
-    root_key: Path = request.app[ROOT]
-    paths = init_portable_root(root_key)
-    plan_path = paths.temp / "ui_plans" / ("%s.json" % plan_sha[:16])
-    if not plan_path.is_file():
-        return _json({"ok": False, "error": "E_PLAN_MISSING", "detail": plan_sha}, 400)
-    try:
-        plan = planner_mod.read_plan(plan_path)
-    except (OSError, ValueError, PlanError) as exc:
-        code = getattr(exc, "code", "E_PLAN_INVALID")
-        return _json({"ok": False, "error": code, "detail": str(exc)}, 400)
-    if plan.get("library_id") != library_id:
-        return _json({"ok": False, "error": "E_PLAN_LIBRARY_MISMATCH",
-                      "detail": library_id}, 400)
-    if plan.get("plan_sha256") != plan_sha:
-        return _json({"ok": False, "error": "E_PLAN_DIGEST"}, 400)
-
-    try:
-        with db_access.short_db(root_key) as database:
-            if database.get_library(library_id) is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
-            approval = database.record_plan_approval(plan_sha, library_id, summary)
-            result = apply_plan(database, plan, approval["approval_id"])
-    except DatabaseError as exc:
-        return _db_failure(exc)
-    except PlanError as exc:
-        return _json({"ok": False, "error": exc.code, "detail": exc.detail,
-                      "plan_sha256": plan_sha}, _plan_error_status(exc.code))
-    finally:
-        # Single-use by construction: the approval was consumed either way.
-        try:
-            plan_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    return _json({"ok": True, "approval_id": approval["approval_id"],
-                  "expires_at": approval["expires_at"],
-                  "plan_sha256": plan_sha, "kind": plan.get("kind"),
-                  "applied": result["executed"], "count": result["count"],
-                  "summary": plan.get("summary", {})})
+    status, body = await asyncio.to_thread(
+        _apply_payload, request.app[ROOT], request.match_info["lib_id"], plan_sha, summary)
+    return _json(body, status)
 
 
 class AdoptManager:
@@ -694,21 +919,20 @@ class AdoptManager:
                     timezone.utc).isoformat(timespec="seconds")
 
 
-async def _unindexed_probe(request: web.Request) -> web.Response:
-    """Cheap "are there PDFs on disk that the DB has never seen?" check."""
-    library_id = request.match_info["lib_id"]
-    root_key: Path = request.app[ROOT]
+def _probe_payload(root_key: Path, library_id: str) -> tuple:
+    """Sync body of :func:`_unindexed_probe` — a bounded walk, on a worker thread."""
     try:
         with db_access.short_db(root_key) as database:
             library = database.get_library(library_id)
             if library is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
+                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                             "detail": library_id}
             rows = database._conn.execute(
                 "SELECT rel_path FROM files WHERE library_id = ?", (library_id,)
             ).fetchall()
     except DatabaseError as exc:
-        return _db_failure(exc)
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
 
     indexed = {str(row["rel_path"]).replace("\\", "/") for row in rows}
     library_root = Path(library["root_path"])
@@ -751,9 +975,21 @@ async def _unindexed_probe(request: web.Request) -> web.Response:
         if truncated or has_unindexed:
             break
 
-    return _json({"ok": True, "library_id": library_id, "indexed_files": len(indexed),
-                  "disk_pdfs_sampled": pdfs_seen, "truncated": truncated,
-                  "has_unindexed": has_unindexed})
+    return 200, {"ok": True, "library_id": library_id, "indexed_files": len(indexed),
+                 "disk_pdfs_sampled": pdfs_seen, "truncated": truncated,
+                 "has_unindexed": has_unindexed}
+
+
+async def _unindexed_probe(request: web.Request) -> web.Response:
+    """Cheap "are there PDFs on disk that the DB has never seen?" check."""
+    status, body = await asyncio.to_thread(
+        _probe_payload, request.app[ROOT], request.match_info["lib_id"])
+    return _json(body, status)
+
+
+def _library_exists(root_key: Path, library_id: str) -> bool:
+    with db_access.short_db(root_key) as database:
+        return database.get_library(library_id) is not None
 
 
 async def _adopt_start(request: web.Request) -> web.Response:
@@ -772,12 +1008,12 @@ async def _adopt_start(request: web.Request) -> web.Response:
 
     root_key: Path = request.app[ROOT]
     try:
-        with db_access.short_db(root_key) as database:
-            if database.get_library(library_id) is None:
-                return _json({"ok": False, "error": "E_LIBRARY_MISSING",
-                              "detail": library_id}, 404)
+        known = await asyncio.to_thread(_library_exists, root_key, library_id)
     except DatabaseError as exc:
         return _db_failure(exc)
+    if not known:
+        return _json({"ok": False, "error": "E_LIBRARY_MISSING",
+                      "detail": library_id}, 404)
 
     started = manager.start(
         root_key, library_id,

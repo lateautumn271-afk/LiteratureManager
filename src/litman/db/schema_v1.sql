@@ -159,3 +159,20 @@ CREATE TABLE IF NOT EXISTS validation_cache (
     checked_at        TEXT NOT NULL,
     PRIMARY KEY (sha256, validator_version)
 );
+
+-- ---------------------------------------------------------------------------
+-- v2 performance indexes (Wave 6). ``PRAGMA user_version`` is bumped to 2 by
+-- ``Database._apply_schema`` after this script runs, so an existing database
+-- gets them exactly once instead of re-executing the DDL on every request.
+-- ---------------------------------------------------------------------------
+
+-- Paging the works list and the folder browser both look rows up by
+-- (library, rel_path) — 6,316 rows without this is a full scan per page.
+CREATE INDEX IF NOT EXISTS idx_files_lib_rel ON files(library_id, rel_path);
+-- COUNT(DISTINCT work_id) and the page slice are both scoped by library.
+CREATE INDEX IF NOT EXISTS idx_work_files_lib_work ON work_files(library_id, work_id);
+-- Deleting/relinking a file looks up its links by file id alone.
+CREATE INDEX IF NOT EXISTS idx_work_files_file ON work_files(file_id);
+-- The default list order is author -> year -> title; the index removes the
+-- sort step (and the temp b-tree it used to write to the removable drive).
+CREATE INDEX IF NOT EXISTS idx_works_author_title ON works(first_author_family, title);

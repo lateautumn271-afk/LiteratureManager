@@ -216,9 +216,12 @@ export default function App() {
 
   const sendPromptToTerminal = useCallback(async (prompt: string) => {
     setTermOpen(true);
-    const sessionId = await terminalRef.current?.openAndRunCodeBuddy(prompt);
-    if (!sessionId) throw new Error(t("终端不可用"));
-  }, []);
+    // V3.1-W7: hands the prompt to the user's *default* engine, whatever it is.
+    // ``lang`` (not the ``t`` closure) is the dependency so the error text stays
+    // in the current language without a new callback identity on every render.
+    const sessionId = await terminalRef.current?.openAgent(prompt);
+    if (!sessionId) throw new Error(makeT(lang)("终端不可用"));
+  }, [lang]);
 
   const refreshOverview = useCallback(() => {
     void loadOverview();

@@ -55,11 +55,27 @@ FORBIDDEN_CHROME_PORTS = (9222,)
 
 # The terminal gate. CodeBuddy paints an Ink UI and a raw Windows console paints
 # ``PS C:\...>``; both are recognised after the colour codes are stripped.
+#
+# V3.1 Wave 7 widened this from "CodeBuddy or a console" to "any engine the user
+# registered". A pattern here is a *readiness* signal only — the bridge sends the
+# task text once and then hands the terminal back to the human, so a false
+# positive costs a slightly early paste, while a false negative would deadlock
+# the handoff until ``TERMINAL_READY_TIMEOUT``. Every engine pattern is therefore
+# anchored on the product wordmark followed by the input caret, or on the bare
+# caret glyph Codex/Claude paint at the end of their input box.
 TERMINAL_READY_TIMEOUT = 12.0
 TERMINAL_SUBMIT_DELAY = 0.18
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 PROMPT_PATTERNS = (
     re.compile(r"CodeBuddy[\s\S]{0,600}?>"),
+    # Codex CLI: wordmark banner, or the ``›`` / ``❯`` caret it draws alone.
+    re.compile(r"Codex[\s\S]{0,600}?>"),
+    re.compile(r"[›❯][^\S\r\n]*$", re.MULTILINE),
+    # Claude Code: the welcome box, then its ``>`` marker.
+    re.compile(r"Claude[\s\S]{0,600}?>"),
+    # OpenCode: lowercase wordmark in the TUI title bar.
+    re.compile(r"opencode[\s\S]{0,600}?>", re.IGNORECASE),
+    # A raw Windows console (PowerShell fallback included).
     re.compile(r"PS [^\r\n]{0,600}>"),
 )
 

@@ -21,10 +21,13 @@ from aiohttp import WSMsgType, web
 
 from litman import __version__
 from litman.portable import (
+    BUILTIN_AGENT_PRESETS,
     PortableConfig,
     PortableError,
+    effective_agents,
     init_portable_root,
     load_config,
+    normalize_agent_entry,
     save_config,
 )
 from . import db_access
@@ -55,6 +58,9 @@ TERMINALS = web.AppKey("terminals", TerminalManager)
 # V3.0 Wave 4：环境自检的两个可注入探针（离线测试必须完全确定）。
 GROBID_PROBE = web.AppKey("grobid_probe", object)
 WHICH_FN = web.AppKey("which_fn", object)
+#: Set in ``create_app``; one place that pushes a freshly saved config into the
+#: live managers, so the agent API cannot forget the terminal or the pipeline.
+SYNC_CONFIG = web.AppKey("sync_config", object)
 
 #: 帮助页展示的教程锚点。自检结果里的 ``anchor`` 一律取自这张表，前端只需滚动。
 GROBID_ANCHOR = "grobid-setup"
@@ -196,6 +202,13 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     r.add_post("/api/terminal/sessions", _terminal_create)
     r.add_delete("/api/terminal/sessions/{sid}", _terminal_delete)
     r.add_get("/ws/terminal/{sid}", _ws_terminal)
+    # V3.1 Wave 7: the agent engine registry. ``/api/agents/default`` is declared
+    # before the DELETE route on purpose — aiohttp matches in registration order
+    # and ``{agent_id}`` would otherwise swallow the literal "default" segment.
+    r.add_get("/api/agents", _agents_list)
+    r.add_post("/api/agents", _agents_upsert)
+    r.add_post("/api/agents/default", _agents_default)
+    r.add_delete("/api/agents/{agent_id}", _agents_delete)
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
@@ -204,6 +217,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
         """A settings save must reach the live managers, not just settings.json."""
         terminals.config = next_config
         pipeline.config = next_config
+
+    app[SYNC_CONFIG] = _sync_config
 
     # Stage-4 shell: library browsing / two-phase plans, review desk, sources.
     add_library_routes(app, root, opener=opener)
@@ -269,6 +284,11 @@ async def _diagnostics(request: web.Request) -> web.Response:
     sources = _source_summary(paths, config)
     overview = await asyncio.to_thread(db_access.safe_overview, root)
     libraries = int(overview.get("libraries") or 0) if overview.get("ok") else 0
+    # Order matters: ``_suggested_paths`` owns the first ``which`` probes on
+    # purpose (it documents "ps1, then cmd, then bare"), so the agent registry —
+    # which probes four more binaries — must run after it.
+    suggested = _suggested_paths(root, app[WHICH_FN])
+    engines = effective_agents(config, which_fn=app[WHICH_FN])
 
     return _json({
         "ok": True,
@@ -291,7 +311,14 @@ async def _diagnostics(request: web.Request) -> web.Response:
         "sources": dict(sources, anchor=SOURCES_ANCHOR),
         "libraries_count": libraries,
         "db": {"ok": bool(overview.get("ok")), "error": str(overview.get("error") or "")},
-        "suggested_paths": _suggested_paths(root, app[WHICH_FN]),
+        "suggested_paths": suggested,
+        # V3.1 Wave 7: which engines the user could actually open right now.
+        # Names and booleans only — never a command line, never an env value.
+        "agents": {
+            "default_agent_id": config.default_agent_id,
+            "installed": [item["id"] for item in engines if item.get("installed")],
+            "total": len(engines),
+        },
     })
 
 
@@ -472,18 +499,133 @@ async def _settings_patch(request: web.Request) -> web.Response:
                   "active": registry.active()["id"]})
 
 
+def _agents_state(request: web.Request) -> tuple:
+    """``(paths, config)`` freshly read from disk — the config file is the truth."""
+    paths = init_portable_root(request.app[PORTABLE_ROOT])
+    return paths, load_config(paths)
+
+
+def _agents_view(config: PortableConfig, request: web.Request) -> dict:
+    return {
+        "ok": True,
+        "default_agent_id": config.default_agent_id,
+        "agents": effective_agents(config, which_fn=request.app[WHICH_FN]),
+        "presets": [{"id": preset["id"], "name": preset["name"],
+                     "env_hint": preset["default_env_hint"]}
+                    for preset in BUILTIN_AGENT_PRESETS],
+        "legacy": {"codebuddy_cli_path": config.codebuddy_cli_path,
+                   "codebuddy_config_dir": config.codebuddy_config_dir},
+    }
+
+
+async def _agents_list(request: web.Request) -> web.Response:
+    _, config = _agents_state(request)
+    return _json(_agents_view(config, request))
+
+
+async def _agents_upsert(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    raw = payload.get("agent") if isinstance(payload.get("agent"), dict) else payload
+    try:
+        entry = normalize_agent_entry(raw)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    paths, config = _agents_state(request)
+    # Order: built-in ids in registry order, then known customs in their old
+    # order, then anything brand new. Re-saving an agent never reshuffles the UI.
+    previous = [item.get("id") for item in config.agents]
+    merged = {item.get("id"): dict(item) for item in config.agents}
+    merged[entry["id"]] = entry
+    ordered: list = []
+    for preset in BUILTIN_AGENT_PRESETS:
+        if preset["id"] in merged:
+            ordered.append(merged.pop(preset["id"]))
+    for agent_id in previous:
+        if agent_id in merged:
+            ordered.append(merged.pop(agent_id))
+    ordered.extend(merged.values())
+    config.agents = ordered
+    if entry["id"] == "codebuddy":
+        # Legacy mirrors: diagnostics and the CLI read these two fields.
+        if entry["command"]:
+            config.codebuddy_cli_path = entry["command"]
+        config_dir = entry["env"].get("CODEBUDDY_CONFIG_DIR")
+        if config_dir:
+            config.codebuddy_config_dir = config_dir
+    if payload.get("make_default") is True:
+        config.default_agent_id = entry["id"]
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json(_agents_view(config, request), 201)
+
+
+async def _agents_delete(request: web.Request) -> web.Response:
+    agent_id = str(request.match_info["agent_id"] or "").strip().casefold()
+    paths, config = _agents_state(request)
+    remaining = [dict(item) for item in config.agents if item.get("id") != agent_id]
+    if len(remaining) == len(config.agents):
+        # Deleting a built-in that was never overridden changes nothing.
+        return _json({"ok": True, "removed": False,
+                      "detail": "no custom override for %s" % agent_id,
+                      "agents": effective_agents(config, which_fn=request.app[WHICH_FN]),
+                      "default_agent_id": config.default_agent_id})
+    config.agents = remaining
+    if config.default_agent_id == agent_id:
+        config.default_agent_id = "codebuddy"
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json({"ok": True, "removed": True,
+                  "agents": effective_agents(config, which_fn=request.app[WHICH_FN]),
+                  "default_agent_id": config.default_agent_id})
+
+
+async def _agents_default(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    agent_id = str(payload.get("id") or "").strip().casefold()
+    paths, config = _agents_state(request)
+    known = {item["id"]: item for item in effective_agents(
+        config, which_fn=request.app[WHICH_FN])}
+    if agent_id not in known:
+        return _json({"ok": False, "error": "E_AGENT_UNKNOWN", "detail": agent_id}, 404)
+    if not known[agent_id].get("enabled", True):
+        return _json({"ok": False, "error": "E_AGENT_DISABLED", "detail": agent_id}, 400)
+    config.default_agent_id = agent_id
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json(_agents_view(config, request))
+
+
 async def _terminal_list(request: web.Request) -> web.Response:
     manager: TerminalManager = request.app[TERMINALS]
     return _json({"ok": True, "sessions": manager.list_sessions(),
-                  "presets": ["codebuddy", "powershell"]})
+                  "presets": ["powershell"] + [item["id"] for item in manager.agents()
+                                               if item.get("enabled", True)],
+                  "default_agent_id": getattr(manager.config, "default_agent_id", "codebuddy")})
 
 
 async def _terminal_create(request: web.Request) -> web.Response:
     payload = await _read_json(request)
     manager: TerminalManager = request.app[TERMINALS]
+    # V3.1 Wave 7: an explicit preset wins; otherwise the user's default engine.
+    preset = str(payload.get("preset") or "").strip().casefold()
+    if not preset:
+        preset = str(getattr(manager.config, "default_agent_id", "") or "codebuddy")
     try:
         session = manager.create_session(
-            preset=str(payload.get("preset") or "codebuddy"),
+            preset=preset,
             cols=int(payload.get("cols") or 120),
             rows=int(payload.get("rows") or 30))
     except TerminalError as exc:

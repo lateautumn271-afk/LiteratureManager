@@ -275,6 +275,221 @@ def _truthy_bool(value, default: bool) -> bool:
     return default
 
 
+# --------------------------------------------------------------------------- #
+# V3.1 Wave 7: agent engine registry (Positron-style, PTY mode)
+#
+# Built-in presets are *generic metadata only*: a display name, the executable
+# names to look for on PATH, and the env var that relocates its config. No path
+# on any particular machine is ever baked into the shipped source.
+# --------------------------------------------------------------------------- #
+
+AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+
+#: ``powershell`` is the shell we fall back to; an agent must not shadow it.
+RESERVED_AGENT_IDS = frozenset({"powershell", "pwsh", "cmd"})
+
+BUILTIN_AGENT_PRESETS: tuple = (
+    {
+        "id": "codebuddy",
+        "name": "CodeBuddy CLI",
+        "binaries": ("codebuddy.ps1", "codebuddy.cmd", "codebuddy.exe", "codebuddy"),
+        "default_env_hint": "CODEBUDDY_CONFIG_DIR",
+    },
+    {
+        "id": "codex",
+        "name": "Codex CLI",
+        "binaries": ("codex.ps1", "codex.cmd", "codex.exe", "codex"),
+        "default_env_hint": "CODEX_HOME",
+    },
+    {
+        "id": "claude",
+        "name": "Claude Code",
+        "binaries": ("claude.ps1", "claude.cmd", "claude.exe", "claude"),
+        "default_env_hint": "CLAUDE_CONFIG_DIR",
+    },
+    {
+        "id": "opencode",
+        "name": "OpenCode",
+        "binaries": ("opencode.ps1", "opencode.cmd", "opencode.exe", "opencode"),
+        "default_env_hint": "",
+    },
+)
+
+_BUILTIN_PRESET_INDEX = {preset["id"]: preset for preset in BUILTIN_AGENT_PRESETS}
+
+AGENT_FIELDS = ("id", "name", "preset", "command", "args", "env", "cwd", "enabled")
+
+
+def agent_preset(agent_id: str) -> dict | None:
+    return _BUILTIN_PRESET_INDEX.get(str(agent_id or "").strip().casefold())
+
+
+def normalize_agent_entry(raw, *, allow_reserved: bool = False) -> dict:
+    """One agent entry, or ``PortableError`` — never a half-valid dict.
+
+    The env check is a **security boundary**, not a convenience: ``settings.json``
+    is a plain file the user shares and backs up, so a key/token must never be
+    written into it. Anything that looks like a credential is refused here, in
+    ``PortableConfig.validate()`` and again in the HTTP layer.
+    """
+    if not isinstance(raw, dict):
+        raise PortableError("E_AGENT_SHAPE", "agent entries must be objects")
+    agent_id = str(raw.get("id") or "").strip().casefold()
+    if not AGENT_ID_RE.match(agent_id):
+        raise PortableError("E_AGENT_ID", "agent id must match %s" % AGENT_ID_RE.pattern)
+    if agent_id in RESERVED_AGENT_IDS and not allow_reserved:
+        raise PortableError("E_AGENT_ID", "%s is reserved for the built-in shell" % agent_id)
+    preset = str(raw.get("preset") or ("custom" if agent_id not in _BUILTIN_PRESET_INDEX
+                                       else agent_id)).strip().casefold()
+    if preset and preset != "custom" and preset not in _BUILTIN_PRESET_INDEX:
+        raise PortableError("E_AGENT_PRESET", preset)
+    default_name = (_BUILTIN_PRESET_INDEX.get(preset or agent_id) or {}).get("name") or agent_id
+    name = str(raw.get("name") or default_name).strip()
+    if not name:
+        raise PortableError("E_AGENT_NAME", "agent name is required")
+    command = str(raw.get("command") or "").strip()
+    args_raw = raw.get("args") or []
+    if not isinstance(args_raw, (list, tuple)):
+        raise PortableError("E_AGENT_ARGS", "args must be a list")
+    args = []
+    for item in args_raw:
+        if not isinstance(item, str):
+            raise PortableError("E_AGENT_ARGS", "every arg must be a string")
+        args.append(item)
+    env_raw = raw.get("env") or {}
+    if not isinstance(env_raw, dict):
+        raise PortableError("E_AGENT_ENV", "env must be an object")
+    env: dict = {}
+    for key, value in env_raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise PortableError("E_AGENT_ENV", "env keys must be non-empty strings")
+        if not isinstance(value, str):
+            raise PortableError("E_AGENT_ENV", "%s must be a string" % key)
+        if SENSITIVE_KEY.search(key):
+            raise PortableError(
+                "E_SECRET_FIELD",
+                "%s looks like a credential; keep it in the OS environment" % key)
+        env[key.strip()] = value
+    cwd = str(raw.get("cwd") or "").strip()
+    return {
+        "id": agent_id,
+        "name": name,
+        "preset": preset or "custom",
+        "command": command,
+        "args": args,
+        "env": env,
+        "cwd": cwd,
+        "enabled": _truthy_bool(raw.get("enabled", True), True),
+    }
+
+
+def normalize_agents(entries) -> list:
+    """Deduplicate by id (last wins) while keeping first-seen order."""
+    if not entries:
+        return []
+    if not isinstance(entries, (list, tuple)):
+        raise PortableError("E_AGENT_SHAPE", "agents must be a list")
+    order: list = []
+    seen: dict = {}
+    for raw in entries:
+        entry = normalize_agent_entry(raw)
+        if entry["id"] not in seen:
+            order.append(entry["id"])
+        seen[entry["id"]] = entry
+    return [seen[agent_id] for agent_id in order]
+
+
+def find_agent(config: "PortableConfig", agent_id: str) -> dict | None:
+    wanted = str(agent_id or "").strip().casefold()
+    for entry in getattr(config, "agents", []) or []:
+        if entry.get("id") == wanted:
+            return entry
+    return None
+
+
+def _detect_command(preset: dict, which_fn) -> str:
+    for binary in preset.get("binaries") or ():
+        try:
+            found = which_fn(binary)
+        except (OSError, TypeError):
+            found = None
+        if found:
+            return str(found)
+    return ""
+
+
+def effective_agents(config: "PortableConfig", which_fn=None) -> list:
+    """Built-in presets + user overrides + the legacy CodeBuddy fields.
+
+    ``codebuddy_cli_path`` / ``codebuddy_config_dir`` predate this registry and
+    are still written by older builds (and by the diagnostics page), so they are
+    folded into the ``codebuddy`` entry unless the user configured that agent
+    explicitly. Every returned item is JSON-ready.
+    """
+    import shutil as _shutil
+
+    which = which_fn or _shutil.which
+    overrides = {entry["id"]: entry for entry in getattr(config, "agents", []) or []}
+    out: list = []
+    for preset in BUILTIN_AGENT_PRESETS:
+        agent_id = preset["id"]
+        override = overrides.get(agent_id)
+        command = (override or {}).get("command") or ""
+        env = dict((override or {}).get("env") or {})
+        if agent_id == "codebuddy" and override is None:
+            # Legacy path wins over PATH detection: it is an explicit user choice.
+            if getattr(config, "codebuddy_cli_path", ""):
+                command = command or config.codebuddy_cli_path
+            if getattr(config, "codebuddy_config_dir", "") and not env.get("CODEBUDDY_CONFIG_DIR"):
+                env["CODEBUDDY_CONFIG_DIR"] = config.codebuddy_config_dir
+        detected = _detect_command(preset, which)
+        out.append({
+            "id": agent_id,
+            "name": (override or {}).get("name") or preset["name"],
+            "preset": agent_id,
+            "builtin": True,
+            "command": command,
+            "detected_command": detected,
+            "effective_command": command or detected,
+            "installed": bool(command or detected),
+            "args": list((override or {}).get("args") or []),
+            "env": env,
+            "cwd": (override or {}).get("cwd") or "",
+            "enabled": (override or {}).get("enabled", True),
+            "is_default": False,
+            "env_hint": preset.get("default_env_hint") or "",
+        })
+    for agent_id, entry in overrides.items():
+        if agent_id in _BUILTIN_PRESET_INDEX:
+            continue
+        detected = ""
+        if entry.get("command"):
+            candidate = entry["command"]
+            detected = candidate if (os.path.isabs(candidate) and os.path.isfile(candidate)) else ""
+        out.append({
+            "id": agent_id,
+            "name": entry["name"],
+            "preset": entry.get("preset") or "custom",
+            "builtin": False,
+            "command": entry.get("command") or "",
+            "detected_command": detected,
+            "effective_command": entry.get("command") or "",
+            "installed": bool(entry.get("command")),
+            "args": list(entry.get("args") or []),
+            "env": dict(entry.get("env") or {}),
+            "cwd": entry.get("cwd") or "",
+            "enabled": entry.get("enabled", True),
+            "is_default": False,
+            "env_hint": "",
+        })
+    default_id = str(getattr(config, "default_agent_id", "") or "codebuddy").casefold()
+    for item in out:
+        item["is_default"] = item["id"] == default_id
+    if not any(item["is_default"] for item in out) and out:
+        out[0]["is_default"] = True
+    return out
+
+
 @dataclass
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
@@ -303,6 +518,9 @@ class PortableConfig:
     ui_stage3_notifications: bool = True
     # V3.0 Wave 4：界面语言。auto = 跟随系统。
     ui_language: str = UI_LANGUAGE_DEFAULT
+    # V3.1 Wave 7：可扩展 Agent 引擎。空 agents = 只用内置预设 + 旧字段。
+    default_agent_id: str = "codebuddy"
+    agents: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -329,6 +547,22 @@ class PortableConfig:
         self.ui_language = normalize_ui_language(self.ui_language)
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
+        # Re-normalising here is what refuses a secret that was poked straight
+        # into ``config.agents`` after construction (see normalize_agent_entry).
+        self.agents = normalize_agents(self.agents)
+        self.default_agent_id = self._normalize_default_agent()
+
+    def _normalize_default_agent(self) -> str:
+        wanted = str(self.default_agent_id or "").strip().casefold()
+        known = {preset["id"] for preset in BUILTIN_AGENT_PRESETS}
+        known.update(entry["id"] for entry in self.agents)
+        if wanted not in known:
+            return "codebuddy"
+        # A disabled default would strand every "open the agent" button.
+        for entry in self.agents:
+            if entry["id"] == wanted and not entry.get("enabled", True):
+                return "codebuddy"
+        return wanted
 
     def validate(self) -> "PortableConfig":
         """落盘/使用前再验一次，防住构造后直接改字段的调用方。"""
@@ -338,6 +572,8 @@ class PortableConfig:
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
         self._normalize_ui()
+        self.agents = normalize_agents(self.agents)
+        self.default_agent_id = self._normalize_default_agent()
         locked = [name for name in self.enabled_custom_sources
                   if name in POLICY_LOCKED_SOURCES]
         if locked:
@@ -368,6 +604,8 @@ class PortableConfig:
             "campus_chrome_port": self.campus_chrome_port,
             "ui_stage3_notifications": bool(self.ui_stage3_notifications),
             "ui_language": self.ui_language,
+            "default_agent_id": self.default_agent_id,
+            "agents": [dict(entry) for entry in self.agents],
         }
 
     @classmethod
@@ -396,6 +634,8 @@ class PortableConfig:
             ui_stage3_notifications=data.get("ui_stage3_notifications", True),
             # 旧配置里写了个看不懂的语言值时回退 auto，绝不因此让程序起不来。
             ui_language=_safe_ui_language(data.get("ui_language", UI_LANGUAGE_DEFAULT)),
+            default_agent_id=data.get("default_agent_id", "codebuddy"),
+            agents=list(data.get("agents") or []),
         )
 
 

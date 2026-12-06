@@ -44,6 +44,9 @@ from . import db_access
 
 LIBRARY_ID_RE = re.compile(r"^[a-z][a-z0-9._-]{0,39}$")
 PLAN_KINDS = ("dedup", "organize")
+#: A plan file is named by the first 16 hex chars of its own digest. The client
+#: may send the stem or the full 64-char sha; both are accepted, nothing else is.
+PLAN_FILE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
 WORK_STATES = ("all", "present", "missing")
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
@@ -704,7 +707,8 @@ def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool) -
     """Sync body of :func:`_plan` — planning walks the disk, so never on the loop."""
     try:
         with db_access.short_db(root_key) as database:
-            if database.get_library(library_id) is None:
+            library = database.get_library(library_id)
+            if library is None:
                 return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
                              "detail": library_id}
             if kind == "dedup":
@@ -727,6 +731,9 @@ def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool) -
         "ok": True,
         "kind": kind,
         "library_id": library_id,
+        # V3.1 Wave 7: the inspector strips this prefix so a 900-action table
+        # shows ``Papers/2020/x.pdf`` instead of an absolute path on every row.
+        "library_root": str(Path(library["root_path"]).resolve()),
         "plan_sha256": plan["plan_sha256"],
         "plan_path": str(plan_path),
         "summary": plan.get("summary", {}),
@@ -804,6 +811,44 @@ async def _apply(request: web.Request) -> web.Response:
 
     status, body = await asyncio.to_thread(
         _apply_payload, request.app[ROOT], request.match_info["lib_id"], plan_sha, summary)
+    return _json(body, status)
+
+
+def _plan_open_payload(root_key: Path, name: str, opener: Callable[[str], None]) -> tuple:
+    """Resolve one plan file inside ``temp/ui_plans`` and hand it to the OS.
+
+    The inspector's "打开计划 JSON" button exists for the case where the GUI's
+    own rendering is not enough. It is a *read* of a file we wrote ourselves, so
+    the only thing to prove is that the client cannot walk out of the directory:
+    the digest is re-matched here and the resolved path is re-checked against the
+    plan directory, which also defeats symlink/junction games.
+    """
+    raw = str(name or "").strip()
+    if raw.casefold().endswith(".json"):
+        raw = raw[:-5]
+    if not PLAN_FILE_RE.match(raw):
+        return 400, {"ok": False, "error": "E_PLAN_DIGEST", "detail": str(name or "")}
+    paths = init_portable_root(root_key)
+    plan_dir = (paths.temp / "ui_plans").resolve()
+    target = (plan_dir / ("%s.json" % raw[:16].lower())).resolve()
+    try:
+        target.relative_to(plan_dir)
+    except ValueError:
+        return 400, {"ok": False, "error": "E_PLAN_DIGEST", "detail": str(name or "")}
+    if not target.is_file():
+        return 404, {"ok": False, "error": "E_PLAN_MISSING", "detail": raw[:16].lower()}
+    try:
+        opener(str(target))
+    except OSError as exc:
+        return 500, {"ok": False, "error": "E_OPEN_FAILED", "detail": str(exc)}
+    return 200, {"ok": True, "path": str(target)}
+
+
+async def _plan_open(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    status, body = await asyncio.to_thread(
+        _plan_open_payload, request.app[ROOT], payload.get("plan_sha256"),
+        request.app[OPENER])
     return _json(body, status)
 
 
@@ -1047,6 +1092,8 @@ def add_routes(app: web.Application, portable_root: Path | str, *,
     router.add_post("/api/libraries", _create_library)
     router.add_get("/api/libraries/adopt/status", _adopt_status)
     router.add_post("/api/libraries/adopt/cancel", _adopt_cancel)
+    # Declared before the ``{lib_id}`` routes so the literal segment always wins.
+    router.add_post("/api/libraries/plans/open", _plan_open)
     router.add_get("/api/libraries/{lib_id}/unindexed-probe", _unindexed_probe)
     router.add_post("/api/libraries/{lib_id}/adopt", _adopt_start)
     router.add_get("/api/libraries/{lib_id}/works", _library_works)

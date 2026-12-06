@@ -587,4 +587,105 @@ export const EN: Record<string, string> = {
   "下一页": "Next",
   "第 {page} / {pages} 页 · 共 {n} 篇": "Page {page} of {pages} · {n} works",
   "正在加载数据源…": "Loading sources…",
+
+  /* -------------------------------------------------------------- Wave 7 -- */
+  // ADR-0003 审批面板
+  "复制计划路径": "Copy plan path",
+  "打开计划 JSON": "Open plan JSON",
+  "复制失败": "Copy failed",
+  "影响 MiB": "Size (MiB)",
+  "动作明细（{n}）": "Actions ({n})",
+  "需人工处理（{n}）": "Needs review ({n})",
+  "搜索路径或 DOI": "Search paths or DOIs",
+  "全部 {n}": "All {n}",
+  "没有匹配的动作": "No actions match",
+  "第 {page} / {pages} 页 · 共 {n} 条": "Page {page} of {pages} · {n} rows",
+  "搜索未处理文件": "Search skipped files",
+  "没有需要人工处理的文件": "Nothing needs manual review",
+  "这些文件不在本次动作列表内：先处理掉，再重新生成计划。":
+    "These files are not part of this action list: deal with them first, then rebuild the plan.",
+  "原因": "Reason",
+  "移动": "Move",
+  "删除副本": "Delete copy",
+  "替换": "Replace",
+  "未登记到本库（先做一次入库扫描）": "Not registered in this library (run a scan first)",
+  "缺第一作者，无法安全命名": "No first author, so no safe file name",
+  "目标路径超出长度上限": "Target path would exceed the length limit",
+  "命名模板不受支持": "Unsupported naming template",
+
+  // Agent 引擎注册表
+  "Agent 引擎": "Agent engines",
+  "终端里能开哪些引擎由这张表决定；默认引擎就是工具栏「Agent」按钮打开的那一个。":
+    "This table decides which engines the terminal can open; the default one is what the Agent button launches.",
+  "正在读取 Agent 引擎…": "Loading agent engines…",
+  "默认": "default",
+  "设为默认": "Set default",
+  "之后工具栏「Agent」按钮会打开这一个引擎":
+    "The toolbar Agent button will open this engine from now on",
+  "先填上命令或让它出现在 PATH 上，才能设为默认":
+    "Give it a command, or put it on PATH, before making it the default",
+  "已找到命令": "Command found",
+  "未找到命令": "Command not found",
+  "未找到命令，可手动指定": "No command found — set one manually",
+  "PATH 探测：{path}": "Detected on PATH: {path}",
+  "命令或完整路径": "Command or full path",
+  "留空表示从 PATH 自动探测": "Leave blank to detect from PATH",
+  "例如 <PortableRoot>\\tools\\my-agent\\agent.exe":
+    "e.g. <PortableRoot>\\tools\\my-agent\\agent.exe",
+  "启动参数": "Launch arguments",
+  "例如 --model": "e.g. --model",
+  "添加参数": "Add argument",
+  "删除这一行": "Remove this row",
+  "环境变量": "Environment variables",
+  "值": "Value",
+  "添加变量": "Add variable",
+  "只放配置路径这类非敏感值：settings.json 是明文，密钥请用系统环境变量。":
+    "Only non-sensitive values such as config paths: settings.json is plain text, so keep secrets in the OS environment.",
+  "工作目录": "Working directory",
+  "留空表示用 campus-lit 目录或便携根目录":
+    "Leave blank to use the campus-lit directory or the portable root",
+  "保存这一项": "Save this one",
+  "添加自定义 Agent": "Add a custom agent",
+  "任何接受「一条提示词」的 CLI 都能接进来；未找到命令时会退回 PowerShell 并给出提示。":
+    "Any CLI that accepts a prompt can be plugged in; if the command is missing it falls back to PowerShell and says so.",
+  "从预设开始": "Start from a preset",
+  "完全自定义": "Fully custom",
+  "预设只填名称与 ID，命令仍由你指定（或交给 PATH 探测）。":
+    "A preset only fills the name and id; you still supply the command (or let PATH detection do it).",
+  "ID": "ID",
+  "小写字母、数字、点、下划线或短横线；会出现在 URL 与配置里。":
+    "Lowercase letters, digits, dots, underscores or dashes; it appears in URLs and config.",
+  "这里只写配置目录这类非敏感值；名称里含 token / key / secret 会被拒绝。":
+    "Only non-sensitive values such as config paths here; names containing token / key / secret are refused.",
+  "添加": "Add",
+  "请填写名称": "Please enter a name",
+  "ID 只能用小写字母、数字、点、下划线或短横线，且以字母或数字开头":
+    "The id may only use lowercase letters, digits, dots, underscores or dashes, starting with a letter or digit",
+  "环境变量名看起来像密钥，请改在系统环境变量里设置":
+    "That variable name looks like a credential; set it in the OS environment instead",
+  "已保存 Agent 引擎：{name}": "Saved agent engine: {name}",
+  "已添加 Agent 引擎：{name}": "Added agent engine: {name}",
+  "已移除 Agent 引擎：{name}": "Removed agent engine: {name}",
+
+  // 帮助页
+  "Agent 引擎（Codex / Claude / 自定义 CLI）":
+    "Agent engines (Codex / Claude / custom CLI)",
+  "终端里能打开哪些引擎由「设置 → 常规与终端 → Agent 引擎」这张表决定。内置四个预设（CodeBuddy / Codex / Claude Code / OpenCode）只提供名称和期望的可执行文件名，命令由你指定或交给 PATH 探测。":
+    "Which engines the terminal can open is decided by the table under Settings → General & terminal → Agent engines. The four built-in presets (CodeBuddy / Codex / Claude Code / OpenCode) only carry a name and the expected executable name; you supply the command, or let PATH detection find it.",
+  "「默认」那一个就是工具栏「Agent」按钮与 Stage-3 交接时使用的引擎；换默认不需要重启。":
+    "The one marked default is what the toolbar Agent button and the Stage-3 handoff use; switching it needs no restart.",
+  "任何能接受「一条提示词」的 CLI 都能接进来：填名称、ID、命令与启动参数即可。参数与环境变量按行编辑。":
+    "Any CLI that accepts a prompt can be plugged in: fill in name, id, command and launch arguments. Arguments and environment variables are edited row by row.",
+  "环境变量只放配置目录这类非敏感值：settings.json 是明文文件。名称里含 token / key / secret / password 的变量会被直接拒绝，请改用系统环境变量。":
+    "Environment variables must hold non-sensitive values such as config directories: settings.json is plain text. Any variable whose name contains token / key / secret / password is refused outright — use the OS environment instead.",
+  "找不到命令时终端会自动退回 PowerShell，并在标签里打出提示行——不会静默失败。":
+    "When the command is missing the terminal falls back to PowerShell and prints a notice in the tab — it never fails silently.",
+  "我用的不是 CodeBuddy，能换成 Codex 或 Claude Code 吗？":
+    "I don't use CodeBuddy — can I switch to Codex or Claude Code?",
+  "能。在「设置 → 常规与终端 → Agent 引擎」里给对应预设填上命令（或让它自己从 PATH 探测），再点「设为默认」。之后工具栏「Agent」按钮和 Stage-3 交接都会打开那一个引擎，终端右上角的下拉菜单也能临时开别的引擎。":
+    "Yes. Under Settings → General & terminal → Agent engines, give that preset a command (or let it detect from PATH) and click Set default. After that the toolbar Agent button and the Stage-3 handoff both open that engine, and the dropdown in the terminal bar can still open another one on demand.",
+  "为什么 Agent 的环境变量填 token 会被拒绝？":
+    "Why is an env var containing a token refused for an agent?",
+  "settings.json 是明文文件，会跟着便携目录被备份或发给别人。密钥类变量（名称含 token / key / secret / password / credential）一律拒绝写入，请改在系统环境变量里设置；App 会直接继承系统环境变量。":
+    "settings.json is a plain-text file that travels with the portable directory when it is backed up or shared. Variables that look like credentials (name containing token / key / secret / password / credential) are never written; set them in the OS environment instead — the app inherits it directly.",
 };

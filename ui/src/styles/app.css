@@ -1493,6 +1493,228 @@
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.34);
 }
 
+/* ------------------------------------------------- ADR-0003 审批面板 (W7) -- */
+
+/* 一个 15,000 篇的库能生成近千条动作，560px 的窄弹窗没法让人核对。宽版把
+   header / 表格 / footer 分成三段固定结构：只有表格区滚动，勾选框和提交按钮
+   永远在视线内——这既是可用性，也是审批安全性。 */
+.modal.modal-wide {
+  width: min(92vw, 920px);
+  max-width: 920px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.modal-wide:focus-visible {
+  outline: none;
+}
+
+/* 添加 Agent 是个长表单（预设 / 名称 / ID / 命令 / 参数 / 环境变量 / 工作目录），
+   不需要固定头尾，但必须有 max-height，否则小窗口下「添加」按钮被推出屏幕。 */
+.modal.modal-tall {
+  width: min(640px, calc(100vw - 48px));
+  max-height: 86vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--lm-border);
+  flex: none;
+}
+
+.modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 摘要条：五个短字段，一行读完。分布那一格吃掉剩余宽度，超长才省略——决策
+   需要的数字永远不被截断。 */
+.modal-summary {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+  font-size: 12px;
+}
+
+.summary-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.summary-item.summary-grow {
+  flex: 1 1 auto;
+}
+
+.summary-key {
+  color: var(--lm-fg-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.summary-val {
+  font-weight: 600;
+  min-width: 0;
+}
+
+.summary-item.is-warn .summary-val {
+  color: #9a5b00;
+}
+
+:root[data-theme="dark"] .summary-item.is-warn .summary-val {
+  color: #ffd08a;
+}
+
+.modal-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 18px 0;
+  border-bottom: 1px solid var(--lm-border);
+  flex: none;
+}
+
+.modal-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  flex: none;
+  flex-wrap: wrap;
+}
+
+/* 输入框在过滤条里必须能长，否则用户复制一条路径后看不见尾巴。 */
+.modal-search {
+  flex: 1 1 240px;
+  min-width: 180px;
+  height: 28px;
+}
+
+/* 表格区是唯一滚动的地方；min-height:0 是 flex 子项能真正收缩的前提。 */
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: auto;
+  padding: 0 18px 8px;
+}
+
+.modal-body .table {
+  width: 100%;
+}
+
+/* 底部操作条吸底：滚到第 900 条时勾选框仍在原地，不会被"滚回去找按钮"打败。 */
+.modal-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  flex: none;
+  position: sticky;
+  bottom: 0;
+}
+
+.modal-foot .hint-inline {
+  max-width: 34%;
+}
+
+/* --------------------------------------------------- Agent 引擎设置卡 (W7) -- */
+
+/* 每个引擎一行"卡中卡"：左侧名字+状态，右侧操作。内置的没有「移除」（它永远
+   存在，只能改），自定义的才有——删掉一个内置预设没有任何语义。 */
+.agent-card {
+  grid-column: 1 / -1;
+}
+
+.agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0 10px;
+}
+
+.agent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+.agent-row.is-default {
+  border-color: color-mix(in srgb, var(--lm-accent) 45%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 5%, transparent);
+}
+
+.agent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.agent-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.agent-id {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  opacity: 0.85;
+}
+
+/* 参数 / 环境变量的行编辑器：两列等宽 + 一个删除按钮，最后一行是「添加」。 */
+.row-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.row-editor-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.row-editor-line .input {
+  height: 26px;
+  font-size: 12px;
+}
+
+.row-editor > .btn.tiny.subtle {
+  align-self: flex-start;
+}
+
+
+
 /* Segmented on/off state that cannot be mistaken for a navigation tab. */
 .seg-item.is-on {
   background: var(--lm-accent);

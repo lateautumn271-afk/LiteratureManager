@@ -22,6 +22,7 @@ import { api } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import { PlanInspector } from "../components/PlanInspector";
 import type {
   AdoptProbe,
   AdoptStatus,
@@ -1243,58 +1244,16 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
           inside it would scroll away with the page. */}
       {applyOpen && plan
         ? createPortal(
-            <div className="modal-back" onMouseDown={() => setApplyOpen(false)}>
-              <div className="modal" role="dialog" onMouseDown={(event) => event.stopPropagation()}>
-                <div className="card-head">
-                  <span className="card-title">{t("审批执行")}</span>
-                  <span className="badge warn">ADR-0003</span>
-                  <span className="spacer" />
-                  <span className="badge mono">{sha12(plan.plan_sha256)}</span>
-                </div>
-                <dl className="detail">
-                  <dt>{t("类型")}</dt>
-                  <dd>{t(KIND_LABEL[plan.kind] ?? plan.kind)}</dd>
-                  <dt>{t("动作")}</dt>
-                  <dd className="mono">{plan.summary.total}</dd>
-                  <dt>{t("分布")}</dt>
-                  <dd className="mono">
-                    {Object.entries(plan.summary.by_type ?? {})
-                      .filter(([, count]) => count)
-                      .map(([name, count]) => `${name} ${count}`)
-                      .join(" · ") || "—"}
-                  </dd>
-                  <dt>{t("影响")}</dt>
-                  <dd>
-                    {plan.kind === "dedup" ? t("删除重复副本") : t("移动并重命名")}
-                    {plan.summary.bytes
-                      ? ` · ${(plan.summary.bytes / 1048576).toFixed(1)} MiB`
-                      : ""}
-                  </dd>
-                </dl>
-                {planStep ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
-                <label className="toggle">
-                  <input
-                    type="checkbox"
-                    checked={confirmed}
-                    onChange={(event) => setConfirmed(event.target.checked)}
-                  />
-                  {t("已核对动作列表")}
-                </label>
-                <div className="toolbar">
-                  <span className="spacer" />
-                  <button className="btn" onClick={() => setApplyOpen(false)}>
-                    {t("取消")}
-                  </button>
-                  <button
-                    className="btn primary"
-                    disabled={!confirmed || busy}
-                    onClick={() => void applyPlan()}
-                  >
-                    {t("确认审批并执行")}
-                  </button>
-                </div>
-              </div>
-            </div>,
+            <PlanInspector
+              plan={plan}
+              busy={busy}
+              planStep={planStep}
+              confirmed={confirmed}
+              onConfirmedChange={setConfirmed}
+              onCancel={() => setApplyOpen(false)}
+              onSubmit={() => void applyPlan()}
+              onNotice={onNotice}
+            />,
             document.body,
           )
         : null}

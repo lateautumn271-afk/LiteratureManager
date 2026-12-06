@@ -114,11 +114,59 @@ export interface Overview {
 
 export interface TerminalSession {
   id: string;
-  preset: "codebuddy" | "powershell";
+  /** 任意已注册的 Agent id，或 `powershell`。V3.1-W7 起不再是字面量联合。 */
+  preset: string;
   title: string;
   pid: number | null;
   closed: boolean;
   exit_code: number | null;
+}
+
+/** `GET /api/agents` —— 一个 Agent 引擎（内置预设或用户自定义）。 */
+export interface AgentEngine {
+  id: string;
+  name: string;
+  preset: string;
+  builtin: boolean;
+  /** 用户显式配置的命令；空表示"交给 PATH 探测"。 */
+  command: string;
+  /** PATH 上探测到的路径；内置预设才有。 */
+  detected_command: string;
+  effective_command: string;
+  installed: boolean;
+  args: string[];
+  env: Record<string, string>;
+  cwd: string;
+  enabled: boolean;
+  is_default: boolean;
+  /** 该引擎习惯用哪个环境变量重定位配置目录（仅内置预设）。 */
+  env_hint: string;
+}
+
+export interface AgentPreset {
+  id: string;
+  name: string;
+  env_hint: string;
+}
+
+export interface AgentsPayload {
+  ok: boolean;
+  default_agent_id: string;
+  agents: AgentEngine[];
+  presets: AgentPreset[];
+  legacy: { codebuddy_cli_path: string; codebuddy_config_dir: string };
+}
+
+/** 提交给 `POST /api/agents` 的最小载荷。 */
+export interface AgentDraft {
+  id: string;
+  name: string;
+  preset?: string;
+  command: string;
+  args: string[];
+  env: Array<{ key: string; value: string }>;
+  cwd: string;
+  enabled?: boolean;
 }
 
 export type NavId = "discover" | "download" | "library" | "review";
@@ -229,16 +277,38 @@ export interface PlanAction {
   work_doi: string | null;
 }
 
+/** ADR-0003 审批前必须人工过目的一条动作。字段与服务端一一对应。 */
+export interface PlanReviewItem {
+  path?: string;
+  work_id?: number;
+  /** 机器原因码（`sha_mismatch` 等）。前端负责翻译，原样保留作为分组。 */
+  reason: string;
+  /** 可选的补充说明（多副本冲突时是另一条的路径）。 */
+  detail?: string;
+  title?: string | null;
+  doi?: string | null;
+}
+
 export interface PlanPayload {
   ok: boolean;
   kind: "dedup" | "organize";
   library_id: string;
+  /** V3.1-W7：动作表按此前缀裁成相对路径；缺失时退回原样显示。 */
+  library_root?: string;
   plan_sha256: string;
   plan_path: string;
   summary: { total: number; by_type: Record<string, number>; bytes: number };
-  review_required: Array<{ path?: string; work_id?: number; reason: string }>;
+  review_required: PlanReviewItem[];
   actions: PlanAction[];
   recursive: boolean;
+}
+
+/** `POST /api/libraries/plans/open` —— 用系统默认程序打开计划 JSON。 */
+export interface PlanOpenResult {
+  ok: boolean;
+  path: string;
+  error?: string;
+  detail?: string;
 }
 
 /* ------------------------------------------------------------ V3.1-W5 ---- */

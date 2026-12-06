@@ -4,12 +4,12 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { Check, ChevronDown, Plus, SquareTerminal, X } from "lucide-react";
 import { api, wsUrl } from "../api";
-import type { TerminalSession } from "../types";
+import type { AgentsPayload, TerminalSession } from "../types";
 import { useT } from "../i18n";
 
 export interface TerminalHandle {
-  /** Reveal the dock, reuse (or create) a CodeBuddy tab, and type a prompt. */
-  openAndRunCodeBuddy: (prompt?: string) => Promise<string | null>;
+  /** Reveal the dock, reuse (or create) the *default* agent tab, and type a prompt. */
+  openAgent: (prompt?: string) => Promise<string | null>;
 }
 
 interface DockProps {
@@ -26,16 +26,25 @@ interface DockProps {
 
 interface Tab {
   id: string;
-  preset: "codebuddy" | "powershell";
+  /** 任意已注册引擎的 id，或 `powershell`。 */
+  preset: string;
   title: string;
   pid: number | null;
 }
 
 type Dock = "bottom" | "right";
-type Preset = "codebuddy" | "powershell";
 
-const PRESETS: Preset[] = ["codebuddy", "powershell"];
-const PRESET_LABEL: Record<Preset, string> = { codebuddy: "CodeBuddy", powershell: "PowerShell" };
+interface Engine {
+  id: string;
+  name: string;
+}
+
+/** 伺服端不可达时的兜底：至少还能开一个 shell 和一个 CodeBuddy。 */
+const FALLBACK_ENGINES: Engine[] = [
+  { id: "codebuddy", name: "CodeBuddy" },
+  { id: "powershell", name: "PowerShell" },
+];
+
 const PRESET_KEY = "lm.terminal.preset";
 
 const SIZE_KEYS: Record<Dock, string> = {
@@ -70,9 +79,11 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
     right: loadSize("right"),
   }));
   const [dragging, setDragging] = useState(false);
-  const [preset, setPreset] = useState<Preset>(() => {
+  const [engines, setEngines] = useState<Engine[]>(FALLBACK_ENGINES);
+  const [defaultAgent, setDefaultAgent] = useState("codebuddy");
+  const [preset, setPreset] = useState<string>(() => {
     const stored = localStorage.getItem(PRESET_KEY);
-    return stored === "powershell" ? "powershell" : "codebuddy";
+    return stored || "codebuddy";
   });
   const [menuAnchor, setMenuAnchor] = useState<
     { left: number; top: number; bottom: number } | null
@@ -80,6 +91,11 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   const tabsRef = useRef<Tab[]>([]);
 
   const size = sizes[dock];
+  const engineName = useCallback(
+    (id: string): string =>
+      engines.find((engine) => engine.id === id)?.name ?? id,
+    [engines],
+  );
 
   useEffect(() => {
     tabsRef.current = tabs;
@@ -88,6 +104,34 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   useEffect(() => {
     localStorage.setItem(PRESET_KEY, preset);
   }, [preset]);
+
+  // The engine list is the single source of truth for what the "+" menu offers.
+  // Reading it here (instead of hardcoding two presets) is what makes a
+  // user-added Codex/Claude tab possible without touching this component.
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const payload = await api.get<AgentsPayload>("/api/agents");
+        if (!alive) return;
+        const listed: Engine[] = (payload.agents ?? [])
+          .filter((agent) => agent.enabled)
+          .map((agent) => ({ id: agent.id, name: agent.name }));
+        const next: Engine[] = [{ id: "powershell", name: "PowerShell" }, ...listed];
+        setEngines(next.length > 1 ? next : FALLBACK_ENGINES);
+        const preferred = payload.default_agent_id || "codebuddy";
+        setDefaultAgent(preferred);
+        setPreset((current) =>
+          next.some((engine) => engine.id === current) ? current : preferred,
+        );
+      } catch {
+        /* offline: the fallback pair still works */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!menuAnchor) return;
@@ -114,7 +158,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   const menuStyle = useMemo(() => {
     if (!menuAnchor) return undefined;
     const width = 184;
-    const height = PRESETS.length * 28 + 12;
+    const height = engines.length * 28 + 12;
     const flipUp = menuAnchor.bottom + height + 8 > window.innerHeight;
     return {
       left: Math.max(8, Math.min(menuAnchor.left, window.innerWidth - width - 8)),
@@ -123,7 +167,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         : menuAnchor.bottom + 4,
       width,
     } as React.CSSProperties;
-  }, [menuAnchor]);
+  }, [menuAnchor, engines.length]);
 
   useEffect(() => {
     localStorage.setItem(SIZE_KEYS.bottom, String(Math.round(sizes.bottom)));
@@ -131,17 +175,17 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   }, [sizes]);
 
   const createSession = useCallback(
-    async (preset: "codebuddy" | "powershell"): Promise<Tab | null> => {
+    async (target: string): Promise<Tab | null> => {
       setBusy(true);
       try {
         const payload = await api.post<{ ok: boolean; session: TerminalSession }>(
           "/api/terminal/sessions",
-          { preset, cols: 120, rows: 30 },
+          { preset: target, cols: 120, rows: 30 },
         );
         const session = payload.session;
         const tab: Tab = {
           id: session.id,
-          preset,
+          preset: target,
           title: session.title,
           pid: session.pid,
         };
@@ -155,7 +199,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         setBusy(false);
       }
     },
-    [onNotice],
+    [onNotice, t],
   );
 
   const closeTab = useCallback(async (id: string) => {
@@ -174,7 +218,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   useImperativeHandle(
     ref,
     () => ({
-      openAndRunCodeBuddy: async (prompt?: string) => {
+      openAgent: async (prompt?: string) => {
         onRequestOpen();
         // The tab bar is a local guess: the PTY may have exited while the window
         // was hidden. Ask the server which sessions are still alive, then drop
@@ -194,11 +238,15 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
           live = null;
         }
 
+        // V3.1 Wave 7: "the agent" means the user's default engine, not a
+        // hardcoded CodeBuddy tab. A Codex user must not be handed a CodeBuddy
+        // window when the Stage-3 handoff fires.
         const usable = (tab: Tab) => (live ? live.has(tab.id) : true);
-        let target = tabsRef.current.find((tab) => tab.preset === "codebuddy" && usable(tab))
-          ?? null;
+        let target = tabsRef.current.find(
+          (tab) => tab.preset === defaultAgent && usable(tab),
+        ) ?? null;
         const reused = Boolean(target);
-        if (!target) target = await createSession("codebuddy");
+        if (!target) target = await createSession(defaultAgent);
         if (!target) return null;
         setActiveId(target.id);
         if (prompt) {
@@ -221,7 +269,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         return target.id;
       },
     }),
-    [createSession, onNotice, onRequestOpen],
+    [createSession, defaultAgent, onNotice, onRequestOpen, t],
   );
 
   // Listeners are attached inside the pointerdown handler, not in an effect:
@@ -305,10 +353,10 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
             <button
               className="term-new-main"
               disabled={busy}
-              title={t("新建 {shell} 标签", { shell: PRESET_LABEL[preset] })}
+              title={t("新建 {shell} 标签", { shell: engineName(preset) })}
               onClick={() => void createSession(preset)}
             >
-              <Plus size={12} /> {PRESET_LABEL[preset]}
+              <Plus size={12} /> {engineName(preset)}
             </button>
             <button
               className={`term-new-caret${menuAnchor ? " is-open" : ""}`}
@@ -355,12 +403,16 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
               <SquareTerminal size={20} />
               <div className="hint-inline">{t("Ctrl + ` 随时唤出")}</div>
               <div className="toolbar">
-                <button className="btn" onClick={() => void createSession("codebuddy")} disabled={busy}>
-                  <Plus size={13} /> CodeBuddy
-                </button>
-                <button className="btn" onClick={() => void createSession("powershell")} disabled={busy}>
-                  <Plus size={13} /> PowerShell
-                </button>
+                {engines.map((engine) => (
+                  <button
+                    key={engine.id}
+                    className="btn"
+                    onClick={() => void createSession(engine.id)}
+                    disabled={busy}
+                  >
+                    <Plus size={13} /> {engine.name}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
@@ -384,22 +436,22 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
               onPointerDown={(event) => event.stopPropagation()}
               onContextMenu={(event) => event.preventDefault()}
             >
-              {PRESETS.map((name) => (
+              {engines.map((engine) => (
                 <button
-                  key={name}
+                  key={engine.id}
                   role="menuitemradio"
-                  aria-checked={name === preset}
+                  aria-checked={engine.id === preset}
                   className="term-menu-item"
                   onClick={() => {
-                    setPreset(name);
+                    setPreset(engine.id);
                     setMenuAnchor(null);
-                    void createSession(name);
+                    void createSession(engine.id);
                   }}
                 >
                   <span className="term-menu-check">
-                    {name === preset ? <Check size={12} /> : null}
+                    {engine.id === preset ? <Check size={12} /> : null}
                   </span>
-                  {PRESET_LABEL[name]}
+                  {engine.name}
                 </button>
               ))}
             </div>,

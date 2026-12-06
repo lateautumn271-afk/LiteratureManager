@@ -10,6 +10,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api";
+import AgentsCard from "../components/AgentsCard";
 import { useI18n } from "../i18n";
 import HelpPage from "./HelpPage";
 import SettingsSources from "./SettingsSources";
@@ -327,6 +328,11 @@ export default function SettingsShell(props: Props) {
                   </label>
                   {probeNote ? <span className="field-hint">{probeNote}</span> : null}
                 </div>
+
+                {/* V3.1 Wave 7：引擎注册表独立成卡——它管的是"能不能打开"，
+                    上面那张卡管的是"CodeBuddy 装在哪"，混在一起会让人以为
+                    只有 CodeBuddy 一种引擎。 */}
+                <AgentsCard onNotice={onNotice} onOpenHelp={onOpenHelp} />
 
                 <div className="card">
                   <div className="card-head">

@@ -25,10 +25,41 @@ import time
 import uuid
 from pathlib import Path
 
-from litman.portable import PortableConfig
+from litman.portable import PortableConfig, effective_agents
 
-PRESETS = ("codebuddy", "powershell")
+#: Kept for callers that predate the Wave-7 registry; ``TerminalManager.agents()``
+#: is the live answer. ``powershell`` is always available, an agent only when
+#: the config knows it.
+SHELL_PRESET = "powershell"
 DEFAULT_PRESET = "codebuddy"
+PRESETS = (DEFAULT_PRESET, SHELL_PRESET)
+
+
+def _ps_quote(value: str) -> str:
+    """Single-quote for PowerShell: ``'`` is doubled, nothing else is special."""
+    return "'%s'" % str(value).replace("'", "''")
+
+
+def _command_usable(command: str) -> bool:
+    """Whether an agent command is worth handing to PowerShell at all.
+
+    A bare name (``codex``) is left to the shell: PATH lookup inside the tab is
+    the same lookup Windows does, and its own error message is more useful than
+    ours. An **explicit path** is different — the old CodeBuddy preset refused to
+    launch a path that no longer existed, and silently printing "not recognized"
+    later would turn a clear configuration mistake into a mystery.
+    """
+    text = str(command or "").strip()
+    if not text:
+        return False
+    if not any(sep in text for sep in ("/", "\\")) and not Path(text).is_absolute():
+        return True
+    try:
+        return Path(text).expanduser().is_file()
+    except OSError:
+        return False
+
+
 SNAPSHOT_LIMIT = 200_000
 READ_CHUNK = 4096
 # Idle ConPTY keep-alive. ``read()`` returns "" once pywinpty has eaten it.
@@ -288,37 +319,69 @@ class TerminalManager:
 
     # -- presets -----------------------------------------------------------
 
-    def _resolve_cwd(self) -> Path:
-        candidate = Path(self.config.campus_lit_dir or "").expanduser()
-        try:
-            if candidate.is_dir():
-                return candidate
-        except OSError:
-            pass
+    def _resolve_cwd(self, preferred: str = "") -> Path:
+        for candidate in (preferred, str(self.config.campus_lit_dir or "")):
+            if not candidate:
+                continue
+            try:
+                path = Path(candidate).expanduser()
+                if path.is_dir():
+                    return path
+            except OSError:
+                continue
         return self.portable_root
 
-    def _environment(self) -> dict:
+    def agents(self) -> list:
+        """Every agent engine the config knows about (built-in + custom)."""
+        return effective_agents(self.config)
+
+    def agent(self, agent_id: str) -> dict | None:
+        wanted = str(agent_id or "").strip().casefold()
+        for entry in self.agents():
+            if entry["id"] == wanted:
+                return entry
+        return None
+
+    def _environment(self, agent: dict | None = None) -> dict:
         env = dict(os.environ)
+        inherited = set(env)
         config_dir = str(self.config.codebuddy_config_dir or "").strip()
         if config_dir:
-            env["CODEBUDDY_CONFIG_DIR"] = config_dir
+            env.setdefault("CODEBUDDY_CONFIG_DIR", config_dir)
+        if agent:
+            # An explicit per-agent setting outranks the legacy CodeBuddy
+            # default, but never outranks a value the user exported in their own
+            # shell: the terminal is theirs before it is our child process.
+            for key, value in (agent.get("env") or {}).items():
+                if key in inherited:
+                    continue
+                env[key] = value
         env.setdefault("TERM", "xterm-256color")
         # Tells the in-terminal skill it is running under the GUI: the desktop
         # toast is our job, so it must not raise a second system notification.
         env["LITMAN_GUI_MANAGED"] = "1"
         return env
 
-    def _plan(self, preset: str) -> tuple[list, Path, str | None]:
-        """Return ``(argv, cwd, notice)`` for a preset."""
-        if preset == "powershell":
-            return ["powershell.exe", "-NoLogo"], self.portable_root, None
-        cli = Path(str(self.config.codebuddy_cli_path or "").strip()).expanduser()
-        cwd = self._resolve_cwd()
-        if not cli.is_file():
-            return (["powershell.exe", "-NoLogo"], cwd,
-                    "[litman] 未找到 CodeBuddy CLI：%s，已回退到 PowerShell。\r\n" % cli)
-        command = "& '%s'" % str(cli).replace("'", "''")
-        return (["powershell.exe", "-NoLogo", "-NoExit", "-Command", command], cwd, None)
+    def _plan(self, preset: str) -> tuple:
+        """``(argv, cwd, title, notice)`` for the shell or any registered agent."""
+        if preset == SHELL_PRESET:
+            return ["powershell.exe", "-NoLogo"], self.portable_root, "PowerShell", None
+
+        agent = self.agent(preset)
+        if agent is None:
+            return (["powershell.exe", "-NoLogo"], self.portable_root, "PowerShell",
+                    "[litman] 未知的 Agent：%s，已回退到 PowerShell。\r\n" % preset)
+        name = agent.get("name") or preset
+        command = str(agent.get("effective_command") or "").strip()
+        cwd = self._resolve_cwd(str(agent.get("cwd") or ""))
+        if not _command_usable(command):
+            return (["powershell.exe", "-NoLogo"], cwd, "PowerShell",
+                    "[litman] 未找到 %s 命令：%s，已回退到 PowerShell。\r\n"
+                    % (name, command or agent.get("id") or preset))
+        pieces = ["& " + _ps_quote(command)]
+        pieces.extend(_ps_quote(arg) for arg in (agent.get("args") or []))
+        return (["powershell.exe", "-NoLogo", "-NoExit", "-Command", " ".join(pieces)],
+                cwd, name, None)
 
     def _default_spawn(self, argv, cwd, env, cols, rows):
         import winpty  # imported lazily: the rest of the app works without it
@@ -330,21 +393,21 @@ class TerminalManager:
     def create_session(self, preset: str = DEFAULT_PRESET, cols: int = 120,
                        rows: int = 30) -> dict:
         preset = str(preset or DEFAULT_PRESET).strip().casefold()
-        if preset not in PRESETS:
+        if preset != SHELL_PRESET and self.agent(preset) is None:
             raise TerminalError("E_PTY_PRESET", "unknown preset %r" % preset)
         cols = max(20, min(int(cols or 120), 500))
         rows = max(5, min(int(rows or 30), 300))
         if self._closed:
             raise TerminalError("E_PTY_CLOSED", "terminal manager is shut down")
 
-        argv, cwd, notice = self._plan(preset)
+        argv, cwd, title, notice = self._plan(preset)
+        agent = self.agent(preset) if preset != SHELL_PRESET else None
         try:
-            process = self._spawn(argv, cwd, self._environment(), cols, rows)
+            process = self._spawn(argv, cwd, self._environment(agent), cols, rows)
         except Exception as exc:  # noqa: BLE001
             raise TerminalError("E_PTY_SPAWN", "%s: %s" % (type(exc).__name__, exc)) from exc
 
         sid = uuid.uuid4().hex[:12]
-        title = "CodeBuddy" if preset == "codebuddy" else "PowerShell"
         loop = asyncio.get_event_loop()
         session = TerminalSession(sid, preset, title, process, loop,
                                   on_output=self._observe_output)

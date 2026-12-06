@@ -8,6 +8,7 @@ import {
   FileSearch,
   KeyRound,
   RefreshCw,
+  Sparkles,
   Terminal,
   XCircle,
 } from "lucide-react";
@@ -162,6 +163,7 @@ const GROUPS = [
   { id: "sources-guide", title: "数据源与 API 密钥配置", icon: KeyRound },
   { id: "grobid-setup", title: "GROBID 本地解析配置", icon: Database },
   { id: "codebuddy-setup", title: "CodeBuddy CLI 与校园网补齐配置", icon: Terminal },
+  { id: "agent-setup", title: "Agent 引擎（Codex / Claude / 自定义 CLI）", icon: Sparkles },
   { id: "faq", title: "常见问题、文献库与快捷键", icon: CircleHelp },
 ];
 
@@ -473,8 +475,40 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
       </section>
 
       {/* --------------------------------------------------------- 5 FAQ ---- */}
-      <section id="faq" className={anchorClass("faq")}>
+      <section id="agent-setup" className={anchorClass("agent-setup")}>
         <h3 className="help-h">{groups[4].label}</h3>
+        <div className="card">
+          <p className="help-p">
+            {t("终端里能打开哪些引擎由「设置 → 常规与终端 → Agent 引擎」这张表决定。内置四个预设（CodeBuddy / Codex / Claude Code / OpenCode）只提供名称和期望的可执行文件名，命令由你指定或交给 PATH 探测。")}
+          </p>
+          <ul className="help-ul">
+            <li>
+              {t("「默认」那一个就是工具栏「Agent」按钮与 Stage-3 交接时使用的引擎；换默认不需要重启。")}
+            </li>
+            <li>
+              {t("任何能接受「一条提示词」的 CLI 都能接进来：填名称、ID、命令与启动参数即可。参数与环境变量按行编辑。")}
+            </li>
+            <li>
+              {t("环境变量只放配置目录这类非敏感值：settings.json 是明文文件。名称里含 token / key / secret / password 的变量会被直接拒绝，请改用系统环境变量。")}
+            </li>
+            <li>
+              {t("找不到命令时终端会自动退回 PowerShell，并在标签里打出提示行——不会静默失败。")}
+            </li>
+          </ul>
+          <dl className="help-dl">
+            <dt>CodeBuddy</dt>
+            <dd className="mono">CODEBUDDY_CONFIG_DIR</dd>
+            <dt>Codex</dt>
+            <dd className="mono">CODEX_HOME</dd>
+            <dt>Claude Code</dt>
+            <dd className="mono">CLAUDE_CONFIG_DIR</dd>
+          </dl>
+        </div>
+      </section>
+
+      {/* --------------------------------------------------------- 6 FAQ ---- */}
+      <section id="faq" className={anchorClass("faq")}>
+        <h3 className="help-h">{groups[5].label}</h3>
         <div className="card">
           <div className="help">
             {[
@@ -501,6 +535,14 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
               {
                 q: "终端快捷键是什么？",
                 a: "Ctrl+` 展开或收起内置终端；终端里 Esc 是返回。Stage-3 的提示词会直接送进终端执行，不需要手工粘贴。",
+              },
+              {
+                q: "我用的不是 CodeBuddy，能换成 Codex 或 Claude Code 吗？",
+                a: "能。在「设置 → 常规与终端 → Agent 引擎」里给对应预设填上命令（或让它自己从 PATH 探测），再点「设为默认」。之后工具栏「Agent」按钮和 Stage-3 交接都会打开那一个引擎，终端右上角的下拉菜单也能临时开别的引擎。",
+              },
+              {
+                q: "为什么 Agent 的环境变量填 token 会被拒绝？",
+                a: "settings.json 是明文文件，会跟着便携目录被备份或发给别人。密钥类变量（名称含 token / key / secret / password / credential）一律拒绝写入，请改在系统环境变量里设置；App 会直接继承系统环境变量。",
               },
               {
                 q: "可以自己加主题吗？",

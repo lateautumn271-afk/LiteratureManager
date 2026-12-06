@@ -152,13 +152,52 @@ def _mark_bib(db, work_id: int, key: str, value) -> None:
 
 
 def _openalex_batch_url(dois: list[str]) -> str:
-    filter_value = "|".join("doi:https://doi.org/%s" % doi for doi in dois)
+    """OpenAlex OR filter: ``doi:<a>|<b>`` — the prefix appears **once** only.
+
+    ``doi:a|doi:b`` is answered with HTTP 400 ("invalid filter"), which is what
+    Wave 5 shipped and what a live 15k-PDF run exposed. Every DOI in ``dois``
+    must already be free of ``|`` and ``,`` (see :func:`_filter_safe`), because
+    those two characters are the filter's own separators.
+    """
+    filter_value = "doi:" + "|".join("https://doi.org/%s" % doi for doi in dois)
     query = urllib.parse.urlencode({
         "filter": filter_value,
         "per-page": str(min(BATCH_SIZE, len(dois))),
         "select": "doi,title,publication_year,type,primary_location,biblio,authorships",
     }, safe=":|/")
     return _with_identity_params("%s?%s" % (OPENALEX_WORKS, query))
+
+
+def _openalex_single_url(doi: str) -> str:
+    """Direct lookup for a DOI that cannot live inside a ``|``-joined filter."""
+    quoted = urllib.parse.quote("https://doi.org/%s" % doi, safe=":/")
+    return _with_identity_params("%s/%s" % (OPENALEX_WORKS, quoted))
+
+
+def _filter_safe(doi: str) -> bool:
+    return bool(doi) and "," not in doi and "|" not in doi
+
+
+#: Statuses that mean "the request failed, the answer is unknown" — never "the
+#: work does not exist". Marking those as ``not_found`` is what poisoned
+#: thousands of rows during the live run.
+TRANSIENT_STATUSES = frozenset({0, 429, 500, 502, 503, 504})
+
+
+def _get_with_retry(client, url: str, *, attempts: int = 3,
+                    polite_delay: float = 0.2) -> tuple:
+    """Two retries with linear backoff; ``polite_delay=0`` stays instant for tests."""
+    status, payload = 0, {}
+    for attempt in range(max(1, attempts)):
+        try:
+            status, payload = client.get(url)
+        except Exception:  # noqa: BLE001 - a broken transport is a transient failure
+            status, payload = 0, {}
+        if status not in TRANSIENT_STATUSES or attempt >= attempts - 1:
+            break
+        if polite_delay:
+            time.sleep(polite_delay * (attempt + 1))
+    return status, payload
 
 
 def _bib_from_openalex(item: dict) -> dict:
@@ -209,6 +248,7 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
 
     enriched = 0
     not_found = 0
+    transient_errors = 0
     total = len(pending)
     for start in range(0, total, BATCH_SIZE):
         if cancel_event is not None and cancel_event.is_set():
@@ -218,13 +258,34 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
         dois = [doi for doi in dois if doi]
         if not dois:
             continue
-        status, payload = client.get(_openalex_batch_url(dois))
+        safe_dois = [doi for doi in dois if _filter_safe(doi)]
+        unsafe_dois = [doi for doi in dois if not _filter_safe(doi)]
         found: dict = {}
-        if status and isinstance(payload, dict):
-            for item in payload.get("results") or []:
-                key = normalize_doi((item or {}).get("doi"))
-                if key:
-                    found[key] = item
+        status = 200
+        if safe_dois:
+            status, payload = _get_with_retry(
+                client, _openalex_batch_url(safe_dois), polite_delay=polite_delay)
+            if status == 200 and isinstance(payload, dict):
+                for item in payload.get("results") or []:
+                    key = normalize_doi((item or {}).get("doi"))
+                    if key:
+                        found[key] = item
+        for doi in unsafe_dois:
+            single_status, single = _get_with_retry(
+                client, _openalex_single_url(doi), polite_delay=polite_delay)
+            if single_status != 200:
+                status = single_status
+                continue
+            key = normalize_doi((single or {}).get("doi")) if isinstance(single, dict) else None
+            if key:
+                found[key] = single
+        if status != 200:
+            # A transport/HTTP failure is *not* evidence that the work is missing.
+            # Leave every row in this batch pending and let the next run ask again.
+            transient_errors += 1
+            if polite_delay:
+                time.sleep(polite_delay)
+            continue
         for row in batch:
             key = normalize_doi(row["doi"]) or ""
             item = found.get(key)
@@ -255,6 +316,7 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
             time.sleep(polite_delay)
 
     return {"enriched": enriched, "not_found": not_found, "total": total,
+            "transient_errors": transient_errors,
             "asked": len(pending), "cancelled": bool(cancel_event and cancel_event.is_set())}
 
 
@@ -263,12 +325,14 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
 # --------------------------------------------------------------------------- #
 
 
-def _openalex_candidates(client, title: str) -> list[dict]:
+def _openalex_candidates(client, title: str, *, polite_delay: float = 0.2) -> tuple:
     query = urllib.parse.urlencode({"search": title, "per-page": "5",
                                     "select": "doi,title,publication_year,authorships"})
-    status, payload = client.get(_with_identity_params("%s?%s" % (OPENALEX_WORKS, query)))
-    if not status or not isinstance(payload, dict):
-        return []
+    status, payload = _get_with_retry(
+        client, _with_identity_params("%s?%s" % (OPENALEX_WORKS, query)),
+        polite_delay=polite_delay)
+    if status != 200 or not isinstance(payload, dict):
+        return [], status
     out = []
     for item in payload.get("results") or []:
         doi = normalize_doi((item or {}).get("doi"))
@@ -281,15 +345,16 @@ def _openalex_candidates(client, title: str) -> list[dict]:
         out.append({"doi": doi, "title": item.get("title"),
                     "year": item.get("publication_year"),
                     "first_author_family": family, "source": "openalex"})
-    return out
+    return out, status
 
 
-def _crossref_candidates(client, title: str) -> list[dict]:
+def _crossref_candidates(client, title: str, *, polite_delay: float = 0.2) -> tuple:
     query = urllib.parse.urlencode({"query.bibliographic": title, "rows": "5"})
-    status, payload = client.get(
-        _with_identity_params("%s?%s" % (CROSSREF_WORKS, query), openalex=False))
-    if not status or not isinstance(payload, dict):
-        return []
+    status, payload = _get_with_retry(
+        client, _with_identity_params("%s?%s" % (CROSSREF_WORKS, query), openalex=False),
+        polite_delay=polite_delay)
+    if status != 200 or not isinstance(payload, dict):
+        return [], status
     message = payload.get("message") or {}
     out = []
     for item in message.get("items") or []:
@@ -307,7 +372,17 @@ def _crossref_candidates(client, title: str) -> list[dict]:
         family = extract_first_author_family(authors) if authors else None
         out.append({"doi": doi, "title": titles[0], "year": year,
                     "first_author_family": family, "source": "crossref"})
-    return out
+    return out, status
+
+
+def _best_candidate(candidates: list, *, title: str, family: str | None,
+                    year: int | None) -> tuple:
+    best, best_score = None, 0.0
+    for candidate in candidates:
+        score = score_candidate(candidate, title=title, family=family, year=year)
+        if score > best_score:
+            best, best_score = candidate, score
+    return best, best_score
 
 
 def score_candidate(candidate: dict, *, title: str, family: str | None,
@@ -384,7 +459,7 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
     if limit is not None:
         pending = pending[:max(0, int(limit))]
 
-    resolved = unverified = not_found = 0
+    resolved = unverified = not_found = transient_errors = 0
     review: list[dict] = []
     total = len(pending)
     for index, row in enumerate(pending):
@@ -395,21 +470,33 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
         bib = _bib_of(row)
         year = bib.get("year") if isinstance(bib.get("year"), int) else None
 
-        candidates = _openalex_candidates(client, title)
-        if not candidates:
-            candidates = _crossref_candidates(client, title)
-        best, best_score = None, 0.0
-        for candidate in candidates:
-            score = score_candidate(candidate, title=title, family=family, year=year)
-            if score > best_score:
-                best, best_score = candidate, score
+        openalex_hits, openalex_status = _openalex_candidates(
+            client, title, polite_delay=polite_delay)
+        best, best_score = _best_candidate(openalex_hits, title=title,
+                                           family=family, year=year)
+        # Wave 5.1: OpenAlex returning unrelated low-confidence hits is *not* a
+        # reason to give up — Crossref often has the same work. Fall back
+        # whenever no candidate passed the gate, not only when the list is empty.
+        crossref_hits, crossref_status = [], 200
+        if best is None:
+            crossref_hits, crossref_status = _crossref_candidates(
+                client, title, polite_delay=polite_delay)
+            best, best_score = _best_candidate(crossref_hits, title=title,
+                                               family=family, year=year)
 
         if best is None:
-            if candidates:
+            if openalex_status != 200 or crossref_status != 200:
+                # Unknown, not absent: leave the row pending for the next run.
+                transient_errors += 1
+                if polite_delay and index + 1 < total:
+                    time.sleep(polite_delay)
+                continue
+            if openalex_hits or crossref_hits:
                 unverified += 1
                 _mark_bib(db, int(row["id"]), "adopt_doi_lookup", "unverified")
+                invented = openalex_hits or crossref_hits
                 review.append({"work_id": int(row["id"]), "title": title,
-                               "proposed_doi": candidates[0]["doi"],
+                               "proposed_doi": invented[0]["doi"],
                                "similarity": 0.0, "reason": "low_confidence"})
             else:
                 not_found += 1
@@ -450,6 +537,7 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
             time.sleep(polite_delay)
 
     return {"resolved": resolved, "unverified": unverified, "not_found": not_found,
+            "transient_errors": transient_errors,
             "total": total, "candidates": review,
             "cancelled": bool(cancel_event and cancel_event.is_set())}
 

@@ -588,6 +588,18 @@ def adopt_library(db, portable_root: Path | str, library_id: str,
 # --------------------------------------------------------------------------- #
 
 
+def _default_http_client(portable_root):
+    """Phase B must honour the portable ``proxy_url``; a missing config is not fatal."""
+    try:
+        from ..portable import load_config
+        from .enrich import UrllibJsonClient
+
+        config = load_config(init_portable_root(portable_root))
+        return UrllibJsonClient(proxy_url=getattr(config, "proxy_url", None))
+    except Exception:  # noqa: BLE001 - offline scan must still work without B
+        return None
+
+
 def run_adoption(db, portable_root: Path | str, library_id: str, *,
                  workers: int | None = None, limit: int | None = None,
                  dry_run: bool = False, enrich_bib: bool = False,
@@ -643,6 +655,9 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
         state.update(running=False)
         emit()
         return result
+
+    if http_client is None and (enrich_bib or resolve_doi):
+        http_client = _default_http_client(portable_root)
 
     if enrich_bib:
         state["phase"] = "B1"

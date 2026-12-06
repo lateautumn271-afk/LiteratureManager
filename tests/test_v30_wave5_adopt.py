@@ -429,8 +429,9 @@ class PhaseBBibliographyTests(unittest.TestCase):
                                          polite_delay=0)
         self.assertEqual(result["not_found"], 51)
         self.assertEqual(len(client.calls), 2)
-        self.assertEqual(client.calls[0].count("doi:https"), 50)
-        self.assertEqual(client.calls[1].count("doi:https"), 1)
+        self.assertEqual(client.calls[0].count("https://doi.org/10.5555"), 50)
+        self.assertEqual(client.calls[1].count("https://doi.org/10.5555"), 1)
+        self.assertNotIn("|doi:", client.calls[0])
         self.assertIn("per-page=50", client.calls[0])
 
 
@@ -484,7 +485,7 @@ class PhaseBDioTests(unittest.TestCase):
                     "publication_year": year,
                     "authorships": [{"author": {"display_name": "%s, Jane" % family}}],
                 }]}
-            return 404, {}
+            return 200, {"message": {"items": []}}
 
         return _FakeClient(handler)
 
@@ -749,6 +750,99 @@ class AdoptApiTests(unittest.IsolatedAsyncioTestCase):
         done = await self._wait_for_completion()
         self.assertEqual(done["adopted"], 0)
         self.assertEqual(before, disk_fingerprint(self.library))
+
+
+class Wave51RegressionTests(unittest.TestCase):
+    """Hotfix 5.1: OpenAlex OR syntax, transient errors must not poison rows."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.pack = _Portable(Path(self._tmp.name))
+        self.pack.db.register_library("main", "Main", str(self.pack.library))
+
+    def tearDown(self):
+        self.pack.close()
+        self._tmp.cleanup()
+
+    def _work(self, doi, title, rel):
+        path = make_pdf(self.pack.library / rel, "Body " * 20)
+        db = self.pack.db
+        work_id = db.upsert_work(doi=doi, title=title, first_author_family="Smith",
+                                 year=2020)
+        file_id = db.upsert_file(library_id="main", rel_path=rel,
+                                 size_bytes=path.stat().st_size,
+                                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                 mtime_ns=path.stat().st_mtime_ns,
+                                 tech_state="VERIFIED", validator_version="test")
+        db.link_work_file(work_id, file_id, "main", is_primary=True)
+        return work_id
+
+    def _bib(self):
+        return json.loads(self.pack.db._conn.execute(
+            "SELECT bib_json FROM works ORDER BY id LIMIT 1").fetchone()["bib_json"])
+
+    def test_batch_filter_uses_one_doi_prefix(self):
+        from litman.adoption.enrich import _openalex_batch_url
+
+        url = _openalex_batch_url(["10.1/a", "10.2/b"])
+        self.assertIn("filter=doi:https://doi.org/10.1/a|https://doi.org/10.2/b", url)
+        self.assertNotIn("|doi:", url)
+        single = _openalex_batch_url(["10.1/a"])
+        self.assertIn("filter=doi:https://doi.org/10.1/a", single)
+
+    def test_b1_http_400_does_not_mark_not_found_and_succeeds_later(self):
+        for index in range(2):
+            self._work("10.5555/w%d" % index, "Work %d" % index, "w%d.pdf" % index)
+        failing = _FakeClient(lambda url: (400, {}))
+        result = enrich_doi_bibliography(self.pack.db, "main", client=failing,
+                                         polite_delay=0)
+        self.assertEqual(result["transient_errors"], 1)
+        self.assertEqual(result["not_found"], 0)
+        bibs = [json.loads(row["bib_json"]) for row in self.pack.db._conn.execute(
+            "SELECT bib_json FROM works")]
+        self.assertFalse([b for b in bibs if "adopt_bib_enriched" in b])
+
+        healthy = _FakeClient(lambda url: (200, {"results": [
+            {"doi": "https://doi.org/10.5555/w0", "title": "Work 0",
+             "publication_year": 2020, "primary_location": {"source": {
+                 "display_name": "Journal of Tests"}},
+             "authorships": [{"author": {"display_name": "Jane Smith"}}]}]}))
+        again = enrich_doi_bibliography(self.pack.db, "main", client=healthy,
+                                        polite_delay=0)
+        self.assertEqual(again["transient_errors"], 0)
+        self.assertGreaterEqual(again["enriched"], 1)
+
+    def test_b2_falls_back_to_crossref_when_openalex_scores_are_low(self):
+        self._work(None, "Deep learning for plant identification", "p.pdf")
+
+        def handler(url: str):
+            if "api.openalex.org" in url:
+                return 200, {"results": [{
+                    "doi": "https://doi.org/10.9/wrong",
+                    "title": "An unrelated paper about algae",
+                    "publication_year": 2020,
+                    "authorships": [{"author": {"display_name": "Doe, J"}}]}]}
+            return 200, {"message": {"items": [{
+                "DOI": "10.1234/right",
+                "title": ["Deep learning for plant identification"],
+                "issued": {"date-parts": [[2020]]},
+                "author": [{"family": "Smith"}]}]}}
+
+        result = resolve_missing_dois(self.pack.db, "main", client=_FakeClient(handler),
+                                      polite_delay=0)
+        self.assertEqual(result["resolved"], 1)
+        row = self.pack.db._conn.execute("SELECT doi FROM works").fetchone()
+        self.assertEqual(row["doi"], "10.1234/right")
+
+    def test_b2_http_error_leaves_the_work_pending(self):
+        self._work(None, "Deep learning for plant identification", "e.pdf")
+        result = resolve_missing_dois(
+            self.pack.db, "main", client=_FakeClient(lambda url: (503, {})),
+            polite_delay=0)
+        self.assertEqual(result["resolved"], 0)
+        self.assertEqual(result["not_found"], 0)
+        self.assertGreater(result["transient_errors"], 0)
+        self.assertNotIn("adopt_doi_lookup", self._bib())
 
 
 if __name__ == "__main__":

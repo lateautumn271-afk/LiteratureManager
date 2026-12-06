@@ -260,12 +260,12 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
         destination = root / naming.directory / naming.filename
         # 已经在规范位置：不产生自我 MOVE（15k 库上这才是绝大多数），并且要在
         # ``sha256_of`` 之前就跳过——那一步要读整个文件，是最贵的。
-        # Windows 上 ``resolve()`` 会把大小写规整成磁盘上的真实名字，所以只用它
-        # 做 POSIX 的兜底；Windows 以相对路径逐字比较，大小写改名仍会产出动作。
-        same_file = rel == naming.relative_path
-        if not same_file and os.name != "nt":
-            same_file = path.resolve() == destination.resolve()
-        if same_file:
+        # ``build_plan()`` 会把两侧都过 ``assert_inside()``（即 ``resolve()``），
+        # 所以**只要解析后相等，计划里就一定是 ``source_path == target_path``**。
+        # 典型反例：磁盘上是 ``Al/`` 而姓氏全大写 ``ALBERTI``，命名得到 ``AL/``，
+        # 相对路径不等，但 Windows 解析回 ``Al/``——不在这里拦，就会输出 15 条
+        # 原地不动却要审批的 MOVE（Wave 9.1 实测）。因此所有平台都用解析后相等。
+        if rel == naming.relative_path or path.resolve() == destination.resolve():
             skipped_unchanged += 1
             continue
         actions.append({

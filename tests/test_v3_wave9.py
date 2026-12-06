@@ -115,14 +115,43 @@ class OrganizeSkipTests(unittest.TestCase):
         self.assertEqual(plan["summary"]["skipped_unchanged"], 0)
         self.assertEqual(action["expected_source_sha256"], sha256_of(loose))
 
-    def test_a_filename_difference_is_not_treated_as_unchanged(self):
-        # Case-only variants still get an action: the canonical name is what the
-        # user asked for, and only an exact match may be skipped.
+    def test_a_different_filename_is_still_emitted(self):
+        # A genuinely different name is not the canonical one, so it must move.
+        variant = self._write(self._canonical("Zhang - 2020 - Title (preprint).pdf"))
+        self._register(variant)
+        with mock.patch("litman.archive.planner.sha256_of", return_value="0" * 64):
+            plan = plan_organize(self.db, "lib-a", recursive=True)
+        self.assertEqual(len(plan["actions"]), 1)
+        self.assertEqual(plan["summary"]["skipped_unchanged"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "case collapsing is a Windows behaviour")
+    def test_a_case_only_filename_difference_is_a_no_op(self):
+        # Wave 9.1: ``build_plan`` resolves both sides, and Windows collapses
+        # case, so a case-only rename would emit ``source_path == target_path``.
+        # It is skipped instead of being shown as an action that does nothing.
         variant = self._write(self._canonical("zhang - 2020 - Title.pdf"))
         self._register(variant)
         plan = plan_organize(self.db, "lib-a", recursive=True)
-        self.assertEqual(len(plan["actions"]), 1)
-        self.assertEqual(plan["summary"]["skipped_unchanged"], 0)
+        self.assertEqual(plan["actions"], [])
+        self.assertEqual(plan["summary"]["skipped_unchanged"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "case collapsing is a Windows behaviour")
+    def test_all_caps_author_in_an_existing_mixed_case_folder_is_a_no_op(self):
+        # The live case: the folder on disk is ``Al/`` but the surname is
+        # ALL-CAPS, so ``classify_directory("ALBERTI")`` returns ``AL``. The
+        # relative paths differ, yet resolve() — which build_plan applies to
+        # both sides — points at the very same file. 15 such plans reached the
+        # approval dialog on F:\PapersBack\Ecology.
+        path = self._write("Al/ALBERTI - 2019 - Title.pdf")
+        self._register(path, title="Title", author="ALBERTI", year=2019,
+                       doi="10.1234/alberti")
+        plan = plan_organize(self.db, "lib-a", recursive=True)
+        self.assertEqual([a for a in plan["actions"]
+                          if a["source_path"] == a["target_path"]], [])
+        self.assertEqual(plan["actions"], [])
+        self.assertEqual(plan["summary"]["skipped_unchanged"], 1)
+        self.assertEqual(plan["summary"]["total"], 0)
+        self.assertEqual(plan["review_required"], [])
 
     def test_unregistered_files_stay_in_review_not_in_skipped(self):
         self._write(self._canonical())

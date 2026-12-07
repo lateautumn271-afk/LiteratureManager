@@ -82,3 +82,94 @@ export function wsUrl(path: string): string {
   const separator = path.includes("?") ? "&" : "?";
   return `${scheme}://${location.host}${path}${separator}token=${encodeURIComponent(getToken())}`;
 }
+
+/* ------------------------------------------------------------ V3.1-W12 ---- */
+
+export type TaskEventName = "progress" | "done" | "cancelled" | "error";
+
+export interface TaskStreamHandlers {
+  onEvent?: (event: TaskEventName, snapshot: unknown) => void;
+  /** 流被服务端关闭或整理完毕；不再有任何后续事件。 */
+  onClose?: () => void;
+  /** 网络层失败（含 403 / 404）。`AbortError` 不会走到这里。 */
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * 消费 ``GET /api/tasks/{id}/events``。
+ *
+ * `EventSource` 不能带自定义 header，而把会话 token 放进 query string 就是
+ * "token 落进日志"的经典方式（见 ``task_runner`` 模块头的说明）。所以这里用
+ * ``fetch()`` + ``ReadableStream`` 手工解析 SSE 帧：
+ *
+ * * 空行是帧分隔符；以 ``:`` 开头的是心跳注释，直接丢；
+ * * 同一个帧里的 ``event:`` / ``data:`` 可以多行，``data`` 用 ``\n`` 拼接；
+ * * ``AbortController`` 是可取消的——组件卸载时必须真的断开，否则服务端会
+ *   一直轮询到任务结束。
+ *
+ * 返回一个断开函数（等价于 ``controller.abort()``）。
+ */
+export function streamTask(taskId: string, handlers: TaskStreamHandlers): () => void {
+  const controller = new AbortController();
+  const path = `/api/tasks/${encodeURIComponent(taskId)}/events`;
+
+  const run = async () => {
+    const response = await fetch(path, {
+      method: "GET",
+      headers: { [TOKEN_HEADER]: getToken(), Accept: "text/event-stream" },
+      credentials: "omit",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) {
+      throw new ApiError("E_TASK_STREAM", `HTTP ${response.status}`, response.status);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      // 只处理完整帧：最后一段可能是半帧，留给下一次读取。
+      let split = buffer.indexOf("\n\n");
+      while (split !== -1) {
+        const frame = buffer.slice(0, split);
+        buffer = buffer.slice(split + 2);
+        dispatchFrame(frame, handlers);
+        split = buffer.indexOf("\n\n");
+      }
+    }
+    handlers.onClose?.();
+  };
+
+  void run().catch((error) => {
+    if ((error as { name?: string })?.name === "AbortError") return;
+    handlers.onError?.(error);
+  });
+
+  return () => controller.abort();
+}
+
+function dispatchFrame(frame: string, handlers: TaskStreamHandlers): void {
+  let event: TaskEventName = "progress";
+  const data: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const raw = colon === -1 ? "" : line.slice(colon + 1);
+    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+    if (field === "event") {
+      event = (value || "progress") as TaskEventName;
+    } else if (field === "data") {
+      data.push(value);
+    }
+  }
+  if (!data.length) return;
+  try {
+    handlers.onEvent?.(event, JSON.parse(data.join("\n")));
+  } catch {
+    /* 一个坏帧不该断掉整条流 */
+  }
+}

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useT } from "../i18n";
-import type { PlanAction, PlanOpenResult, PlanPayload, PlanReviewItem } from "../types";
+import type { PlanAction, PlanOpenResult, PlanPayload, PlanReviewItem, TaskSnapshot } from "../types";
 import { copyText } from "./ContextMenu";
+import { TaskProgressBar } from "./TaskProgressBar";
 
 /**
  * ADR-0003 审批面板（V3.1 Wave 7）。
@@ -40,6 +41,8 @@ const REASON_LABEL: Record<string, string> = {
   E_PATH_TOO_LONG: "目标路径超出长度上限",
   E_TEMPLATE: "命名模板不受支持",
   E_TARGET_EXISTS: "目标路径已存在同名文件（已跳过以避免覆盖）",
+  // V3.1-W12：参考文献 DOI 被误抓成正文 DOI 时的最后一道拦截。
+  E_METADATA_MISMATCH: "文件名与识别到的书目严重不符（疑似误抓参考文献 DOI）",
 };
 
 const TABS = ["actions", "review"] as const;
@@ -56,6 +59,14 @@ interface Props {
   onNotice?: (message: string) => void;
   /** V3.1-W9：``/apply`` 失败的原文——必须留在对话框里，不能藏在遮罩后面。 */
   error?: string;
+  /** V3.1-W12：执行中的后台任务快照；`null` 表示还没开始。 */
+  task?: TaskSnapshot | null;
+  /** 中止请求已发出、任务尚未落地。 */
+  aborting?: boolean;
+  /** 点「中止」：后端逐动作检查取消标志，已落盘的不回滚。 */
+  onAbort?: () => void;
+  /** 中止之后的结果说明（已完成 / 剩余未改动）。 */
+  abortNote?: string;
 }
 
 function sha12(value: string): string {
@@ -81,6 +92,215 @@ function matches(haystack: string, needle: string): boolean {
   return haystack.toLowerCase().includes(needle);
 }
 
+/* --------------------------------------------------- 字符级路径差异高亮 ---- */
+
+/**
+ * 一条动作的「源」与「目标」在 50 字符后被 `...` 截断，于是两列看起来一模
+ * 一样，审批人以为计划什么都没改——这是 Wave 11 真实发生过的误判。
+ *
+ * 这里的做法是：先算一次字符级 LCS，再分别渲染到左右两格（左边显示
+ * `same + del`，右边显示 `same + ins`），差异部分着色。字符级（而非词级）是
+ * 故意的：`Adiego-Pérez` → `Adiego-Perez`、`2017` → `2018` 这种单字符差别
+ * 必须看得见，词级 diff 会把它整词标红反而糊掉。
+ */
+
+type DiffType = "same" | "del" | "ins";
+interface DiffOp {
+  type: DiffType;
+  text: string;
+}
+
+/** LCS 是 O(n·m)；超过这个规模就退化成分段对齐，避免一次渲染卡住。 */
+const DIFF_BUDGET = 240_000;
+/** 未展开时单侧最多显示的字符数（窗口以第一处差异为中心）。 */
+const DIFF_WINDOW = 52;
+
+function fallbackDiff(left: string, right: string): DiffOp[] {
+  let head = 0;
+  const limit = Math.min(left.length, right.length);
+  while (head < limit && left[head] === right[head]) head += 1;
+  let tail = 0;
+  while (
+    tail < limit - head &&
+    left[left.length - 1 - tail] === right[right.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  const ops: DiffOp[] = [];
+  if (head) ops.push({ type: "same", text: left.slice(0, head) });
+  const leftMid = left.slice(head, left.length - tail);
+  const rightMid = right.slice(head, right.length - tail);
+  if (leftMid) ops.push({ type: "del", text: leftMid });
+  if (rightMid) ops.push({ type: "ins", text: rightMid });
+  if (tail) ops.push({ type: "same", text: left.slice(left.length - tail) });
+  return ops;
+}
+
+function diffChars(left: string, right: string): DiffOp[] {
+  const n = left.length;
+  const m = right.length;
+  if (!n || !m) {
+    const ops: DiffOp[] = [];
+    if (n) ops.push({ type: "del", text: left });
+    if (m) ops.push({ type: "ins", text: right });
+    return ops;
+  }
+  if ((n + 1) * (m + 1) > DIFF_BUDGET) return fallbackDiff(left, right);
+
+  const width = m + 1;
+  // 后缀 LCS 表：dp[i][j] = LCS(left[i:], right[j:])。从后往前填，回溯时就能
+  // 顺序产出操作，不必再反转整个列表。
+  const dp = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const row = i * width;
+    const next = (i + 1) * width;
+    const leftCode = left.charCodeAt(i);
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[row + j] =
+        leftCode === right.charCodeAt(j)
+          ? dp[next + j + 1] + 1
+          : Math.max(dp[next + j], dp[row + j + 1]);
+    }
+  }
+
+  const ops: DiffOp[] = [];
+  const push = (type: DiffType, ch: string) => {
+    const last = ops[ops.length - 1];
+    if (last && last.type === type) last.text += ch;
+    else ops.push({ type, text: ch });
+  };
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (left[i] === right[j]) {
+      push("same", left[i]);
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * width + j] >= dp[i * width + j + 1]) {
+      push("del", left[i]);
+      i += 1;
+    } else {
+      push("ins", right[j]);
+      j += 1;
+    }
+  }
+  while (i < n) {
+    push("del", left[i]);
+    i += 1;
+  }
+  while (j < m) {
+    push("ins", right[j]);
+    j += 1;
+  }
+  return ops;
+}
+
+interface Side {
+  ops: DiffOp[];
+  /** 第一处差异在本侧渲染文本中的字符偏移；全等时为 -1。 */
+  first: number;
+  length: number;
+}
+
+function projectSide(ops: DiffOp[], side: "left" | "right"): Side {
+  const keep: DiffType = side === "left" ? "del" : "ins";
+  const shown: DiffOp[] = [];
+  let first = -1;
+  let cursor = 0;
+  for (const op of ops) {
+    if (op.type === "same" || op.type === keep) {
+      if (op.type === keep && first === -1) first = cursor;
+      shown.push(op);
+      cursor += op.text.length;
+    } else if (first === -1) {
+      // 对侧独有的片段：本侧没有字符，但差异点就落在这里。
+      first = cursor;
+    }
+  }
+  return { ops: shown, first, length: cursor };
+}
+
+/** 以差异点为中心裁窗口；差异必须永远可见，否则这个高亮就白做了。 */
+function windowSlice(side: Side): { ops: DiffOp[]; clippedHead: boolean; clippedTail: boolean } {
+  if (side.length <= DIFF_WINDOW || side.first < 0) {
+    return { ops: side.ops, clippedHead: false, clippedTail: false };
+  }
+  const start = Math.max(0, Math.min(side.first - Math.floor(DIFF_WINDOW / 2), side.length - DIFF_WINDOW));
+  const end = start + DIFF_WINDOW;
+  const out: DiffOp[] = [];
+  let cursor = 0;
+  for (const op of side.ops) {
+    const opStart = cursor;
+    const opEnd = cursor + op.text.length;
+    cursor = opEnd;
+    if (opEnd <= start || opStart >= end) continue;
+    out.push({ type: op.type, text: op.text.slice(Math.max(0, start - opStart), end - opStart) });
+  }
+  return { ops: out, clippedHead: start > 0, clippedTail: end < side.length };
+}
+
+function DiffCell({
+  side,
+  full,
+  expanded,
+  onToggle,
+}: {
+  side: Side;
+  full: string;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const view = expanded
+    ? { ops: side.ops, clippedHead: false, clippedTail: false }
+    : windowSlice(side);
+  return (
+    <span
+      className={`path-diff${expanded ? " is-open" : ""}`}
+      title={expanded ? undefined : full}
+      onClick={onToggle}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onToggle();
+        }
+      }}
+    >
+      {view.clippedHead ? <span className="path-diff-cut">…</span> : null}
+      {view.ops.map((op, index) => (
+        <span key={index} className={`path-diff-${op.type}`}>
+          {op.text}
+        </span>
+      ))}
+      {view.clippedTail ? <span className="path-diff-cut">…</span> : null}
+    </span>
+  );
+}
+
+/** 一行动作的两列 diff：共享一次 LCS，左删右插。 */
+function PathDiffRow({ source, target }: { source: string; target: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const toggle = useCallback(() => setExpanded((value) => !value), []);
+  const ops = useMemo(() => diffChars(source, target), [source, target]);
+  const left = useMemo(() => projectSide(ops, "left"), [ops]);
+  const right = useMemo(() => projectSide(ops, "right"), [ops]);
+  return (
+    <>
+      <td className={`mono${expanded ? "" : " ellip"}`}>
+        <DiffCell side={left} full={source} expanded={expanded} onToggle={toggle} />
+      </td>
+      <td className={`mono${expanded ? "" : " ellip"}`}>
+        {target ? (
+          <DiffCell side={right} full={target} expanded={expanded} onToggle={toggle} />
+        ) : (
+          "—"
+        )}
+      </td>
+    </>
+  );
+}
+
 export function PlanInspector({
   plan,
   busy,
@@ -91,6 +311,10 @@ export function PlanInspector({
   onSubmit,
   onNotice,
   error,
+  task = null,
+  aborting = false,
+  onAbort,
+  abortNote,
 }: Props) {
   const t = useT();
   const [tab, setTab] = useState<Tab>("actions");
@@ -334,12 +558,10 @@ export function PlanInspector({
                           {t(OP_LABEL[action.op_type] ?? action.op_type)}
                         </span>
                       </td>
-                      <td className="mono ellip" title={action.source_path}>
-                        {relativeTo(action.source_path, root)}
-                      </td>
-                      <td className="mono ellip" title={action.target_path ?? ""}>
-                        {action.target_path ? relativeTo(action.target_path, root) : "—"}
-                      </td>
+                      <PathDiffRow
+                        source={relativeTo(action.source_path, root)}
+                        target={action.target_path ? relativeTo(action.target_path, root) : ""}
+                      />
                     </tr>
                   ))}
                 </tbody>
@@ -471,8 +693,20 @@ export function PlanInspector({
 
         {error ? <p className="hint-inline err modal-error">{error}</p> : null}
 
+        {task ? (
+          <div className="modal-progress">
+            <TaskProgressBar
+              task={task}
+              onAbort={onAbort}
+              aborting={aborting}
+              note={abortNote}
+              compact
+            />
+          </div>
+        ) : null}
+
         <footer className="modal-foot">
-          {planStep ? <span className="hint-inline ellip">{planStep}</span> : null}
+          {!task && planStep ? <span className="hint-inline ellip">{planStep}</span> : null}
           <label className="toggle">
             <input
               type="checkbox"

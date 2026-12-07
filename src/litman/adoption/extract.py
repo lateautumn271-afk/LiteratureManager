@@ -58,6 +58,10 @@ _FILENAME_DOI_RE = re.compile(r"(10\.\d{4,9})(?:__|_|%2[Ff])([^/\\\s]+)")
 
 _YEAR_TOKEN_RE = re.compile(r"^(?:18|19|20|21)\d{2}$")
 _SPACED_SEPARATOR_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
+#: ``Zhang_-_2020_-_Title`` — dashes whose surrounding spaces became ``_``.
+#: Only used as a *retry* when the normal parse finds nothing, so it can never
+#: change how a well-formed name is read.
+_UNDERSCORE_SEPARATOR_RE = re.compile(r"[_\s]+[-\u2013\u2014][_\s]+")
 _PAREN_YEAR_RE = re.compile(
     r"^(?P<author>.+?)\s*\((?P<year>(?:18|19|20|21)\d{2})\)\s*(?P<title>.+)$")
 
@@ -157,6 +161,32 @@ _NOT_A_NAME_RE = re.compile(r"[\d_\[\]/\\]")
 _IDENTIFIER_RE = re.compile(r"(?:https?://|\b10\.\d{4,9}\b|^\s*doi\s*:|\barxiv\s*:)",
                             re.IGNORECASE)
 
+#: Imprints that end up in the PDF ``Author`` field. ``Elsevier`` is not a
+#: person, and treating it as one would make every file it touched look like a
+#: metadata mismatch — a false positive that refuses to organise a perfectly good
+#: PDF. Matched on the whole field so a real author called ``Wiley`` (there are)
+#: only loses when the field holds nothing else.
+_PUBLISHER_RE = re.compile(
+    r"^(?:elsevier|springer(?:[- ]verlag)?|wiley(?:[- ]blackwell)?|john wiley & sons"
+    r"|taylor\s*&\s*francis|crc press|ieee|acm|mdpi|frontiers|plos"
+    r"|public library of science|bmj|sage(?: publications)?|nature publishing group"
+    r"|cambridge university press|oxford university press|harvard university press"
+    r"|mit press|princeton university press|american chemical society"
+    r"|royal society of chemistry|annual reviews|aaas|american physical society"
+    r"|cell press|academic press|karger|thieme|de gruyter|brill|emerald"
+    r"|microsoft|adobe|latex|word|unknown|anonymous|author|copyright)\b",
+    re.IGNORECASE)
+
+
+def _looks_like_publisher(candidate: str) -> bool:
+    """Is this field a company rather than a person?"""
+    text = re.sub(r"\s+", " ", str(candidate or "")).strip(" .,;:")
+    if not text:
+        return False
+    if "&" in text:
+        return True
+    return bool(_PUBLISHER_RE.match(text))
+
 
 def _is_doi_like_stem(text: str) -> bool:
     return bool(_DOI_LIKE_STEM_RE.match(str(text or "").strip()))
@@ -225,7 +255,29 @@ def parse_filename_identity(stem: str) -> dict:
     pieces stay ``None`` — in particular a ``Year - Title`` name yields no
     author, because there is no author to read (ADR-0002).
     """
+    result = _parse_identity_once(str(stem or ""))
+    if result["matched"]:
+        return result
     text = str(stem or "").strip()
+    if not text or _is_doi_like_stem(text):
+        return result
+    # Wave 12: a name whose separators were flattened to underscores
+    # (``Zhang_-_2020_-_Title.pdf``) parses to nothing, which made the
+    # conservative planner treat an already-correct file as unstructured and
+    # rename it. Retrying with the dashes spaced is additive — it only runs when
+    # the normal parse produced nothing at all — and it is what lets the
+    # un-rename rule cover ``_`` for `` ``, as the brief requires.
+    softened = _UNDERSCORE_SEPARATOR_RE.sub(" - ", text)
+    if softened != text:
+        retry = _parse_identity_once(softened)
+        if retry["matched"]:
+            return retry
+    return result
+
+
+def _parse_identity_once(text: str) -> dict:
+    """One parse attempt; :func:`parse_filename_identity` may retry it."""
+    text = str(text or "").strip()
     result = {"first_author_family": None, "year": None, "title": None, "matched": False}
     if not text:
         return result
@@ -446,6 +498,9 @@ class Identity:
         }
         if not self.doi:
             payload["adopt_doi_pending"] = True
+        if self.evidence.get("metadata_mismatch"):
+            payload["adopt_metadata_mismatch"] = True
+            payload["adopt_metadata_mismatch_detail"] = self.evidence["metadata_mismatch"]
         return payload
 
 
@@ -468,6 +523,44 @@ def doi_from_front_text(text: str) -> str | None:
         if candidate:
             return candidate
     return None
+
+
+def _filename_conflict(parsed: dict, probe: PdfProbe):
+    """Does the PDF describe a different paper than its own file name?
+
+    Stage A of the DOI guard, offline half. A file called
+    ``Ganel - 2017 - SVScore.pdf`` whose embedded metadata says
+    ``OPAL: a machine learning approach`` is either the wrong PDF or a PDF that
+    inherited somebody else's metadata — both are worth flagging before any
+    bibliography is attached to it.
+
+    Deliberately narrow, because embedded metadata is *usually* junk:
+
+    * the file name must parse as ``Author - Year - Title`` (nothing to compare
+      otherwise);
+    * the embedded title must be substantive (≥ 3 significant words) and must not
+      look like an identifier or a file name — ``Microsoft Word - draft.doc`` is
+      not a title;
+    * the embedded author only votes if it looks like a person's name at all;
+      publishers put ``Elsevier`` there, and an unusable author means *unknown*,
+      not *mismatched*.
+    """
+    from ..archive import metadata_guard
+
+    if not parsed.get("matched") or not parsed.get("title"):
+        return None
+    title = clean_title(probe.metadata.get("title"))
+    if not title or _IDENTIFIER_RE.search(title):
+        return None
+    if len(metadata_guard.title_tokens(title)) < metadata_guard.MIN_TITLE_WORDS:
+        return None
+    author = clean_title(probe.metadata.get("author"))
+    if author and (not _looks_like_author(author) or _looks_like_publisher(author)):
+        author = None
+    return metadata_guard.check(
+        metadata_guard.Record(author=parsed.get("first_author_family"),
+                              year=parsed.get("year"), title=parsed.get("title")),
+        metadata_guard.Record(author=author, year=None, title=title))
 
 
 def identify(path: Path | str, probe: PdfProbe | None = None) -> Identity:
@@ -509,6 +602,9 @@ def identify(path: Path | str, probe: PdfProbe | None = None) -> Identity:
         method = source or "adopt_stem"
 
     evidence["doi_source"] = source
+    conflict = _filename_conflict(parsed, probe)
+    if conflict is not None and conflict.mismatch:
+        evidence["metadata_mismatch"] = conflict.detail()
     return Identity(doi=doi, title=title, first_author_family=author, year=year,
                     method=method, evidence=evidence)
 

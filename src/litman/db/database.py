@@ -934,22 +934,40 @@ class Database:
     def prepare_file_operation(self, action: str, library_id: str, target_path: str,
                                *, source_sha256: str | None = None,
                                expected_sha256: str | None = None) -> str:
-        op_id = uuid.uuid4().hex
-        stamp = _now()
-        with self.tx():
-            self._conn.execute(
-                "INSERT INTO file_operations (op_id, action, library_id, target_path,"
-                " source_sha256, expected_sha256, status, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?)",
-                (op_id, action, library_id, str(target_path), source_sha256,
-                 expected_sha256, stamp, stamp))
-        return op_id
+        return self.prepare_file_operations([{
+            "action": action, "library_id": library_id, "target_path": target_path,
+            "source_sha256": source_sha256, "expected_sha256": expected_sha256}])[0]
 
-    def commit_file_operation(self, op_id: str, *, status: str = "COMMITTED") -> dict:
+    def prepare_file_operations(self, specs: list) -> list:
+        """Write a batch of ``PREPARED`` audit rows in one transaction.
+
+        The rows must exist *before* the disk is touched: a crash between the
+        write and the commit leaves a ``PREPARED`` row that
+        :meth:`find_incomplete_operations` reports. Batching them costs nothing
+        in safety (they are still all written before the first move) and saves
+        one fsync per action.
+        """
+        stamp = _now()
+        op_ids = []
+        with self.tx():
+            for spec in specs:
+                op_id = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO file_operations (op_id, action, library_id, target_path,"
+                    " source_sha256, expected_sha256, status, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 'PREPARED', ?, ?)",
+                    (op_id, spec["action"], spec["library_id"], str(spec["target_path"]),
+                     spec.get("source_sha256"), spec.get("expected_sha256"), stamp, stamp))
+                op_ids.append(op_id)
+        return op_ids
+
+    def commit_file_operation(self, op_id: str, *, status: str = "COMMITTED", conn=None) -> dict:
         if status not in ("COMMITTED", "ABORTED", "NEEDS_RECONCILIATION"):
             raise DatabaseError("E_OP_STATUS", status)
-        with self.tx():
-            cursor = self._conn.execute(
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            cursor = active.execute(
                 "UPDATE file_operations SET status = ?, updated_at = ? WHERE op_id = ?",
                 (status, _now(), op_id))
             if cursor.rowcount != 1:
@@ -1284,6 +1302,29 @@ class Database:
         sql += " ORDER BY wf.id"
         return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
 
+    def list_library_files(self, library_id: str) -> list:
+        """Every file of one library with its work's bibliography, in **one** query.
+
+        ``plan_organize()`` used to call ``get_work_by_doi()`` once per candidate;
+        on a 15k library that is 15k round-trips through ``sqlite3`` (and 15k
+        ``json.loads`` of the same ``bib_json``). The join below answers the whole
+        question at once, and it is driven by ``files`` so a file with no work
+        link still comes back (with ``NULL`` bibliography) instead of vanishing.
+
+        One row per file: when a file is linked to more than one work the primary
+        link wins (``ORDER BY wf.is_primary DESC``) and the rest are dropped by
+        ``setdefault`` in the caller's dict — the plan only ever needs one name.
+        """
+        rows = self._conn.execute(
+            "SELECT f.rel_path, f.size_bytes, f.mtime_ns, f.sha256, f.tech_state,"
+            " wf.work_id, w.doi, w.title, w.first_author_family, w.kind, w.bib_json"
+            " FROM files f"
+            " LEFT JOIN work_files wf ON wf.file_id = f.id AND wf.library_id = f.library_id"
+            " LEFT JOIN works w ON w.id = wf.work_id"
+            " WHERE f.library_id = ?"
+            " ORDER BY f.rel_path, wf.is_primary DESC, wf.id", (library_id,)).fetchall()
+        return [dict(row) for row in rows]
+
     def find_verified_work_in_other_libraries(self, doi: str, exclude_library_id: str) -> list:
         normalised = (doi or "").strip().lower()
         rows = self._conn.execute(
@@ -1292,28 +1333,38 @@ class Database:
             " WHERE w.doi = ? AND wf.library_id != ?", (normalised, exclude_library_id)).fetchall()
         return [dict(row) for row in rows]
 
-    def move_file_record(self, library_id: str, old_rel: str, new_rel: str) -> bool:
-        """Keep files.rel_path in step with a completed on-disk move."""
+    def move_file_record(self, library_id: str, old_rel: str, new_rel: str, *,
+                         conn=None) -> bool:
+        """Keep files.rel_path in step with a completed on-disk move.
+
+        ``conn`` lets ``apply_plan`` fold the rel_path updates of a whole batch
+        into one transaction: on exFAT every ``COMMIT`` is an fsync, and 1,248
+        moves used to cost 3,700+ of them.
+        """
         if old_rel == new_rel:
             return False
-        with self.tx():
-            row = self._conn.execute(
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            row = active.execute(
                 "SELECT id FROM files WHERE library_id = ? AND rel_path = ?",
                 (library_id, old_rel)).fetchone()
             if row is None:
                 return False
-            self._conn.execute("UPDATE files SET rel_path = ? WHERE id = ?", (new_rel, row["id"]))
+            active.execute("UPDATE files SET rel_path = ? WHERE id = ?", (new_rel, row["id"]))
         return True
 
-    def delete_file_record(self, library_id: str, rel_path: str) -> None:
-        with self.tx():
-            row = self._conn.execute(
+    def delete_file_record(self, library_id: str, rel_path: str, *, conn=None) -> None:
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            row = active.execute(
                 "SELECT id FROM files WHERE library_id = ? AND rel_path = ?",
                 (library_id, rel_path)).fetchone()
             if row is None:
                 return
-            self._conn.execute("DELETE FROM work_files WHERE file_id = ?", (row["id"],))
-            self._conn.execute("DELETE FROM files WHERE id = ?", (row["id"],))
+            active.execute("DELETE FROM work_files WHERE file_id = ?", (row["id"],))
+            active.execute("DELETE FROM files WHERE id = ?", (row["id"],))
 
 
 def _merge_bib(existing_json, year, incoming: dict) -> str:

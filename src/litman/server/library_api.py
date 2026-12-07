@@ -42,6 +42,7 @@ from ..archive import planner as planner_mod
 from ..db import DatabaseError
 from ..portable import init_portable_root
 from . import db_access
+from .task_runner import TASKS, TaskCancelled
 
 LIBRARY_ID_RE = re.compile(r"^[a-z][a-z0-9._-]{0,39}$")
 PLAN_KINDS = ("dedup", "organize")
@@ -769,18 +770,21 @@ async def _open_dir(request: web.Request) -> web.Response:
     return _json(body, status)
 
 
-def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool) -> tuple:
-    """Sync body of :func:`_plan` — planning walks the disk, so never on the loop."""
+def _plan_with(database, root_key: Path, library_id: str, kind: str, recursive: bool,
+               strict_rename: bool = False, on_progress=None, cancel_event=None) -> tuple:
+    """Planning body shared by the sync endpoint and the background task."""
     try:
-        with db_access.short_db(root_key) as database:
-            library = database.get_library(library_id)
-            if library is None:
-                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
-                             "detail": library_id}
-            if kind == "dedup":
-                plan = plan_dedup(database, library_id)
-            else:
-                plan = plan_organize(database, library_id, recursive=recursive)
+        library = database.get_library(library_id)
+        if library is None:
+            return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                         "detail": library_id}
+        if kind == "dedup":
+            plan = plan_dedup(database, library_id, on_progress=on_progress,
+                              cancel_event=cancel_event)
+        else:
+            plan = plan_organize(database, library_id, recursive=recursive,
+                                 strict_rename=strict_rename,
+                                 on_progress=on_progress, cancel_event=cancel_event)
     except DatabaseError as exc:
         return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
                                  "busy": exc.code == "E_DB_LOCKED"}
@@ -806,22 +810,44 @@ def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool) -
         "review_required": plan.get("review_required", []),
         "actions": plan.get("actions", []),
         "recursive": bool(plan.get("recursive")),
+        "strict_rename": bool(strict_rename),
     }
 
 
-async def _plan(request: web.Request) -> web.Response:
-    payload = await _read_json(request)
-    kind = str(payload.get("kind") or "").strip().casefold()
-    if kind not in PLAN_KINDS:
-        return _json({"ok": False, "error": "E_PLAN_KIND", "detail": kind}, 400)
-    status, body = await asyncio.to_thread(
-        _plan_payload, request.app[ROOT], request.match_info["lib_id"], kind,
-        bool(payload.get("recursive", False)))
-    return _json(body, status)
+def _plan_payload(root_key: Path, library_id: str, kind: str, recursive: bool,
+                  strict_rename: bool = False, on_progress=None,
+                  cancel_event=None) -> tuple:
+    """Sync body of :func:`_plan` — planning walks the disk, so never on the loop."""
+    try:
+        with db_access.short_db(root_key) as database:
+            return _plan_with(database, root_key, library_id, kind, recursive,
+                              strict_rename, on_progress, cancel_event)
+    except DatabaseError as exc:
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
 
 
-def _apply_payload(root_key: Path, library_id: str, plan_sha: str, summary: str) -> tuple:
-    """Sync body of :func:`_apply` — moves files, so it must not block the loop."""
+def _plan_task(root_key: Path, library_id: str, kind: str, recursive: bool,
+               strict_rename: bool, emit, cancel) -> dict:
+    """Worker body for ``/plan/start``: owns the database, streams, can be stopped."""
+    db_access.set_maintenance_busy(True)
+    try:
+        with db_access.owned_db(root_key) as database:
+            status, body = _plan_with(database, root_key, library_id, kind, recursive,
+                                      strict_rename,
+                                      on_progress=emit, cancel_event=cancel)
+    finally:
+        db_access.set_maintenance_busy(False)
+    if status == 200:
+        return body
+    if body.get("error") == "E_PLAN_CANCELLED":
+        raise TaskCancelled(body.get("detail") or "cancelled")
+    raise PlanError(body.get("error") or "E_PLAN_FAILED", body.get("detail") or "")
+
+
+def _apply_with(database, root_key: Path, library_id: str, plan_sha: str, summary: str,
+                on_progress=None, cancel_event=None) -> tuple:
+    """Executing body shared by the sync endpoint and the background task."""
     paths = init_portable_root(root_key)
     plan_path = paths.temp / "ui_plans" / ("%s.json" % plan_sha[:16])
     if not plan_path.is_file():
@@ -838,12 +864,12 @@ def _apply_payload(root_key: Path, library_id: str, plan_sha: str, summary: str)
         return 400, {"ok": False, "error": "E_PLAN_DIGEST"}
 
     try:
-        with db_access.short_db(root_key) as database:
-            if database.get_library(library_id) is None:
-                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
-                             "detail": library_id}
-            approval = database.record_plan_approval(plan_sha, library_id, summary)
-            result = apply_plan(database, plan, approval["approval_id"])
+        if database.get_library(library_id) is None:
+            return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                         "detail": library_id}
+        approval = database.record_plan_approval(plan_sha, library_id, summary)
+        result = apply_plan(database, plan, approval["approval_id"],
+                            on_progress=on_progress, cancel_event=cancel_event)
     except DatabaseError as exc:
         return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
                                  "busy": exc.code == "E_DB_LOCKED"}
@@ -861,23 +887,128 @@ def _apply_payload(root_key: Path, library_id: str, plan_sha: str, summary: str)
                  "expires_at": approval["expires_at"],
                  "plan_sha256": plan_sha, "kind": plan.get("kind"),
                  "applied": result["executed"], "count": result["count"],
+                 "total": result.get("total", len(plan.get("actions", []))),
+                 "cancelled": bool(result.get("cancelled")),
+                 "remaining": int(result.get("remaining", 0)),
+                 "reconcile": result.get("reconcile", []),
                  "summary": plan.get("summary", {})}
 
 
-async def _apply(request: web.Request) -> web.Response:
-    payload = await _read_json(request)
+def _apply_payload(root_key: Path, library_id: str, plan_sha: str, summary: str,
+                   on_progress=None, cancel_event=None) -> tuple:
+    """Sync body of :func:`_apply` — moves files, so it must not block the loop."""
+    try:
+        with db_access.short_db(root_key) as database:
+            return _apply_with(database, root_key, library_id, plan_sha, summary,
+                               on_progress, cancel_event)
+    except DatabaseError as exc:
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+
+
+def _apply_task(root_key: Path, library_id: str, plan_sha: str, summary: str,
+                emit, cancel) -> dict:
+    """Worker body for ``/apply/start``; a mid-run cancel returns normally."""
+    db_access.set_maintenance_busy(True)
+    try:
+        with db_access.owned_db(root_key) as database:
+            status, body = _apply_with(database, root_key, library_id, plan_sha, summary,
+                                       on_progress=emit, cancel_event=cancel)
+    finally:
+        db_access.set_maintenance_busy(False)
+    if status == 200:
+        return body
+    raise PlanError(body.get("error") or "E_APPLY_FAILED", body.get("detail") or "")
+
+
+def _read_plan_request(payload: dict) -> tuple:
     plan_sha = str(payload.get("plan_sha256") or "").strip().lower()
     summary = str(payload.get("confirm_summary") or "").strip()
     if len(plan_sha) != 64 or any(ch not in "0123456789abcdef" for ch in plan_sha):
-        return _json({"ok": False, "error": "E_PLAN_DIGEST"}, 400)
+        return None, None, {"ok": False, "error": "E_PLAN_DIGEST"}
     # ADR-0003: a blank summary means nobody looked at the plan.
     if not summary:
-        return _json({"ok": False, "error": "E_APPROVAL_REQUIRED",
-                      "detail": "confirm_summary must describe what the operator approved"}, 400)
+        return None, None, {"ok": False, "error": "E_APPROVAL_REQUIRED",
+                            "detail": "confirm_summary must describe what the operator approved"}
+    return plan_sha, summary, None
 
+
+def _task_conflict(runner) -> web.Response | None:
+    """One database-owning job at a time, whichever kind it is."""
+    busy = (runner.busy(kind="plan") or runner.busy(kind="apply")
+            or runner.busy(kind="adopt") or db_access.any_batch_busy())
+    if busy:
+        return _json({"ok": False, "error": "E_TASK_BUSY",
+                      "detail": "another long job already owns the database",
+                      "task": busy}, 409)
+    return None
+
+
+async def _plan(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    kind = str(payload.get("kind") or "").strip().casefold()
+    if kind not in PLAN_KINDS:
+        return _json({"ok": False, "error": "E_PLAN_KIND", "detail": kind}, 400)
+    status, body = await asyncio.to_thread(
+        _plan_payload, request.app[ROOT], request.match_info["lib_id"], kind,
+        bool(payload.get("recursive", False)), bool(payload.get("strict_rename", False)))
+    return _json(body, status)
+
+
+async def _plan_start(request: web.Request) -> web.Response:
+    """202 + a task id. Same plan, same digest, but nobody holds a request open."""
+    library_id = request.match_info["lib_id"]
+    payload = await _read_json(request)
+    kind = str(payload.get("kind") or "").strip().casefold()
+    if kind not in PLAN_KINDS:
+        return _json({"ok": False, "error": "E_PLAN_KIND", "detail": kind}, 400)
+    runner = request.app[TASKS]
+    conflict = _task_conflict(runner)
+    if conflict is not None:
+        return conflict
+    root_key: Path = request.app[ROOT]
+    try:
+        known = await asyncio.to_thread(_library_exists, root_key, library_id)
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    if not known:
+        return _json({"ok": False, "error": "E_LIBRARY_MISSING", "detail": library_id}, 404)
+    recursive = bool(payload.get("recursive", False))
+    strict_rename = bool(payload.get("strict_rename", False))
+    snapshot = runner.start(
+        "plan",
+        lambda emit, cancel: _plan_task(root_key, library_id, kind, recursive,
+                                        strict_rename, emit, cancel),
+        library_id=library_id, message="plan:%s" % kind)
+    return _json({"ok": True, "task_id": snapshot["task_id"], "task": snapshot}, 202)
+
+
+async def _apply(request: web.Request) -> web.Response:
+    plan_sha, summary, error = _read_plan_request(await _read_json(request))
+    if error is not None:
+        return _json(error, 400)
     status, body = await asyncio.to_thread(
         _apply_payload, request.app[ROOT], request.match_info["lib_id"], plan_sha, summary)
     return _json(body, status)
+
+
+async def _apply_start(request: web.Request) -> web.Response:
+    """202 + a task id; the approval is still consumed exactly once, inside."""
+    library_id = request.match_info["lib_id"]
+    plan_sha, summary, error = _read_plan_request(await _read_json(request))
+    if error is not None:
+        return _json(error, 400)
+    runner = request.app[TASKS]
+    conflict = _task_conflict(runner)
+    if conflict is not None:
+        return conflict
+    root_key: Path = request.app[ROOT]
+    snapshot = runner.start(
+        "apply",
+        lambda emit, cancel: _apply_task(root_key, library_id, plan_sha, summary, emit, cancel),
+        library_id=library_id, message="apply")
+    return _json({"ok": True, "task_id": snapshot["task_id"], "task": snapshot,
+                  "plan_sha256": plan_sha}, 202)
 
 
 def _plan_open_payload(root_key: Path, name: str, opener: Callable[[str], None]) -> tuple:
@@ -918,6 +1049,43 @@ async def _plan_open(request: web.Request) -> web.Response:
     return _json(body, status)
 
 
+def _parse_stamp(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _with_derived_progress(state: dict) -> dict:
+    """Add the four fields every progress bar needs, in one place.
+
+    The adopt panel used to receive raw counters (``processed`` / ``total``) and
+    had to invent a percentage, an elapsed time and an ETA on the client — which
+    is why it could show ``0/0`` while walking 15,000 files. The numbers are the
+    same; they are just derived where the data is.
+    """
+    total = int(state.get("total") or 0)
+    done = int(state.get("processed") or 0)
+    state["done"] = done
+    state["total"] = total
+    state["percent"] = int(round(min(done, total) * 100.0 / total)) if total else None
+    started = _parse_stamp(state.get("started_at"))
+    finished = _parse_stamp(state.get("finished_at"))
+    elapsed_ms = 0
+    if started is not None:
+        elapsed_ms = int(((finished or datetime.now(timezone.utc)) - started)
+                         .total_seconds() * 1000)
+    state["elapsed_ms"] = max(0, elapsed_ms)
+    eta_ms = None
+    if state.get("running") and total and done and total > done:
+        eta_ms = int(state["elapsed_ms"] * (total - done) / done)
+    state["eta_ms"] = eta_ms
+    state["current_item"] = state.get("current_item")
+    return state
+
+
 class AdoptManager:
     """One background adopt job per desktop app, all state in memory.
 
@@ -941,7 +1109,8 @@ class AdoptManager:
 
     def snapshot(self) -> dict:
         with self._lock:
-            return dict(self._state)
+            state = dict(self._state)
+        return _with_derived_progress(state)
 
     def busy(self) -> bool:
         thread = self._thread
@@ -1168,7 +1337,11 @@ def add_routes(app: web.Application, portable_root: Path | str, *,
     router.add_post("/api/libraries/{lib_id}/open-file", _open_file)
     router.add_post("/api/libraries/{lib_id}/open-dir", _open_dir)
     router.add_post("/api/libraries/{lib_id}/plan", _plan)
+    # Declared after the literal ``/plan`` route: aiohttp matches in order, and
+    # ``/plan/start`` is a longer path so the two can never shadow each other.
+    router.add_post("/api/libraries/{lib_id}/plan/start", _plan_start)
     router.add_post("/api/libraries/{lib_id}/apply", _apply)
+    router.add_post("/api/libraries/{lib_id}/apply/start", _apply_start)
 
 
 __all__ = ["add_routes", "default_opener"]

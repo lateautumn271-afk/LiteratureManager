@@ -36,6 +36,14 @@ _STAGE2_BUSY = threading.Event()
 # read-only handlers open a ``mode=ro`` connection instead of refusing.
 _ADOPT_BUSY = threading.Event()
 
+# V3.1 Wave 12: a plan or an apply now runs on a task thread and legitimately
+# owns the database for minutes (15k ``stat`` calls, then 1,248 fsyncs). Without
+# a flag every browse request would queue behind it on ``_OPEN_GUARD`` and the UI
+# would look frozen while its own progress bar kept ticking — the exact
+# contradiction the wave set out to remove. Same treatment as an adopt scan:
+# reads fall back to ``mode=ro``, writes refuse immediately with a reason.
+_MAINTENANCE_BUSY = threading.Event()
+
 
 def set_stage2_busy(flag: bool) -> None:
     """Called by :class:`PipelineManager` around its run; never by request handlers."""
@@ -63,7 +71,20 @@ def adopt_busy() -> bool:
 
 def any_batch_busy() -> bool:
     """True when some background batch currently owns (or is about to own) the lock."""
-    return _STAGE2_BUSY.is_set() or _ADOPT_BUSY.is_set()
+    return (_STAGE2_BUSY.is_set() or _ADOPT_BUSY.is_set()
+            or _MAINTENANCE_BUSY.is_set())
+
+
+def set_maintenance_busy(flag: bool) -> None:
+    """Called by the plan/apply task worker around its run; never by a handler."""
+    if flag:
+        _MAINTENANCE_BUSY.set()
+    else:
+        _MAINTENANCE_BUSY.clear()
+
+
+def maintenance_busy() -> bool:
+    return _MAINTENANCE_BUSY.is_set()
 
 
 def lock_path(portable_root: Path | str) -> Path:
@@ -96,6 +117,20 @@ def short_db(portable_root: Path | str):
         raise DatabaseError("E_DB_LOCKED", "stage-2 batch is running")
     if _ADOPT_BUSY.is_set():
         raise DatabaseError("E_DB_LOCKED", "adoption scan is running")
+    if _MAINTENANCE_BUSY.is_set():
+        raise DatabaseError("E_DB_LOCKED", "organise/apply is running")
+    with owned_db(portable_root) as database:
+        yield database
+
+
+@contextmanager
+def owned_db(portable_root: Path | str):
+    """The single connection a maintenance task owns for its whole run.
+
+    Identical to :func:`short_db` minus the busy checks — the task *is* the
+    reason those checks exist, so it must be able to open the database after it
+    has raised its own flag.
+    """
     with _OPEN_GUARD:
         # ``verify=False``: opening a connection must not run ``PRAGMA
         # quick_check`` on the request thread. On a 100 MB database that was
@@ -190,7 +225,7 @@ def short_readonly_db(portable_root: Path | str):
     """
     if _STAGE2_BUSY.is_set():
         raise DatabaseError("E_DB_LOCKED", "stage-2 batch is running")
-    if _ADOPT_BUSY.is_set():
+    if _ADOPT_BUSY.is_set() or _MAINTENANCE_BUSY.is_set():
         database = _ReadOnlyDatabase(portable_root)
         try:
             yield database

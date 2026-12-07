@@ -225,16 +225,31 @@ def replace_corrupted_pdf(db, candidate_pdf, target_work: WorkTarget, library_id
             "work_id": work_id, "file_id": file_id}
 
 
-def plan_dedup(db, library_id: str) -> dict:
+def plan_dedup(db, library_id: str, *, on_progress=None, cancel_event=None) -> dict:
     """Same library, same work, identical bytes, never the last/primary copy."""
     rows = db.list_work_files(library_id=library_id)
     by_work = {}
     for row in rows:
         by_work.setdefault(row["work_id"], []).append(row)
 
+    def report(done: int, total: int, current=None) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress({"phase": "dedup", "done": done, "total": total,
+                         "current_item": current})
+        except Exception:  # noqa: BLE001 - a UI callback must never break a plan
+            pass
+
     actions = []
     review = []
-    for work_id, links in sorted(by_work.items()):
+    groups = sorted(by_work.items())
+    report(0, len(groups))
+    for index, (work_id, links) in enumerate(groups, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise planner_mod.PlanError("E_PLAN_CANCELLED",
+                                        "cancelled after %d of %d" % (index - 1, len(groups)))
+        report(index, len(groups), str(work_id))
         by_sha = {}
         for link in links:
             by_sha.setdefault(link["sha256"], []).append(link)
@@ -270,8 +285,9 @@ def plan_dedup(db, library_id: str) -> dict:
     return plan
 
 
-def apply_plan(db, plan: dict, approval_id: str) -> dict:
-    return planner_mod.apply_plan(db, plan, approval_id)
+def apply_plan(db, plan: dict, approval_id: str, **kwargs) -> dict:
+    """Forward to the planner; ``on_progress``/``cancel_event`` ride along."""
+    return planner_mod.apply_plan(db, plan, approval_id, **kwargs)
 
 
 def import_manual_pdf(db, pdf_path, target_work: WorkTarget, library_id: str, *,

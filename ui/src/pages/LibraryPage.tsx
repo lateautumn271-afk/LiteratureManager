@@ -24,15 +24,20 @@ import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import { PlanInspector } from "../components/PlanInspector";
+import { TaskProgressBar, formatDuration } from "../components/TaskProgressBar";
+import { followTask } from "../tasks";
 import type {
   AdoptProbe,
   AdoptStatus,
+  ApplyResultPayload,
   LibraryBrowsePayload,
   LibraryEntry,
   LibraryWork,
   LibraryWorkFile,
   LibraryWorksPayload,
   PlanPayload,
+  TaskSnapshot,
+  TaskStartPayload,
 } from "../types";
 import { useT } from "../i18n";
 
@@ -115,6 +120,21 @@ function sha12(value: string): string {
   return value.slice(0, 12);
 }
 
+/** 入库阶段码 → 中文。``walk`` 是 Wave 12 新增的清点阶段，裸码看不出含义。 */
+const ADOPT_PHASE_LABEL: Record<string, string> = {
+  walk: "清点文件",
+  A: "扫描正文",
+  B1: "补齐书目",
+  B2: "反查 DOI",
+};
+
+function adoptPhaseLabel(
+  phase: string,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): string {
+  return t(ADOPT_PHASE_LABEL[phase] ?? phase);
+}
+
 function dirname(relPath: string): string {
   const index = relPath.lastIndexOf("/");
   return index < 0 ? "" : relPath.slice(0, index);
@@ -152,16 +172,30 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const regNameRef = useRef<HTMLInputElement | null>(null);
   const [regPath, setRegPath] = useState("");
   const [recursive, setRecursive] = useState(false);
+  // V3.1-W12：默认保守——只有"丢失结构"或"元数据冲突"的文件才改名。
+  const [strictRename, setStrictRename] = useState(false);
   const [plan, setPlan] = useState<PlanPayload | null>(null);
   const [planBusy, setPlanBusy] = useState(false);
   const [planStep, setPlanStep] = useState("");
+  // 生成计划与执行计划共用一条后台任务通道：同一时刻只有一个能持有数据库。
+  const [planTask, setPlanTask] = useState<TaskSnapshot | null>(null);
+  const [applyTask, setApplyTask] = useState<TaskSnapshot | null>(null);
+  const [aborting, setAborting] = useState(false);
+  const detachRef = useRef<(() => void) | null>(null);
   const [applyOpen, setApplyOpen] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   // V3.1-W9：执行失败的原因必须留在对话框里；成功则必须在维护卡里留一条
   // 不可忽视的绿条——顶栏提示 4 秒就淡出，用户往往正好错过。
   const [applyError, setApplyError] = useState("");
   const [applyResult, setApplyResult] = useState<
-    { kind: string; count: number; skippedUnchanged: number } | null
+    {
+      kind: string;
+      count: number;
+      skippedUnchanged: number;
+      total?: number;
+      cancelled?: boolean;
+      remaining?: number;
+    } | null
   >(null);
   const [mode, setMode] = useState<"works" | "browse">("works");
   const [browsePath, setBrowsePath] = useState("");
@@ -174,6 +208,40 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [adoptResolve, setAdoptResolve] = useState(false);
   const [adoptError, setAdoptError] = useState("");
   const { menu, openMenu, closeMenu } = useContextMenu();
+
+  // 组件卸载必须真的断开 SSE：否则服务端会为了一个已经消失的页面一直轮询。
+  useEffect(() => () => detachRef.current?.(), []);
+
+  /** 把「跟着这个任务」这件事收在一处：同一时刻只跟一条流。 */
+  const follow = useCallback((taskId: string, onSettled: (snapshot: TaskSnapshot | null) => void) => {
+    detachRef.current?.();
+    detachRef.current = followTask(taskId, {
+      onSnapshot: (snapshot) => {
+        if (snapshot.kind === "plan") setPlanTask(snapshot);
+        else setApplyTask(snapshot);
+      },
+      onSettled: (snapshot) => {
+        detachRef.current = null;
+        setAborting(false);
+        onSettled(snapshot);
+      },
+    });
+  }, []);
+
+  /** 中止：后端逐动作检查取消标志，已落盘的不回滚、未开始的不动。 */
+  const abortTask = useCallback(
+    async (taskId: string | undefined) => {
+      if (!taskId) return;
+      setAborting(true);
+      try {
+        await api.post(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {});
+      } catch (caught) {
+        setAborting(false);
+        onNotice(friendlyError(caught, t));
+      }
+    },
+    [onNotice, t],
+  );
 
   const loadLibraries = useCallback(async (select?: string) => {
     const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>("/api/libraries");
@@ -443,29 +511,57 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       // 新计划让上一次的完成横幅失效：它描述的是另一批动作。
       setApplyResult(null);
       setApplyError("");
-      try {
-        const payload = await api.post<PlanPayload>(
-          `/api/libraries/${encodeURIComponent(libId)}/plan`,
-          { kind, recursive },
-        );
+      setApplyTask(null);
+      setPlanTask(null);
+      setAborting(false);
+      const settle = (payload: PlanPayload | null, why?: string) => {
+        setPlanBusy(false);
+        setPlanStep("");
+        setPlanTask(null);
+        if (!payload) {
+          setPlan(null);
+          if (why) setError(why);
+          return;
+        }
         setPlan(payload);
         setApplyOpen(false);
         setConfirmed(false);
         const skipped = payload.summary.skipped_unchanged ?? 0;
-        onNotice(payload.summary.total
-          ? t("{kind} · {n} 项", { kind: t(KIND_LABEL[kind]), n: payload.summary.total })
-          : skipped > 0
-            ? t("全部 {n} 个文件已按规范归位，无需移动", { n: skipped })
-            : t("无动作"));
+        onNotice(
+          payload.summary.total
+            ? t("{kind} · {n} 项", { kind: t(KIND_LABEL[kind]), n: payload.summary.total })
+            : skipped > 0
+              ? t("全部 {n} 个文件已按规范归位，无需移动", { n: skipped })
+              : t("无动作"),
+        );
+      };
+      try {
+        // 走 /plan/start：规划要走完 15k 文件的目录树，同步接口会让页面
+        // 在几分钟里既看不到进度、也没法中止。
+        const start = await api.post<TaskStartPayload>(
+          `/api/libraries/${encodeURIComponent(libId)}/plan/start`,
+          { kind, recursive, strict_rename: strictRename },
+        );
+        setPlanTask(start.task);
+        follow(start.task.task_id, (snapshot) => {
+          if (!snapshot) return settle(null, t("生成计划失败"));
+          if (snapshot.state === "error") {
+            return settle(null, snapshot.message || t("生成计划失败"));
+          }
+          if (snapshot.state === "cancelled") {
+            setPlan(null);
+            setPlanBusy(false);
+            setPlanStep("");
+            onNotice(t("已中止生成计划"));
+            return;
+          }
+          settle((snapshot.result ?? null) as PlanPayload | null, t("生成计划失败"));
+        });
       } catch (caught) {
-        setPlan(null);
-        setError(caught instanceof Error ? caught.message : t("生成计划失败"));
-      } finally {
-        setPlanBusy(false);
-        setPlanStep("");
+        settle(null, friendlyError(caught, t));
       }
     },
-    [libId, recursive, onNotice],
+    [libId, recursive, strictRename, follow, onNotice, t],
   );
 
   const applyPlan = useCallback(async () => {
@@ -476,39 +572,76 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     }));
     setError("");
     setApplyError("");
+    setAborting(false);
+    const finishedKind = plan.kind;
+    const skippedUnchanged = plan.summary.skipped_unchanged ?? 0;
+    const expectedTotal = plan.summary.total;
     try {
+      // ADR-0003 的两个门槛（plan_sha256 + 非空 confirm_summary）原样保留：
+      // 异步化只改了"谁来等"，没有松掉任何一道人工闸门。
       const summary = t("{kind} · {n} 项 · {sha}", {
-      kind: t(KIND_LABEL[plan.kind] ?? plan.kind),
-      n: plan.summary.total,
-      sha: sha12(plan.plan_sha256),
-    });
-      const payload = await api.post<{ ok: boolean; count: number }>(
-        `/api/libraries/${encodeURIComponent(libId)}/apply`,
+        kind: t(KIND_LABEL[plan.kind] ?? plan.kind),
+        n: plan.summary.total,
+        sha: sha12(plan.plan_sha256),
+      });
+      const start = await api.post<TaskStartPayload>(
+        `/api/libraries/${encodeURIComponent(libId)}/apply/start`,
         { plan_sha256: plan.plan_sha256, confirm_summary: summary },
       );
-      const finishedKind = plan.kind;
-      const skippedUnchanged = plan.summary.skipped_unchanged ?? 0;
-      setPlan(null);
-      setApplyOpen(false);
-      setConfirmed(false);
-      // 关掉弹窗后，确认必须出现在用户视线正落在的地方：维护卡里的绿条。
-      setApplyResult({ kind: finishedKind, count: payload.count, skippedUnchanged });
-      onNotice(t("{kind}动作已完成 · 共执行 {n} 项", {
-        kind: t(KIND_LABEL[finishedKind] ?? finishedKind), n: payload.count,
-      }));
-      await loadWorks();
-      if (mode === "browse") await loadBrowse();
-      onChanged();
+      setApplyTask(start.task);
+      follow(start.task.task_id, (snapshot) => {
+        setBusy(false);
+        setPlanStep("");
+        if (!snapshot) {
+          setApplyTask(null);
+          setApplyError(t("执行失败：连接中断，请刷新后核对文件"));
+          return;
+        }
+        if (snapshot.state === "error") {
+          // 弹窗还开着，原因就显示在弹窗里（红条 + 进度条变红）。
+          setApplyError(friendlyError(new ApiError(snapshot.error ?? "E_APPLY_FAILED",
+            snapshot.message || t("执行失败"), 500), t));
+          return;
+        }
+        const result = (snapshot.result ?? null) as ApplyResultPayload | null;
+        const executed = result?.count ?? 0;
+        const total = result?.total ?? expectedTotal;
+        const remaining = result?.remaining ?? Math.max(0, total - executed);
+        // 无论完成还是中止，审批已经核销、磁盘与数据库已经对齐，弹窗都必须关掉：
+        // 那张动作表描述的是"计划时"的状态，再看下去只会误导。
+        setPlan(null);
+        setApplyOpen(false);
+        setConfirmed(false);
+        setApplyTask(null);
+        setApplyResult({
+          kind: finishedKind,
+          count: executed,
+          skippedUnchanged,
+          total,
+          cancelled: snapshot.state === "cancelled",
+          remaining,
+        });
+        onNotice(
+          snapshot.state === "cancelled"
+            ? t("已中止 · 已完成 {done} / {total} 项", { done: executed, total })
+            : t("{kind}动作已完成 · 共执行 {n} 项", {
+                kind: t(KIND_LABEL[finishedKind] ?? finishedKind), n: executed,
+              }),
+        );
+        void loadWorks();
+        if (mode === "browse") void loadBrowse();
+        onChanged();
+      });
     } catch (caught) {
       const message = friendlyError(caught, t);
-      // 弹窗还开着，原因就显示在弹窗里；页面上的错误条留给取消之后。
       setApplyError(message);
       setError(message);
-    } finally {
       setBusy(false);
       setPlanStep("");
     }
-  }, [plan, confirmed, libId, loadWorks, loadBrowse, mode, onChanged, onNotice]);
+  }, [
+    plan, confirmed, libId, follow, loadWorks, loadBrowse, mode, onChanged, onNotice, t,
+  ]);
 
   const rootPath =
     data?.library.root_path ||
@@ -517,10 +650,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     "";
 
   const adoptRunning = Boolean(adoptStatus?.running);
-  const adoptPercent =
-    adoptStatus && adoptStatus.total > 0
-      ? Math.min(100, Math.round((adoptStatus.processed / adoptStatus.total) * 100))
-      : 0;
+  // V3.1-W12：百分比、ETA、当前文件都由服务端派生。前端再算一次的结果必然
+  // 与进度条不一致，而 walk 阶段（total 尚为 0）前端只能算出 0%——就是那个
+  // 让人以为死机的「0/0」。
+  const adoptPercent = adoptStatus?.percent ?? null;
+  const adoptEta = adoptStatus?.eta_ms ?? null;
+  const adoptCurrent = adoptStatus?.current_item ?? "";
   const adoptReportName = adoptStatus?.report_path
     ? adoptStatus.report_path.split(/[\\/]/).pop() ?? adoptStatus.report_path
     : "";
@@ -863,7 +998,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               <>
                 <div className="toolbar adopt-stats">
                   <span className="badge accent">
-                    {t("阶段 {phase}", { phase: adoptStatus.phase })}
+                    {t("阶段 {phase}", { phase: adoptPhaseLabel(adoptStatus.phase, t) })}
                   </span>
                   <span className="badge mono">
                     {adoptStatus.processed}/{adoptStatus.total}
@@ -882,10 +1017,33 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                     </span>
                   ) : null}
                   {adoptStatus.cancelled ? <span className="badge warn">{t("已中止")}</span> : null}
+                  <span className="spacer" />
+                  {adoptRunning ? (
+                    <span className="hint-inline mono">
+                      {t("已用 {elapsed}", { elapsed: formatDuration(adoptStatus.elapsed_ms) })}
+                      {adoptEta !== null && adoptEta !== undefined
+                        ? ` · ${t("预计剩余 {eta}", { eta: formatDuration(adoptEta) })}`
+                        : ""}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="progress" title={`${adoptPercent}%`}>
-                  <div className="progress-fill" style={{ width: `${adoptPercent}%` }} />
+                {/* percent 为 null 时画不确定波纹条——它必须与「停在 0%」不同。 */}
+                <div
+                  className={`progress task-bar-track${adoptPercent === null && adoptRunning ? " is-indeterminate" : ""}`}
+                  title={adoptPercent === null ? t("计数中") : `${adoptPercent}%`}
+                >
+                  <div
+                    className="progress-fill"
+                    style={adoptPercent === null
+                      ? { width: "38%" }
+                      : { width: `${Math.max(0, Math.min(100, adoptPercent))}%` }}
+                  />
                 </div>
+                {adoptRunning && adoptCurrent ? (
+                  <p className="hint-inline mono ellip" title={adoptCurrent}>
+                    {adoptCurrent}
+                  </p>
+                ) : null}
                 {adoptStatus.error ? (
                   <p className="hint-inline err">{t("入库失败：{code}", { code: adoptStatus.error })}</p>
                 ) : null}
@@ -1125,16 +1283,56 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <ListChecks size={13} /> {t("整理计划")}
           </button>
         </div>
-        {planStep && !applyOpen ? <ActivityBar label={planStep} stepKey={planStep} /> : null}
+
+        {/* V3.1-W12 保守模式开关。默认不勾：已经在规范路径上的文件不该因为
+            一个连接符的差别被反复改名，那既产生无意义的 MOVE，也让 apply 的
+            1,248 次 fsync 白烧。勾上就退回 Wave 11 之前的严格模板重命名。 */}
+        <div className="toolbar plan-options">
+          <label
+            className="toggle"
+            title={t(
+              "默认只在文件丢失规范结构、或文件名与书目严重不符时才整理；勾选后按模板重命名所有已归位文件（会产生大量无意义的移动）",
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={strictRename}
+              disabled={!libId || planBusy}
+              onChange={(event) => setStrictRename(event.target.checked)}
+            />
+            {t("严格规范重命名已归位文件")}
+          </label>
+          <span className="hint-inline">
+            {strictRename
+              ? t("严格模式：已归位的文件也会按模板重命名")
+              : t("保守模式：只整理缺失结构或元数据冲突的文件")}
+          </span>
+        </div>
+
+        {planTask ? (
+          <TaskProgressBar
+            task={planTask}
+            aborting={aborting}
+            onAbort={() => void abortTask(planTask.task_id)}
+          />
+        ) : planStep && !applyOpen ? (
+          <ActivityBar label={planStep} stepKey={planStep} />
+        ) : null}
 
         {applyResult ? (
-          <div className="apply-done">
+          <div className={`apply-done${applyResult.cancelled ? " is-cancelled" : ""}`}>
             <span>
-              ✓{" "}
-              {t("{kind}动作已完成 · 共执行 {n} 项", {
-                kind: t(KIND_LABEL[applyResult.kind] ?? applyResult.kind),
-                n: applyResult.count,
-              })}
+              {applyResult.cancelled ? "⏹ " : "✓ "}
+              {applyResult.cancelled
+                ? t("已中止 · 已完成 {done} / {total} 项，剩余 {rest} 项未改动", {
+                    done: applyResult.count,
+                    total: applyResult.total ?? applyResult.count + (applyResult.remaining ?? 0),
+                    rest: applyResult.remaining ?? 0,
+                  })
+                : t("{kind}动作已完成 · 共执行 {n} 项", {
+                    kind: t(KIND_LABEL[applyResult.kind] ?? applyResult.kind),
+                    n: applyResult.count,
+                  })}
             </span>
             {applyResult.skippedUnchanged > 0 ? (
               <span className="badge ok">
@@ -1359,6 +1557,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               onSubmit={() => void applyPlan()}
               onNotice={onNotice}
               error={applyError}
+              task={applyTask}
+              aborting={aborting}
+              onAbort={() => void abortTask(applyTask?.task_id)}
             />,
             document.body,
           )

@@ -751,4 +751,41 @@ export const EN: Record<string, string> = {
   "效果预览": "Preview",
   "Zhang, 2024 · 生态学通报": "Zhang, 2024 · Ecology Letters",
   "高级设置": "Advanced",
+  /* ---------------------------------------------------- V3.1-W12 ---- */
+  "排队中": "Queued",
+  "启动中": "Starting",
+  "清点文件": "Listing files",
+  "分析": "Analysing",
+  "计算校验值": "Hashing",
+  "生成计划": "Building plan",
+  "查找重复": "Finding duplicates",
+  "执行动作": "Applying",
+  "移动文件": "Moving",
+  "替换文件": "Replacing",
+  "写入数据库": "Writing database",
+  "扫描正文": "Scanning text",
+  "补齐书目": "Enriching metadata",
+  "反查 DOI": "Resolving DOI",
+  "已完成": "Done",
+  "计数中": "counting",
+  "已用 {elapsed}": "{elapsed} elapsed",
+  "预计剩余 {eta}": "{eta} left",
+  "正在中止…": "Stopping…",
+  "安全中止：已完成的动作已落盘，未开始的保持不动":
+    "Safe stop: finished actions stay on disk, the rest are untouched",
+  "已中止生成计划": "Plan generation stopped",
+  "执行失败：连接中断，请刷新后核对文件":
+    "Apply failed: the connection dropped. Reload and verify the files.",
+  "已中止 · 已完成 {done} / {total} 项": "Stopped · {done} / {total} actions done",
+  "已中止 · 已完成 {done} / {total} 项，剩余 {rest} 项未改动":
+    "Stopped · {done} / {total} actions done, {rest} untouched",
+  "严格规范重命名已归位文件": "Strictly rename files already in place",
+  "默认只在文件丢失规范结构、或文件名与书目严重不符时才整理；勾选后按模板重命名所有已归位文件（会产生大量无意义的移动）":
+    "By default only files that lost their canonical structure, or whose name badly disagrees with their metadata, are reorganised. Tick this to rename every in-place file from the template (this produces many pointless moves).",
+  "严格模式：已归位的文件也会按模板重命名":
+    "Strict: in-place files are renamed from the template too",
+  "保守模式：只整理缺失结构或元数据冲突的文件":
+    "Conservative: only files missing their structure or with conflicting metadata",
+  "文件名与识别到的书目严重不符（疑似误抓参考文献 DOI）":
+    "Filename badly disagrees with the recognised bibliography (a reference DOI was probably captured by mistake)",
 };

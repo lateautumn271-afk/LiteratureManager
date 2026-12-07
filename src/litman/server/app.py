@@ -42,6 +42,7 @@ from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipel
 from .pty_manager import TerminalError, TerminalManager
 from .review_sources_api import add_routes as add_review_source_routes
 from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
+from .task_runner import TaskRunner, add_routes as add_task_routes
 from .themes import (
     ThemeError,
     ThemeRegistry,
@@ -339,6 +340,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
+    # Wave 12: the shared progress registry. Mounted after the library routes so
+    # ``/api/tasks/active`` cannot be shadowed by ``/api/tasks/{task_id}``.
+    add_task_routes(app, TaskRunner())
 
     def _sync_config(next_config: PortableConfig) -> None:
         """A settings save must reach the live managers, not just settings.json."""

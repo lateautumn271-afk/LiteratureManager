@@ -146,6 +146,16 @@ def _mark_bib(db, work_id: int, key: str, value) -> None:
                      (json.dumps(bib, ensure_ascii=False, sort_keys=True), stamp, work_id))
 
 
+def _mark_mismatch(db, work_id: int, verdict) -> None:
+    """Record a refused merge so the review/inspection pass can find it later.
+
+    The work keeps the title, first author and year it already had — the whole
+    point is that the incoming bibliography is not allowed to overwrite them.
+    """
+    _mark_bib(db, work_id, "adopt_metadata_mismatch", True)
+    _mark_bib(db, work_id, "adopt_metadata_mismatch_detail", verdict.detail())
+
+
 # --------------------------------------------------------------------------- #
 # B1 — bibliography completion for known DOIs
 # --------------------------------------------------------------------------- #
@@ -227,12 +237,18 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
                             cancel_event=None, on_progress: Callable | None = None,
                             polite_delay: float = 0.2, limit: int | None = None) -> dict:
     """Fill in missing bibliographic fields for works that already carry a DOI."""
+    from ..archive import metadata_guard
+
     client = client or UrllibJsonClient()
     rows = db._conn.execute(
-        "SELECT DISTINCT w.id, w.doi, w.title, w.first_author_family, w.kind, w.bib_json"
+        "SELECT w.id, w.doi, w.title, w.first_author_family, w.kind, w.bib_json,"
+        " (SELECT f.rel_path FROM work_files wf2 JOIN files f ON f.id = wf2.file_id"
+        "   WHERE wf2.work_id = w.id AND wf2.library_id = ?"
+        "   ORDER BY wf2.is_primary DESC, wf2.id LIMIT 1) AS rel_path"
         " FROM works w JOIN work_files wf ON wf.work_id = w.id"
-        " WHERE wf.library_id = ? AND w.doi IS NOT NULL ORDER BY w.id",
-        (library_id,)).fetchall()
+        " WHERE wf.library_id = ? AND w.doi IS NOT NULL"
+        " GROUP BY w.id ORDER BY w.id",
+        (library_id, library_id)).fetchall()
 
     pending = []
     for row in rows:
@@ -248,6 +264,7 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
 
     enriched = 0
     not_found = 0
+    mismatched = 0
     transient_errors = 0
     total = len(pending)
     for start in range(0, total, BATCH_SIZE):
@@ -298,6 +315,19 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
             authors = bib.get("authors") or []
             if authors:
                 family = extract_first_author_family(authors)
+            # Stage A of the DOI guard: the DOI may have been lifted out of a
+            # reference list, so OpenAlex is describing *another* paper. When the
+            # file's own name and the incoming record disagree about both the
+            # surname and the title, the merge is refused and the work is flagged
+            # instead of being silently re-labelled.
+            verdict = metadata_guard.check(
+                metadata_guard.from_filename(row["rel_path"] or ""),
+                metadata_guard.Record(author=family, year=item.get("publication_year"),
+                                      title=item.get("title")))
+            if verdict.mismatch:
+                _mark_mismatch(db, int(row["id"]), verdict)
+                mismatched += 1
+                continue
             bib["adopt_bib_enriched"] = True
             _merge_work(db, doi=key,
                         title=(item.get("title") or row["title"]),
@@ -309,14 +339,16 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
         if on_progress is not None:
             try:
                 on_progress({"phase": "B1", "enriched": enriched, "not_found": not_found,
-                             "total": total, "processed": min(start + BATCH_SIZE, total)})
+                             "mismatched": mismatched, "total": total,
+                             "processed": min(start + BATCH_SIZE, total),
+                             "current_item": (batch[-1]["title"] or batch[-1]["doi"])})
             except Exception:  # noqa: BLE001
                 pass
         if polite_delay and start + BATCH_SIZE < total:
             time.sleep(polite_delay)
 
     return {"enriched": enriched, "not_found": not_found, "total": total,
-            "transient_errors": transient_errors,
+            "mismatched": mismatched, "transient_errors": transient_errors,
             "asked": len(pending), "cancelled": bool(cancel_event and cancel_event.is_set())}
 
 
@@ -530,7 +562,8 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
             try:
                 on_progress({"phase": "B2", "resolved": resolved,
                              "unverified": unverified, "not_found": not_found,
-                             "total": total, "processed": index + 1})
+                             "total": total, "processed": index + 1,
+                             "current_item": title})
             except Exception:  # noqa: BLE001
                 pass
         if polite_delay and index + 1 < total:

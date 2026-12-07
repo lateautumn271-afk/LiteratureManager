@@ -337,6 +337,60 @@ export interface PlanPayload {
   review_required: PlanReviewItem[];
   actions: PlanAction[];
   recursive: boolean;
+  /** V3.1-W12：本次计划是否使用了 ``strict_rename``（保守模式的反面）。 */
+  strict_rename?: boolean;
+}
+
+/* ---------------------------------------------------------- V3.1-W12 ---- */
+
+/**
+ * `GET /api/tasks/{id}` —— 后台长任务的一张快照。字段与服务端一一对应。
+ *
+ * `percent` 为 `null` 表示"还数不清总数"（walk 阶段），UI 此时必须画不确定
+ * 波纹条而不是 0% 的死进度条；`eta_ms` 同样可能为 `null`。
+ */
+export interface TaskSnapshot {
+  task_id: string;
+  kind: string;
+  library_id: string | null;
+  state: "queued" | "running" | "done" | "cancelled" | "error";
+  phase: string;
+  done: number;
+  total: number;
+  percent: number | null;
+  current_item: string | null;
+  message: string;
+  elapsed_ms: number;
+  eta_ms: number | null;
+  cancellable: boolean;
+  cancelled: boolean;
+  result: unknown;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+  revision: number;
+}
+
+/** `POST .../plan/start` 与 `POST .../apply/start` 的 202 响应。 */
+export interface TaskStartPayload {
+  ok: boolean;
+  task_id: string;
+  task: TaskSnapshot;
+  plan_sha256?: string;
+}
+
+/** `apply/start` 成功后 `task.result` 的形状。 */
+export interface ApplyResultPayload {
+  ok: boolean;
+  approval_id: string;
+  expires_at?: string | null;
+  plan_sha256: string;
+  count: number;
+  total: number;
+  cancelled: boolean;
+  remaining: number;
+  reconcile: unknown[];
+  summary?: PlanSummary;
 }
 
 /** `POST /api/libraries/plans/open` —— 用系统默认程序打开计划 JSON。 */
@@ -381,6 +435,12 @@ export interface AdoptStatus {
   cancelled: boolean;
   started_at?: string | null;
   finished_at?: string | null;
+  /* V3.1-W12：由服务端派生的进度字段，前端不再自己算百分比。 */
+  done?: number;
+  percent?: number | null;
+  elapsed_ms?: number;
+  eta_ms?: number | null;
+  current_item?: string | null;
 }
 
 export interface JobEntry {

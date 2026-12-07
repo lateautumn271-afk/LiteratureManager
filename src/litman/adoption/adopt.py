@@ -30,6 +30,9 @@ BATCH_SIZE = 100
 MAX_REPORT_ITEMS = 50
 MAX_IO_WINDOW = 4
 
+#: How many directory entries may pass between two ``phase="walk"`` reports.
+WALK_REPORT_EVERY = 50
+
 SKIP_DIR_NAMES = frozenset({
     ".git", ".hg", ".svn", "__pycache__", "_imported", ".staging", ".trash",
     "_trash", ".tmp", "node_modules",
@@ -107,18 +110,38 @@ class _Totals:
 # --------------------------------------------------------------------------- #
 
 
-def _walk_library(root: Path, excluded: list[Path]) -> tuple[list[_Candidate], dict, int]:
+def _walk_library(root: Path, excluded: list[Path], *, on_progress=None,
+                  cancel_event=None) -> tuple[list[_Candidate], dict, int]:
     """Depth-first, symlink-free walk. Returns ``(pdfs, extension_counts, part)``.
 
     Hidden/internal directories and every *other* registered library root are
     pruned: a parent library must not re-index a child library's files, and
     ``.git``/``__pycache__``/``_imported`` are never literature.
+
+    Wave 12: reports ``phase="walk"`` every :data:`WALK_REPORT_EVERY` entries and
+    stops early when ``cancel_event`` is set. Before this the UI sat at ``0/0``
+    for the whole walk on a cold 15k library, which is indistinguishable from a
+    hang — and the walk is the phase that happens *before* there is a total.
     """
     found: list[_Candidate] = []
     ignored: dict = {}
     part_files = 0
     stack = [root]
+    scanned = 0
+
+    def note(path: Path) -> None:
+        nonlocal scanned
+        scanned += 1
+        if on_progress is not None and scanned % WALK_REPORT_EVERY == 0:
+            try:
+                on_progress({"phase": "walk", "done": scanned, "total": 0,
+                             "current_item": path.name})
+            except Exception:  # noqa: BLE001 - a UI callback must never break a scan
+                pass
+
     while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         current = stack.pop()
         try:
             with os.scandir(current) as iterator:
@@ -127,6 +150,7 @@ def _walk_library(root: Path, excluded: list[Path]) -> tuple[list[_Candidate], d
             continue
         for entry in entries:
             try:
+                note(Path(entry.path))
                 if entry.is_dir(follow_symlinks=False):
                     name = entry.name
                     if name.startswith(".") or name.casefold() in SKIP_DIR_NAMES:
@@ -305,6 +329,30 @@ def _update_work_basics(conn, work_id: int, identity, stamp: str) -> None:
         (identity.title, identity.first_author_family, stamp, work_id))
 
 
+def _record_mismatch(conn, work_id: int, identity, stamp: str) -> None:
+    """Keep a Stage-A refusal visible on the work itself, not only in the log.
+
+    ``_update_work_basics`` already fills blanks only, so a conflicting
+    bibliography could never overwrite a good identity. This adds the *reason* to
+    ``bib_json`` so the inspection pass and the review list can find the file
+    again instead of trusting a buried report.
+    """
+    detail = identity.evidence.get("metadata_mismatch")
+    if not detail:
+        return
+    row = conn.execute("SELECT bib_json FROM works WHERE id = ?", (work_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        bib = json.loads(row["bib_json"]) if row["bib_json"] else {}
+    except ValueError:
+        bib = {}
+    bib["adopt_metadata_mismatch"] = True
+    bib["adopt_metadata_mismatch_detail"] = detail
+    conn.execute("UPDATE works SET bib_json = ?, updated_at = ? WHERE id = ?",
+                 (json.dumps(bib, ensure_ascii=False, sort_keys=True), stamp, work_id))
+
+
 def _record_evidence(conn, work_id: int, identity, stamp: str) -> None:
     payload = dict(identity.evidence)
     payload.setdefault("adopt_method", identity.method)
@@ -355,12 +403,39 @@ def adopt_library(db, portable_root: Path | str, library_id: str,
 
     excluded = [Path(other["root_path"]) for other in db.list_libraries()
                 if other["id"] != library_id]
-    candidates, ignored_ext, part_files = _walk_library(root, excluded)
+
+    def publish_walk(payload: dict) -> None:
+        """The walk has no denominator yet, so it reports a scanned count."""
+        state["phase"] = payload.get("phase") or "walk"
+        state["scanned"] = int(payload.get("done") or 0)
+        if payload.get("current_item"):
+            state["current_item"] = payload["current_item"]
+        publish()
+
+    state["phase"] = "walk"
+    state["current_item"] = None
+    publish()
+    candidates, ignored_ext, part_files = _walk_library(
+        root, excluded, on_progress=publish_walk, cancel_event=cancel)
     totals.ignored_non_pdf = sum(ignored_ext.values()) - ignored_ext.get(".part", 0)
     totals.ignored_part_files = part_files
     totals.details["ignored_extensions"] = ignored_ext
     totals.total_pdfs = len(candidates)
+    state["phase"] = "A"
     state["total_pdfs"] = len(candidates)
+    if cancel.is_set():
+        # A cancelled walk is not a partial library: index nothing, say so.
+        state.update(running=False, processed=0, total=0, cancelled=True,
+                     duration_ms=int((time.monotonic() - clock) * 1000))
+        publish()
+        return {"ok": True, "library_id": library_id, "total_pdfs": len(candidates),
+                "processed": 0, "adopted": 0, "updated": 0, "skipped": 0, "with_doi": 0,
+                "without_doi": 0, "corrupt": 0, "single_page": 0, "image_scan": 0,
+                "duplicate_sha256_groups": 0, "ignored_non_pdf": totals.ignored_non_pdf,
+                "ignored_part_files": part_files, "ignored_extensions": ignored_ext,
+                "report_path": None, "cancelled": True, "dry_run": bool(options.dry_run),
+                "workers": options.worker_count(),
+                "duration_ms": state["duration_ms"], "files_touched": 0}
     publish()
 
     snapshot = _load_snapshot(db, library_id)
@@ -460,6 +535,7 @@ def adopt_library(db, portable_root: Path | str, library_id: str,
                                       status="LINKED", conn=conn)
                     links[file_id] = int(work_id)
                 _record_evidence(conn, work_id, identity, stamp)
+                _record_mismatch(conn, work_id, identity, stamp)
                 if identity.doi:
                     totals.with_doi += 1
                 else:
@@ -513,6 +589,7 @@ def adopt_library(db, portable_root: Path | str, library_id: str,
                 known_shas[candidate.rel_path] = probe.sha256
                 buffer.append(item)
                 state["processed"] = state.get("processed", 0) + 1
+                state["current_item"] = candidate.rel_path
             if len(buffer) >= BATCH_SIZE:
                 if options.dry_run:
                     buffer = []
@@ -638,6 +715,27 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
                       if key not in ("enriched", "resolved_dois")})
         emit()
 
+    def phase_b_progress(prefix: str):
+        """Carry the whole B counter through, not just its headline number.
+
+        Wave 12: the UI showed ``0/0`` for the entire enrich and DOI-resolution
+        phases because only ``enriched``/``resolved_dois`` were copied out of the
+        batch callback. ``total`` and ``processed`` are right there in the same
+        dict, so not showing them was a bug, not a limitation.
+        """
+        def forward(snapshot: dict) -> None:
+            state["phase"] = snapshot.get("phase") or prefix
+            for key in ("total", "processed", "current_item"):
+                if snapshot.get(key) is not None:
+                    state[key] = snapshot[key]
+            if prefix == "B1":
+                state["enriched"] = snapshot.get("enriched", state.get("enriched", 0))
+            else:
+                state["resolved_dois"] = snapshot.get("resolved",
+                                                      state.get("resolved_dois", 0))
+            emit()
+        return forward
+
     result: dict = {"ok": True, "library_id": library_id, "enrich_only": bool(enrich_only),
                     "files_touched": 0}
     if not enrich_only:
@@ -665,12 +763,13 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
 
     if enrich_bib:
         state["phase"] = "B1"
+        state.update(processed=0, total=0, current_item=None)
         emit()
         from .enrich import enrich_doi_bibliography
 
         enrichment = enrich_doi_bibliography(
             db, library_id, client=http_client, cancel_event=cancel,
-            on_progress=lambda s: (state.update(enriched=s.get("enriched", 0)), emit()),
+            on_progress=phase_b_progress("B1"),
             polite_delay=polite_delay)
         result["enriched"] = enrichment["enriched"]
         result["bib_not_found"] = enrichment["not_found"]
@@ -680,12 +779,13 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
 
     if resolve_doi and not cancel.is_set():
         state["phase"] = "B2"
+        state.update(processed=0, total=0, current_item=None)
         emit()
         from .enrich import resolve_missing_dois
 
         resolution = resolve_missing_dois(
             db, library_id, client=http_client, cancel_event=cancel,
-            on_progress=lambda s: (state.update(resolved_dois=s.get("resolved", 0)), emit()),
+            on_progress=phase_b_progress("B2"),
             polite_delay=polite_delay)
         result["resolved_dois"] = resolution["resolved"]
         result["doi_unverified"] = resolution["unverified"]

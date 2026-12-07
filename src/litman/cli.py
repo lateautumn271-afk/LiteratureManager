@@ -433,7 +433,8 @@ def cmd_plan(args) -> int:
         if args.kind == "dedup":
             plan = plan_dedup(db, args.library)
         else:
-            plan = plan_organize(db, args.library, recursive=args.recursive)
+            plan = plan_organize(db, args.library, recursive=args.recursive,
+                                 strict_rename=bool(getattr(args, "strict_rename", False)))
         write_plan(plan, args.output)
     except Exception as exc:  # noqa: BLE001
         return _fail(args, exc)
@@ -923,6 +924,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--library", required=True)
     p_plan.add_argument("--kind", choices=["dedup", "organize"], required=True)
     p_plan.add_argument("--recursive", action="store_true")
+    p_plan.add_argument("--strict-rename", action="store_true", dest="strict_rename",
+                        help="rename files that already sit in the right folder "
+                             "(default: leave a correctly named file alone)")
     p_plan.add_argument("--output", required=True)
     p_plan.add_argument("--json", action="store_true")
     p_plan.set_defaults(func=cmd_plan)

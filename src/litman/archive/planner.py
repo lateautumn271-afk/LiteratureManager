@@ -406,23 +406,6 @@ def _rel(path: Path, root: Path) -> str:
 
 
 def plan_organize(db, library_id: str, *, recursive: bool = False,
-                  template: str | None = None) -> dict:
-    """Move loose PDFs at the library root into <Class>/ folders.
-
-    Classified subdirectories are strictly read-only unless ``recursive`` is set,
-    and even then the action list is the only thing that changes: nothing moves
-    before an approval is consumed (A-24 / A-25).
-    """
-    from . import naming as naming_mod
-
-    library = db.get_library(library_id)
-    if library is None:
-        raise PlanError("E_LIBRARY_MISSING", library_id)
-    root = Path(library["root_path"])
-    if not root.is_dir():
-        raise PlanError("E_LIBRARY_ROOT", str(root))
-
-def plan_organize(db, library_id: str, *, recursive: bool = False,
                   template: str | None = None, strict_rename: bool = False,
                   on_progress=None, cancel_event=None) -> dict:
     """Move loose PDFs into <Class>/ folders; never rename a file that is home.
@@ -493,10 +476,24 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
                 bib = json.loads(link["bib_json"])
             except ValueError:
                 bib = {}
+        # The disk name is parsed once and used twice: to repair a missing
+        # ``year`` below and for the Stage B guard further down.
+        disk = metadata_guard.from_filename(rel)
+        year = bib.get("year")
+        if year is None and disk.year:
+            # Wave 12.1, measured on the live library: 2,833 files in 遗传学 and
+            # 324 in 生态学 were renamed from ``Abbas - 2021 - X.pdf`` to
+            # ``Abbas - nd - X.pdf`` purely because ``bib_json`` had no year.
+            # A gap in our own metadata is not evidence that the file's year is
+            # wrong, so the disk name wins — unless it contradicts the surname,
+            # in which case the guard (not the year) is the thing to fix.
+            if metadata_guard.author_matches(
+                    disk.author, link.get("first_author_family")) is not False:
+                year = disk.year
         target = WorkTargetStub(title=link.get("title") or path.stem,
                                 doi=link.get("doi"),
                                 first_author_family=link.get("first_author_family"),
-                                year=bib.get("year"))
+                                year=year)
         try:
             naming = naming_mod.build_name(target, template=template)
         except naming_mod.NamingError as exc:
@@ -521,7 +518,7 @@ def plan_organize(db, library_id: str, *, recursive: bool = False,
         # "Ganel 2017 SVScore" must never be renamed after "Sharma 2018 OPAL"
         # just because a wrong DOI got attached upstream.
         verdict = metadata_guard.check(
-            metadata_guard.from_filename(rel),
+            disk,
             metadata_guard.Record(author=target.first_author_family,
                                   year=target.year, title=target.title))
         if verdict.mismatch:
@@ -686,7 +683,10 @@ def _already_canonical(*, rel: str, naming, target, naming_mod) -> bool:
     if metadata_guard.author_matches(parsed["first_author_family"],
                                      target.first_author_family) is not True:
         return False
-    if not target.year or abs(int(parsed["year"]) - int(target.year)) > 1:
+    # A ``None`` year on our side means "we never recorded one", not "the file's
+    # year is wrong": the name on disk carries strictly more information than the
+    # ``nd`` a rename would produce, so it cannot be the reason to rename.
+    if target.year and abs(int(parsed["year"]) - int(target.year)) > 1:
         return False
     return _titles_agree(parsed["title"], target.title)
 

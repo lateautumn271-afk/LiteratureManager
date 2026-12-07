@@ -39,6 +39,21 @@ MIN_TITLE_WORDS = 3
 #: ``Deep learning for X`` vs ``Deep learning for Y`` (~0.75).
 MIN_OVERLAP = 0.25
 
+#: A title pair that shares *nothing* is a mismatch even when the surnames agree.
+#: Measured on the live library: a wrong DOI overwrote a work's ``title`` while
+#: the original ``first_author_family`` survived, so ``Morwood - 2004 -
+#: Archaeology and age of a new hominin from Flores`` was about to be renamed to
+#: ``Morwood - 2004 - Unusual activity of the Sun during recent decades``.
+#: Both sides need at least this many significant words before the rule may fire:
+#: short titles collide by accident (``Metapopulation Biology`` vs ``Population
+#: Biology`` share one word out of two), so they are left to the surname.
+MIN_UNRELATED_WORDS = 4
+
+#: Two titles sharing less than this are "not about the same thing". An eighth
+#: rather than zero, so a single shared generic word (``analysis``, ``model``)
+#: does not rescue an otherwise unrelated pair.
+UNRELATED_OVERLAP = 0.08
+
 #: Articles, prepositions and file-format rubble — and nothing else. ``preprint``,
 #: ``supplementary``, ``review``, ``analysis`` and ``version`` are *not* here:
 #: they change what a document is, so a title that carries one is a different
@@ -142,6 +157,25 @@ def title_similarity(left: Any, right: Any) -> float | None:
     return round(len(mine & theirs) / max(len(mine), len(theirs)), 4)
 
 
+def titles_unrelated(left: Any, right: Any, *, min_words: int = MIN_UNRELATED_WORDS,
+                     threshold: float = UNRELATED_OVERLAP) -> bool:
+    """Two substantial titles that share almost no vocabulary at all.
+
+    Only fires when **both** sides carry at least ``min_words`` significant words
+    — a two-word title cannot prove unrelatedness, and ``Metapopulation Biology``
+    vs ``Population Biology`` would otherwise be "50% identical" and "0% alike"
+    depending on which denominator you picked.
+    """
+    mine, theirs = title_tokens(left), title_tokens(right)
+    if len(mine) < min_words or len(theirs) < min_words:
+        return False
+    overlap = title_overlap(left, right)
+    similarity = title_similarity(left, right)
+    if overlap is None or similarity is None:
+        return False
+    return overlap < threshold and similarity < threshold
+
+
 @dataclass(frozen=True)
 class Record:
     """The three fields a file name or a bibliographic record can disagree on."""
@@ -208,6 +242,14 @@ def check(disk: Record, candidate: Record, *, min_words: int = MIN_TITLE_WORDS,
                        title_overlap=overlap, disk=disk, candidate=candidate,
                        disk_title_words=len(words), year_delta=delta)
     if match:
+        # A surname is not proof when the titles have nothing in common: a wrong
+        # DOI overwrites ``title`` and leaves the original author in place, so
+        # ``Morwood - 2004`` would otherwise carry somebody else's paper.
+        if titles_unrelated(disk.title, candidate.title):
+            return Verdict(code=CODE, reason="title_completely_unrelated",
+                           author_match=True, title_overlap=overlap,
+                           disk=disk, candidate=candidate,
+                           disk_title_words=len(words), year_delta=delta)
         return Verdict(reason="author_match", author_match=True, title_overlap=overlap,
                        disk=disk, candidate=candidate, disk_title_words=len(words),
                        year_delta=delta)
@@ -258,6 +300,8 @@ __all__ = [
     "CODE",
     "MIN_OVERLAP",
     "MIN_TITLE_WORDS",
+    "MIN_UNRELATED_WORDS",
+    "UNRELATED_OVERLAP",
     "Record",
     "Verdict",
     "author_matches",
@@ -270,4 +314,5 @@ __all__ = [
     "title_overlap",
     "title_similarity",
     "title_tokens",
+    "titles_unrelated",
 ]

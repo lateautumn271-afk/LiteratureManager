@@ -806,6 +806,257 @@ class ConservativeOrganizeTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Wave 12.1 — ``year -> nd`` 降级、同姓零重叠标题、残缺 DOI 拒收
+# --------------------------------------------------------------------------- #
+
+
+class YearDowngradeTests(unittest.TestCase):
+    """实测 15,062 篇：遗传学 2,833 + 生态学 324 条 MOVE 全是 ``year -> nd``。
+
+    ``bib_json`` 缺 ``year`` 只说明我们从没记过它，不说明磁盘上的年份是错的。
+    把一个真实的 4 位年份改写成 ``nd`` 是在用改名销毁信息。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.paths = init_portable_root(self.base / "portable")
+        self.lib = self.base / "lib"
+        self.lib.mkdir()
+        self.db = Database(self.paths.root)
+        self.db.register_library("lib-a", "A", str(self.lib))
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _file(self, rel: str) -> Path:
+        path = self.lib / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"%PDF-1.4 fake\n")
+        return path
+
+    def _register(self, path: Path, *, doi: str, title: str, author: str,
+                  year: int | None):
+        rel = str(path.relative_to(self.lib)).replace(os.sep, "/")
+        info = path.stat()
+        work = self.db.upsert_work(doi=doi, title=title, first_author_family=author,
+                                   year=year)
+        file_id = self.db.upsert_file(library_id="lib-a", rel_path=rel,
+                                      size_bytes=info.st_size, sha256=sha256_of(path),
+                                      mtime_ns=info.st_mtime_ns)
+        self.db.link_work_file(work, file_id, "lib-a", is_primary=True)
+
+    def test_a_missing_bib_year_never_degrades_to_nd(self):
+        path = self._file("Abbas - 2021 - Population genomics of ancient wheat.pdf")
+        self._register(path, doi="10.1234/abbas",
+                       title="Population genomics of ancient wheat",
+                       author="Abbas", year=None)
+        plan = plan_organize(self.db, "lib-a")
+        self.assertEqual(len(plan["actions"]), 1)
+        target = plan["actions"][0]["target_path"]
+        self.assertIn("2021", target, "磁盘上的真实年份必须保留：%s" % target)
+        self.assertNotIn("- nd -", target, "绝不把真实年份降级为 nd：%s" % target)
+        self.assertTrue(target.endswith("Abbas - 2021 - Population genomics of ancient wheat.pdf"))
+
+    def test_an_in_place_file_with_no_bib_year_is_not_renamed(self):
+        path = self._file("Ab/Abbas - 2021 - Population genomics of ancient wheat.pdf")
+        self._register(path, doi="10.1234/abbas",
+                       title="Population genomics of ancient wheat",
+                       author="Abbas", year=None)
+        plan = plan_organize(self.db, "lib-a", recursive=True)
+        self.assertEqual(plan["actions"], [],
+                         "缺 bib 年份不能成为把 Abbas - 2021 改成 Abbas - nd 的理由")
+        self.assertEqual(plan["summary"]["skipped_unchanged"], 1)
+
+    def test_a_conflicting_surname_does_not_borrow_the_disk_year(self):
+        # 磁盘说 Abbas，库里说 Zhang：姓氏都不一致，年份当然也不该借。
+        path = self._file("Abbas - 2021 - Population genomics of ancient wheat.pdf")
+        self._register(path, doi="10.1234/abbas",
+                       title="Population genomics of ancient wheat",
+                       author="Zhang", year=None)
+        plan = plan_organize(self.db, "lib-a")
+        self.assertEqual(len(plan["actions"]), 1)
+        target = plan["actions"][0]["target_path"]
+        self.assertIn("- nd -", target, "姓氏冲突时不许借年份：%s" % target)
+        self.assertNotIn("2021", target)
+
+    def test_a_bib_year_still_wins_over_the_disk_year(self):
+        # 反过来不成立：库里有明确年份时，以库为准（磁盘名可能是错的）。
+        path = self._file("Abbas - 2019 - Population genomics of ancient wheat.pdf")
+        self._register(path, doi="10.1234/abbas",
+                       title="Population genomics of ancient wheat",
+                       author="Abbas", year=2021)
+        plan = plan_organize(self.db, "lib-a")
+        self.assertEqual(len(plan["actions"]), 1)
+        self.assertIn("2021", plan["actions"][0]["target_path"])
+
+
+class SharedSurnameUnrelatedTitleTests(unittest.TestCase):
+    """实测在生态学抓到的 3 条漏网错 DOI：姓氏对、标题毫无关系。
+
+    原 DB 保留了原第一作者姓氏，但错 DOI 覆盖了 ``title``，于是"作者匹配"
+    让旧规则放行，文件差点被改成另一篇论文的名字。
+    """
+
+    def test_the_morwood_case_is_caught(self):
+        verdict = metadata_guard.check(
+            metadata_guard.Record(
+                "Morwood", 2004,
+                "Archaeology and age of a new hominin from Flores in eastern Indonesia"),
+            metadata_guard.Record(
+                "Morwood", 2004,
+                "Unusual activity of the Sun during recent decades compared to the "
+                "previous 11,000 years"))
+        self.assertTrue(verdict.mismatch)
+        self.assertEqual(verdict.code, "E_METADATA_MISMATCH")
+        self.assertEqual(verdict.reason, "title_completely_unrelated")
+        self.assertTrue(verdict.author_match, "姓氏确实匹配，所以不能靠它拦")
+        self.assertEqual(verdict.title_overlap, 0.0)
+
+    def test_the_rodrigues_case_is_caught(self):
+        verdict = metadata_guard.check(
+            metadata_guard.Record(
+                "Rodrigues", 2004,
+                "Effectiveness of the global protected area network in representing "
+                "species diversity"),
+            metadata_guard.Record(
+                "Rodrigues", 2004,
+                "Dependence of the duration of geomagnetic polarity reversals on "
+                "site-specific climate sensitivity"))
+        self.assertTrue(verdict.mismatch)
+        self.assertEqual(verdict.reason, "title_completely_unrelated")
+
+    def test_short_titles_never_fire(self):
+        # ``Metapopulation Biology`` / ``Population Biology``：两词标题不投票。
+        for left, right in (
+            ("Metapopulation Biology", "Population Biology"),
+            ("Editorial", "Editorial Board"),
+            ("Introduction", "Methods and materials"),
+        ):
+            verdict = metadata_guard.check(
+                metadata_guard.Record("Doe", 2020, left),
+                metadata_guard.Record("Doe", 2020, right))
+            self.assertFalse(verdict.mismatch, "%r vs %r" % (left, right))
+
+    def test_a_partially_shared_title_is_not_unrelated(self):
+        verdict = metadata_guard.check(
+            metadata_guard.Record("Zhang", 2020, "Deep learning for protein folding"),
+            metadata_guard.Record("Zhang", 2020, "Deep learning for RNA structure"))
+        self.assertFalse(verdict.mismatch)
+        self.assertEqual(verdict.reason, "author_match")
+
+    def test_an_identical_title_is_still_a_match(self):
+        verdict = metadata_guard.check(
+            metadata_guard.Record("Zhang", 2020, "Deep learning for protein folding"),
+            metadata_guard.Record("Zhang", 2019, "Deep learning for protein folding"))
+        self.assertFalse(verdict.mismatch)
+        self.assertEqual(verdict.reason, "author_match")
+
+    def test_one_shared_generic_word_lifts_a_title_above_the_floor(self):
+        # 8 词标题共享 1 个词 = 1/7 ≈ 0.14，高于 0.08 的地板。这是刻意的：
+        # 阈值要表达的是"几乎什么都没共享"，而不是"共享得不多"。
+        verdict = metadata_guard.check(
+            metadata_guard.Record(
+                "Wei", 2016,
+                "A genome-wide analysis of chromatin remodelling in neural crest cells"),
+            metadata_guard.Record(
+                "Wei", 2016,
+                "A Bayesian analysis of stellar mass estimates in dwarf galaxies"))
+        self.assertFalse(verdict.mismatch)
+        self.assertLess(verdict.title_overlap, metadata_guard.MIN_OVERLAP,
+                        "仍然低于 25%，所以不是 title_match——只是没到零重叠那档")
+        self.assertEqual(verdict.reason, "author_match")
+
+    def test_zero_overlap_at_length_is_caught(self):
+        verdict = metadata_guard.check(
+            metadata_guard.Record(
+                "Wei", 2016,
+                "A genome-wide survey of chromatin remodelling in neural crest cells"),
+            metadata_guard.Record(
+                "Wei", 2016,
+                "A Bayesian estimate of stellar mass budgets in dwarf galaxies"))
+        self.assertTrue(verdict.mismatch)
+        self.assertEqual(verdict.reason, "title_completely_unrelated")
+        self.assertEqual(verdict.title_overlap, 0.0)
+
+    def test_titles_unrelated_requires_four_words_on_both_sides(self):
+        self.assertFalse(metadata_guard.titles_unrelated("Alpha beta gamma", "Delta epsilon zeta"))
+        self.assertTrue(metadata_guard.titles_unrelated(
+            "Alpha beta gamma delta", "Epsilon zeta eta theta"))
+
+    def test_the_stage_b_plan_turns_it_into_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            paths = init_portable_root(base / "portable")
+            lib = base / "lib"
+            lib.mkdir()
+            db = Database(paths.root)
+            try:
+                db.register_library("lib-a", "A", str(lib))
+                name = ("Morwood - 2004 - Archaeology and age of a new hominin from "
+                        "Flores in eastern Indonesia.pdf")
+                path = lib / "Mo" / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"%PDF-1.4 fake\n")
+                info = path.stat()
+                work = db.upsert_work(
+                    doi="10.1234/wrong",
+                    title="Unusual activity of the Sun during recent decades compared "
+                          "to the previous 11,000 years",
+                    first_author_family="Morwood", year=2004)
+                file_id = db.upsert_file(library_id="lib-a",
+                                         rel_path="Mo/" + name,
+                                         size_bytes=info.st_size,
+                                         sha256=sha256_of(path),
+                                         mtime_ns=info.st_mtime_ns)
+                db.link_work_file(work, file_id, "lib-a", is_primary=True)
+                plan = plan_organize(db, "lib-a", recursive=True)
+            finally:
+                db.close()
+        self.assertEqual(plan["actions"], [])
+        self.assertEqual([item["reason"] for item in plan["review_required"]],
+                         ["E_METADATA_MISMATCH"])
+        self.assertEqual(plan["review_required"][0]["detail"]["reason"],
+                         "title_completely_unrelated")
+
+
+class TruncatedDoiTests(unittest.TestCase):
+    """入库阶段拒收 PDF 断行留下的 DOI 碎片（实测 11 条全部是这种形状）。"""
+
+    def test_truncated_and_placeholder_dois_are_refused(self):
+        for value in (
+            "10.1146/annurev-biochem-",              # 断在连字符
+            "10.1093/bioinformatics/xxxxx",          # 出版社占位符模板
+            "10.1371/journal",                       # 裸期刊前缀
+            "10.1093/bioinformatics/",               # 断在斜杠
+            "10.1038/nature12373.",                  # 断在句点
+        ):
+            self.assertIsNone(extract_module._valid_doi(value), value)
+
+    def test_real_dois_are_still_accepted(self):
+        for value in (
+            "10.1146/annurev-biochem-072023-034520",
+            "10.1371/journal.pone.0000308",
+            "10.1093/bioinformatics/btad123",
+            "10.1038/nature12373",
+            "10.1002/(SICI)1097-4636(199601)30:1<1::AID-JBM1>3.0.CO;2-T",
+        ):
+            self.assertIsNotNone(extract_module._valid_doi(value), value)
+
+    def test_a_truncated_doi_never_becomes_an_identity(self):
+        from litman.adoption.extract import PdfProbe
+
+        probe = PdfProbe(path="x", size_bytes=10, sha256="0" * 64, page_count=8,
+                         has_text_layer=True,
+                         metadata={"title": "Population genomics of ancient wheat"},
+                         front_text="doi: 10.1146/annurev-biochem-\n")
+        identity = extract_module.identify(
+            "Abbas - 2021 - Population genomics of ancient wheat.pdf", probe)
+        self.assertIsNone(identity.doi)
+
+
+# --------------------------------------------------------------------------- #
 # Part 3 — 误抓 DOI 双重防线
 # --------------------------------------------------------------------------- #
 

@@ -103,9 +103,37 @@ def _valid_doi(value: str | None) -> str | None:
         return None
     if not _DOI_SHAPE_RE.match(normalised):
         return None
+    if _looks_truncated(normalised):
+        return None
     if not dofe.is_doi(normalised):
         return None
     return normalised
+
+
+#: A DOI read out of a PDF is often cut by a line break. Every such fragment is a
+#: *prefix* of a real DOI, so a shape check accepts it and only the bibliography
+#: it fetches reveals the damage — the live audit found 11 of them attached to the
+#: wrong work. Three shapes, all rejected at intake instead:
+#:   ``10.1146/annurev-biochem-``        cut after the hyphen
+#:   ``10.1093/bioinformatics/xxxxx``    the publisher's placeholder template
+#:   ``10.1371/journal``                 the journal prefix with no article id
+_TRUNCATED_TAIL_RE = re.compile(r"[-_/.:]$")
+_PLACEHOLDER_RE = re.compile(r"x{4,}")
+#: A suffix that is nothing but letters is a journal, not an article.
+_JOURNAL_PREFIX_RE = re.compile(r"^[A-Za-z]+$")
+
+
+def _looks_truncated(doi: str) -> bool:
+    """Is this a fragment of a DOI rather than a DOI?"""
+    if _TRUNCATED_TAIL_RE.search(doi):
+        return True
+    _, _, suffix = doi.partition("/")
+    if not suffix:
+        return True
+    suffix = suffix.split("?", 1)[0].split("#", 1)[0]
+    if _PLACEHOLDER_RE.search(suffix):
+        return True
+    return bool(_JOURNAL_PREFIX_RE.match(suffix))
 
 
 def clean_title(value: Any) -> str | None:

@@ -357,6 +357,10 @@ class TerminalManager:
             "LITMAN_PORTABLE_ROOT": str(self.portable_root),
             "LITMAN_CLI": str(cli) if cli.is_file() else "litman-cli",
             "LITMAN_STAGING_DIR": str(cwd / "staging_browser"),
+            # V3.2-W16: where `literature-discovery` writes candidates.json. A fixed
+            # subdirectory of the portable root (not the session cwd) so an agent
+            # started from any folder still hands off to the same inbox.
+            "LITMAN_DISCOVERY_DIR": str(self.portable_root / "staging_discovery"),
             "LITMAN_MANIFEST_PATH": str(cwd / "unresolved.json"),
             "LITMAN_CHROME_PORT": str(int(self.config.campus_chrome_port)),
             "LITMAN_SKILLS_DIR": str(skills_dir) if skills_dir is not None else "",

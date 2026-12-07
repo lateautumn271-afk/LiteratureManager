@@ -795,6 +795,98 @@ async def _ws_pipeline(request: web.Request) -> web.StreamResponse:
     return ws
 
 
+async def _discovery_candidates(request: web.Request) -> web.Response:
+    """``GET /api/discovery/candidates`` — read the agent hand-off file (Wave 16).
+
+    Read-only and DB-free: the file is the whole truth here, and a missing file is a
+    normal state (200 with ``found: false``), not an error. Only a file that exists
+    but cannot be parsed is a 400 — the UI then shows the error code instead of
+    silently offering an import that will fail.
+    """
+    from litman.discovery.candidates import (
+        STAGING_DISCOVERY_DIRNAME, CandidateError, find_latest_candidates,
+        load_candidates_file, to_bib_records,
+    )
+
+    manager: PipelineManager = request.app[PIPELINE]
+    staging = str(manager.root / STAGING_DISCOVERY_DIRNAME)
+    requested = str(request.query.get("path") or "").strip()
+    path = Path(requested).expanduser() if requested else find_latest_candidates(manager.root)
+    if path is None or not Path(path).is_file():
+        return _json({"ok": True, "found": False, "path": "", "staging_dir": staging,
+                      "summary": None, "items": [], "records": []})
+    try:
+        parsed = await asyncio.to_thread(load_candidates_file, path)
+    except CandidateError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except Exception as exc:  # noqa: BLE001 - 前端只要稳定码
+        return _json({"ok": False, "error": "E_CANDIDATES_READ", "detail": str(exc)}, 400)
+    return _json({
+        "ok": True,
+        "found": True,
+        "path": str(path),
+        "staging_dir": staging,
+        "summary": {
+            "schema": parsed["schema"], "topic": parsed["topic"],
+            "generated_at": parsed["generated_at"], "total": parsed["total"],
+            "with_doi": parsed["with_doi"], "without_doi": parsed["without_doi"],
+            "zh_count": parsed["zh_count"], "en_count": parsed["en_count"],
+            "skipped": len(parsed["skipped"]),
+        },
+        "items": parsed["items"],
+        "records": to_bib_records(parsed),
+    })
+
+
+async def _import_candidates(request: web.Request) -> web.Response:
+    """``POST /api/discovery/import-candidates`` — one-click import (Wave 16).
+
+    The DB is opened inside the worker thread and released before the response:
+    an import of 50 candidates must not hold the lock while the browser paints.
+    """
+    from litman.discovery.candidates import (
+        CandidateError, find_latest_candidates, import_candidates_into_db,
+    )
+
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": "request body"}, 400)
+
+    library_id = str(payload.get("library_id") or "").strip()
+    if not library_id:
+        return _json({"ok": False, "error": "E_LIBRARY_MISSING", "detail": ""}, 400)
+    create_job = bool(payload.get("create_job", True))
+    requested = str(payload.get("path") or "").strip()
+    raw = payload.get("payload")
+    if isinstance(raw, dict) and raw:
+        source = raw
+    else:
+        path = Path(requested).expanduser() if requested else find_latest_candidates(manager.root)
+        if path is None or not Path(path).is_file():
+            return _json({"ok": False, "error": "E_CANDIDATES_FILE",
+                          "detail": str(path or "")}, 400)
+        source = Path(path)
+
+    def _run():
+        with db_access.short_db(manager.root) as database:
+            return import_candidates_into_db(database, source, library_id,
+                                             create_job=create_job)
+
+    try:
+        result = await asyncio.to_thread(_run)
+    except CandidateError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except db_access.DatabaseError as exc:
+        status = 409 if exc.code == "E_DB_LOCKED" else 503
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, status)
+    except Exception as exc:  # noqa: BLE001 - 前端只要稳定码
+        return _json({"ok": False, "error": "E_CANDIDATES_IMPORT",
+                      "detail": str(exc)}, 500)
+    return _json(result)
+
+
 def add_routes(app: web.Application, manager: PipelineManager,
                guard: AccessGuard) -> None:
     """Mount the Stage-1/2 endpoints. ``guard`` is only needed by the websocket."""
@@ -803,6 +895,8 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router = app.router
     router.add_post("/api/discover", _discover)
     router.add_post("/api/discover/lookup-doi", _lookup_doi)
+    router.add_get("/api/discovery/candidates", _discovery_candidates)
+    router.add_post("/api/discovery/import-candidates", _import_candidates)
     router.add_get("/api/libraries", _libraries)
     router.add_post("/api/pipeline/start", _pipeline_start)
     router.add_post("/api/pipeline/stop", _pipeline_stop)

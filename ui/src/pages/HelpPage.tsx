@@ -483,6 +483,18 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
           </p>
           <ul className="help-ul">
             <li>
+              {t("两个内置便携技能：campus-literature-download（校园网 PDF 补齐）与 literature-discovery（中英文文献调研 → 一键入队）。它们随安装包一起分发，不用另装。")}
+            </li>
+            <li>
+              {t("技能目录会被投影到 .codebuddy/skills、.claude/skills、.agents/skills，CodeBuddy / Claude Code / Codex / OpenCode 都能直接发现，不需要手工复制。")}
+            </li>
+            <li>
+              {t("Agent 调研清单（lm.candidates.v1）放在 staging_discovery/candidates.json；在「发现与导入」页点「导入 Agent 调研清单」即可入队。")}
+            </li>
+            <li>
+              {t("中文文献是一等公民：姓氏按拼音分桶（张三 与 Zhang 同在 Zh/），CJK FTS5 支持中文片语检索，没有 DOI 的条目用 CSTR / CNKI 号或标题指纹作身份。")}
+            </li>
+            <li>
               {t("「默认」那一个就是工具栏「Agent」按钮与 Stage-3 交接时使用的引擎；换默认不需要重启。")}
             </li>
             <li>

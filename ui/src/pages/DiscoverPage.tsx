@@ -23,6 +23,7 @@ import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import type {
   BibRecordDict,
   DiscoverPayload,
+  DiscoveryCandidatesPayload,
   GrobidStatus,
   LookupPayload,
   SettingsSection,
@@ -528,6 +529,59 @@ export default function DiscoverPage({ onQueue, onOpenHelp, onOpenSettings }: Pr
     onQueue(picked);
   }, [records, selected, onQueue]);
 
+  /* --------------------------------------------------------- V3.2-W16 ----
+   * Agent hand-off: `literature-discovery` writes `staging_discovery/candidates.json`;
+   * we detect it once on mount, and the user can pull it into this table with one
+   * click. Nothing is imported behind their back — the file is only *detected*.
+   */
+  const [candidates, setCandidates] = useState<DiscoveryCandidatesPayload | null>(null);
+  const [candidateBusy, setCandidateBusy] = useState(false);
+  const [candidateNotice, setCandidateNotice] = useState("");
+
+  const checkCandidates = useCallback(async () => {
+    setCandidateBusy(true);
+    try {
+      const payload = await api.discoveryCandidates();
+      setCandidates(payload);
+      setCandidateNotice(
+        payload.found && payload.summary
+          ? t("Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）", {
+              n: payload.summary.total,
+              zh: payload.summary.zh_count,
+              en: payload.summary.en_count,
+              doi: payload.summary.with_doi,
+            })
+          : "",
+      );
+    } catch (caught) {
+      // A missing file is not an error (found:false); a *parse* failure is, and
+      // the server's code is what the user can act on.
+      setCandidates(null);
+      setCandidateNotice(
+        caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("清单解析失败"),
+      );
+    } finally {
+      setCandidateBusy(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    void checkCandidates();
+  }, [checkCandidates]);
+
+  const loadCandidates = useCallback(() => {
+    const incoming = candidates?.records ?? [];
+    if (!incoming.length) return;
+    setRecords(incoming);
+    setPristine(incoming);
+    setSelected(new Set(incoming.map((_record, index) => index)));
+    setTier("all");
+    setStatus("all");
+    setQuery("");
+    setNote(t("已从清单载入 {n} 条", { n: incoming.length }));
+    onQueue(incoming);
+  }, [candidates, onQueue, t]);
+
   const hasLocalInput = Boolean(file || filePath.trim());
   const stageText = [
     hasLocalInput
@@ -660,6 +714,54 @@ export default function DiscoverPage({ onQueue, onOpenHelp, onOpenSettings }: Pr
           spellCheck={false}
           onChange={(event) => setText(event.target.value)}
         />
+
+        {/* V3.2-W16: the agent's shortlist. Compact when absent, one click when present. */}
+        <div className="toolbar candidate-bar">
+          {candidates?.found && candidates.summary ? (
+            <>
+              <span className="badge accent" title={candidates.path}>
+                {t("Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）", {
+                  n: candidates.summary.total,
+                  zh: candidates.summary.zh_count,
+                  en: candidates.summary.en_count,
+                  doi: candidates.summary.with_doi,
+                })}
+              </span>
+              <span className="spacer" />
+              <button
+                className="btn"
+                disabled={!candidates.records.length}
+                onClick={loadCandidates}
+                title={t("把清单里的条目放进本页并转交下载队列，仅导入元数据，不下载")}
+              >
+                <Download size={13} /> {t("导入到下载队列")}
+              </button>
+              <button
+                className="icon-btn"
+                title={t("刷新检测")}
+                disabled={candidateBusy}
+                onClick={() => void checkCandidates()}
+              >
+                <RefreshCw size={14} />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                className="btn subtle"
+                disabled={candidateBusy}
+                onClick={() => void checkCandidates()}
+                title={t("读取 staging_discovery/candidates.json（Agent 调研清单）")}
+              >
+                <SearchCheck size={13} /> {t("检测 Agent 调研清单")}
+              </button>
+              <span className="spacer" />
+            </>
+          )}
+          {candidateNotice && !candidates?.found ? (
+            <span className="badge warn">{candidateNotice}</span>
+          ) : null}
+        </div>
 
         <div className="toolbar">
           <div className="seg">

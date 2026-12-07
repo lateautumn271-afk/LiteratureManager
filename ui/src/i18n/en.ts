@@ -159,6 +159,25 @@ export const EN: Record<string, string> = {
   "文献库": "Libraries",
   "文献库浏览与安全整理": "Library browsing & safe tidying",
   "文献详情": "Work details",
+  "Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）":
+    "Agent shortlist: {n} papers (Chinese {zh} / English {en}, {doi} with DOI)",
+  "导入到下载队列": "Import to download queue",
+  "刷新检测": "Check again",
+  "检测 Agent 调研清单": "Detect Agent shortlist",
+  "读取 staging_discovery/candidates.json（Agent 调研清单）":
+    "Read staging_discovery/candidates.json (the Agent shortlist)",
+  "把清单里的条目放进本页并转交下载队列，仅导入元数据，不下载":
+    "Load the shortlist into this page and hand it to the download queue; metadata only, nothing is downloaded",
+  "已从清单载入 {n} 条": "Loaded {n} items from the shortlist",
+  "清单解析失败": "Could not parse the shortlist file",
+  "两个内置便携技能：campus-literature-download（校园网 PDF 补齐）与 literature-discovery（中英文文献调研 → 一键入队）。它们随安装包一起分发，不用另装。":
+    "Two built-in portable skills: campus-literature-download (campus PDF completion) and literature-discovery (bilingual literature research into a one-click shortlist). Both ship with the installer; nothing to install separately.",
+  "技能目录会被投影到 .codebuddy/skills、.claude/skills、.agents/skills，CodeBuddy / Claude Code / Codex / OpenCode 都能直接发现，不需要手工复制。":
+    "The skill folder is projected into .codebuddy/skills, .claude/skills and .agents/skills, so CodeBuddy, Claude Code, Codex and OpenCode all discover it with no manual copying.",
+  "中文文献是一等公民：姓氏按拼音分桶（张三 与 Zhang 同在 Zh/），CJK FTS5 支持中文片语检索，没有 DOI 的条目用 CSTR / CNKI 号或标题指纹作身份。":
+    "Chinese literature is first-class: a Chinese surname and its pinyin reading land in the same folder (Zhang), CJK FTS5 searches inside Chinese phrases, and a DOI-less paper is identified by its CSTR / CNKI number or a title fingerprint.",
+  "Agent 调研清单（lm.candidates.v1）放在 staging_discovery/candidates.json；在「发现与导入」页点「导入 Agent 调研清单」即可入队。":
+    "The agent shortlist (lm.candidates.v1) lives at staging_discovery/candidates.json; open Discover & Import and click Import Agent shortlist to queue it.",
   "新归档": "Newly archived",
   "无人值守": "Unattended",
   "无动作": "No action",

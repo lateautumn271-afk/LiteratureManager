@@ -490,6 +490,49 @@ def cmd_apply(args) -> int:
     return EXIT_OK
 
 
+def cmd_import_candidates(args) -> int:
+    """``import-candidates`` — the headless half of the Wave 16 hand-off.
+
+    只写元数据 + 建作业：不下载、不移动文件、不写 SUCCESS。清单文件本身由
+    literature-discovery 技能产出（`lm.candidates.v1`），这里只做校验与落库，
+    结构不合法就原样报出错误码，绝不"修一修再说"。
+    """
+    from litman.discovery.candidates import (
+        DEFAULT_CANDIDATES_FILENAME, CandidateError, find_latest_candidates,
+        import_candidates_into_db, STAGING_DISCOVERY_DIRNAME,
+    )
+
+    root = Path(args.portable_root).expanduser().resolve()
+    try:
+        explicit = str(getattr(args, "file", None) or "").strip()
+        if explicit and not getattr(args, "latest", False):
+            source = Path(explicit).expanduser()
+            if not source.is_file():
+                raise CandidateError("E_CANDIDATES_FILE", str(source))
+        else:
+            source = find_latest_candidates(root)
+            if source is None:
+                raise CandidateError(
+                    "E_CANDIDATES_FILE",
+                    "no %s under %s" % (DEFAULT_CANDIDATES_FILENAME,
+                                        root / STAGING_DISCOVERY_DIRNAME))
+        db = _open_db(args)
+        try:
+            result = import_candidates_into_db(db, source, args.library,
+                                               create_job=not args.no_job)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 - 统一走 _fail 的 JSON 契约
+        return _fail(args, exc)
+
+    payload = {key: value for key, value in result.items() if key != "records"}
+    payload["path"] = str(source)
+    if not args.json:
+        payload["records"] = result.get("records") or []
+    _emit(payload, args.json)
+    return EXIT_OK
+
+
 def cmd_manual_import(args) -> int:
     db = None
     try:
@@ -974,6 +1017,20 @@ def build_parser() -> argparse.ArgumentParser:
                           help="(--file) refuse a 1-page PDF (likely a publisher preview)")
     p_manual.add_argument("--json", action="store_true")
     p_manual.set_defaults(func=cmd_manual_import)
+
+    p_candidates = sub.add_parser(
+        "import-candidates",
+        help="import an lm.candidates.v1 file written by the literature-discovery skill")
+    p_candidates.add_argument("file", nargs="?", default=None,
+                              help="candidates.json; omit (or use --latest) to auto-detect")
+    p_candidates.add_argument("--portable-root", required=True)
+    p_candidates.add_argument("--library", required=True)
+    p_candidates.add_argument("--latest", action="store_true",
+                              help="ignore <file> and use staging_discovery/candidates.json")
+    p_candidates.add_argument("--no-job", action="store_true",
+                              help="import metadata only; do not create a download job")
+    p_candidates.add_argument("--json", action="store_true")
+    p_candidates.set_defaults(func=cmd_import_candidates)
 
     p_reconcile = sub.add_parser("reconcile", help="reconcile incomplete intents with disk")
     p_reconcile.add_argument("--portable-root", required=True)

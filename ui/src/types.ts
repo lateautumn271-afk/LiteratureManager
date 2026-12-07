@@ -251,6 +251,67 @@ export interface LookupPayload {
   metadata: LookupMetadata;
 }
 
+/* ------------------------------------------------------------ V3.2-W16 ---- */
+
+/** One `lm.candidates.v1` item after the server normalised it. */
+export interface DiscoveryCandidate {
+  index: number;
+  doi: string | null;
+  title: string | null;
+  authors: string[];
+  first_author_family: string | null;
+  year: number | null;
+  journal: string | null;
+  abstract: string | null;
+  /** `zh` / `en`, derived from the title, never guessed. */
+  language: string;
+  kind: string;
+  external_ids: Record<string, string>;
+  landing_url: string | null;
+  notes: string | null;
+  /** DOI, `cstr:`/`cnki:`/…, or `fp:<hex>` — the identity the DB will use. */
+  work_key: string;
+}
+
+export interface DiscoveryCandidateSummary {
+  schema: string;
+  topic: string;
+  generated_at: string;
+  total: number;
+  with_doi: number;
+  without_doi: number;
+  zh_count: number;
+  en_count: number;
+  skipped: number;
+}
+
+/** `GET /api/discovery/candidates` — `found: false` is a normal state. */
+export interface DiscoveryCandidatesPayload {
+  ok: boolean;
+  found: boolean;
+  path: string;
+  staging_dir: string;
+  summary: DiscoveryCandidateSummary | null;
+  items: DiscoveryCandidate[];
+  records: BibRecordDict[];
+}
+
+/** `POST /api/discovery/import-candidates`. */
+export interface ImportCandidatesPayload {
+  ok: boolean;
+  library_id: string;
+  job_id: number | null;
+  imported: number;
+  with_doi: number;
+  without_doi: number;
+  zh_count: number;
+  en_count: number;
+  skipped: number;
+  work_ids: number[];
+  records: BibRecordDict[];
+}
+
+
 export interface LibraryEntry {
   id: string;
   name: string;

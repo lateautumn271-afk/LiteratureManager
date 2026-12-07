@@ -327,10 +327,14 @@ class SyncAgentSkills(_Sandbox, unittest.TestCase):
                 self.assertEqual(kept.read_text(encoding="utf-8"), edited,
                                  "外部自定义目录里的用户修改被覆盖了")
         self.assertEqual({item["reason"] for item in result["skipped"]}, {"exists"})
+        self.assertEqual({item["name"] for item in result["skipped"]}, {SKILL_NAME})
         filled = external / missing_dir / SKILL_NAME / "SKILL.md"
         self.assertTrue(filled.is_file(), "缺失的 Agent 目录没有被补齐")
         self.assertIn(SKILL_NAME, filled.read_text(encoding="utf-8"))
-        self.assertEqual([item["name"] for item in result["synced"]], [SKILL_NAME])
+        # Wave 16 起随包技能不止一个：缺失目录里补齐的是**全部**随包技能，
+        # 而用户改过的那个只被跳过、绝不覆盖。
+        self.assertEqual({item["name"] for item in result["synced"]},
+                         {entry["name"] for entry in list_bundled_skills(root)})
 
     def test_without_a_bundle_the_result_is_empty_and_harmless(self):
         root = self.make_portable(with_skills=False)
@@ -517,7 +521,10 @@ class DiagnosticsBundled(unittest.IsolatedAsyncioTestCase):
         await self._start(config=PortableConfig(codebuddy_cli_path=str(cli)))
 
         payload = await self._diag()
-        self.assertEqual(payload["bundled_skills"], [SKILL_NAME])
+        # Wave 16 加了第二个随包技能，自检必须如实报告整份技能包。
+        self.assertEqual(payload["bundled_skills"],
+                         [entry["name"] for entry in list_bundled_skills(self.root)])
+        self.assertIn(SKILL_NAME, payload["bundled_skills"])
         codebuddy = payload["codebuddy"]
         self.assertTrue(codebuddy["bundled_ready"])
         # 没有配置 campus_lit_dir，但随包技能让 Stage-3 依然可用

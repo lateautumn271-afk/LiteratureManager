@@ -1,3 +1,5 @@
+import type { DiscoveryCandidatesPayload, ImportCandidatesPayload } from "./types";
+
 const TOKEN_HEADER = "X-Litman-Token";
 
 export function getToken(): string {
@@ -75,6 +77,22 @@ export const api = {
     }
     return payload as T;
   },
+  /* -------------------------------------------------------- V3.2-W16 ---- */
+  /** Detect the agent's `candidates.json` (pass `path` to inspect a specific file). */
+  discoveryCandidates: (path?: string) =>
+    request<DiscoveryCandidatesPayload>(
+      "GET",
+      path
+        ? `/api/discovery/candidates?path=${encodeURIComponent(path)}`
+        : "/api/discovery/candidates",
+    ),
+  /** One-click import: metadata + a `CANDIDATE_IMPORT` job, no downloads. */
+  importCandidates: (body: {
+    library_id: string;
+    path?: string;
+    payload?: unknown;
+    create_job?: boolean;
+  }) => request<ImportCandidatesPayload>("POST", "/api/discovery/import-candidates", body),
 };
 
 export function wsUrl(path: string): string {

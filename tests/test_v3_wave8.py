@@ -29,6 +29,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
 from litman.adoption.extract import (  # noqa: E402
@@ -277,7 +279,7 @@ class PlanOrganizeReviewTests(unittest.TestCase):
 
 class GridContractTests(unittest.TestCase):
     def setUp(self):
-        self.css = (SOURCE / "ui/src/styles/app.css").read_text(encoding="utf-8")
+        self.css = read_stylesheet(SOURCE / "ui/src/styles/app.css")
         self.grid = (SOURCE / "ui/src/components/ModuleGrid.tsx").read_text(encoding="utf-8")
         self.library = (SOURCE / "ui/src/pages/LibraryPage.tsx").read_text(encoding="utf-8")
 
@@ -323,7 +325,7 @@ class GridContractTests(unittest.TestCase):
 
 class SettingsLayoutContractTests(unittest.TestCase):
     def setUp(self):
-        self.css = (SOURCE / "ui/src/styles/app.css").read_text(encoding="utf-8")
+        self.css = read_stylesheet(SOURCE / "ui/src/styles/app.css")
         self.shell = (SOURCE / "ui/src/pages/SettingsShell.tsx").read_text(encoding="utf-8")
         self.card = (SOURCE / "ui/src/components/AgentsCard.tsx").read_text(encoding="utf-8")
 

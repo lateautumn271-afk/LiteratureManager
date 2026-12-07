@@ -29,6 +29,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 try:
     import pymupdf
 except ImportError:  # pragma: no cover - pymupdf 是 discovery 的硬依赖
@@ -774,7 +776,7 @@ class ImportFailureContract(unittest.TestCase):
     def setUp(self) -> None:
         self.page = (REPO / "ui" / "src" / "pages" / "AcquirePage.tsx").read_text(
             encoding="utf-8")
-        self.css = (REPO / "ui" / "src" / "styles" / "app.css").read_text(encoding="utf-8")
+        self.css = read_stylesheet(REPO / "ui" / "src" / "styles" / "app.css")
 
     def test_the_failure_table_has_a_stable_selector(self):
         self.assertIn('className="import-failures"', self.page)

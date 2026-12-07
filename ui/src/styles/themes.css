@@ -1,0 +1,142 @@
+/* Palette tokens and the accent / theme overrides built on them.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* -------------------------------------------------------------- themes ---- */
+
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.theme-card {
+  position: relative;
+  text-align: left;
+  padding: 0;
+  border-radius: var(--lm-radius);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  overflow: hidden;
+  transition: transform var(--lm-speed) ease, border-color var(--lm-speed) ease;
+}
+
+.theme-card:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--lm-accent) 45%, var(--lm-border));
+}
+
+.theme-card.is-active {
+  border-color: var(--lm-accent);
+  box-shadow: 0 0 0 1px var(--lm-accent) inset;
+}
+
+.theme-preview {
+  height: 92px;
+  padding: 9px;
+  display: flex;
+  gap: 7px;
+  border-bottom: 1px solid var(--lm-border);
+}
+
+.theme-preview .bar {
+  width: 22%;
+  border-radius: 4px;
+  background: var(--preview-subtle);
+}
+
+.theme-preview .panel {
+  flex: 1;
+  border-radius: 5px;
+  background: var(--preview-card);
+  border: 1px solid var(--preview-border);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.theme-preview .line {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--preview-fg);
+  opacity: 0.55;
+}
+
+.theme-preview .line.accent {
+  width: 42%;
+  background: var(--preview-accent);
+  opacity: 1;
+}
+
+.theme-preview .chip {
+  margin-top: auto;
+  align-self: flex-start;
+  height: 10px;
+  width: 34%;
+  border-radius: 5px;
+  background: var(--preview-accent);
+}
+
+.theme-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px 10px;
+}
+
+.theme-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.theme-tag {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--lm-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.theme-error {
+  font-size: 11px;
+  color: #c2410c;
+  padding: 0 11px 9px;
+}
+
+:root[data-theme="dark"] .theme-error {
+  color: #ffb08a;
+}
+
+.palette {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  gap: 8px;
+}
+
+.swatch {
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  overflow: hidden;
+}
+
+.swatch-chip {
+  height: 34px;
+}
+
+.swatch-name {
+  font-size: 10px;
+  font-family: var(--lm-mono);
+  padding: 5px 6px;
+  color: var(--lm-fg-muted);
+  background: var(--lm-bg-card);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

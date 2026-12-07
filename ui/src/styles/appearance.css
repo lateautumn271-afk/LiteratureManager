@@ -1,0 +1,555 @@
+/* V3.1-W10 appearance page: setting rows, colour pickers, theme packs and the full token palette.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* ═══════════════════════════════════════════════ V3.1-W10 appearance ══ */
+
+/* 外观工作台：一张居中的窄栏。宽屏上如果铺满 100%，每行只有 3 个控件却横跨
+   2000px，视线要从左扫到右——所以这里主动收窄，靠 max-width 保证可读性。 */
+.appearance-stack {
+  width: 100%;
+  max-width: 980px;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.appearance-group {
+  background: var(--lm-bg-card);
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius);
+  box-shadow: var(--lm-shadow);
+  overflow: hidden;
+}
+
+.appearance-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 13px 16px 11px;
+  border-bottom: 1px solid var(--lm-border);
+}
+
+.appearance-group-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.appearance-group-note {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+.appearance-group-head .spacer {
+  flex: 1;
+}
+
+/* 分组内的设置行：左标签 + 右控件，1px 分隔线，不做卡片套卡片。 */
+.set-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.set-row {
+  display: flex;
+  align-items: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  min-width: 0;
+}
+
+.set-row + .set-row {
+  border-top: 1px solid var(--lm-border);
+}
+
+.set-row-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.set-row-name {
+  font-size: 13px;
+}
+
+.set-row-hint {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+.set-row-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+@container (max-width: 620px) {
+  .set-row-control {
+    margin-left: 0;
+    justify-content: flex-start;
+    width: 100%;
+  }
+}
+
+/* 颜色行：色块（原生取色器藏在其下） + 可手打的 #RRGGBB。 */
+.color-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.color-swatch {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  overflow: hidden;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lm-bg) 60%, transparent);
+}
+
+.color-swatch input[type="color"] {
+  position: absolute;
+  inset: -8px;
+  width: calc(100% + 16px);
+  height: calc(100% + 16px);
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.color-hex {
+  width: 112px;
+  height: 32px;
+  font-family: var(--lm-mono);
+  font-size: 12px;
+  text-transform: lowercase;
+}
+
+.color-hex.is-invalid {
+  border-color: #d13438;
+  border-bottom-color: #d13438;
+}
+
+.color-state {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  min-width: 52px;
+}
+
+/* 折叠区块（高级设置）：标题整行可点，箭头跟着 aria-expanded 转。 */
+.group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 13px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.group-toggle:hover {
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+}
+
+.group-toggle .chev {
+  margin-left: auto;
+  color: var(--lm-fg-muted);
+  transition: transform var(--lm-speed) ease;
+}
+
+.group-toggle[aria-expanded="true"] .chev {
+  transform: rotate(90deg);
+}
+
+.appearance-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-top: 1px solid var(--lm-border);
+}
+
+.appearance-tools .spacer {
+  flex: 1;
+}
+
+/* 效果预览：真的用当前 --lm-* 令牌渲染，所以拖取色器时它自己就变，不需要
+   额外把颜色往预览里传一层。 */
+.preview-wrap {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.preview-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--lm-radius);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-subtle);
+  min-width: 0;
+}
+
+.preview-cover {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 44px;
+  border-radius: 4px;
+  border: 1px solid var(--lm-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--lm-accent);
+  background: linear-gradient(160deg,
+      color-mix(in srgb, var(--lm-accent) 34%, var(--lm-bg-subtle)),
+      var(--lm-bg-subtle));
+}
+
+.preview-main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.preview-title {
+  font-size: calc(var(--lm-font-size, 14px) - 1px);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-meta {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+.preview-pill {
+  flex: 0 0 auto;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--lm-accent-fg);
+  background: var(--lm-accent);
+}
+
+.preview-code {
+  margin: 0;
+  padding: 11px 13px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-terminal-bg);
+  color: var(--lm-terminal-fg);
+  font-family: var(--lm-mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  overflow-x: auto;
+  user-select: text;
+}
+
+.preview-code .cursor {
+  display: inline-block;
+  width: 7px;
+  height: 12px;
+  margin-left: 2px;
+  vertical-align: -1px;
+  background: var(--lm-terminal-cursor);
+}
+
+/* 外部主题包列表：可点即选中，坏包整行禁用并把错误码写在名字后面。 */
+.pack-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.pack-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 16px;
+  text-align: left;
+  border-top: 1px solid var(--lm-border);
+  min-width: 0;
+}
+
+.pack-row:hover {
+  background: color-mix(in srgb, var(--lm-fg) 5%, transparent);
+}
+
+.pack-row.is-active {
+  background: color-mix(in srgb, var(--lm-accent) 10%, transparent);
+}
+
+.pack-row:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.pack-row:disabled:hover {
+  background: transparent;
+}
+
+.pack-name {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pack-error {
+  font-size: 10px;
+  font-family: var(--lm-mono);
+  color: #c2410c;
+}
+
+:root[data-theme="dark"] .pack-error {
+  color: #ffb08a;
+}
+
+.pack-tag {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--lm-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* 全量令牌色板（高级设置的最后一块）。 */
+.token-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  gap: 8px;
+  padding: 12px 16px 16px;
+}
+.token-cell {
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  overflow: hidden;
+}
+
+.token-chip {
+  height: 28px;
+}
+
+.token-name {
+  padding: 5px 6px 0;
+  font-size: 10px;
+  font-family: var(--lm-mono);
+  color: var(--lm-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.token-value {
+  padding: 1px 6px 5px;
+  font-size: 10px;
+  font-family: var(--lm-mono);
+  color: var(--lm-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --------------------------------------- high contrast: control outlines -- */
+/* 令牌级的边框与焦点环在 base.css 里已按 --lm-fg 现算；这里补齐具体控件，
+   否则 .input 的浅灰底边在高对比度下仍然"看不见"。 */
+:root[data-contrast="high"] .card,
+:root[data-contrast="high"] .appearance-group,
+:root[data-contrast="high"] .appearance-group-head,
+:root[data-contrast="high"] .set-row + .set-row,
+:root[data-contrast="high"] .pack-row,
+:root[data-contrast="high"] .btn,
+:root[data-contrast="high"] .seg,
+:root[data-contrast="high"] .badge,
+:root[data-contrast="high"] .theme-card,
+:root[data-contrast="high"] .switch,
+:root[data-contrast="high"] .token-cell,
+:root[data-contrast="high"] .preview-card,
+:root[data-contrast="high"] .preview-code {
+  border-color: color-mix(in srgb, var(--lm-fg) 45%, transparent);
+}
+
+:root[data-contrast="high"] .input {
+  border-color: color-mix(in srgb, var(--lm-fg) 45%, transparent);
+  border-bottom-width: 3px;
+  border-bottom-color: color-mix(in srgb, var(--lm-fg) 70%, transparent);
+}
+
+:root[data-contrast="high"] .input:focus {
+  border-bottom-color: var(--lm-accent);
+}
+
+:root[data-contrast="high"] .seg-item.is-active {
+  box-shadow: 0 0 0 1px var(--lm-fg);
+}
+
+:root[data-contrast="high"] .nav-item.is-active {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lm-fg) 40%, transparent);
+}
+
+:root[data-contrast="high"] .field-hint,
+:root[data-contrast="high"] .hint-inline,
+:root[data-contrast="high"] .set-row-hint {
+  color: color-mix(in srgb, var(--lm-fg) 78%, transparent);
+}
+
+/* V3.1-W10：外观页——分组设置行，宽屏居中，不散成一地卡片。 */
+.appearance-page {
+  max-width: 980px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-rows {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 14px 8px;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-top: 1px solid var(--lm-border);
+}
+
+.settings-rows > .setting-row:first-of-type {
+  border-top: none;
+}
+
+.setting-label {
+  font-size: 13px;
+  color: var(--lm-fg);
+  flex: none;
+}
+
+.setting-row .input {
+  max-width: 240px;
+}
+
+.colour-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.colour-swatch {
+  width: 34px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  background: transparent;
+  cursor: pointer;
+}
+
+.colour-hex {
+  width: 110px;
+  font-size: 12px;
+}
+
+.appearance-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--lm-border);
+}
+
+.preview-card {
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  background: var(--lm-bg-card);
+  padding: 12px;
+}
+
+.preview-muted {
+  color: var(--lm-fg-muted);
+  font-size: 12px;
+  margin: 4px 0 8px;
+}
+
+.preview-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--lm-radius-sm);
+  background: var(--lm-terminal-bg);
+  color: var(--lm-terminal-fg);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  overflow: auto;
+}
+
+.advanced-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 0;
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.advanced-caret {
+  transition: transform 0.15s ease;
+}
+
+.advanced-head.is-open .advanced-caret {
+  transform: rotate(90deg);
+}
+
+.token-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+  padding: 8px 0;
+}
+
+.token-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.token-chip {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--lm-border);
+  flex: none;
+}

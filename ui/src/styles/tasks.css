@@ -1,0 +1,216 @@
+/* V3.1-W12: unified task progress, the path diff in the approval modal and the maintenance cards.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* ------------------------------------------------ V3.1-W12 task progress -- */
+
+/* 一条进度条同时服务三处长任务（计划、执行、入库扫描）。它必须能表达三件
+   不同的事：确定的百分比、不确定的"还在数总数"、以及正在中止。 */
+
+.task-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  background: var(--lm-bg-subtle);
+  min-width: 0;
+}
+
+.task-bar.is-compact {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  gap: 5px;
+}
+
+.task-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.task-bar-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-bar-percent {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lm-accent);
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+}
+
+.task-bar-msg {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.task-bar-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.task-bar-track {
+  height: 6px;
+  overflow: hidden;
+}
+
+/* 也覆盖入库面板那条独立进度条（同样是 .progress 但不在 .task-bar 里）。 */
+.is-indeterminate > .progress-fill {
+  transition: none;
+  animation: task-bar-slide 1.35s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+/* 波纹条：一段 38% 宽的高光来回扫。它必须明显区别于"停在 0% 的死条"。 */
+@keyframes task-bar-slide {
+  0% {
+    transform: translateX(-105%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.task-bar-item {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  min-width: 0;
+}
+
+.task-bar-note {
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.task-bar-note.err {
+  color: #b3261e;
+}
+
+:root[data-theme="dark"] .task-bar-note.err {
+  color: #ffb4ab;
+}
+
+.task-bar.is-done .progress-fill {
+  background: #35c46a;
+}
+
+.task-bar.is-error .progress-fill {
+  background: #d93025;
+}
+
+.task-bar.is-cancelled .progress-fill {
+  background: color-mix(in srgb, var(--lm-fg-muted) 60%, transparent);
+}
+
+/* 无障碍：系统设置里要求"减少动态"时，波纹条改成静态半透明条，
+   它仍然与 0% 不同（有填充），但不再移动。 */
+@media (prefers-reduced-motion: reduce) {
+  .is-indeterminate > .progress-fill {
+    animation: none;
+    transform: none;
+    opacity: 0.55;
+  }
+  .task-bar .progress-fill {
+    transition: none;
+  }
+}
+
+/* 高对比度：细条在强制色模式下会消失，加一条描边把它留住。 */
+:root[data-contrast="high"] .task-bar {
+  border-color: var(--lm-fg);
+}
+
+:root[data-contrast="high"] .task-bar-track {
+  background: transparent;
+  border: 1px solid var(--lm-fg);
+}
+
+/* -------------------------------------- V3.1-W12 审批面板：路径差异高亮 -- */
+
+/* 50 字符截断让「源」和「目标」看起来一模一样，审批人会以为计划没改动。
+   差异部分必须着色，且默认窗口以差异点为中心。 */
+.path-diff {
+  cursor: pointer;
+  white-space: nowrap;
+  outline: none;
+  border-radius: 3px;
+}
+
+.path-diff:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lm-accent) 45%, transparent);
+}
+
+.path-diff.is-open {
+  white-space: normal;
+  word-break: break-all;
+}
+
+.path-diff-del {
+  color: #b3261e;
+  background: color-mix(in srgb, #d13438 16%, transparent);
+  border-radius: 2px;
+}
+
+.path-diff-ins {
+  color: #0f7b3d;
+  background: color-mix(in srgb, #35c46a 18%, transparent);
+  border-radius: 2px;
+}
+
+.path-diff-cut {
+  color: var(--lm-fg-muted);
+  opacity: 0.7;
+}
+
+:root[data-theme="dark"] .path-diff-del {
+  color: #ffb4ab;
+  background: color-mix(in srgb, #ff6b5e 22%, transparent);
+}
+
+:root[data-theme="dark"] .path-diff-ins {
+  color: #7ee2a8;
+  background: color-mix(in srgb, #35c46a 22%, transparent);
+}
+
+/* 执行中的进度条贴在上方吸底条之前，宽度与 footer 内边距对齐。 */
+.modal-progress {
+  flex: none;
+  padding: 0 18px 8px;
+  background: var(--lm-bg-card);
+}
+
+/* 中止不是失败：用中性灰而不是红色，否则用户会以为文件坏了一半。 */
+.apply-done.is-cancelled {
+  border-color: color-mix(in srgb, var(--lm-fg-muted) 38%, transparent);
+  background: color-mix(in srgb, var(--lm-fg-muted) 10%, transparent);
+  color: var(--lm-fg);
+}
+
+/* 维护卡的选项行：复选框本身很短，提示文字要能收缩，不能把卡片顶宽。 */
+.plan-options {
+  row-gap: 2px;
+  align-items: center;
+  padding: 2px 10px 4px;
+}
+
+.plan-options .hint-inline {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

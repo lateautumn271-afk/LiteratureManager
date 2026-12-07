@@ -41,7 +41,7 @@ from ..acquisition.sources import (
 from ..acquisition.temp_workspace import TempBudgetExceeded, TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
-from ..discovery import DOFE_v6 as dofe
+from ..discovery import dofe_facade as dofe
 from ..discovery import doi_llm, doi_pdf_source, doi_storage
 from ..discovery.bib_record import (
     BibRecord,

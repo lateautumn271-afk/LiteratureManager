@@ -1,0 +1,142 @@
+/* Buttons, inputs, selects, chips and every other form control.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* ------------------------------------------------------------- controls ---- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  font-size: 13px;
+  transition: background var(--lm-speed) ease, border-color var(--lm-speed) ease;
+}
+
+.btn:hover {
+  background: color-mix(in srgb, var(--lm-fg) 7%, var(--lm-bg-card));
+}
+
+.btn:active {
+  background: color-mix(in srgb, var(--lm-fg) 11%, var(--lm-bg-card));
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.btn.primary {
+  background: var(--lm-accent);
+  border-color: transparent;
+  color: var(--lm-accent-fg);
+  font-weight: 600;
+}
+
+.btn.primary:hover {
+  background: color-mix(in srgb, var(--lm-accent) 88%, var(--lm-fg));
+}
+
+.btn.subtle {
+  border-color: transparent;
+  background: transparent;
+}
+
+.btn.subtle:hover {
+  background: color-mix(in srgb, var(--lm-fg) 8%, transparent);
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbar .spacer {
+  flex: 1;
+}
+
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--lm-radius-sm);
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+  border: 1px solid var(--lm-border);
+}
+
+.seg-item {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--lm-fg);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.seg-item:hover {
+  background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
+}
+
+.seg-item.is-active {
+  background: var(--lm-bg-card);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  font-weight: 600;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.field-hint {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+.input {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  border-bottom: 2px solid color-mix(in srgb, var(--lm-fg) 34%, transparent);
+  background: var(--lm-bg-card);
+  font-size: 13px;
+  font-family: var(--lm-mono);
+  color: var(--lm-fg);
+  user-select: text;
+}
+
+.input:focus {
+  outline: none;
+  border-bottom-color: var(--lm-accent);
+}
+
+.input.number {
+  max-width: 140px;
+  font-family: var(--lm-font);
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
+}

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..discovery import DOFE_v6 as dofe
+from ..discovery import dofe_facade as dofe
 from ..discovery.bib_record import extract_first_author_family, normalize_doi
 
 PROBE_VERSION = "lm-adopt-probe/1.0"

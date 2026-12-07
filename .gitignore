@@ -51,6 +51,11 @@ temp/
 *.part
 *.incoming
 
+# --- JS toolchain ---
+# ``ui/node_modules`` is ~150 MB of reinstalled-on-demand packages: it is not a
+# build output, but it must never be staged. ``npm ci`` rebuilds it exactly.
+node_modules/
+
 # --- OS / editor noise ---
 Thumbs.db
 desktop.ini

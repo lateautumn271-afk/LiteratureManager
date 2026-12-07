@@ -1,0 +1,416 @@
+/* Navigation rail, app frame, cards, the empty placeholder rows.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* Win11 Fluent 2 shell layout. Minimal copy: labels, badges, numbers, icons. */
+
+.app {
+  display: flex;
+  height: 100%;
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------------------------------------------------------------- nav ---- */
+
+.nav {
+  width: var(--lm-nav-width);
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 6px 10px;
+  gap: 4px;
+  background: var(--lm-bg-layer);
+  backdrop-filter: blur(30px) saturate(140%);
+  border-right: 1px solid var(--lm-border);
+  transition: width var(--lm-speed) ease;
+}
+
+.nav.is-collapsed {
+  width: var(--lm-nav-collapsed);
+}
+
+.nav-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 8px;
+  margin-bottom: 6px;
+}
+
+.nav-mark {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-accent-fg);
+  background: linear-gradient(140deg,
+      color-mix(in srgb, var(--lm-accent) 88%, #ffffff),
+      var(--lm-accent));
+  box-shadow: var(--lm-shadow);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+  transition: transform var(--lm-speed) ease, filter var(--lm-speed) ease;
+}
+
+/* The mark is the only expand/collapse control left, so it must read as one. */
+.nav-mark:hover {
+  filter: brightness(1.12);
+  transform: scale(1.06);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lm-accent) 32%, transparent),
+    var(--lm-shadow);
+}
+
+.nav-mark:active {
+  transform: scale(0.94);
+}
+
+.nav-mark:focus-visible {
+  outline: 2px solid var(--lm-accent);
+  outline-offset: 2px;
+}
+
+.nav-wordmark {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.nav.is-collapsed .nav-wordmark,
+.nav.is-collapsed .nav-label,
+.nav.is-collapsed .nav-foot-text {
+  display: none;
+}
+
+.nav.is-collapsed .nav-head {
+  justify-content: center;
+  padding: 0;
+}
+
+.nav-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--lm-radius-sm);
+  color: var(--lm-fg);
+  text-align: left;
+  white-space: nowrap;
+  transition: background var(--lm-speed) ease;
+}
+
+.nav-item:hover {
+  background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
+}
+
+.nav-item.is-active {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+  font-weight: 600;
+}
+
+.nav-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--lm-accent);
+}
+
+.nav-item svg {
+  flex: 0 0 auto;
+}
+
+.nav-foot {
+  margin-top: 6px;
+  padding: 8px 10px 0;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Windows 11 NavigationView puts "Settings" at the bottom of the rail. */
+.nav-settings {
+  margin-top: auto;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--lm-border);
+}
+
+.nav.is-collapsed .nav-settings {
+  border-bottom: none;
+}
+
+.nav-settings .nav-item {
+  color: var(--lm-fg-muted);
+}
+
+/* -------------------------------------------------------------- shell ---- */
+
+.shell {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: var(--lm-topbar) minmax(0, 1fr) auto;
+}
+
+.topbar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px 0 20px;
+  border-bottom: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-layer) 88%, transparent);
+  backdrop-filter: blur(24px);
+}
+
+.topbar-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.topbar-spacer {
+  flex: 1;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--lm-radius-sm);
+  display: grid;
+  place-items: center;
+  color: var(--lm-fg);
+  transition: background var(--lm-speed) ease;
+}
+
+.icon-btn:hover {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+}
+
+.icon-btn.is-on {
+  background: color-mix(in srgb, var(--lm-accent) 18%, transparent);
+  color: var(--lm-accent);
+}
+
+.body {
+  grid-column: 1;
+  grid-row: 2;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.content {
+  height: 100%;
+  overflow: auto;
+  padding: 22px 24px 30px;
+  /* The page area is a column so a data-heavy page can claim the leftover height
+     instead of being clamped by a fixed max-height. It is also the query
+     container for @container rules further down: the terminal dock and the
+     window both shrink this box, and only a container query sees the dock. */
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-width: 0;
+}
+
+.page {
+  flex: 1 0 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.page-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.page-title {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.page-sub {
+  color: var(--lm-fg-muted);
+  font-size: 12px;
+}
+
+/* -------------------------------------------------------------- cards ---- */
+
+.card {
+  background: var(--lm-bg-card);
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius);
+  box-shadow: var(--lm-shadow);
+  padding: 16px;
+}
+
+.card.tight {
+  padding: 12px 14px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 8px;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.card-head .spacer {
+  flex: 1;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--lm-fg-muted);
+  background: var(--lm-bg-subtle);
+  border: 1px solid var(--lm-border);
+  white-space: nowrap;
+}
+
+.badge.accent {
+  color: var(--lm-accent);
+  background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--lm-accent) 28%, transparent);
+}
+
+.badge.warn {
+  color: #9a5b00;
+  background: color-mix(in srgb, #f5b64b 24%, transparent);
+  border-color: color-mix(in srgb, #f5b64b 45%, transparent);
+}
+
+.badge.ok {
+  color: #0f7b3d;
+  background: color-mix(in srgb, #35c46a 18%, transparent);
+  border-color: color-mix(in srgb, #35c46a 38%, transparent);
+}
+
+:root[data-theme="dark"] .badge.warn {
+  color: #ffd08a;
+}
+
+:root[data-theme="dark"] .badge.ok {
+  color: #7ee2a8;
+}
+
+.stat-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 10px;
+}
+
+.stat {
+  padding: 12px 14px;
+  border-radius: var(--lm-radius);
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-card) 82%, transparent);
+}
+
+.stat-value {
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.stat-label {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+}
+
+/* ----------------------------------------------------- placeholder rows ---- */
+
+.skeleton-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skeleton-row {
+  height: 38px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: linear-gradient(90deg,
+      color-mix(in srgb, var(--lm-fg) 4%, transparent),
+      color-mix(in srgb, var(--lm-fg) 7%, transparent),
+      color-mix(in srgb, var(--lm-fg) 4%, transparent));
+  background-size: 200% 100%;
+  animation: lm-shimmer 2.4s ease-in-out infinite;
+}
+
+.skeleton-row.short {
+  width: 58%;
+}
+
+@keyframes lm-shimmer {
+  0%,
+  100% {
+    background-position: 100% 0;
+  }
+  50% {
+    background-position: 0 0;
+  }
+}
+
+.empty-note {
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+}

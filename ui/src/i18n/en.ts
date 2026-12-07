@@ -579,8 +579,20 @@ export const EN: Record<string, string> = {
   "没有正在运行的入库任务": "No adoption job is running",
   "中止失败": "Could not stop the job",
   "已有的 PDF 文件夹怎么一键入库？": "How do I index an existing PDF folder?",
-  "「文献库」里选中库后点「扫描入库」：只读扫描、原地登记，不移动也不改名。可以顺带补齐 DOI 书目或高置信反查缺失 DOI，完成后给出体检报告（含损坏、单页、扫描件与重复分组）。":
-    "Select the library under Libraries and click Scan into library: it reads the files in place and registers them without moving or renaming anything. You can also fill in the DOI bibliography or run a high-confidence lookup for missing DOIs; a health report (corrupt, single-page, scans, duplicate groups) is written at the end.",
+  "「文献库」里选中库后点「扫描入库」：只读扫描、原地登记，不移动也不改名。可以顺带补齐 DOI 书目或高置信反查缺失 DOI，完成后给出体检报告（含损坏、单页、扫描件与重复分组）。整个过程有统一进度条（已用时间 / 预计剩余 / 当前文件），随时可以中止。":
+    "Select the library under Libraries and click Scan into library: it reads the files in place and registers them without moving or renaming anything. You can also fill in the DOI bibliography or run a high-confidence lookup for missing DOIs; a health report (corrupt, single-page, scans, duplicate groups) is written at the end. The whole run has one progress bar (elapsed, ETA, current file) and can be stopped at any time.",
+  "文献库会不会被自动整理弄乱？": "Can automatic tidying scramble my library?",
+  "不会。整理是两段式：先出一份只读计划（哪些要移动、哪些是重复、哪些要改名），你在弹窗里逐条看清「源路径 → 目标路径」后再填写确认摘要才会执行。默认是保守整理：只处理文件名里已经没有可信书目信息的散落文件，已经归位且命名正确的文件一律不动；要按模板统一重命名才勾「严格规范重命名」。去重删掉的只是哈希完全相同的副本。":
+    "No. Tidying is two-phase: a read-only plan is written first (what moves, what is a duplicate, what gets renamed); nothing runs until you have read every source-to-target diff in the dialog and typed a confirmation summary. The default is conservative: only loose files whose name no longer carries trustworthy bibliographic data are touched, and a file that already sits in the right folder with a correct name is left alone. Tick strict renaming to reformat every name against the template. Deduplication only removes copies whose hash is identical.",
+  "为什么整理计划里有些文件一条动作都没有？": "Why do some files get no action at all in a plan?",
+  "因为默认走保守整理。判断依据是文件名能不能解析出「作者 + 年份 + 标题」：解析不出来、又已经躺在正确分类目录里的文件，系统不会去改名——它没有可靠依据，硬改只会把好文件弄坏。反过来，如果文件名本身是完整的「作者 - 年份 - 标题」，它会被认作已规范而跳过。要全量重命名，生成计划时勾「严格规范重命名」（CLI 为 --strict-rename）。":
+    "Because the default is conservative tidying. The test is whether the file name still parses into author + year + title: a name that does not parse, sitting in the folder it belongs in, is not renamed — there is no reliable basis for a new name, and guessing only damages a good file. Conversely a name that already reads author - year - title counts as canonical and is skipped. To reformat everything, tick strict renaming when building the plan (CLI: --strict-rename).",
+  "入库时提示 E_METADATA_MISMATCH 是什么意思？": "What does E_METADATA_MISMATCH mean during intake?",
+  "说明这个 PDF 自己写的作者 / 标题，和它携带的 DOI 查回来的记录对不上——最常见的原因是 PDF 断行把 DOI 截断了，于是拼出一个「长得像、其实是别人」的 DOI。系统会拒绝写入并把它留在「待核实」等你换一个 DOI 再查。宁可留白，也不把错的 DOI 记进库里。":
+    "It means the author/title written inside the PDF disagrees with the record behind the DOI it carries. The usual cause is a line break truncating the DOI, which produces a lookup-shaped DOI that belongs to a different paper. Nothing is written: the entry stays under Needs review until you supply a different DOI. Leaving a field blank is always preferable to storing a wrong DOI.",
+  "长任务能中途停止吗？": "Can a long job be stopped part-way?",
+  "能。解析、下载、入库、生成计划、执行计划都走同一条进度通道，面板上有「中止」按钮，并显示阶段、已用时间、预计剩余和当前条目。中止只会停在已经完成的条目上，不会留下半完成的批次。同一时刻只允许一个占用数据库的长任务，第二个会被明确拒绝（E_TASK_BUSY）。":
+    "Yes. Parsing, downloading, adoption, planning and applying all stream over the same progress channel, with a Stop button plus phase, elapsed time, ETA and current item. Stopping only ever lands on completed items and never leaves a half-applied batch. Only one database-owning job runs at a time; a second one is refused with E_TASK_BUSY.",
 
   /* -------------------------------------------------------------- Wave 6 -- */
   "上一页": "Previous",

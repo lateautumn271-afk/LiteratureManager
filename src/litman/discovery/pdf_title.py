@@ -81,8 +81,9 @@ def pick_title(raw: str, grobid_title: str) -> tuple[str, str]:
 
     fallback = ''
     try:
-        from . import DOFE_v6
-        refs = DOFE_v6.parse_references(raw)
+        from .dofe_facade import parse_references
+
+        refs = parse_references(raw)
         if refs:
             fallback = norm(refs[0].title or '')
     except Exception:

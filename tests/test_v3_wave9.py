@@ -35,6 +35,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 from aiohttp import ClientSession  # noqa: E402
 
 from litman.archive.planner import plan_organize  # noqa: E402
@@ -401,7 +403,7 @@ class UiContractTests(unittest.TestCase):
         cls.library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
         cls.app = (UI / "App.tsx").read_text(encoding="utf-8")
         cls.types = (UI / "types.ts").read_text(encoding="utf-8")
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
 
     def test_plan_summary_carries_skipped_unchanged(self):
         self.assertIn("skipped_unchanged?: number", self.types)

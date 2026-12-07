@@ -1,0 +1,173 @@
+/* The embedded terminal panel, its tabs and its resizers.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* ------------------------------------------------------------ terminal ---- */
+
+.terminal {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  /* Without this the absolutely positioned right-hand resizer anchors to .app
+     (the nearest positioned ancestor) and lands on the far left of the window. */
+  position: relative;
+  background: var(--lm-terminal-bg);
+  border-top: 1px solid var(--lm-border);
+  grid-column: 1 / -1;
+  grid-row: 3;
+}
+
+.terminal.dock-right {
+  grid-column: 2;
+  grid-row: 2;
+  border-top: none;
+  border-left: 1px solid var(--lm-border);
+}
+
+.terminal.is-hidden {
+  display: none;
+}
+
+.resizer {
+  flex: 0 0 auto;
+  background: transparent;
+  position: relative;
+}
+
+.terminal.dock-bottom > .resizer {
+  height: 6px;
+  cursor: row-resize;
+  margin-bottom: -6px;
+  z-index: 4;
+}
+
+.terminal.dock-right > .resizer {
+  width: 6px;
+  cursor: col-resize;
+  position: absolute;
+  left: -3px;
+  top: 0;
+  bottom: 0;
+  z-index: 4;
+}
+
+.resizer:hover {
+  background: color-mix(in srgb, var(--lm-accent) 40%, transparent);
+}
+
+.terminal-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-terminal-bg) 60%, var(--lm-bg-subtle));
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 9px;
+  border-radius: var(--lm-radius-sm);
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.tab:hover {
+  background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
+}
+
+.tab.is-active {
+  color: var(--lm-fg);
+  background: var(--lm-terminal-bg);
+  border-color: var(--lm-border);
+  font-weight: 600;
+}
+
+.tab-close {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-fg-muted);
+}
+
+.tab-close:hover {
+  background: color-mix(in srgb, var(--lm-fg) 14%, transparent);
+}
+
+.terminal-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.term-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  padding: 6px 4px 4px 8px;
+  overflow: hidden;
+}
+
+.term-pane {
+  position: absolute;
+  inset: 6px 4px 4px 8px;
+}
+
+.term-pane.is-hidden {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.term-pane .xterm {
+  height: 100%;
+}
+
+.term-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+  gap: 8px;
+}
+
+.term-empty-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.term-status {
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  font-family: var(--lm-mono);
+}

@@ -36,6 +36,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
@@ -818,7 +820,7 @@ class QueuePreviewContract(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
         cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
 
     def test_the_page_takes_the_two_queue_callbacks(self):
         self.assertIn("onRemoveQueued: (index: number) => void", self.acquire)
@@ -857,7 +859,7 @@ class QueuePreviewContract(unittest.TestCase):
 class SettingsLayoutContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
         cls.shell = (UI / "pages" / "SettingsShell.tsx").read_text(encoding="utf-8")
         cls.help = (UI / "pages" / "HelpPage.tsx").read_text(encoding="utf-8")
         cls.sources = (UI / "pages" / "SettingsSources.tsx").read_text(encoding="utf-8")

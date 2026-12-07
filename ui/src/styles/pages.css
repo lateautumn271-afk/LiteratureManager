@@ -1,0 +1,620 @@
+/* V3.0-P4/V3.1 page sections: settings, attention queue, manual verification, onboarding, adopt panel and pager.
+ *
+ * Wave 13 split the 3,967-line ``app.css`` into eleven modules. Position in the
+ * import list *is* this file's cascade position, so nothing here can be moved
+ * to another file without moving it in ``app.css`` too.
+ */
+
+/* ══════════════════════════════════════════════════════ V3.0-P4 settings ══ */
+
+/* 常规页：固定两列。auto-fit + 340px 在 1080p/2K/4K 全屏下会铺出 3–5 列，
+   四张卡只占一半宽度、右边一大片空白；两列才永远是整齐的 2×2。 */
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+.settings-grid > .card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+@container (max-width: 860px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 开关 + 说明 + 按钮同一行，空间不够时整体换行而不是压扁文字。 */
+.field-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  row-gap: 6px;
+  min-width: 0;
+}
+
+/* 窄窗口：设置导航折叠成图标栏（保留 tooltip），内容区收边。 */
+@media (max-width: 760px) {
+  .settings-nav {
+    width: var(--lm-nav-collapsed);
+    padding-inline: 4px;
+  }
+
+  .settings-nav .nav-label,
+  .settings-nav .nav-wordmark,
+  .settings-nav .nav-foot-text {
+    display: none;
+  }
+
+  .settings-nav .nav-item,
+  .settings-nav .nav-head {
+    justify-content: center;
+  }
+
+  .settings-content {
+    padding: 14px 14px 22px;
+  }
+
+  .settings-topbar {
+    height: auto;
+    min-height: 44px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-block: 8px;
+    padding-right: 12px;
+  }
+}
+
+/* 帮助：≥1120px 用平衡两列卡片，低于则回到单列手风琴。 */
+@container (min-width: 1120px) {
+  .help {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: start;
+  }
+
+  .help-item {
+    border: 1px solid var(--lm-border);
+    border-radius: var(--lm-radius);
+    padding-bottom: 2px;
+    min-width: 0;
+  }
+
+  .help-item + .help-item {
+    border-top: 1px solid var(--lm-border);
+  }
+
+  .help-q {
+    text-align: left;
+  }
+
+  .help-a {
+    padding: 0 12px 12px 30px;
+  }
+}
+
+/* ═══════════════════════════════════════════════ V3.0-P4 attention ═══════ */
+
+.attention-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, #f59e0b 48%, var(--lm-border));
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  font-size: 12px;
+  color: var(--lm-fg);
+}
+
+.attention-icon {
+  flex: 0 0 auto;
+  color: #b45309;
+}
+
+:root[data-theme="dark"] .attention-icon {
+  color: #fbbf24;
+}
+
+.attention-text {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.attention-meta {
+  color: var(--lm-fg-muted);
+}
+
+.attention-msg {
+  color: var(--lm-fg-muted);
+  min-width: 0;
+  max-width: 46ch;
+}
+
+.attention-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #f59e0b 52%, var(--lm-border));
+  background: color-mix(in srgb, #f59e0b 18%, transparent);
+  color: var(--lm-fg);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.attention-badge:hover {
+  background: color-mix(in srgb, #f59e0b 30%, transparent);
+}
+
+.publisher-chips {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.chip.is-low {
+  border-color: color-mix(in srgb, var(--lm-accent) 40%, var(--lm-border));
+}
+
+.chip.is-low .chip-n {
+  color: var(--lm-accent);
+}
+
+/* 待下载队列预览：从「发现与导入」送进来的条目必须一眼可见，而不是只剩一个数字。 */
+.queue-preview {
+  margin: 8px 0 10px;
+  padding: 8px 10px 4px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 34%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 7%, transparent);
+}
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 4px;
+}
+
+.queue-hint {
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.queue-preview .table-wrap {
+  max-height: 176px;
+  overflow: auto;
+}
+
+.queue-remove {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid var(--lm-border);
+  background: transparent;
+  color: var(--lm-fg-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.queue-remove:hover {
+  color: #ffffff;
+  border-color: #c42b1c;
+  background: #c42b1c;
+}
+
+.c-year {
+  width: 64px;
+}
+
+.c-act {
+  width: 44px;
+  text-align: right;
+}
+
+/* Stage-3 批量归档：未通过的条目必须逐条列出来，不能再"点了没反应"。 */
+.import-failures {
+  margin: 8px 0 4px;
+  padding: 8px 10px 4px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, #f59e0b 42%, var(--lm-border));
+  background: color-mix(in srgb, #f59e0b 7%, transparent);
+}
+
+.import-failures .table-wrap {
+  max-height: 190px;
+  overflow: auto;
+}
+
+.import-failures .card-head {
+  margin-bottom: 6px;
+}
+
+/* ---------------------------------------------- V3.0 Wave 3: 人工核实 ---- */
+
+/* 行内操作列：确认 / 撤销 / 核对都留在这一行，不给表格再加一行高度。 */
+.table .c-ops {
+  width: 176px;
+}
+
+.row-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.btn.tiny {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  gap: 4px;
+  border-radius: var(--lm-radius-sm);
+}
+
+.btn.tiny.subtle.is-on {
+  color: var(--lm-accent);
+  background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
+}
+
+/* 展开中的那一行要"钉住"，否则下面的核对面板看起来像另一条记录。 */
+.table tbody tr.is-open td {
+  background: color-mix(in srgb, var(--lm-accent) 8%, transparent);
+}
+
+.table tbody tr.review-row:hover td {
+  background: transparent;
+}
+
+.table tbody tr.review-row > td {
+  padding: 0;
+  white-space: normal;
+}
+
+.review-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 8px 10px;
+  padding: 10px 12px;
+  border-radius: var(--lm-radius);
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 30%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 5%, var(--lm-bg-card));
+}
+
+.review-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.review-label {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--lm-fg-muted);
+}
+
+/* 原始引文可能是一整段杂乱文本：要能读、要能选、要能复制。 */
+.review-raw {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  font-family: var(--lm-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 132px;
+  overflow: auto;
+  user-select: text;
+}
+
+.review-meta {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--lm-fg);
+}
+
+/* 状态芯片与档位芯片之间留一道浅分隔：两套口径混在一个 chips 里会看错。 */
+.chip-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--lm-border);
+  flex: 0 0 auto;
+}
+
+/* 页面级一句话说明：只在需要区分两个"核实"入口时出现，不抢标题的位置。 */
+.stage-note {
+  margin: 2px 0 10px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--lm-fg-muted);
+}
+
+/* ======================================================== Wave 4 · 帮助与引导 ==== */
+
+/* 新手引导条：一条就够了，别做成一整块欢迎页挡住真正的内容。 */
+.onboard-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--lm-accent) 45%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 6%, transparent);
+  font-size: 12px;
+  color: var(--lm-fg);
+}
+
+.onboard-strip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* GROBID 未就绪时的提示条：说明文字可以换行（不省略），按钮永远在右边。
+   ``.onboard-strip`` 是单行省略的，长句子会被截成"GROBID 未打开：PDF 会…"，
+   在一个要用户做决定的提示里，那等于没说。 */
+.grobid-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--lm-fg) 22%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+  font-size: 12px;
+  color: var(--lm-fg);
+}
+
+.grobid-strip > .grobid-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+/* 紧凑的 `?`：不抢开关和复制按钮的位置，所以只占一个 20px 的方块。 */
+.help-dot {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  color: var(--lm-fg-muted);
+}
+
+.help-dot:hover {
+  color: var(--lm-accent);
+}
+
+/* 徽章做成按钮时保持徽章外观，只补上手型和焦点环。 */
+.badge.as-btn {
+  cursor: pointer;
+  font: inherit;
+  font-size: 10.5px;
+  border: 1px solid transparent;
+}
+
+.badge.as-btn:hover {
+  filter: brightness(1.06);
+  border-color: color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}
+
+.badge.as-btn:focus-visible {
+  outline: 2px solid var(--lm-accent);
+  outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------- 帮助页 ---- */
+
+.help-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.help-h {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lm-fg);
+}
+
+.help-h4 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lm-fg);
+}
+
+.help-p {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--lm-fg-muted);
+}
+
+.help-ol,
+.help-ul {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--lm-fg-muted);
+}
+
+.help-ol > li,
+.help-ul > li {
+  margin-bottom: 3px;
+}
+
+.help-dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  margin: 6px 0 10px;
+  font-size: 12px;
+}
+
+.help-dl > dt {
+  color: var(--lm-fg-muted);
+  white-space: nowrap;
+}
+
+.help-dl > dd {
+  margin: 0;
+  color: var(--lm-fg);
+  word-break: break-all;
+}
+
+/* 锚点跳转后的短暂高亮：给眼睛一个落点，1.9s 后自己消退。 */
+.help-section {
+  border-radius: var(--lm-radius);
+  transition: background var(--lm-speed) ease;
+}
+
+.help-section.is-flash,
+.help-item.is-flash {
+  background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
+}
+
+.anchor-mark {
+  display: block;
+  height: 1px;
+}
+
+.anchor-mark.is-flash {
+  background: var(--lm-accent);
+  height: 2px;
+}
+
+/* 命令行块：等宽 + 可换行，长 setx 命令不撑破卡片。 */
+.cmd-block {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-subtle);
+}
+
+.cmd-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--lm-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--lm-fg);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* 环境自检四行：左标签右徽章，行与行之间用分隔线，不做成表格。 */
+.diag-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.diag-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  padding: 2px 0;
+  border-bottom: 1px solid var(--lm-border);
+}
+
+.diag-row:last-child {
+  border-bottom: 0;
+}
+
+.diag-label {
+  flex: 0 0 34%;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------- V3.1-W5: adopt panel -------- */
+
+/* 存量入库面板：常驻入口是工具栏按钮，展开后才占地方——没入库需求的人永远看不到它。 */
+.adopt-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+.adopt-panel .toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.adopt-stats {
+  row-gap: 4px;
+}
+
+.adopt-panel .progress {
+  margin-top: 2px;
+}
+
+/* ---------------------------------------------------------------- pager -- */
+
+/* Sits under the works table: three pieces, no wrapping, no layout shift when
+   the count changes (the status line keeps a stable min-width). */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--lm-border);
+  flex-wrap: nowrap;
+}
+
+.pager-status {
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+  min-width: 180px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.pager .btn {
+  min-width: 74px;
+}

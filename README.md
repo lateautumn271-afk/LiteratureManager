@@ -15,7 +15,7 @@
 ## 简介与核心亮点
 
 - **本地优先、便携免安装**：所有配置、数据库、缓存、日志、报告、备份都在便携目录内，不写系统注册表、不写 `%APPDATA%`、不留后台服务。
-- **三种外壳，一份数据**：Win11 风格的 WebView2 桌面窗口、Textual 终端界面（TUI）、完整非交互 CLI，共用同一个便携根目录与同一个数据库。
+- **两种外壳，一份数据**：Win11 风格的 WebView2 桌面窗口 + 完整非交互 CLI，共用同一个便携根目录与同一个数据库（`litman-cli.exe` 无参数启动时打开的也是这个窗口）。终端工作台 TUI 已在 v3.1 移除，命令行走 `litman-cli.exe` 的子命令。
 - **内置中／英双语**：界面语言可选「跟随系统 / 简体中文 / English」，切换即时生效并自动保存。
 - **Win11 主题与主题插件**：自带浅色/深色/跟随系统三档，支持放置自定义主题插件（`themes/` 目录）热重载。
 - **合规优先**：只对接合法开放获取与授权接口；`scihub` 永久策略锁定；绝不绕过、绝不自动处理人机验证；绝不编造作者信息。
@@ -54,8 +54,11 @@
 
 ## 文献库浏览与安全整理
 
-- **秒搜**：DOI / 标题 / 作者 / 年份 / 文件名全覆盖；也支持按磁盘目录逐层浏览。
-- **两阶段安全整理**：先「生成计划」（**只读**，不改动任何文件）→ 审阅勾选 → 显式确认后执行。去重与整理都走这条路径，破坏性操作永不需要「你猜」。
+- **秒搜**：DOI / 标题 / 作者 / 年份 / 文件全覆盖，SQLite Schema v3 的 FTS5 索引让 15,000 篇的库也能毫秒级返回（实测 0.68 ms，旧版逐行 `LIKE` 为 183 ms）；也支持按磁盘目录逐层浏览。
+- **保守整理（默认）**：只动「文件名里已经没有可信书目信息」的散落 PDF，已经归位且命名正确的文件一律不动。要按模板统一重命名时才勾选**「严格规范重命名」**（CLI `--strict-rename`）。
+- **误抓 DOI 拦截**：入库与补书目时，若文件自带的作者/标题与查到的 DOI 记录对不上（`E_METADATA_MISMATCH`），一律不写入并转为「待核实」——宁可留白，也不把错的 DOI 落库。
+- **两阶段安全整理**：先「生成计划」（**只读**，不改动任何文件）→ 审阅（逐条显示源路径与目标路径的差异）→ 显式填写确认摘要后才执行。去重与整理都走这条路径，破坏性操作永不需要「你猜」。
+- **统一进度与安全中止**：解析、下载、入库、计划、执行都走同一条 SSE 进度通道，带阶段名、已用时间、预计剩余与当前条目；任何一步都能中止，中止只会停在已完成的条目上。
 - **详情视图**：文件清单、缺失标记、校验报告、归档相对路径一屏可见；右键菜单支持复制路径/标题、在资源管理器定位、直接打开 PDF。
 - **待核实与报告**：集中处理 Stage 2 的 `NEED_REVIEW` / `NEED_APPROVAL` 条目，导出 `CSV` / `JSON` / DOI 清单 / 未完成清单。
 
@@ -160,6 +163,36 @@ D:\LiteratureManager\
 
 ---
 
+## 代码地图（v3.1）
+
+```text
+src/litman/
+├─ cli.py                    # 全部 CLI 子命令
+├─ discovery/
+│  ├─ DOFE_v6.py             # 参考文献解析与联网核对（唯一实现，2.9k 行）
+│  └─ dofe_facade.py         # 对外窄接口：包外只经这里调用 DOFE_v6
+├─ adoption/                 # 存量 PDF 入库（扫描 → 提取 → 补书目）
+├─ archive/                  # 命名、计划、执行、双阶段审批（ADR-0003）
+├─ server/
+│  ├─ app.py                 # 组装路由 + 安全头 + 静态资源
+│  ├─ task_runner.py         # 统一任务引擎（SSE 进度、心跳、安全中止）
+│  ├─ library_api.py         # 文献库接口门面：统一挂载 + re-export 三个切片
+│  ├─ library_shared.py      # 三者共用的 JSON / DB 错误映射 / 限额 / AppKey
+│  ├─ library_browse_api.py  # 登记、FTS5 检索、浏览、打开文件、未入库探测
+│  ├─ library_plan_api.py    # /plan /apply 及其 /start 孪生（ADR-0003）
+│  └─ library_adopt_api.py   # AdoptManager 与三个入库端点
+└─ gui/                      # WebView2 窗口外壳
+
+ui/src/styles/
+├─ app.css                   # 入口：只有 @import，顺序即层叠顺序
+└─ shell / controls / themes / help / terminal / pipeline /
+   library / workspace / pages / appearance / tasks .css
+```
+
+> `ui/src/styles/app.css` 现在只有 11 行 `@import`，但**顺序就是层叠顺序**：挪一行等于改样式优先级。拆分前后 `index-*.css` 的构建产物字节完全一致，所以这次重构不需要任何 `!important` 兜底。
+
+---
+
 ## 从源码运行与自行构建（开发者）
 
 环境要求：**Python 3.11+**、**Node.js 18+**（仅构建界面时需要）。
@@ -174,10 +207,17 @@ cd ui && npm install && npm run build && cd ..
 # 2) 直接运行（源码模式）
 python ui_main.py          # WebView2 桌面窗口
 python main.py             # 同上：无参数启动 GUI
-python main.py --tui       # Textual 终端界面
-python main.py --help      # CLI 子命令：init / status / intake / scan / library / db / validate / plan / approve / apply …
+python main.py ui          # 同 litman-cli.exe ui
+python main.py --help      # CLI 子命令：init / status / intake / library / adopt / db /
+                           #   validate / plan / approve / apply / manual-import /
+                           #   reconcile / migrate-legacy / export / where / discover /
+                           #   pipeline / sources / ui
 
-# 3) 测试（全部离线）
+# 3) 严格规范重命名（默认是保守整理：已就位且命名正确的文件不动）
+python main.py plan --portable-root D:\LM --library my-lib --kind organize \
+    --strict-rename --output plan.json
+
+# 4) 测试（全部离线）
 python -m unittest discover -s tests -t .
 #   Windows 建议：设置 PYTHONPATH=src，并加 -W error::ResourceWarning
 ```

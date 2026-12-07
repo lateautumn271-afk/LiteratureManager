@@ -26,6 +26,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
@@ -476,7 +478,7 @@ class ClosedSessionWrite(unittest.TestCase):
 class FrontendContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
         cls.discover = (UI / "pages" / "DiscoverPage.tsx").read_text(encoding="utf-8")
         cls.library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
         cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")

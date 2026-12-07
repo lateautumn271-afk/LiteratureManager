@@ -15,7 +15,7 @@ No installer, no account, no `%APPDATA%` writes — the app and all of its data 
 ## What it is
 
 - **Local-first and portable**: configuration, database, cache, logs, reports and backups all stay inside the portable root. No registry entries, no `%APPDATA%` writes, no background service.
-- **Three shells, one dataset**: a Windows 11–style WebView2 desktop window, a Textual terminal UI (TUI), and a complete non-interactive CLI — all sharing the same portable root and the same database.
+- **Two shells, one dataset**: a Windows 11–style WebView2 desktop window plus a complete non-interactive CLI, sharing the same portable root and the same database (`litman-cli.exe` with no arguments opens that same window). The Textual workbench was removed in v3.1; the terminal path is the `litman-cli.exe` subcommands.
 - **Bilingual out of the box**: interface language can follow the system, or be pinned to Simplified Chinese or English; switching takes effect immediately and saves itself.
 - **Windows 11 themes and theme plugins**: light / dark / follow-system built in, plus hot-reloadable custom theme plugins dropped into `themes/`.
 - **Compliance first**: talks only to lawful open-access and licensed APIs. `scihub` is permanently policy-locked. No CAPTCHA bypass, no automated verification, no fabricated authors.
@@ -54,8 +54,11 @@ No installer, no account, no `%APPDATA%` writes — the app and all of its data 
 
 ## Library browsing and safe tidying
 
-- **Instant search** across DOI / title / author / year / file name, plus a level-by-level disk browser.
-- **Two-phase safe tidying**: “build a plan” is **strictly read-only** → review and tick items → execute only after explicit confirmation. Deduplication and tidying both go through this path; destructive work is never a guess.
+- **Instant search** across DOI / title / author / year / file, backed by the SQLite Schema v3 FTS5 index: 0.68 ms on a 15,000-paper library where the old row-by-row `LIKE` took 183 ms. A level-by-level disk browser is also available.
+- **Conservative tidying (default)**: only loose PDFs whose file name no longer carries trustworthy bibliographic data are touched; a file that already sits in the right folder with a correct name is left alone. Tick **"strict renaming"** (CLI `--strict-rename`) to reformat every name against the template.
+- **Mismatched-DOI interception**: on intake and bibliography backfill, if the file's own author/title disagrees with the record behind a DOI, nothing is written and the entry is parked as `NEED_REVIEW` (`E_METADATA_MISMATCH`) — a wrong DOI never reaches the database.
+- **Two-phase safe tidying**: “build a plan” is **strictly read-only** → review (every row shows the source/target path diff) → execute only after a non-empty confirmation summary. Deduplication and tidying both go through this path; destructive work is never a guess.
+- **One progress channel**: parsing, downloading, adoption, planning and applying all stream over the same SSE channel with phase name, elapsed time, ETA and current item; every step can be aborted, and aborting stops on completed items only.
 - **Detail view**: file list, missing markers, validation report and archived relative path on one screen. The context menu copies paths or titles, reveals items in Explorer, and opens the PDF.
 - **Review & reports**: a single desk for Stage-2 `NEED_REVIEW` / `NEED_APPROVAL` items, exporting `CSV` / `JSON` / DOI lists / unfinished manifests.
 
@@ -174,10 +177,17 @@ cd ui && npm install && npm run build && cd ..
 # 2) Run from source
 python ui_main.py          # WebView2 desktop window
 python main.py             # Same as above: no arguments launches the GUI
-python main.py --tui       # Textual terminal UI
-python main.py --help      # CLI subcommands: init / status / intake / scan / library / db / validate / plan / approve / apply …
+python main.py ui          # Same as `litman-cli.exe ui`
+python main.py --help      # CLI subcommands: init / status / intake / library / adopt / db /
+                           #   validate / plan / approve / apply / manual-import /
+                           #   reconcile / migrate-legacy / export / where / discover /
+                           #   pipeline / sources / ui
 
-# 3) Tests (fully offline)
+# 3) Strict renaming (the default is conservative: a correctly named file is left alone)
+python main.py plan --portable-root D:\LM --library my-lib --kind organize \
+    --strict-rename --output plan.json
+
+# 4) Tests (fully offline)
 python -m unittest discover -s tests -t .
 #   On Windows: set PYTHONPATH=src and add -W error::ResourceWarning
 ```

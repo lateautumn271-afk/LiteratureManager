@@ -32,6 +32,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 from litman.server.pty_manager import (  # noqa: E402
     HEARTBEAT,
     TerminalSession,
@@ -195,7 +197,7 @@ class ActivityBarContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.bar = (UI / "components" / "ActivityBar.tsx").read_text(encoding="utf-8")
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
 
     def test_it_is_an_announced_indeterminate_bar(self):
         self.assertIn('role="status"', self.bar)
@@ -224,7 +226,7 @@ class ModuleGridContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.grid = (UI / "components" / "ModuleGrid.tsx").read_text(encoding="utf-8")
-        cls.css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        cls.css = read_stylesheet(UI / "styles" / "app.css")
         cls.package = json.loads((REPO / "ui" / "package.json").read_text(encoding="utf-8"))
 
     def test_it_is_a_twelve_column_integer_grid(self):
@@ -285,7 +287,7 @@ class PortalContract(unittest.TestCase):
         self.assertIn("document.body", library)
         self.assertIn("<ContextMenu", library)
 
-        css = (UI / "styles" / "app.css").read_text(encoding="utf-8")
+        css = read_stylesheet(UI / "styles" / "app.css")
         start = css.index(".content {")
         self.assertIn("container-type: inline-size", css[start:css.index("}", start)])
 

@@ -200,7 +200,7 @@ leaked = context.env("OPENALEX_API_KEY")   # 未声明 → 永远是空串
 - 主程序模块：可用，例如
   `from litman.acquisition.sources import Candidate, SourceResult`、
   `from litman.acquisition.source_sdk import SourceContext`。
-- 第三方库：**只有随 EXE 打包的那些**（`pymupdf`、`textual` 等）。
+- 第三方库：**只有随 EXE 打包的那些**（`pymupdf` 等）。
   需要其它库时，请改用标准库实现，或告诉用户你的模块有额外依赖。
 
 ### 5.6 别在模块顶层做重活

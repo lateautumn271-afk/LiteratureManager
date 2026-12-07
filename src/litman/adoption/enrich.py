@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
-from ..discovery import DOFE_v6 as dofe
+from ..discovery import dofe_facade as dofe
 from ..discovery.bib_record import extract_first_author_family, normalize_doi
 
 OPENALEX_WORKS = "https://api.openalex.org/works"

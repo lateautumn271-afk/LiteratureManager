@@ -18,6 +18,7 @@ import {
   Trash2,
   Type,
   X,
+  Zap,
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
@@ -38,6 +39,9 @@ import type {
   PlanPayload,
   TaskSnapshot,
   TaskStartPayload,
+  ZoteroExportPayload,
+  ZoteroMatch,
+  ZoteroStatusPayload,
 } from "../types";
 import { useT } from "../i18n";
 
@@ -192,6 +196,17 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   // a slow earlier response overwrite the newer library's rows.
   const reqIdRef = useRef(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+
+  /* V3.3 Wave 17：Zotero 只读联动。匹配表按库加载一次；导出的文件落在
+     portable_root/reports/ 下，推送只走 Zotero 自己的本地 connector。 */
+  const [zotero, setZotero] = useState<ZoteroStatusPayload | null>(null);
+  const [zoteroMatches, setZoteroMatches] = useState<Record<string, ZoteroMatch>>({});
+  const [zoteroPanel, setZoteroPanel] = useState(false);
+  const [zoteroBusy, setZoteroBusy] = useState(false);
+  const [zoteroNote, setZoteroNote] = useState("");
+  const [zoteroFormat, setZoteroFormat] = useState<"bib" | "ris">("bib");
+  const [zoteroIncremental, setZoteroIncremental] = useState(true);
+  const [zoteroExported, setZoteroExported] = useState<ZoteroExportPayload | null>(null);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [busy, setBusy] = useState(false);
@@ -558,6 +573,92 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     },
     [libId, onNotice],
   );
+
+  /* V3.3 Wave 17 —— 只读：探测状态 + 当前库的批配表。没有 Zotero 就安静地跳过。 */
+  useEffect(() => {
+    let alive = true;
+    if (!libId) {
+      setZotero(null);
+      setZoteroMatches({});
+      return () => {
+        alive = false;
+      };
+    }
+    void (async () => {
+      try {
+        const status = await api.zoteroStatus();
+        if (!alive) return;
+        setZotero(status);
+        if (!status.sqlite_exists && !status.running) {
+          setZoteroMatches({});
+          return;
+        }
+        const payload = await api.zoteroMatches(libId);
+        if (alive) setZoteroMatches(payload.matches ?? {});
+      } catch {
+        // 探测失败只是"没有联动"，绝不该打断文献库本身。
+        if (alive) setZoteroMatches({});
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [libId]);
+
+  const openInZotero = useCallback(
+    async (match: ZoteroMatch) => {
+      try {
+        await api.zoteroOpen(match.select_uri);
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : t("打开失败"));
+      }
+    },
+    [t],
+  );
+
+  const exportToZotero = useCallback(async () => {
+    if (!libId) return;
+    setZoteroBusy(true);
+    setZoteroNote("");
+    try {
+      const payload = await api.zoteroExport({
+        library_id: libId,
+        format: zoteroFormat,
+        incremental_only: zoteroIncremental,
+      });
+      setZoteroExported(payload);
+      onNotice(
+        t("已导出 {n} 篇，跳过 Zotero 已有的 {m} 篇", {
+          n: payload.exported,
+          m: payload.skipped_existing,
+        }),
+      );
+    } catch (caught) {
+      setZoteroNote(
+        caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("操作失败"),
+      );
+    } finally {
+      setZoteroBusy(false);
+    }
+  }, [libId, onNotice, t, zoteroFormat, zoteroIncremental]);
+
+  const pushToZotero = useCallback(async () => {
+    if (!libId) return;
+    const ids = (data?.items ?? []).slice(0, 50).map((item) => item.work_id);
+    if (!ids.length) return;
+    setZoteroBusy(true);
+    setZoteroNote("");
+    try {
+      const payload = await api.zoteroPush({ library_id: libId, work_ids: ids });
+      onNotice(t("已推送 {n} 篇到 Zotero", { n: payload.pushed }));
+    } catch (caught) {
+      setZoteroNote(
+        caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("操作失败"),
+      );
+    } finally {
+      setZoteroBusy(false);
+    }
+  }, [data?.items, libId, onNotice, t]);
 
   const makePlan = useCallback(
     async (kind: "dedup" | "organize") => {
@@ -938,6 +1039,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
           </button>
           <span className="spacer" />
           <button
+            className={`btn${zoteroPanel ? " subtle" : ""}`}
+            disabled={!libId}
+            title={t("导入到 Zotero")}
+            onClick={() => setZoteroPanel((current) => !current)}
+          >
+            <Zap size={13} /> {t("导入到 Zotero")}
+          </button>
+          <button
             className="btn"
             disabled={!libId}
             title={
@@ -964,6 +1073,111 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <Plus size={13} /> {t("登记库")}
           </button>
         </div>
+        {zoteroPanel ? (
+          <div className="card tight">
+            <div className="toolbar">
+              <span className="badge accent">Zotero</span>
+              <span className="hint-inline">
+                {zotero?.installed
+                  ? `${t("已安装")} ${zotero.version || ""}`.trim()
+                  : t("未检测到 Zotero")}
+                {zotero?.running ? ` · ${t("运行中")}` : ` · ${t("未运行")}`}
+              </span>
+              <span className="spacer" />
+              <button
+                className="icon-btn"
+                title={t("关闭")}
+                onClick={() => setZoteroPanel(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p className="field-hint">
+              {t("在 Zotero 里用「文件 → 导入」选择这个文件；导入时选「链接到原始位置」，不要复制一份 PDF")}
+            </p>
+            <div className="toolbar">
+              <div className="seg">
+                <button
+                  className={`seg-item${zoteroFormat === "bib" ? " is-active" : ""}`}
+                  onClick={() => setZoteroFormat("bib")}
+                >
+                  {t("导出 BibLaTeX (.bib)")}
+                </button>
+                <button
+                  className={`seg-item${zoteroFormat === "ris" ? " is-active" : ""}`}
+                  onClick={() => setZoteroFormat("ris")}
+                >
+                  {t("导出 RIS (.ris)")}
+                </button>
+              </div>
+              <label className="hint-inline">
+                <input
+                  type="checkbox"
+                  checked={zoteroIncremental}
+                  onChange={(event) => setZoteroIncremental(event.target.checked)}
+                />{" "}
+                {t("仅导出 Zotero 尚无的新文献")}
+              </label>
+              <span className="spacer" />
+              <button
+                className="btn"
+                disabled={!libId || zoteroBusy}
+                onClick={() => void exportToZotero()}
+              >
+                <FileText size={13} /> {t("导出文件")}
+              </button>
+            </div>
+            {zoteroExported ? (
+              <div className="toolbar">
+                <span className="badge ok">
+                  {t("已导出 {n} 篇，跳过 Zotero 已有的 {m} 篇", {
+                    n: zoteroExported.exported,
+                    m: zoteroExported.skipped_existing,
+                  })}
+                </span>
+                <span className="mono ellip" title={zoteroExported.output_path}>
+                  {zoteroExported.output_path}
+                </span>
+                <span className="spacer" />
+                <button
+                  className="btn tiny"
+                  onClick={() => void copy(zoteroExported.output_path, t("文件位置"))}
+                >
+                  <Copy size={12} /> {t("复制路径")}
+                </button>
+                <button
+                  className="btn tiny"
+                  onClick={() => void openDir("")}
+                >
+                  <FolderOpen size={12} /> {t("打开所在目录")}
+                </button>
+              </div>
+            ) : null}
+            <div className="toolbar">
+              <span className="hint-inline">{t("小批量实时直推")}</span>
+              <span className="hint-inline">
+                · {t("实时直推一次最多 50 篇；更多请用上面的导出文件")}
+              </span>
+              <span className="spacer" />
+              <button
+                className="btn"
+                disabled={!zotero?.running || zoteroBusy || !(data?.items ?? []).length}
+                title={
+                  zotero?.running
+                    ? t("推送当前筛选结果的前 50 篇")
+                    : t("Zotero 没有运行，实时直推不可用")
+                }
+                onClick={() => void pushToZotero()}
+              >
+                <Zap size={13} />{" "}
+                {t("直推 {n} 篇到 Zotero", {
+                  n: Math.min(50, (data?.items ?? []).length),
+                })}
+              </button>
+            </div>
+            {zoteroNote ? <span className="badge warn">{zoteroNote}</span> : null}
+          </div>
+        ) : null}
         {libraries.length === 0 ? (
           <div className="onboard-strip">
             <Sparkles size={13} />
@@ -1182,6 +1396,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                         {item.doi ?? "—"}
                       </td>
                       <td className="ellip" title={item.title ?? ""}>
+                        {zoteroMatches[String(item.work_id)] ? (
+                          <span
+                            className="badge accent"
+                            title={`Zotero ${zoteroMatches[String(item.work_id)].item_key}`}
+                          >
+                            Z
+                          </span>
+                        ) : null}{" "}
                         {item.title || "—"}
                       </td>
                       <td className="ellip c-author">{item.first_author_family || "—"}</td>
@@ -1285,6 +1507,25 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                           <span className="mono id-badge-value">{value}</span>
                         </span>
                       ))}
+                    </dd>
+                  </>
+                ) : null}
+                {zoteroMatches[String(selected.work_id)] ? (
+                  <>
+                    <dt>Zotero</dt>
+                    <dd>
+                      <span className="mono">
+                        {zoteroMatches[String(selected.work_id)].item_key}
+                      </span>
+                      <span className="spacer" />
+                      <button
+                        className="btn tiny"
+                        onClick={() =>
+                          void openInZotero(zoteroMatches[String(selected.work_id)])
+                        }
+                      >
+                        <Zap size={12} /> {t("在 Zotero 中打开")}
+                      </button>
                     </dd>
                   </>
                 ) : null}

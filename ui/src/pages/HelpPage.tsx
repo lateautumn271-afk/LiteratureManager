@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookMarked,
   CheckCircle2,
   ChevronRight,
   ClipboardCopy,
@@ -162,6 +163,7 @@ const GROUPS = [
   { id: "quick-start", title: "三步快速上手与核心流程", icon: FileSearch },
   { id: "sources-guide", title: "数据源与 API 密钥配置", icon: KeyRound },
   { id: "grobid-setup", title: "GROBID 本地解析配置", icon: Database },
+  { id: "zotero-setup", title: "Zotero 联动与文献复用", icon: BookMarked },
   { id: "codebuddy-setup", title: "CodeBuddy CLI 与校园网补齐配置", icon: Terminal },
   { id: "agent-setup", title: "Agent 引擎（Codex / Claude / 自定义 CLI）", icon: Sparkles },
   { id: "faq", title: "常见问题、文献库与快捷键", icon: CircleHelp },
@@ -431,9 +433,50 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
         </div>
       </section>
 
-      {/* --------------------------------------------------- 4 CodeBuddy ---- */}
-      <section id="codebuddy-setup" className={anchorClass("codebuddy-setup")}>
+      {/* --------------------------------------------------------- 4 ZOTERO ---- */}
+      <section id="zotero-setup" className={anchorClass("zotero-setup")}>
         <h3 className="help-h">{groups[3].label}</h3>
+        <div className="card">
+          <p className="help-p">
+            {t("Zotero 只是「邻居」，不是「后端」：本系统只读取它的书目与附件清单，从不写入 zotero.sqlite，也不改你的 prefs.js。要把条目交进去，一律走 Zotero 自己的导入/连接器通道。")}
+          </p>
+          <ul className="help-ul">
+            <li>
+              {t("探测分四层：手动覆盖 → 注册表（卸载项 / App Paths / 关联命令）→ 常见安装目录 → 数据目录。四层全落空也不影响主流程，只是文献库里没有匹配徽章。")}
+            </li>
+            <li>
+              {t("只连本机回环 127.0.0.1:23119：探活超时 0.35 秒、实时直推超时 5 秒，不走代理、不碰外网，也不会去占用 9222。")}
+            </li>
+            <li>
+              {t("索引优先走 Zotero 的 Local API（需在 Zotero 设置 → 高级里勾选「允许此计算机上的其他应用与 Zotero 通信」）；不可用时改用只读快照：把 zotero.sqlite 与 -wal 复制到临时目录、以 query_only 打开，读完立刻删除，零残留。")}
+            </li>
+            <li>
+              {t("匹配优先用 DOI；没有 DOI 的中文文献用「标题 + 作者 + 年份」指纹，所以同一篇 CNKI 论文在两边也能对上。命中的条目在文献库里显示 Z 徽章，点「在 Zotero 中打开」会用 zotero://select 精确定位到那一条。")}
+            </li>
+            <li>
+              {t("导出默认「仅导出 Zotero 尚无的新文献」：生成 BibLaTeX (.bib) 或 RIS (.ris) 放到便携目录的 reports 下；PDF 走 BibLaTeX 的 file 字段（Full Text PDF）指向原始位置，不复制文件、不占双份磁盘。")}
+            </li>
+            <li>
+              {t("实时直推一次最多 50 篇（超过请改用 BibLaTeX），且要求 Zotero 正在运行——它只是在替你点 Zotero 的「保存到 Zotero」，不会绕开 Zotero 的库结构。")}
+            </li>
+            <li>
+              {t("「链接附件根目录」体检只给结论、不替你改设置：Zotero 里「文件 → 链接附件根目录」若与本系统的文献库目录不一致，搬盘或换机后附件会整批失联，请到 Zotero 里手动调整。")}
+            </li>
+          </ul>
+          <dl className="help-dl">
+            <dt>{t("手动指定安装路径")}</dt>
+            <dd className="mono">zotero_exe_path</dd>
+            <dt>{t("手动指定数据目录")}</dt>
+            <dd className="mono">zotero_data_dir</dd>
+            <dt>{t("命令行等价物")}</dt>
+            <dd className="mono">litman zotero-status / litman zotero-export</dd>
+          </dl>
+        </div>
+      </section>
+
+      {/* --------------------------------------------------- 5 CodeBuddy ---- */}
+      <section id="codebuddy-setup" className={anchorClass("codebuddy-setup")}>
+        <h3 className="help-h">{groups[4].label}</h3>
         <div className="card">
           <p className="help-p">
             {t("CodeBuddy 是可选的 Stage-3 增强组件，只在「免费渠道下不到」时才用得上：它驱动一个专属 Chrome，用你的校园网登录态把剩余 PDF 补齐。不配置也能用前两阶段。")}
@@ -474,9 +517,9 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
         </div>
       </section>
 
-      {/* --------------------------------------------------------- 5 FAQ ---- */}
+      {/* --------------------------------------------------------- 6 Agent ---- */}
       <section id="agent-setup" className={anchorClass("agent-setup")}>
-        <h3 className="help-h">{groups[4].label}</h3>
+        <h3 className="help-h">{groups[5].label}</h3>
         <div className="card">
           <p className="help-p">
             {t("终端里能打开哪些引擎由「设置 → 常规与终端 → Agent 引擎」这张表决定。内置四个预设（CodeBuddy / Codex / Claude Code / OpenCode）只提供名称和期望的可执行文件名，命令由你指定或交给 PATH 探测。")}
@@ -518,9 +561,9 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
         </div>
       </section>
 
-      {/* --------------------------------------------------------- 6 FAQ ---- */}
+      {/* --------------------------------------------------------- 7 FAQ ---- */}
       <section id="faq" className={anchorClass("faq")}>
-        <h3 className="help-h">{groups[5].label}</h3>
+        <h3 className="help-h">{groups[6].label}</h3>
         <div className="card">
           <div className="help">
             {[

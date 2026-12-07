@@ -684,6 +684,10 @@ class PortableConfig:
     grobid_base: str = DEFAULT_GROBID_BASE
     grobid_launch_cmd: str = DEFAULT_GROBID_LAUNCH_CMD
     grobid_auto_start: bool = DEFAULT_GROBID_AUTO_START
+    # V3.3 Wave 17：Zotero 联动。两个字段都是**手动覆盖**，空字符串 = 自动探测，
+    # 因此旧 settings.json 缺这两个键时行为与以前完全一致（只读、不写 Zotero）。
+    zotero_exe_path: str = ""
+    zotero_data_dir: str = ""
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -712,7 +716,8 @@ class PortableConfig:
         self.ui_font_family = normalize_ui_font_family(self.ui_font_family)
         self.ui_font_size = normalize_ui_font_size(self.ui_font_size)
         self.ui_theme_overrides = normalize_ui_theme_overrides(self.ui_theme_overrides)
-        for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir"):
+        for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir",
+                     "zotero_exe_path", "zotero_data_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
         # Re-normalising here is what refuses a secret that was poked straight
         # into ``config.agents`` after construction (see normalize_agent_entry).
@@ -784,6 +789,8 @@ class PortableConfig:
             "grobid_base": self.grobid_base,
             "grobid_launch_cmd": self.grobid_launch_cmd,
             "grobid_auto_start": bool(self.grobid_auto_start),
+            "zotero_exe_path": self.zotero_exe_path,
+            "zotero_data_dir": self.zotero_data_dir,
         }
 
     @classmethod
@@ -824,6 +831,9 @@ class PortableConfig:
             grobid_base=_safe_grobid_base(data.get("grobid_base", DEFAULT_GROBID_BASE)),
             grobid_launch_cmd=data.get("grobid_launch_cmd", DEFAULT_GROBID_LAUNCH_CMD),
             grobid_auto_start=data.get("grobid_auto_start", DEFAULT_GROBID_AUTO_START),
+            # Wave 17：旧配置没有这两个键 → 空字符串 → 自动探测，零迁移成本。
+            zotero_exe_path=str(data.get("zotero_exe_path") or ""),
+            zotero_data_dir=str(data.get("zotero_data_dir") or ""),
         )
 
 

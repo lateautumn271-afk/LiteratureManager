@@ -48,6 +48,9 @@ export interface UiSettings {
   grobid_base: string;
   grobid_launch_cmd: string;
   grobid_auto_start: boolean;
+  /** V3.3 Wave 17：Zotero 手动覆盖。空字符串 = 自动探测，永不写入 Zotero。 */
+  zotero_exe_path: string;
+  zotero_data_dir: string;
 }
 
 /** `GET /api/grobid/status` —— 本机 GROBID 的实时状态（只读，不含任何路径隐私）。 */
@@ -784,4 +787,91 @@ export interface Stage3ImportPayload {
   staging_dir: string;
   staging_pdf_count: number;
   used_manifest: boolean;
+}
+
+/* ------------------------------------------------------------ V3.3-W17 ---- */
+
+/** Zotero 的「链接附件根目录」体检结论。`aligned: null` 表示还没登记文献库。 */
+export interface ZoteroAlignment {
+  aligned: boolean | null;
+  base_attachment_path: string;
+  library_roots: string[];
+  code: string;
+  message: string;
+  /** 恒为 true：本程序只体检，不修改 Zotero 的任何配置。 */
+  read_only: boolean;
+  anchor: string;
+}
+
+export interface ZoteroAddon {
+  id: string;
+  name: string;
+}
+
+/** `GET /api/zotero/status` —— 只读探测，不复制 `zotero.sqlite`。 */
+export interface ZoteroStatusPayload {
+  ok: boolean;
+  installed: boolean;
+  exe_path: string;
+  version: string;
+  source: "override" | "registry" | "fallback" | "none";
+  profile_dir: string;
+  data_dir: string;
+  sqlite_path: string;
+  sqlite_exists: boolean;
+  base_attachment_path: string;
+  local_api_enabled: boolean;
+  running: boolean;
+  local_api_reachable: boolean;
+  addons: ZoteroAddon[];
+  exe_override: string;
+  data_dir_override: string;
+  alignment: ZoteroAlignment;
+  anchor: string;
+  counts?: { ok: boolean; items: number; collections: number; source?: string };
+}
+
+/** 一篇 Litman 文献在 Zotero 里的对应条目。 */
+export interface ZoteroMatch {
+  item_key: string;
+  select_uri: string;
+  collections: string[];
+}
+
+export interface ZoteroMatchesPayload {
+  ok: boolean;
+  library_id: string;
+  total_items: number;
+  index_source: string;
+  works_total: number;
+  matches: Record<string, ZoteroMatch>;
+}
+
+export interface ZoteroExportPayload {
+  ok: boolean;
+  format: "bib" | "ris";
+  output_path: string;
+  output_dir: string;
+  exported: number;
+  skipped_existing: number;
+  total_candidates: number;
+  with_pdf: number;
+  anchor: string;
+}
+
+export interface ZoteroPushPayload {
+  ok: boolean;
+  pushed: number;
+  with_pdf: number;
+  endpoint: string;
+  library_id: string;
+  anchor: string;
+}
+
+export interface ZoteroLaunchPayload {
+  ok: boolean;
+  already_running: boolean;
+  exe_path: string;
+  pid?: number;
+  anchor: string;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -20,6 +20,7 @@ import ThemePage from "./ThemePage";
 import type {
   DiagnosticsPayload,
   GrobidStatus,
+  ZoteroStatusPayload,
   Health,
   SettingsSection,
   ThemesPayload,
@@ -82,6 +83,13 @@ export default function SettingsShell(props: Props) {
   const [grobidBusy, setGrobidBusy] = useState(false);
   const [grobidNote, setGrobidNote] = useState("");
 
+  /* V3.3 Wave 17：Zotero 只读联动。卡片进来先探一次，用户不必点按钮就知道
+     装没装、在哪、附件根目录对不对齐；所有结论都来自只读探测。 */
+  const [zotero, setZotero] = useState<ZoteroStatusPayload | null>(null);
+  const [zoteroBusy, setZoteroBusy] = useState(false);
+  const [zoteroNote, setZoteroNote] = useState("");
+  const [zoteroLaunching, setZoteroLaunching] = useState(false);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -108,6 +116,45 @@ export default function SettingsShell(props: Props) {
       return null;
     }
   };
+
+  const loadZotero = useCallback(async () => {
+    setZoteroBusy(true);
+    try {
+      setZotero(await api.zoteroStatus());
+      setZoteroNote("");
+    } catch (caught) {
+      setZotero(null);
+      setZoteroNote(
+        caught instanceof ApiError
+          ? `${caught.code} ${caught.message}`
+          : t("未检测到 Zotero"),
+      );
+    } finally {
+      setZoteroBusy(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    void loadZotero();
+  }, [loadZotero]);
+
+  const launchZotero = useCallback(async () => {
+    setZoteroLaunching(true);
+    try {
+      const result = await api.zoteroLaunch();
+      setZoteroNote(result.already_running ? t("Zotero 已在运行") : t("已请求启动 Zotero"));
+      // 起来之后状态会变（running / local API），所以立刻重探一次。
+      window.setTimeout(() => void loadZotero(), 1500);
+    } catch (caught) {
+      setZoteroNote(
+        caught instanceof ApiError
+          ? `${caught.code} ${caught.message}`
+          : t("未检测到 Zotero"),
+      );
+    } finally {
+      setZoteroLaunching(false);
+    }
+  }, [loadZotero, t]);
 
   const loadGrobid = async (): Promise<GrobidStatus | null> => {
     try {
@@ -474,6 +521,142 @@ export default function SettingsShell(props: Props) {
                       {t("需要登录或人机验证时会自动跳过该出版商，并在右下角提醒（不会抢焦点）")}
                     </span>
                   </div>
+                </div>
+
+                {/* V3.3 Wave 17：Zotero 只读联动。这里只有「看得见」与「读得到」：
+                    不复制 zotero.sqlite 到界面、不写 prefs.js、不改任何 Zotero 设置。 */}
+                <div className="card">
+                  <div className="card-head">
+                    <span className="card-title">{t("Zotero 联动")}</span>
+                    <span className="spacer" />
+                    <span
+                      className={`dot ${
+                        !zotero ? "" : zotero.installed ? "ok" : "warn"
+                      }`}
+                      title={zotero?.exe_path || undefined}
+                    />
+                    <span className="hint-inline">
+                      {!zotero
+                        ? t("检测中…")
+                        : zotero.installed
+                          ? `${t("已安装")} ${zotero.version || ""}`.trim()
+                          : t("未检测到 Zotero")}
+                    </span>
+                    <button
+                      className="icon-btn mini"
+                      title={dirty ? t("先保存设置再检测") : t("重新探测")}
+                      disabled={zoteroBusy || dirty}
+                      onClick={() => void loadZotero()}
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                    <button
+                      className="icon-btn mini"
+                      title={t("查看 Zotero 联动说明")}
+                      onClick={() => onOpenHelp("zotero-setup")}
+                    >
+                      <CircleHelp size={12} />
+                    </button>
+                  </div>
+
+                  <dl className="detail">
+                    <dt>{t("安装路径")}</dt>
+                    <dd className="mono ellip" title={zotero?.exe_path || ""}>
+                      {zotero?.exe_path || "—"}
+                    </dd>
+                    <dt>{t("数据目录")}</dt>
+                    <dd className="mono ellip" title={zotero?.data_dir || ""}>
+                      {zotero?.data_dir || "—"}
+                    </dd>
+                    <dt>{t("数据库")}</dt>
+                    <dd className="mono">
+                      {zotero?.sqlite_exists ? t("已启用") : "—"}
+                    </dd>
+                    <dt>{t("运行中")}</dt>
+                    <dd>
+                      {zotero?.running ? t("运行中") : t("未运行")}
+                      {zotero?.local_api_enabled
+                        ? ` · ${t("Local API")} ${t("已启用")}`
+                        : ""}
+                    </dd>
+                    <dt>{t("链接附件根目录")}</dt>
+                    <dd className="mono ellip" title={zotero?.base_attachment_path || ""}>
+                      {zotero?.base_attachment_path || t("未配置")}
+                    </dd>
+                  </dl>
+
+                  {zotero?.alignment ? (
+                    <p className="field-hint">
+                      <span
+                        className={`badge ${
+                          zotero.alignment.aligned === true
+                            ? "ok"
+                            : zotero.alignment.aligned === false
+                              ? "warn"
+                              : ""
+                        }`}
+                      >
+                        {zotero.alignment.aligned === true
+                          ? t("对齐")
+                          : zotero.alignment.aligned === false
+                            ? t("未对齐")
+                            : t("未配置")}
+                      </span>{" "}
+                      {zotero.alignment.message}
+                    </p>
+                  ) : null}
+
+                  {zotero?.addons?.length ? (
+                    <p className="field-hint">
+                      {t("插件")}：{zotero.addons.map((item) => item.name).join(" · ")}
+                    </p>
+                  ) : null}
+
+                  <label className="field">
+                    <span className="field-label">{t("手动指定安装路径")}</span>
+                    <input
+                      className="input mono"
+                      value={String(value("zotero_exe_path"))}
+                      placeholder="<PortableRoot>\tools\Zotero\zotero.exe"
+                      spellCheck={false}
+                      onChange={(event) => set("zotero_exe_path", event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">{t("手动指定数据目录")}</span>
+                    <input
+                      className="input mono"
+                      value={String(value("zotero_data_dir"))}
+                      placeholder="<Drive>:\Zotero"
+                      spellCheck={false}
+                      onChange={(event) => set("zotero_data_dir", event.target.value)}
+                    />
+                    <span className="field-hint">
+                      {t("留空 = 自动探测。程序只读 zotero.sqlite，绝不写它")}
+                    </span>
+                  </label>
+
+                  <div className="field-row">
+                    <button
+                      className="btn"
+                      disabled={zoteroLaunching || !zotero?.installed || zotero?.running}
+                      onClick={() => void launchZotero()}
+                    >
+                      <Play size={13} /> {t("一键启动 Zotero")}
+                    </button>
+                    <button
+                      className="btn subtle"
+                      disabled={zoteroBusy || dirty}
+                      onClick={() => void loadZotero()}
+                    >
+                      <RefreshCw size={13} /> {t("重新探测")}
+                    </button>
+                    <span className="spacer" />
+                    {zoteroNote ? <span className="hint-inline">{zoteroNote}</span> : null}
+                  </div>
+                  <span className="field-hint">
+                    {t("只体检，不修改 Zotero 配置")}
+                  </span>
                 </div>
 
                 {/* V3.1 Wave 8：GROBID 不只是一个地址——用户在界面上要能看见它

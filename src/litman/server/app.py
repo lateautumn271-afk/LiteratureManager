@@ -43,6 +43,7 @@ from .pty_manager import TerminalError, TerminalManager
 from .review_sources_api import add_routes as add_review_source_routes
 from .skill_sync import list_bundled_skills
 from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
+from .zotero_api import ZOTERO, add_routes as add_zotero_routes  # noqa: E402
 from .task_runner import TaskRunner, add_routes as add_task_routes
 from .themes import (
     ThemeError,
@@ -70,6 +71,9 @@ UI_SETTING_KEYS = (
     "grobid_base",
     "grobid_launch_cmd",
     "grobid_auto_start",
+    # V3.3 Wave 17：Zotero 的两个手动覆盖（空 = 自动探测；只读，永不写 Zotero）。
+    "zotero_exe_path",
+    "zotero_data_dir",
 )
 
 GUARD = web.AppKey("guard", AccessGuard)
@@ -100,6 +104,7 @@ SYNC_CONFIG = web.AppKey("sync_config", object)
 GROBID_ANCHOR = "grobid-setup"
 CODEBUDDY_ANCHOR = "codebuddy-setup"
 SOURCES_ANCHOR = "sources-guide"
+ZOTERO_ANCHOR = "zotero-setup"
 CAMPUS_CLI_BIN = ("codebuddy.ps1", "codebuddy.cmd", "codebuddy")
 CAMPUS_SKILL_HINT = ("start-campus-chrome.ps1",
                      ".codebuddy/skills/campus-literature-download/SKILL.md",
@@ -267,6 +272,7 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                grobid_probe=None,
                which_fn=None,
                grobid_starter=None,
+               zotero_service=None,
                prefers_dark: bool | None = None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
@@ -304,6 +310,12 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[WHICH_FN] = which_fn or shutil.which
     app[GROBID_STARTER] = grobid_starter
     app[GROBID_MANAGER] = GrobidManager(root, starter=grobid_starter)
+
+    # V3.3 Wave 17: Zotero is a *neighbour*, so it is constructed lazily and its
+    # real implementation is created here — an injected one (tests) wins.
+    from ..integrations.zotero import ZoteroService
+    zotero = zotero_service or ZoteroService(root, config)
+    app[ZOTERO] = zotero
 
     terminals = terminal_manager or TerminalManager(root, config)
     app[TERMINALS] = terminals
@@ -345,6 +357,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
+    # V3.3 Wave 17: the Zotero slice (status / launch / matches / export / push).
+    add_zotero_routes(app, root, opener=opener)
     # Wave 12: the shared progress registry. Mounted after the library routes so
     # ``/api/tasks/active`` cannot be shadowed by ``/api/tasks/{task_id}``.
     add_task_routes(app, TaskRunner())
@@ -354,6 +368,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
         app[CONFIG] = next_config
         terminals.config = next_config
         pipeline.config = next_config
+        # A changed override must invalidate Zotero's cached detection immediately.
+        if hasattr(app[ZOTERO], "set_config"):
+            app[ZOTERO].set_config(next_config)
 
     app[SYNC_CONFIG] = _sync_config
 
@@ -466,6 +483,10 @@ async def _diagnostics(request: web.Request) -> web.Response:
             "anchor": CODEBUDDY_ANCHOR,
             "chrome_port": int(config.campus_chrome_port),
         },
+        # V3.3 Wave 17: Zotero is optional and strictly read-only here. Detection is
+        # a loopback ping plus two small files; the library index (which copies
+        # ``zotero.sqlite``) is deliberately NOT read on this endpoint.
+        "zotero": await asyncio.to_thread(_zotero_summary, app, root),
         # Names only: a diagnostic payload must never turn into a file listing of
         # somebody's disk.
         "bundled_skills": [str(entry.get("name")) for entry in bundled_in_root],
@@ -482,6 +503,45 @@ async def _diagnostics(request: web.Request) -> web.Response:
             "total": len(engines),
         },
     })
+
+
+def _zotero_summary(app: web.Application, root: Path) -> dict:
+    """Detection + ``baseAttachmentPath`` audit — no snapshot, no writes.
+
+    A broken Zotero install (or a hostile registry) must never 500 the help page,
+    so every failure collapses into ``installed: false`` with the code kept for
+    diagnosis.
+    """
+    from ..integrations.zotero import ZOTERO_ANCHOR as ANCHOR, ZoteroError
+
+    service = app.get(ZOTERO)
+    if service is None:  # pragma: no cover - create_app always sets it
+        return {"installed": False, "anchor": ZOTERO_ANCHOR}
+    try:
+        status = service.detect()
+        roots = _library_roots(root)
+        alignment = service.alignment(roots)
+        payload = status.to_dict()
+        payload["alignment"] = alignment
+        payload["anchor"] = ANCHOR
+        payload["library_roots"] = roots
+        return payload
+    except ZoteroError as exc:  # pragma: no cover - defensive
+        return {"installed": False, "error": exc.code, "detail": exc.detail,
+                "anchor": ANCHOR}
+    except Exception:  # noqa: BLE001 - a probe must never break the page
+        return {"installed": False, "error": "E_ZOTERO_PROBE", "anchor": ANCHOR}
+
+
+def _library_roots(root: Path) -> list:
+    """Registered library roots, read through a short read-only connection."""
+    try:
+        with db_access.short_readonly_db(root) as database:
+            rows = database._conn.execute(
+                "SELECT root_path FROM libraries ORDER BY id").fetchall()
+        return [str(row[0]) for row in rows if str(row[0] or "").strip()]
+    except Exception:  # noqa: BLE001 - diagnostics最近似答案即可
+        return []
 
 
 def _default_grobid_probe(base: str | None = None) -> dict:

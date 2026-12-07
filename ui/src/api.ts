@@ -1,4 +1,12 @@
-import type { DiscoveryCandidatesPayload, ImportCandidatesPayload } from "./types";
+import type {
+  DiscoveryCandidatesPayload,
+  ImportCandidatesPayload,
+  ZoteroExportPayload,
+  ZoteroLaunchPayload,
+  ZoteroMatchesPayload,
+  ZoteroPushPayload,
+  ZoteroStatusPayload,
+} from "./types";
 
 const TOKEN_HEADER = "X-Litman-Token";
 
@@ -86,6 +94,31 @@ export const api = {
         ? `/api/discovery/candidates?path=${encodeURIComponent(path)}`
         : "/api/discovery/candidates",
     ),
+  /* -------------------------------------------------------- V3.3-W17 ---- */
+  /** Read-only Zotero probe (+ optional snapshot counts). Never copies the DB. */
+  zoteroStatus: (includeCounts = false) =>
+    request<ZoteroStatusPayload>(
+      "GET",
+      `/api/zotero/status${includeCounts ? "?include_counts=1" : ""}`,
+    ),
+  zoteroLaunch: () => request<ZoteroLaunchPayload>("POST", "/api/zotero/launch", {}),
+  /** Which of this library's works Zotero already has (DOI, then fingerprint). */
+  zoteroMatches: (libraryId: string) =>
+    request<ZoteroMatchesPayload>(
+      "GET",
+      `/api/zotero/matches?library_id=${encodeURIComponent(libraryId)}`,
+    ),
+  zoteroExport: (body: {
+    library_id: string;
+    work_ids?: number[];
+    format?: "bib" | "ris";
+    incremental_only?: boolean;
+  }) => request<ZoteroExportPayload>("POST", "/api/zotero/export", body),
+  zoteroPush: (body: { library_id: string; work_ids: number[] }) =>
+    request<ZoteroPushPayload>("POST", "/api/zotero/push", body),
+  /** Hand a validated `zotero://select/…` URI to the OS (server-side whitelist). */
+  zoteroOpen: (selectUri: string) =>
+    request<{ ok: boolean }>("POST", "/api/zotero/open", { select_uri: selectUri }),
   /** One-click import: metadata + a `CANDIDATE_IMPORT` job, no downloads. */
   importCandidates: (body: {
     library_id: string;

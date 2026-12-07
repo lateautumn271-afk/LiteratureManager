@@ -340,14 +340,17 @@ class SettingsLayoutContractTests(unittest.TestCase):
     def test_grid_collapses_at_860(self):
         self.assertIn("@container (max-width: 860px)", self.css)
 
-    def test_general_tab_has_exactly_four_cards_in_the_grid(self):
+    def test_general_tab_has_exactly_five_cards_in_the_grid(self):
+        # Wave 17 在 GROBID 卡片之前插入了「Zotero 联动」卡片：数量从 4 变 5，
+        # 仍然锁死「多一张少一张都要改这条用例」，避免网格里悄悄堆卡片。
         start = self.shell.index('<div className="settings-grid">')
         end = self.shell.index("<AgentsCard")
         region = self.shell[start:end]
-        self.assertEqual(region.count('<div className="card">'), 4)
+        self.assertEqual(region.count('<div className="card">'), 5)
         self.assertIn("界面语言", region)
         self.assertIn("CodeBuddy", region)
         self.assertIn("GROBID", region)
+        self.assertIn('t("Zotero 联动")', region)
         self.assertIn('t("终端")', region)
 
     def test_agents_card_lives_outside_the_grid(self):

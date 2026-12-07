@@ -533,6 +533,93 @@ def cmd_import_candidates(args) -> int:
     return EXIT_OK
 
 
+def _zotero_service(args):
+    """A ``ZoteroService`` bound to this portable root and its saved settings."""
+    from litman.integrations.zotero import ZoteroService
+    from litman.portable import init_portable_root, load_config
+
+    root = Path(args.portable_root).expanduser().resolve()
+    paths = init_portable_root(root)
+    try:
+        config = load_config(paths)
+    except Exception:  # noqa: BLE001 - 坏配置也要能探测，只是没有手动覆盖
+        from litman.portable import PortableConfig
+        config = PortableConfig()
+    return ZoteroService(root, config)
+
+
+def cmd_zotero_status(args) -> int:
+    """``zotero-status`` —— 只读探测 + ``baseAttachmentPath`` 体检。
+
+    只回答「装了没 / 在哪 / 数据目录在哪 / 是否在运行 / 附件根目录对不对齐」，
+    不复制 ``zotero.sqlite``、不写任何 Zotero 文件。
+    """
+    from litman.integrations.zotero import (
+        check_base_attachment_alignment, ZOTERO_ANCHOR,
+    )
+
+    try:
+        service = _zotero_service(args)
+        status = service.detect()
+        roots = _library_roots_for(args.portable_root)
+        alignment = check_base_attachment_alignment(status, roots)
+    except Exception as exc:  # noqa: BLE001 - 统一走 _fail
+        return _fail(args, exc)
+
+    payload = status.to_dict()
+    payload.update({"ok": True, "alignment": alignment, "library_roots": roots,
+                    "anchor": ZOTERO_ANCHOR})
+    _emit(payload, args.json)
+    return EXIT_OK
+
+
+def _library_roots_for(portable_root) -> list:
+    """已登记文献库的根路径；读不到就算空——体检本来就是建议性的。"""
+    from litman.db.database import Database
+
+    database = None
+    try:
+        database = Database(Path(portable_root).expanduser().resolve())
+        rows = database._conn.execute(
+            "SELECT root_path FROM libraries ORDER BY id").fetchall()
+        return [str(row[0]) for row in rows if str(row[0] or "").strip()]
+    except Exception:  # noqa: BLE001
+        return []
+    finally:
+        if database is not None:
+            try:
+                database.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def cmd_zotero_export(args) -> int:
+    """``zotero-export`` —— 增量（默认）或全量 BibLaTeX / RIS。"""
+    from litman.integrations.zotero import library_work_views
+    from litman.db.database import Database
+
+    database = None
+    try:
+        service = _zotero_service(args)
+        root = Path(args.portable_root).expanduser().resolve()
+        database = Database(root)
+        library = database.get_library(args.library)
+        if library is None:
+            from litman.discovery.candidates import CandidateError
+            raise CandidateError("E_LIBRARY_MISSING", args.library)
+        works = library_work_views(database, args.library, library["root_path"])
+        result = service.export(
+            works, library_id=args.library, fmt=args.format,
+            incremental_only=not args.all, output_path=args.output)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    finally:
+        if database is not None:
+            database.close()
+    _emit(result, args.json)
+    return EXIT_OK
+
+
 def cmd_manual_import(args) -> int:
     db = None
     try:
@@ -1059,6 +1146,24 @@ def build_parser() -> argparse.ArgumentParser:
                           help="only used to scope --job latest")
     p_export.add_argument("--json", action="store_true")
     p_export.set_defaults(func=cmd_export)
+
+    p_zstatus = sub.add_parser(
+        "zotero-status",
+        help="probe a local Zotero (read-only) and audit its linked-attachment root")
+    p_zstatus.add_argument("--portable-root", required=True)
+    p_zstatus.add_argument("--json", action="store_true")
+    p_zstatus.set_defaults(func=cmd_zotero_status)
+
+    p_zexport = sub.add_parser(
+        "zotero-export", help="export a library as BibLaTeX (default) or RIS for Zotero")
+    p_zexport.add_argument("--portable-root", required=True)
+    p_zexport.add_argument("--library", required=True)
+    p_zexport.add_argument("--format", choices=["bib", "ris"], default="bib")
+    p_zexport.add_argument("--all", action="store_true",
+                           help="export everything, not just works Zotero does not have")
+    p_zexport.add_argument("--output", default=None)
+    p_zexport.add_argument("--json", action="store_true")
+    p_zexport.set_defaults(func=cmd_zotero_export)
 
     p_where = sub.add_parser("where", help="show the default portable root (diagnostics)")
     p_where.add_argument("--json", action="store_true")

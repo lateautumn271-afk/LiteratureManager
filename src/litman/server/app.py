@@ -41,6 +41,7 @@ from .library_api import add_routes as add_library_routes
 from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
 from .pty_manager import TerminalError, TerminalManager
 from .review_sources_api import add_routes as add_review_source_routes
+from .skill_sync import list_bundled_skills
 from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
 from .task_runner import TaskRunner, add_routes as add_task_routes
 from .themes import (
@@ -101,7 +102,11 @@ CODEBUDDY_ANCHOR = "codebuddy-setup"
 SOURCES_ANCHOR = "sources-guide"
 CAMPUS_CLI_BIN = ("codebuddy.ps1", "codebuddy.cmd", "codebuddy")
 CAMPUS_SKILL_HINT = ("start-campus-chrome.ps1",
-                     ".codebuddy/skills/campus-literature-download/SKILL.md")
+                     ".codebuddy/skills/campus-literature-download/SKILL.md",
+                     # Wave 14: the same skill is projected to every agent engine,
+                     # so a workspace synced only by Codex/Claude is ready too.
+                     ".claude/skills/campus-literature-download/SKILL.md",
+                     ".agents/skills/campus-literature-download/SKILL.md")
 
 _MIME_OVERRIDES = {
     ".js": "text/javascript; charset=utf-8",
@@ -422,6 +427,13 @@ async def _diagnostics(request: web.Request) -> web.Response:
     campus = _path_probe(config.campus_lit_dir, kind="dir")
     campus["ready"] = bool(campus["exists"]) and any(
         (Path(campus["path"]) / hint).exists() for hint in CAMPUS_SKILL_HINT)
+    # Wave 14: a portable deployment ships its skills next to the EXEs, so the
+    # campus skill can be ready with no ``campus_lit_dir`` at all. The repo
+    # fallback is deliberately off here: a bare test root must stay unconfigured
+    # even though the checkout it lives in has ``skills/``.
+    bundled_in_root = list_bundled_skills(root, include_repo_fallback=False)
+    bundled_ready = any(entry.get("name") == "campus-literature-download"
+                        for entry in bundled_in_root)
 
     sources = _source_summary(paths, config)
     overview = await asyncio.to_thread(db_access.safe_overview, root)
@@ -445,11 +457,18 @@ async def _diagnostics(request: web.Request) -> web.Response:
             "cli": cli,
             "config_dir": config_dir,
             "campus_lit": campus,
-            "ready": bool(cli["exists"]) and bool(campus["ready"]),
+            # Ready when the CLI exists *and* the campus skill is reachable —
+            # either from the user's own campus_lit_dir or from the skill bundle
+            # shipped inside the portable root (Wave 14 zero-config).
+            "ready": bool(cli["exists"]) and (bool(campus["ready"]) or bool(bundled_ready)),
+            "bundled_ready": bool(bundled_ready),
             "optional": True,
             "anchor": CODEBUDDY_ANCHOR,
             "chrome_port": int(config.campus_chrome_port),
         },
+        # Names only: a diagnostic payload must never turn into a file listing of
+        # somebody's disk.
+        "bundled_skills": [str(entry.get("name")) for entry in bundled_in_root],
         "sources": dict(sources, anchor=SOURCES_ANCHOR),
         "libraries_count": libraries,
         "db": {"ok": bool(overview.get("ok")), "error": str(overview.get("error") or ""),

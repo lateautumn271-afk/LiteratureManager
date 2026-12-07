@@ -7,9 +7,12 @@
   用 Windows 内置 robocopy 做镜像同步（/MIR），解决 _internal/ 逐个文件拷贝慢的问题：
   只复制有变化的文件，并删除目标中源已不存在的程序文件（旧版本残留、改名后的旧 DLL）。
 
-  同时把 8 个便携子目录（config / data / cache / logs / reports / backups / temp / themes）
-  与运行锁文件 .litman.lock 排除在镜像范围外——这些是用户数据与运行态，绝不能被
+  同时把用户数据目录（config / data / cache / logs / reports / backups / temp / themes）与
+  运行态目录（staging_browser / staging_discovery / chrome-profile，以及 .codebuddy /
+  .claude / .agents 三个 Agent 技能目录）连同 .litman.lock、unresolved.json、
+  chrome-launch.log 三个运行文件排除在镜像范围外——这些是用户数据与运行态，绝不能被
   "删旧文件" 的逻辑波及。脚本在同步前后各取一次快照，逐目录核对，发现变化即报错退出。
+  skills/ 刻意不设保护：它随打包产物一起升级，旧引用文件必须被镜像清掉。
 
   删除数量以脚本自己的前后快照比对为准，不直接采用 robocopy 的 "多余" 计数——后者会把
   被排除的目录也算进去，容易让人误以为用户数据被动过。
@@ -41,8 +44,12 @@ $ErrorActionPreference = 'Stop'
 # robocopy 是原生命令，按系统 ANSI 代码页解码其输出，避免中文摘要行乱码
 try { [Console]::OutputEncoding = [System.Text.Encoding]::Default } catch { }
 
-$ProtectedDirs  = @('config', 'data', 'cache', 'logs', 'reports', 'backups', 'temp', 'themes')
-$ProtectedFiles = @('.litman.lock')
+# 用户数据目录（7 个）+ 运行态目录（6 个）：robocopy /MIR 绝不能删除或覆盖它们。
+# 注意 skills 故意不在此列——升级时需要整棵镜像新的 skills/，让它自然同步。
+$ProtectedDirs  = @('config', 'data', 'cache', 'logs', 'reports', 'backups', 'temp', 'themes',
+                    'staging_browser', 'staging_discovery', 'chrome-profile',
+                    '.codebuddy', '.claude', '.agents')
+$ProtectedFiles = @('.litman.lock', 'unresolved.json', 'chrome-launch.log')
 $ExeName        = 'LiteratureManager.exe'
 
 # 退出码约定：0 成功；2 参数错误；8 起为 robocopy 失败；20 为用户数据被改动（红线）

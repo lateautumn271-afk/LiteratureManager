@@ -37,12 +37,21 @@ CLI_NAME = "litman-cli"
 UI_DIR = ROOT / "ui"
 WEB_SOURCE = UI_DIR / "dist"
 
+#: Wave 14: the authoritative agent skills. Mirrored next to the EXEs as
+#: ``<dist>/skills`` (a portable deployment can be re-skilled without a rebuild)
+#: *and* frozen into ``_internal/litman/skills`` as the fallback for a bundle that
+#: lost its sibling folder.
+SKILLS_SOURCE = ROOT / "skills"
+
 # source -> destination inside the bundle (Windows uses ';' as the separator)
 DATA = (
     (ROOT / "src" / "litman" / "db" / "schema_v1.sql", "litman/db"),
     # The vendored downloader is not an importable package: intake/doi.py appends
     # this directory to sys.path at runtime, so it must ship as data as well.
     (ROOT / "src" / "litman" / "_vendor", "litman/_vendor"),
+    # Frozen skill fallback, read by ``server/skill_sync.bundled_skills_dir`` via
+    # ``sys._MEIPASS/litman/skills``.
+    (SKILLS_SOURCE, "litman/skills"),
 )
 
 #: Imported lazily inside functions, so static analysis alone may miss them.
@@ -196,6 +205,25 @@ def sync_web(dist_dir: Path) -> dict:
             "web_bytes": sum(path.stat().st_size for path in files)}
 
 
+def sync_skills(dist_dir: Path) -> dict:
+    """Mirror ``skills/`` into ``<dist>/skills`` — the portable bundle's skills.
+
+    Same replace-the-whole-tree rule as ``sync_web``: an upgraded build must not
+    leave a removed reference file behind, because a stale route table is
+    indistinguishable from a current one to the agent that reads it.
+    """
+    source = Path(SKILLS_SOURCE)
+    if not source.is_dir():
+        raise SystemExit("missing skills directory: %s" % source)
+    target = dist_dir / "skills"
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(source, target)
+    files = [path for path in target.rglob("*") if path.is_file()]
+    return {"skills": str(target), "skills_files": len(files),
+            "skills_bytes": sum(path.stat().st_size for path in files)}
+
+
 def write_spec(spec_path: Path) -> Path:
     spec_path.parent.mkdir(parents=True, exist_ok=True)
     text = SPEC_TEMPLATE.format(
@@ -260,6 +288,7 @@ def build(*, clean: bool = False, want_ui: bool = False) -> dict:
         "seconds": round(time.time() - started, 1),
     }
     result.update(sync_web(dist_dir))
+    result.update(sync_skills(dist_dir))
     result["folder_bytes"] = sum(
         path.stat().st_size for path in dist_dir.rglob("*") if path.is_file())
     return result
@@ -275,6 +304,7 @@ def main(argv=None) -> int:
     print("built: %(gui_exe)s (%(gui_bytes)d bytes)" % result)
     print("built: %(cli_exe)s (%(cli_bytes)d bytes)" % result)
     print("web:   %(web)s (%(web_files)d files, %(web_bytes)d bytes)" % result)
+    print("skills:%(skills)s (%(skills_files)d files, %(skills_bytes)d bytes)" % result)
     print("total: %(folder_bytes)d bytes in %(seconds)s s" % result)
     return 0
 

@@ -27,6 +27,8 @@ from pathlib import Path
 
 from litman.portable import PortableConfig, effective_agents
 
+from .skill_sync import bundled_skills_dir, sync_agent_skills
+
 #: Kept for callers that predate the Wave-7 registry; ``TerminalManager.agents()``
 #: is the live answer. ``powershell`` is always available, an agent only when
 #: the config knows it.
@@ -342,7 +344,26 @@ class TerminalManager:
                 return entry
         return None
 
-    def _environment(self, agent: dict | None = None) -> dict:
+    def _skills_env(self, cwd: Path) -> dict:
+        """The portable-skill contract a bundled skill may rely on (Wave 14).
+
+        Every value is derived from ``portable_root`` / ``config`` / ``cwd``, so a
+        skill never has to know where it is installed: the same instruction text
+        works from a repo checkout, from ``dist/`` and from a USB root.
+        """
+        cli = self.portable_root / "litman-cli.exe"
+        skills_dir = bundled_skills_dir(self.portable_root)
+        return {
+            "LITMAN_PORTABLE_ROOT": str(self.portable_root),
+            "LITMAN_CLI": str(cli) if cli.is_file() else "litman-cli",
+            "LITMAN_STAGING_DIR": str(cwd / "staging_browser"),
+            "LITMAN_MANIFEST_PATH": str(cwd / "unresolved.json"),
+            "LITMAN_CHROME_PORT": str(int(self.config.campus_chrome_port)),
+            "LITMAN_SKILLS_DIR": str(skills_dir) if skills_dir is not None else "",
+        }
+
+    def _environment(self, agent: dict | None = None, *,
+                     cwd: Path | None = None) -> dict:
         env = dict(os.environ)
         inherited = set(env)
         config_dir = str(self.config.codebuddy_config_dir or "").strip()
@@ -357,6 +378,13 @@ class TerminalManager:
                     continue
                 env[key] = value
         env.setdefault("TERM", "xterm-256color")
+        # Wave 14: the portable skill contract. ``setdefault`` on purpose — a user
+        # who exported their own staging dir in the shell keeps it.
+        cwd = cwd or self._resolve_cwd()
+        for key, value in self._skills_env(cwd).items():
+            if not value:
+                continue  # no bundled skills dir: leave the variable alone
+            env.setdefault(key, value)
         # Tells the in-terminal skill it is running under the GUI: the desktop
         # toast is our job, so it must not raise a second system notification.
         env["LITMAN_GUI_MANAGED"] = "1"
@@ -402,8 +430,17 @@ class TerminalManager:
 
         argv, cwd, title, notice = self._plan(preset)
         agent = self.agent(preset) if preset != SHELL_PRESET else None
+        if preset != SHELL_PRESET:
+            # Wave 14 zero-config: whatever agent the user opens, it must find the
+            # bundled skills projected into *its* workspace. A read-only or
+            # locked workspace must never stop the tab from opening, so a failed
+            # projection is a missing convenience, not a spawn failure.
+            try:
+                sync_agent_skills(cwd, self.portable_root)
+            except OSError:
+                pass
         try:
-            process = self._spawn(argv, cwd, self._environment(agent), cols, rows)
+            process = self._spawn(argv, cwd, self._environment(agent, cwd=cwd), cols, rows)
         except Exception as exc:  # noqa: BLE001
             raise TerminalError("E_PTY_SPAWN", "%s: %s" % (type(exc).__name__, exc)) from exc
 

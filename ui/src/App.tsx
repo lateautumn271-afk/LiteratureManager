@@ -313,6 +313,7 @@ export default function App() {
             setNav("download");
             setStatus(t("已入队 {n} 条", { n: records.length }));
           }}
+          onOpenQueue={() => setNav("download")}
         />
       </div>
       <div className="pane" hidden={nav !== "download"}>

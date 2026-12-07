@@ -445,6 +445,9 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
               {t("探测分四层：手动覆盖 → 注册表（卸载项 / App Paths / 关联命令）→ 常见安装目录 → 数据目录。四层全落空也不影响主流程，只是文献库里没有匹配徽章。")}
             </li>
             <li>
+              {t("手动覆盖优先：在设置页填 zotero_exe_path / zotero_data_dir 就跳过自动探测，留空即自动。探测失败不影响主流程。")}
+            </li>
+            <li>
               {t("只连本机回环 127.0.0.1:23119：探活超时 0.35 秒、实时直推超时 5 秒，不走代理、不碰外网，也不会去占用 9222。")}
             </li>
             <li>
@@ -457,10 +460,19 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
               {t("导出默认「仅导出 Zotero 尚无的新文献」：生成 BibLaTeX (.bib) 或 RIS (.ris) 放到便携目录的 reports 下；PDF 走 BibLaTeX 的 file 字段（Full Text PDF）指向原始位置，不复制文件、不占双份磁盘。")}
             </li>
             <li>
+              {t("从本系统增量导入 BibLaTeX / RIS 时，在 Zotero 的导入对话框里选「链接到原始位置（Link to files in original location）」：PDF 零拷贝，两边指向同一份文件，搬库也不会翻倍占盘。")}
+            </li>
+            <li>
+              {t("反向扫描：Zotero 里「有条目、却没有本地 PDF」的文献可以在「发现与导入 → Zotero 缺 PDF 回流」里一次性回填进下载队列，命令行的等价物是 litman zotero-missing。它只写元数据与一个 QUEUED 任务，不写 SUCCESS、不搬文件。")}
+            </li>
+            <li>
               {t("实时直推一次最多 50 篇（超过请改用 BibLaTeX），且要求 Zotero 正在运行——它只是在替你点 Zotero 的「保存到 Zotero」，不会绕开 Zotero 的库结构。")}
             </li>
             <li>
-              {t("「链接附件根目录」体检只给结论、不替你改设置：Zotero 里「文件 → 链接附件根目录」若与本系统的文献库目录不一致，搬盘或换机后附件会整批失联，请到 Zotero 里手动调整。")}
+              {t("「链接附件根目录」（baseAttachmentPath）体检只给结论、不替你改设置：Zotero 里「文件 → 链接附件根目录」若与本系统的文献库目录不一致，搬盘或换机后附件会整批失联，请到 Zotero 里手动调整。")}
+            </li>
+            <li>
+              {t("只读体检不改 prefs.js：本系统对 Zotero 的任何结论——探测、断链、附件根目录对齐——都只输出建议，改设置这件事永远由你在 Zotero 里完成。")}
             </li>
           </ul>
           <dl className="help-dl">
@@ -469,7 +481,7 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
             <dt>{t("手动指定数据目录")}</dt>
             <dd className="mono">zotero_data_dir</dd>
             <dt>{t("命令行等价物")}</dt>
-            <dd className="mono">litman zotero-status / litman zotero-export</dd>
+            <dd className="mono">litman zotero-status / zotero-export / zotero-missing</dd>
           </dl>
         </div>
       </section>

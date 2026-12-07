@@ -219,8 +219,8 @@ export const EN: Record<string, string> = {
     "Export defaults to \"only works Zotero does not have yet\", writing BibLaTeX (.bib) or RIS (.ris) under reports in the portable folder. The PDF is referenced through BibLaTeX's file field (Full Text PDF) at its original location, so nothing is copied and no disk space is doubled.",
   "实时直推一次最多 50 篇（超过请改用 BibLaTeX），且要求 Zotero 正在运行——它只是在替你点 Zotero 的「保存到 Zotero」，不会绕开 Zotero 的库结构。":
     "Live push is capped at 50 items (use BibLaTeX for more) and needs Zotero running — it only clicks Zotero's \"Save to Zotero\" for you and never bypasses Zotero's library structure.",
-  "「链接附件根目录」体检只给结论、不替你改设置：Zotero 里「文件 → 链接附件根目录」若与本系统的文献库目录不一致，搬盘或换机后附件会整批失联，请到 Zotero 里手动调整。":
-    "The linked-attachment-base audit only reports a verdict; it never changes your settings. If Zotero's File → Linked Attachment Base Directory does not match this app's library folder, every attachment breaks after a drive move or machine change — adjust it inside Zotero.",
+  "「链接附件根目录」（baseAttachmentPath）体检只给结论、不替你改设置：Zotero 里「文件 → 链接附件根目录」若与本系统的文献库目录不一致，搬盘或换机后附件会整批失联，请到 Zotero 里手动调整。":
+    "The linked-attachment base directory (baseAttachmentPath) audit only reports a verdict; it never changes your settings. If Zotero's File → Linked Attachment Base Directory does not match this app's library folder, every attachment breaks after a drive move or machine change — adjust it inside Zotero.",
   "Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）":
     "Agent shortlist: {n} papers (Chinese {zh} / English {en}, {doi} with DOI)",
   "导入到下载队列": "Import to download queue",
@@ -888,4 +888,52 @@ export const EN: Record<string, string> = {
     "Conservative: only files missing their structure or with conflicting metadata",
   "文件名与识别到的书目严重不符（疑似误抓参考文献 DOI）":
     "Filename badly disagrees with the recognised bibliography (a reference DOI was probably captured by mistake)",
+
+  /* ------------------------------------------------------------ V3.3-W18 ---- */
+  "Zotero 缺 PDF 回流": "Zotero missing-PDF round trip",
+  "从 Zotero 扫描缺 PDF 条目": "Scan Zotero for items without a PDF",
+  "缺 PDF {n}": "{n} missing a PDF",
+  "无附件 {n}": "{n} without an attachment",
+  "断链 {n}": "{n} with a broken link",
+  "缺 PDF {total} · 无附件 {no_pdf} · 断链 {broken}":
+    "{total} missing a PDF · {no_pdf} with no attachment · {broken} with a broken link",
+  "只读：不写 zotero.sqlite、不改 prefs.js":
+    "Read-only: never writes zotero.sqlite or prefs.js",
+  "只扫描这个分类": "Scan this collection only",
+  "全部分类": "All collections",
+  "只读扫描：Zotero 里有条目、但磁盘上没有可用 PDF 的文献":
+    "Read-only scan: Zotero items whose PDF is not actually on disk",
+  "扫描 Zotero 缺 PDF": "Scan Zotero for missing PDFs",
+  "正在只读扫描 Zotero…": "Scanning Zotero read-only…",
+  "全选 / 取消全选": "Select all / none",
+  "（无作者）": "(no author)",
+  "无 PDF": "No PDF",
+  "链接失效": "Broken link",
+  "用 zotero://select 精确定位到这一条":
+    "Jump straight to this item through zotero://select",
+  "没有缺 PDF 的条目：这个范围里每条都有本地 PDF。":
+    "Nothing is missing a PDF here: every item in this range has a local PDF.",
+  "还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。":
+    "Not scanned yet. Pick a collection first, then run the scan.",
+  "已选 {n} 条": "{n} selected",
+  "已截断到 {n} 条": "Truncated to {n}",
+  "目标库：导入到这个库的下载队列":
+    "Target library: import into this library's download queue",
+  "只导入元数据并入队：不下载、不写 SUCCESS":
+    "Metadata plus a queue entry only: no download, never a SUCCESS",
+  "导入已选条目到下载队列": "Import the selected items into the download queue",
+  "去下载队列（Stage 2/3）": "Go to the download queue (stage 2/3)",
+  "扫描失败": "Scan failed",
+  "无法唤起 Zotero": "Could not open Zotero",
+  "导入失败": "Import failed",
+  "已导入 {n} 篇（已存在 {m}，跳过 {k}）":
+    "Imported {n} ({m} already present, {k} skipped)",
+  "手动覆盖优先：在设置页填 zotero_exe_path / zotero_data_dir 就跳过自动探测，留空即自动。探测失败不影响主流程。":
+    "A manual override wins: fill zotero_exe_path / zotero_data_dir in Settings to skip detection entirely; leave them empty to auto-detect. A failed probe never blocks the main flow.",
+  "从本系统增量导入 BibLaTeX / RIS 时，在 Zotero 的导入对话框里选「链接到原始位置（Link to files in original location）」：PDF 零拷贝，两边指向同一份文件，搬库也不会翻倍占盘。":
+    "When importing this app's incremental BibLaTeX / RIS into Zotero, choose Link to files in original location in Zotero's import dialog: the PDF is never copied, both sides point at one file, and a later move does not double the disk usage.",
+  "反向扫描：Zotero 里「有条目、却没有本地 PDF」的文献可以在「发现与导入 → Zotero 缺 PDF 回流」里一次性回填进下载队列，命令行的等价物是 litman zotero-missing。它只写元数据与一个 QUEUED 任务，不写 SUCCESS、不搬文件。":
+    "Reverse scan: Zotero items that exist in the library but have no local PDF can be pushed into the download queue from Discover → Zotero missing-PDF. The CLI equivalent is litman zotero-missing. It writes metadata and one QUEUED job only — never a SUCCESS, never a file move.",
+  "只读体检不改 prefs.js：本系统对 Zotero 的任何结论——探测、断链、附件根目录对齐——都只输出建议，改设置这件事永远由你在 Zotero 里完成。":
+    "Every verdict about Zotero — detection, broken links, attachment-base alignment — is advisory and never touches prefs.js; changing a setting is always something you do inside Zotero.",
 };

@@ -920,6 +920,47 @@ def _index_from_local_api(*, http_get=None, max_items: int = LOCAL_API_MAX_ITEMS
     return index
 
 
+@contextlib.contextmanager
+def _snapshot_connection(sqlite_path, temp_root, sqlite_connect=None):
+    """Copy ``zotero.sqlite`` (+ its ``-wal``) into a throwaway dir and open it read-only.
+
+    One place owns the copy/cleanup contract, so every reader (index, collection
+    list, missing-PDF scan) inherits the same guarantee: **the snapshot is always
+    removed**, including when the copy itself fails or a query blows up inside the
+    ``with`` body. The WAL matters because Zotero keeps recent rows there until it
+    checkpoints — a snapshot without it silently serves a stale library.
+    """
+    temp_dir = Path(temp_root)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    snapshot = temp_dir / ("zotero_snap_" + uuid.uuid4().hex[:12])
+    snapshot.mkdir(parents=True, exist_ok=False)
+    connection = None
+    try:
+        shutil.copy2(str(sqlite_path), str(snapshot / "zotero.sqlite"))
+        wal = Path(str(sqlite_path) + "-wal")
+        if wal.is_file():
+            shutil.copy2(str(wal), str(snapshot / "zotero.sqlite-wal"))
+        connect = sqlite_connect or sqlite3.connect
+        connection = connect(str(snapshot / "zotero.sqlite"))
+        # Named columns: the scan reads eight of them and index arithmetic in a
+        # twenty-line SELECT is how a wrong column silently ships.
+        connection.row_factory = sqlite3.Row
+        # Nothing downstream can write through this handle, by construction.
+        connection.execute("PRAGMA query_only = ON")
+        yield connection
+    except ZoteroError:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise ZoteroError("E_ZOTERO_SNAPSHOT", str(exc)) from exc
+    finally:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+        # Unconditional: a failed read must not leave a copy of somebody's library
+        # (or its WAL) sitting in our temp directory.
+        shutil.rmtree(snapshot, ignore_errors=True)
+
+
 def read_zotero_index(status: ZoteroStatus, temp_root, *, http_get=None,
                       sqlite_connect=None, snapshot_fn=None,
                       max_items: int = LOCAL_API_MAX_ITEMS) -> ZoteroIndex:
@@ -940,35 +981,567 @@ def read_zotero_index(status: ZoteroStatus, temp_root, *, http_get=None,
     if not sqlite_path or not Path(sqlite_path).is_file():
         raise ZoteroError("E_ZOTERO_NO_INDEX",
                           "Zotero 未运行且找不到 zotero.sqlite：无法读取文献库索引")
-
-    temp_dir = Path(temp_root)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = temp_dir / ("zotero_snap_" + uuid.uuid4().hex[:12])
-    snapshot.mkdir(parents=True, exist_ok=False)
-    connection = None
-    try:
-        shutil.copy2(sqlite_path, str(snapshot / "zotero.sqlite"))
-        wal = Path(sqlite_path + "-wal")
-        if wal.is_file():
-            # Zotero keeps recent rows in the WAL until it checkpoints; a snapshot
-            # without it would silently serve a stale library.
-            shutil.copy2(str(wal), str(snapshot / "zotero.sqlite-wal"))
-        connect = sqlite_connect or sqlite3.connect
-        connection = connect(str(snapshot / "zotero.sqlite"))
-        connection.execute("PRAGMA query_only = ON")
+    with _snapshot_connection(sqlite_path, temp_root, sqlite_connect) as connection:
         return _read_index_rows(connection, sqlite_path=sqlite_path,
                                 max_items=max_items)
-    except ZoteroError:
-        raise
-    except (OSError, sqlite3.Error) as exc:
-        raise ZoteroError("E_ZOTERO_SNAPSHOT", str(exc)) from exc
-    finally:
-        if connection is not None:
-            with contextlib.suppress(Exception):
-                connection.close()
-        # Unconditional: a failed read must not leave a copy of somebody's library
-        # (or its WAL) sitting in our temp directory.
-        shutil.rmtree(snapshot, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# 3b. the reverse direction: which Zotero items have no usable local PDF
+# --------------------------------------------------------------------------- #
+#: Two honest reasons, and nothing else. "no_pdf" means Zotero has no PDF child
+#: attachment at all; "broken_link" means it has one but the file is not on disk.
+MISSING_NO_PDF = "no_pdf"
+MISSING_BROKEN_LINK = "broken_link"
+
+#: ``itemAttachments.linkMode`` — 0 imported file, 1 imported URL, 2 linked file,
+#: 3 linked URL. The Web API spells them out; the SQLite column is the integer, so
+#: both spellings are understood (:func:`_link_mode`).
+_LINK_MODE_STORAGE = (0, 1)
+_LINK_MODE_LINKED_FILE = 2
+_LINK_MODE_LINKED_URL = 3
+_LINK_MODE_NAMES = {"imported_file": 0, "imported_url": 1, "linked_file": 2,
+                    "linked_url": 3}
+
+#: Zotero's prefixes inside ``itemAttachments.path``.
+_STORAGE_PREFIX = "storage:"
+_ATTACHMENTS_PREFIX = "attachments:"
+
+#: One scan, one queue import: beyond this the answer is "narrow it down".
+MAX_MISSING_ITEMS = 500
+
+#: How many bibliography items a Local-API-only scan may look at. Each item costs
+#: one ``/children`` round trip, so this path stays deliberately small.
+LOCAL_API_SCAN_CEILING = 800
+
+_CREATOR_SQL = (
+    "SELECT ic.itemID AS item_id, c.firstName AS first, c.lastName AS last,"
+    " c.fieldMode AS field_mode FROM itemCreators ic"
+    " JOIN creators c ON c.creatorID = ic.creatorID"
+    " ORDER BY ic.itemID, ic.orderIndex"
+)
+
+_ATTACHMENT_SQL = (
+    "SELECT a.parentItemID AS parent_id, i.key AS item_key,"
+    " a.linkMode AS link_mode, a.contentType AS content_type, a.path AS path"
+    " FROM itemAttachments a JOIN items i ON i.itemID = a.itemID"
+    " WHERE a.parentItemID IS NOT NULL"
+    "   AND a.itemID NOT IN (SELECT itemID FROM deletedItems)"
+    " ORDER BY a.parentItemID, a.itemID"
+)
+
+_COLLECTION_ROW_SQL = (
+    "SELECT c.collectionID AS id, c.key AS key, c.collectionName AS name,"
+    " p.key AS parent_key FROM collections c"
+    " LEFT JOIN collections p ON p.collectionID = c.parentCollectionID"
+)
+
+_COLLECTION_MEMBER_SQL = (
+    "SELECT ci.itemID AS item_id, c.key AS key FROM collectionItems ci"
+    " JOIN collections c ON c.collectionID = ci.collectionID"
+)
+
+
+def _field_value(field: str) -> str:
+    """A correlated scalar subquery for one ``fields.fieldName`` value.
+
+    ``field`` is always a literal from this module — never user input — so the
+    interpolation below cannot be an injection surface.
+    """
+    return ("(SELECT v.value FROM itemData d JOIN fields f ON f.fieldID = d.fieldID"
+            " JOIN itemDataValues v ON v.valueID = d.valueID"
+            " WHERE d.itemID = i.itemID AND f.fieldName = '%s')" % field)
+
+
+_SCAN_SQL = (
+    "SELECT i.itemID AS item_id, i.key AS item_key, it.typeName AS type_name,"
+    " %s AS title, %s AS doi, %s AS date, %s AS extra,"
+    " %s AS abstract, %s AS url,"
+    " COALESCE(%s, %s, %s) AS venue"
+    " FROM items i JOIN itemTypes it ON it.itemTypeID = i.itemTypeID"
+    " WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)"
+    "   AND it.typeName NOT IN ('attachment', 'note', 'annotation')"
+    " ORDER BY i.itemID"
+) % (_field_value("title"), _field_value("DOI"), _field_value("date"),
+     _field_value("extra"), _field_value("abstractNote"), _field_value("url"),
+     _field_value("publicationTitle"), _field_value("proceedingsTitle"),
+     _field_value("bookTitle"))
+
+
+def _strip_prefix(raw, prefix: str) -> str:
+    """Drop ``prefix`` when present, case-insensitively; leave the rest alone."""
+    text = _text(raw)
+    return text[len(prefix):] if text[:len(prefix)].casefold() == prefix else text
+
+
+def _link_mode(value) -> int:
+    """``0``..``3`` from either the integer column or the Web API's string."""
+    text = _text(value)
+    if text.isdigit():
+        return int(text)
+    return _LINK_MODE_NAMES.get(text.casefold(), 0)
+
+
+def _attachment_basename(raw) -> str:
+    """``storage:a/b.pdf`` / ``D:\\x\\y.PDF`` → ``b.pdf`` / ``y.PDF``."""
+    text = _text(raw)
+    for prefix in (_STORAGE_PREFIX, _ATTACHMENTS_PREFIX):
+        text = _strip_prefix(text, prefix)
+    return text.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _is_pdf_attachment(attachment: dict) -> bool:
+    """A PDF child attachment — by declared type, or failing that by its name.
+
+    Linked-file attachments frequently carry an empty ``contentType`` while the
+    filename is unambiguous, so the suffix check is not a nicety: without it every
+    linked PDF would be reported as "no_pdf" and the user would re-download files
+    they already have.
+    """
+    if _text(attachment.get("content_type")).casefold() == "application/pdf":
+        return True
+    return _attachment_basename(attachment.get("path")).casefold().endswith(".pdf")
+
+
+def _attachment_local_path(attachment: dict, status: ZoteroStatus) -> tuple:
+    """``(expected local path, resolvable)`` for one attachment record.
+
+    ``resolvable`` is False when no local path can even be *named*: a ``linked_url``
+    attachment, an ``attachments:`` link with no base directory configured, or an
+    imported file whose data dir / attachment key is unknown. The caller still
+    reports the raw value, so a broken link always comes with something to look at.
+    """
+    raw = _text(attachment.get("path"))
+    mode = _link_mode(attachment.get("link_mode"))
+    data_dir = _text(getattr(status, "data_dir", ""))
+    key = _text(attachment.get("key"))
+    if mode in _LINK_MODE_STORAGE:
+        name = _strip_prefix(raw, _STORAGE_PREFIX)
+        if not name or not data_dir or not key:
+            return raw, False
+        return str(Path(data_dir) / "storage" / key / name), True
+    if mode == _LINK_MODE_LINKED_FILE:
+        if raw[:len(_ATTACHMENTS_PREFIX)].casefold() == _ATTACHMENTS_PREFIX:
+            base = _text(getattr(status, "base_attachment_path", ""))
+            relative = raw[len(_ATTACHMENTS_PREFIX):].lstrip("/\\")
+            if not base or not relative:
+                return raw, False
+            return str(Path(base) / relative), True
+        return (raw, True) if raw else ("", False)
+    return raw, False  # linkMode 3: a URL, never a local PDF
+
+
+def _read_collection_rows(connection) -> tuple:
+    """``([{key,name,parent_key,item_count}], {item_id: [collection_key]})``.
+
+    Missing tables (a Zotero build without ``collections``) degrade to empty rather
+    than failing the scan: the scan itself is useful without any collection data.
+    """
+    collections: dict = {}
+    members: dict = {}
+    try:
+        for row in connection.execute(_COLLECTION_ROW_SQL):
+            key = _text(row[1])
+            if not key:
+                continue
+            collections[key] = {"key": key, "name": _text(row[2]) or key,
+                                "parent_key": _text(row[3]) or None, "item_count": 0}
+        for row in connection.execute(_COLLECTION_MEMBER_SQL):
+            key = _text(row[1])
+            members.setdefault(int(row[0]), []).append(key)
+            if key in collections:
+                collections[key]["item_count"] += 1
+    except sqlite3.Error:
+        return [], {}
+    ordered = sorted(collections.values(),
+                     key=lambda entry: (entry["name"].casefold(), entry["key"]))
+    return ordered, members
+
+
+_KIND_BY_TYPE = {"journalArticle": "ARTICLE", "book": "BOOK",
+                 "bookSection": "CHAPTER", "conferencePaper": "ARTICLE",
+                 "thesis": "ARTICLE", "report": "ARTICLE", "preprint": "ARTICLE"}
+
+
+def _missing_kind(item_type) -> str:
+    return _KIND_BY_TYPE.get(_text(item_type), "ARTICLE")
+
+
+def _missing_item(row, *, authors, collections, reason, broken_paths, item_type="") -> dict:
+    """The shape the API and the candidates bridge both consume."""
+    key = _text(row["item_key"])
+    return {
+        "item_key": key,
+        "item_type": _text(item_type) or _text(row["type_name"]),
+        "title": _text(row["title"]),
+        "authors": list(authors),
+        "year": _year_of(row["date"]),
+        "doi": _norm_doi(row["doi"]) or None,
+        "venue": _text(row["venue"]),
+        "abstract": _text(row["abstract"]),
+        "url": _text(row["url"]),
+        "extra": _text(row["extra"]),
+        "collections": list(collections),
+        "missing_reason": reason,
+        "broken_paths": [path for path in broken_paths if _text(path)],
+        "select_uri": "zotero://select/library/items/" + key,
+    }
+
+
+def _judge_missing(pdf_attachments: list, status: ZoteroStatus) -> tuple:
+    """``(reason, broken_paths)`` — or ``(None, [])`` when a real PDF exists."""
+    if not pdf_attachments:
+        return MISSING_NO_PDF, []
+    broken: list = []
+    for attachment in pdf_attachments:
+        expected, resolvable = _attachment_local_path(attachment, status)
+        if resolvable and Path(expected).is_file():
+            return None, []
+        broken.append(expected or _text(attachment.get("path")))
+    return MISSING_BROKEN_LINK, broken
+
+
+def _scan_payload(source: str, *, collections, missing, scanned, collection_key,
+                  limit: int, sqlite_path: str = "") -> dict:
+    return {
+        "ok": True,
+        "source": source,
+        "sqlite_path": sqlite_path,
+        "collection_key": collection_key or "",
+        "scanned": int(scanned),
+        "total": len(missing),
+        "no_pdf_count": sum(1 for item in missing
+                            if item["missing_reason"] == MISSING_NO_PDF),
+        "broken_link_count": sum(1 for item in missing
+                                 if item["missing_reason"] == MISSING_BROKEN_LINK),
+        "truncated": len(missing) > int(limit),
+        "limit": int(limit),
+        "items": missing[:int(limit)],
+        "collections": list(collections),
+        "read_only": True,
+    }
+
+
+def _scan_missing_from_connection(connection, status: ZoteroStatus, *,
+                                  collection_key=None, limit: int = MAX_MISSING_ITEMS,
+                                  sqlite_path: str = "") -> dict:
+    """One pass over a ``query_only`` snapshot: items, children, creators, trees."""
+    try:
+        rows = connection.execute(_SCAN_SQL).fetchall()
+        attachments: dict = {}
+        for row in connection.execute(_ATTACHMENT_SQL):
+            attachments.setdefault(int(row[0]), []).append({
+                "key": _text(row[1]), "link_mode": row[2],
+                "content_type": row[3], "path": row[4]})
+        creators: dict = {}
+        for row in connection.execute(_CREATOR_SQL):
+            creators.setdefault(int(row[0]), []).append((row[1], row[2], row[3]))
+    except sqlite3.Error as exc:
+        raise ZoteroError("E_ZOTERO_SQLITE", str(exc)) from exc
+
+    collections, members = _read_collection_rows(connection)
+    names = {entry["key"]: entry["name"] for entry in collections}
+
+    missing: list = []
+    scanned = 0
+    for row in rows:
+        item_id = int(row["item_id"])
+        keys = members.get(item_id, [])
+        if collection_key and collection_key not in keys:
+            continue
+        scanned += 1
+        people = creators.get(item_id, [])
+        pdfs = [att for att in attachments.get(item_id, []) if _is_pdf_attachment(att)]
+        reason, broken = _judge_missing(pdfs, status)
+        if reason is None:
+            continue  # a real PDF is on disk — nothing to do for this item
+        missing.append(_missing_item(
+            row,
+            authors=[_creator_name(first, last, mode) for first, last, mode in people],
+            collections=[names.get(key, key) for key in keys],
+            reason=reason, broken_paths=broken))
+    return _scan_payload("sqlite", collections=collections, missing=missing,
+                         scanned=scanned, collection_key=collection_key,
+                         limit=limit, sqlite_path=sqlite_path)
+
+
+def _collections_from_local_api(*, http_get=None) -> list:
+    """Collections through Zotero's own local API (one request, no file copy)."""
+    http_get = http_get or _default_http_get
+    try:
+        code, body = http_get(ZOTERO_BASE_URL + LOCAL_API_COLLECTIONS_PATH + "?limit=100",
+                              API_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        raise ZoteroError("E_ZOTERO_LOCAL_API", str(exc)) from exc
+    if not (200 <= int(code) < 300):
+        raise ZoteroError("E_ZOTERO_LOCAL_API", "HTTP %s" % code)
+    found = []
+    try:
+        entries = json.loads(body or "[]")
+    except ValueError as exc:
+        raise ZoteroError("E_ZOTERO_LOCAL_API", str(exc)) from exc
+    if not isinstance(entries, list):
+        return []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        data = entry.get("data") if isinstance(entry.get("data"), dict) else entry
+        key = _text(entry.get("key")) or _text(data.get("key"))
+        if not key:
+            continue
+        raw_parent = data.get("parentCollection")
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        try:
+            count = int(meta.get("numItems") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        found.append({"key": key, "name": _text(data.get("name")) or key,
+                      "parent_key": _text(raw_parent) or None, "item_count": count})
+    return sorted(found, key=lambda item: (item["name"].casefold(), item["key"]))
+
+
+def _children_from_local_api(item_key: str, *, http_get) -> list:
+    """PDF-ish child attachments of one item, in our internal attachment shape."""
+    url = "%s%s/%s/children?limit=100" % (ZOTERO_BASE_URL, LOCAL_API_ITEMS_PATH,
+                                          item_key)
+    try:
+        code, body = http_get(url, API_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - one unreadable item must not kill the scan
+        return []
+    if not (200 <= int(code) < 300):
+        return []
+    try:
+        entries = json.loads(body or "[]")
+    except ValueError:
+        return []
+    attachments = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        data = entry.get("data") if isinstance(entry.get("data"), dict) else entry
+        if _text(data.get("itemType")) != "attachment":
+            continue
+        key = _text(entry.get("key")) or _text(data.get("key"))
+        path = _text(data.get("path"))
+        if not path and _text(data.get("filename")):
+            # The Web API omits ``path`` for imported files: it is derivable.
+            path = _STORAGE_PREFIX + _text(data.get("filename"))
+        attachments.append({"key": key, "link_mode": data.get("linkMode"),
+                            "content_type": data.get("contentType"), "path": path})
+    return attachments
+
+
+def _scan_missing_from_local_api(status: ZoteroStatus, *, collection_key=None,
+                                 http_get=None, limit: int = MAX_MISSING_ITEMS) -> dict:
+    """Fallback when there is no readable ``zotero.sqlite`` but Zotero is running.
+
+    Costs one ``/children`` request per top-level item, so the ceiling is low; the
+    snapshot path above is the normal one and needs no cooperation from Zotero.
+    """
+    http_get = http_get or _default_http_get
+    collections = _collections_from_local_api(http_get=http_get)
+    names = {entry["key"]: entry["name"] for entry in collections}
+    ceiling = min(LOCAL_API_SCAN_CEILING, max(int(limit) * 4, 200))
+
+    missing: list = []
+    scanned = 0
+    start = 0
+    while scanned < ceiling:
+        try:
+            code, body = http_get(
+                "%s%s?limit=%d&start=%d" % (ZOTERO_BASE_URL, LOCAL_API_TOP_PATH,
+                                            LOCAL_API_PAGE_SIZE, start),
+                API_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001
+            raise ZoteroError("E_ZOTERO_LOCAL_API", str(exc)) from exc
+        if not (200 <= int(code) < 300):
+            raise ZoteroError("E_ZOTERO_LOCAL_API", "HTTP %s" % code)
+        try:
+            batch = json.loads(body or "[]")
+        except ValueError:
+            break
+        if not isinstance(batch, list) or not batch:
+            break
+        for entry in batch:
+            if scanned >= ceiling:
+                break
+            if not isinstance(entry, dict):
+                continue
+            data = entry.get("data") if isinstance(entry.get("data"), dict) else entry
+            item_type = _text(data.get("itemType"))
+            if item_type in NON_BIBLIO_TYPES:
+                continue
+            key = _text(entry.get("key")) or _text(data.get("key"))
+            if not key:
+                continue
+            keys = [_text(value) for value in data.get("collections") or [] if _text(value)]
+            if collection_key and collection_key not in keys:
+                continue
+            scanned += 1
+            pdfs = [att for att in _children_from_local_api(key, http_get=http_get)
+                    if _is_pdf_attachment(att)]
+            reason, broken = _judge_missing(pdfs, status)
+            if reason is None:
+                continue
+            names_list = []
+            for creator in data.get("creators") or []:
+                if not isinstance(creator, dict):
+                    continue
+                name = _text(creator.get("name")) or _creator_name(
+                    creator.get("firstName"), creator.get("lastName"), 0)
+                if name:
+                    names_list.append(name)
+            missing.append({
+                "item_key": key,
+                "item_type": item_type,
+                "title": _text(data.get("title")),
+                "authors": names_list,
+                "year": _year_of(data.get("date")),
+                "doi": _norm_doi(data.get("DOI")) or None,
+                "venue": (_text(data.get("publicationTitle"))
+                          or _text(data.get("proceedingsTitle"))
+                          or _text(data.get("bookTitle"))),
+                "abstract": _text(data.get("abstractNote")),
+                "url": _text(data.get("url")),
+                "extra": _text(data.get("extra")),
+                "collections": [names.get(value, value) for value in keys],
+                "missing_reason": reason,
+                "broken_paths": [path for path in broken if _text(path)],
+                "select_uri": "zotero://select/library/items/" + key,
+            })
+        start += LOCAL_API_PAGE_SIZE
+        if len(batch) < LOCAL_API_PAGE_SIZE:
+            break
+    return _scan_payload("local_api", collections=collections, missing=missing,
+                         scanned=scanned, collection_key=collection_key, limit=limit)
+
+
+def scan_missing_pdfs(status: ZoteroStatus, temp_root, *, collection_key=None,
+                      http_get=None, sqlite_connect=None,
+                      limit: int = MAX_MISSING_ITEMS) -> dict:
+    """Which bibliography items in Zotero have no usable **local** PDF.
+
+    The snapshot is the primary source, not the fallback: ``itemAttachments.linkMode``
+    and ``path`` only exist in SQLite, and crawling ``/children`` for every item
+    would mean up to a thousand loopback round trips. The Local API path exists for
+    the one case the snapshot cannot serve — a running Zotero whose data dir we
+    failed to locate — and is capped at :data:`LOCAL_API_SCAN_CEILING` items.
+
+    Read-only end to end: the database is copied into ``temp_root`` and thrown away,
+    and nothing here opens a Zotero file for writing.
+    """
+    key_filter = _text(collection_key) or None
+    sqlite_path = _text(getattr(status, "sqlite_path", ""))
+    if sqlite_path and Path(sqlite_path).is_file():
+        with _snapshot_connection(sqlite_path, temp_root, sqlite_connect) as connection:
+            return _scan_missing_from_connection(
+                connection, status, collection_key=key_filter, limit=limit,
+                sqlite_path=sqlite_path)
+    if getattr(status, "running", False) and getattr(status, "local_api_reachable", False):
+        return _scan_missing_from_local_api(status, collection_key=key_filter,
+                                           http_get=http_get, limit=limit)
+    raise ZoteroError("E_ZOTERO_NO_INDEX",
+                      "Zotero 未运行且找不到 zotero.sqlite：无法扫描缺 PDF 条目")
+
+
+def read_zotero_collections(status: ZoteroStatus, temp_root, *, http_get=None,
+                            sqlite_connect=None) -> list:
+    """Collections only — one table read, no item rows, no creator joins."""
+    sqlite_path = _text(getattr(status, "sqlite_path", ""))
+    if sqlite_path and Path(sqlite_path).is_file():
+        with _snapshot_connection(sqlite_path, temp_root, sqlite_connect) as connection:
+            collections, _members = _read_collection_rows(connection)
+            return collections
+    if getattr(status, "running", False) and getattr(status, "local_api_reachable", False):
+        return _collections_from_local_api(http_get=http_get or _default_http_get)
+    raise ZoteroError("E_ZOTERO_NO_INDEX",
+                      "Zotero 未运行且找不到 zotero.sqlite：无法列出分类")
+
+
+# --------------------------------------------------------------------------- #
+# 3c. missing PDFs → lm.candidates.v1 (Wave 16's import loop, reused verbatim)
+# --------------------------------------------------------------------------- #
+#: ``extra`` is a free-text field where Chinese databases leave their ids.
+_CSTR_RE = re.compile(r"CSTR\s*[:：]\s*([^\s;；,，]+)", re.IGNORECASE)
+_CNKI_RE = re.compile(r"CNKI\s*[:：]\s*([^\s;；,，]+)", re.IGNORECASE)
+
+#: Stamped into ``bib_json`` so a reviewer can see where a queue row came from.
+MISSING_PDF_SOURCE = "zotero_missing_pdf"
+
+
+def _external_ids_from_extra(extra) -> dict:
+    """``extra`` → ``{"cstr": …, "cnki_id": …}`` for whatever is actually there."""
+    text = _text(extra)
+    ids: dict = {}
+    if not text:
+        return ids
+    match = _CSTR_RE.search(text)
+    if match:
+        ids["cstr"] = match.group(1).strip()
+    match = _CNKI_RE.search(text)
+    if match:
+        ids["cnki_id"] = match.group(1).strip()
+    return ids
+
+
+def missing_items_to_candidates_payload(items, *, collection_name=None,
+                                        generated_at: str | None = None) -> dict:
+    """Turn scanned missing items into a strict ``lm.candidates.v1`` payload.
+
+    The point is *reuse*, not convenience: ``litman.discovery.candidates`` already
+    owns identity (DOI → strong external id → fingerprint), duplicate collapsing and
+    the metadata-only import that never writes ``SUCCESS`` (ADR-0002/0003). Emitting
+    its schema means a Zotero round trip goes through exactly the same gate as an
+    agent's shortlist.
+
+    An item with no title, no DOI and no external id is dropped here — it has no
+    identity to queue, and the validator would reject it anyway.
+    """
+    from ..discovery.candidates import CANDIDATES_SCHEMA
+
+    candidates: list = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        title = _text(item.get("title"))
+        doi = _norm_doi(item.get("doi"))
+        external_ids = _external_ids_from_extra(item.get("extra"))
+        if not title and not doi and not external_ids:
+            continue
+        notes = []
+        if _text(item.get("item_key")):
+            notes.append("zotero_item_key=%s" % _text(item["item_key"]))
+        if _text(item.get("missing_reason")):
+            notes.append("missing_reason=%s" % _text(item["missing_reason"]))
+        if item.get("broken_paths"):
+            notes.append("broken_paths=%s" % " | ".join(
+                _text(path) for path in item["broken_paths"] if _text(path)))
+        venue = _text(item.get("venue"))
+        entry = {
+            "doi": doi or None,
+            "title": title or None,
+            "authors": [str(name) for name in (item.get("authors") or []) if _text(name)],
+            "year": item.get("year"),
+            "kind": _missing_kind(item.get("item_type")),
+            "journal": venue or None,
+            "venue": venue or None,
+            "abstract": _text(item.get("abstract")) or None,
+            "landing_url": _text(item.get("url")) or None,
+            "external_ids": external_ids,
+            "notes": "; ".join(notes) or None,
+            "source_item_key": _text(item.get("item_key")),
+        }
+        candidates.append(entry)
+
+    topic = _text(collection_name)
+    return {
+        "schema": CANDIDATES_SCHEMA,
+        "query": topic or "zotero missing pdf",
+        "topic": topic,
+        "source": MISSING_PDF_SOURCE,
+        "generated_at": generated_at or datetime.now().isoformat(timespec="seconds"),
+        "items": candidates,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -1558,3 +2131,18 @@ class ZoteroService:
                     "items": 0, "collections": 0}
         return {"ok": True, "items": index.total,
                 "collections": len(index.collections), "source": index.source}
+
+    # -- reverse direction (Wave 18) ------------------------------------
+    def list_collections(self, *, status: ZoteroStatus | None = None) -> list:
+        """Zotero's collection tree — cheap, so the DiscoverPage dropdown can ask."""
+        return read_zotero_collections(
+            status or self.detect(), self.portable_root / "temp",
+            http_get=self._http_get, sqlite_connect=self._sqlite_connect)
+
+    def scan_missing_pdfs(self, collection_key=None, *, status: ZoteroStatus | None = None,
+                          limit: int = MAX_MISSING_ITEMS) -> dict:
+        """Which Zotero items have no usable local PDF (read-only, then discarded)."""
+        return scan_missing_pdfs(
+            status or self.detect(), self.portable_root / "temp",
+            collection_key=collection_key, http_get=self._http_get,
+            sqlite_connect=self._sqlite_connect, limit=limit)

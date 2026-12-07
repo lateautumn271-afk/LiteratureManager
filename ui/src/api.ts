@@ -1,9 +1,12 @@
 import type {
   DiscoveryCandidatesPayload,
   ImportCandidatesPayload,
+  ZoteroCollectionsPayload,
   ZoteroExportPayload,
+  ZoteroImportMissingPayload,
   ZoteroLaunchPayload,
   ZoteroMatchesPayload,
+  ZoteroMissingPayload,
   ZoteroPushPayload,
   ZoteroStatusPayload,
 } from "./types";
@@ -119,6 +122,30 @@ export const api = {
   /** Hand a validated `zotero://select/…` URI to the OS (server-side whitelist). */
   zoteroOpen: (selectUri: string) =>
     request<{ ok: boolean }>("POST", "/api/zotero/open", { select_uri: selectUri }),
+  /* -------------------------------------------------------- V3.3-W18 ---- */
+  /** Zotero 的分类树：只读，只为缺 PDF 面板的下拉。 */
+  zoteroCollections: () =>
+    request<ZoteroCollectionsPayload>("GET", "/api/zotero/collections"),
+  /**
+   * 反向扫描：Zotero 里有条目、却没有可用本地 PDF 的那些文献。
+   * 只读——服务端复制一份快照读完即删，不写 `zotero.sqlite`。
+   */
+  zoteroMissingPdfs: (collectionKey?: string, limit?: number) => {
+    const params = new URLSearchParams();
+    if (collectionKey) params.set("collection", collectionKey);
+    if (limit) params.set("limit", String(limit));
+    const query = params.toString();
+    return request<ZoteroMissingPayload>(
+      "GET",
+      `/api/zotero/missing-pdfs${query ? `?${query}` : ""}`,
+    );
+  },
+  /** 把勾选的缺 PDF 条目导入目标库的下载队列（只写元数据 + 一个 QUEUED 任务）。 */
+  zoteroImportMissing: (body: {
+    library_id: string;
+    item_keys?: string[];
+    collection_key?: string;
+  }) => request<ZoteroImportMissingPayload>("POST", "/api/zotero/import-missing", body),
   /** One-click import: metadata + a `CANDIDATE_IMPORT` job, no downloads. */
   importCandidates: (body: {
     library_id: string;

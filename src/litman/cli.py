@@ -620,6 +620,34 @@ def cmd_zotero_export(args) -> int:
     return EXIT_OK
 
 
+def cmd_zotero_missing(args) -> int:
+    """``zotero-missing`` —— 只读列出「Zotero 有条目、但没有本地 PDF」的文献。
+
+    与 ``zotero-status`` / ``zotero-export`` 一样只读：复制一份快照、读完即删，
+    不写 ``zotero.sqlite``、不改 ``prefs.js``。``--json`` 给出完整清单（含
+    ``broken_paths``，用来排查到底是哪个路径找不到）。
+    """
+    try:
+        service = _zotero_service(args)
+        payload = service.scan_missing_pdfs(getattr(args, "collection", None) or None)
+    except Exception as exc:  # noqa: BLE001 - 统一走 _fail 的 JSON 契约
+        return _fail(args, exc)
+
+    if args.json:
+        _emit(payload, True)
+        return EXIT_OK
+    _print("缺 PDF: %d（无附件 %d / 断链 %d）；扫描条目 %d，来源 %s"
+           % (payload["total"], payload["no_pdf_count"], payload["broken_link_count"],
+              payload["scanned"], payload["source"]))
+    for item in payload["items"]:
+        reason = "无PDF" if item["missing_reason"] == "no_pdf" else "断链"
+        _print("%-10s %-6s %-6s %s" % (item["item_key"], item["year"] or "", reason,
+                                       item["title"] or "（无标题）"))
+        if item["broken_paths"]:
+            _print("           期望路径: %s" % item["broken_paths"][0])
+    return EXIT_OK
+
+
 def cmd_manual_import(args) -> int:
     db = None
     try:
@@ -1164,6 +1192,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_zexport.add_argument("--output", default=None)
     p_zexport.add_argument("--json", action="store_true")
     p_zexport.set_defaults(func=cmd_zotero_export)
+
+    p_zmissing = sub.add_parser(
+        "zotero-missing",
+        help="list Zotero items that have no usable local PDF (read-only)")
+    p_zmissing.add_argument("--portable-root", required=True)
+    p_zmissing.add_argument("--collection", default=None,
+                            help="only scan one collection key (see zotero-status)")
+    p_zmissing.add_argument("--json", action="store_true")
+    p_zmissing.set_defaults(func=cmd_zotero_missing)
 
     p_where = sub.add_parser("where", help="show the default portable root (diagnostics)")
     p_where.add_argument("--json", action="store_true")

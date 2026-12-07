@@ -25,8 +25,13 @@ import type {
   DiscoverPayload,
   DiscoveryCandidatesPayload,
   GrobidStatus,
+  LibraryEntry,
   LookupPayload,
   SettingsSection,
+  ZoteroCollection,
+  ZoteroImportMissingPayload,
+  ZoteroMissingItem,
+  ZoteroMissingPayload,
 } from "../types";
 import { useT } from "../i18n";
 
@@ -35,6 +40,8 @@ interface Props {
   onOpenHelp: (anchor: string) => void;
   /** 「配置启动途径」直接跳设置页的常规 tab（GROBID 卡就在那儿）。 */
   onOpenSettings: (section: SettingsSection) => void;
+  /** Zotero 回流导入后直接跳到下载页：任务已经在库里，不需要再入队一遍。 */
+  onOpenQueue: () => void;
 }
 
 type Status = "confirmed" | "review" | "not_found";
@@ -59,19 +66,31 @@ const PRESETS: GridPreset[] = [
     id: "balanced",
     label: "均衡",
     hint: "上下排布，结果撑满下方",
-    sizes: { input: { w: 12, h: 2 }, results: { w: 12, h: 4 } },
+    sizes: {
+      input: { w: 12, h: 2 },
+      zotero: { w: 12, h: 2 },
+      results: { w: 12, h: 4 },
+    },
   },
   {
     id: "split",
     label: "宽屏分栏",
     hint: "左输入 5 · 右结果 7",
-    sizes: { input: { w: 5, h: 6 }, results: { w: 7, h: 6 } },
+    sizes: {
+      input: { w: 5, h: 6 },
+      zotero: { w: 7, h: 3 },
+      results: { w: 7, h: 6 },
+    },
   },
   {
     id: "list",
     label: "列表优先",
     hint: "精简输入，超大结果表",
-    sizes: { input: { w: 12, h: 2 }, results: { w: 12, h: 6 } },
+    sizes: {
+      input: { w: 12, h: 2 },
+      zotero: { w: 12, h: 2 },
+      results: { w: 12, h: 6 },
+    },
   },
 ];
 
@@ -119,7 +138,12 @@ function defaultSelection(rows: BibRecordDict[]): Set<number> {
   return picked;
 }
 
-export default function DiscoverPage({ onQueue, onOpenHelp, onOpenSettings }: Props) {
+export default function DiscoverPage({
+  onQueue,
+  onOpenHelp,
+  onOpenSettings,
+  onOpenQueue,
+}: Props) {
   const t = useT();
   const [text, setText] = useState("");
   const [filePath, setFilePath] = useState("");
@@ -582,6 +606,143 @@ export default function DiscoverPage({ onQueue, onOpenHelp, onOpenSettings }: Pr
     onQueue(incoming);
   }, [candidates, onQueue, t]);
 
+  /* --------------------------------------------------------- V3.3-W18 ----
+   * 反方向：Zotero 里「有条目、却没有本地 PDF」的文献回流进下载队列。
+   *
+   * 两个端点：`GET /api/zotero/missing-pdfs` 只读扫描（分类可筛），
+   * `POST /api/zotero/import-missing` 只把这批条目的元数据与一个 QUEUED
+   * 任务写进目标库——PDF 由 Stage-2/3 去拿，绝不在 Zotero 里搬文件。
+   *
+   * 全部只读：扫描是服务端复制快照读完即删，Zotero 那边一个字节都不动；
+   * 分类下拉与目标库都只是「范围」，不是权限。
+   */
+  const [zoteroMissing, setZoteroMissing] = useState<ZoteroMissingPayload | null>(null);
+  const [zoteroCollectionList, setZoteroCollectionList] = useState<ZoteroCollection[]>([]);
+  const [zoteroCollection, setZoteroCollection] = useState("");
+  const [zoteroPicked, setZoteroPicked] = useState<Set<string>>(new Set());
+  const [zoteroBusy, setZoteroBusy] = useState(false);
+  const [zoteroNotice, setZoteroNotice] = useState("");
+  const [zoteroImported, setZoteroImported] = useState<ZoteroImportMissingPayload | null>(
+    null,
+  );
+  const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
+  const [targetLibrary, setTargetLibrary] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const payload = await api.zoteroCollections();
+        if (!cancelled) setZoteroCollectionList(payload.collections ?? []);
+      } catch {
+        // 没装 Zotero = 空下拉；这是正常状态，不该在页面上喊错。
+      }
+      try {
+        const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>(
+          "/api/libraries",
+        );
+        if (!cancelled) {
+          setLibraries(payload.libraries ?? []);
+          setTargetLibrary((current) => current || payload.libraries?.[0]?.id || "");
+        }
+      } catch {
+        /* 库列表读不到就留空，导入按钮自然禁用 */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const scanZoteroMissing = useCallback(async () => {
+    setZoteroBusy(true);
+    setZoteroNotice("");
+    setZoteroImported(null);
+    try {
+      const payload = await api.zoteroMissingPdfs(zoteroCollection || undefined);
+      setZoteroMissing(payload);
+      setZoteroCollectionList(payload.collections ?? []);
+      setZoteroPicked(new Set((payload.items ?? []).map((item) => item.item_key)));
+      setZoteroNotice(
+        t("缺 PDF {total} · 无附件 {no_pdf} · 断链 {broken}", {
+          total: payload.total,
+          no_pdf: payload.no_pdf_count,
+          broken: payload.broken_link_count,
+        }),
+      );
+    } catch (caught) {
+      setZoteroMissing(null);
+      setZoteroPicked(new Set());
+      setZoteroNotice(
+        caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("扫描失败"),
+      );
+    } finally {
+      setZoteroBusy(false);
+    }
+  }, [t, zoteroCollection]);
+
+  const toggleZoteroItem = useCallback((key: string) => {
+    setZoteroPicked((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const zoteroItemCount = zoteroMissing?.items.length ?? 0;
+  const zoteroAllPicked = zoteroItemCount > 0 && zoteroPicked.size === zoteroItemCount;
+  const pickAllZotero = useCallback(() => {
+    setZoteroPicked(
+      zoteroAllPicked
+        ? new Set()
+        : new Set((zoteroMissing?.items ?? []).map((item) => item.item_key)),
+    );
+  }, [zoteroAllPicked, zoteroMissing]);
+
+  const openInZotero = useCallback(
+    async (selectUri: string) => {
+      try {
+        await api.zoteroOpen(selectUri);
+      } catch (caught) {
+        setZoteroNotice(
+          caught instanceof ApiError ? `${caught.code} ${caught.message}`
+            : t("无法唤起 Zotero"),
+        );
+      }
+    },
+    [t],
+  );
+
+  const importZoteroMissing = useCallback(async () => {
+    if (!targetLibrary || !zoteroPicked.size) return;
+    setZoteroBusy(true);
+    setZoteroNotice("");
+    try {
+      const payload = await api.zoteroImportMissing({
+        library_id: targetLibrary,
+        item_keys: Array.from(zoteroPicked),
+        collection_key: zoteroCollection || undefined,
+      });
+      setZoteroImported(payload);
+      setZoteroNotice(
+        t("已导入 {n} 篇（已存在 {m}，跳过 {k}）", {
+          n: payload.imported,
+          m: payload.skipped_existing,
+          k: payload.rejected,
+        }),
+      );
+    } catch (caught) {
+      setZoteroImported(null);
+      setZoteroNotice(
+        caught instanceof ApiError ? `${caught.code} ${caught.message}`
+          : t("导入失败"),
+      );
+    } finally {
+      setZoteroBusy(false);
+    }
+  }, [t, targetLibrary, zoteroCollection, zoteroPicked]);
+
   const hasLocalInput = Boolean(file || filePath.trim());
   const stageText = [
     hasLocalInput
@@ -846,6 +1007,184 @@ export default function DiscoverPage({ onQueue, onOpenHelp, onOpenSettings }: Pr
             )}
           </div>
         ) : null}
+      </div>
+            ),
+          },
+          {
+            id: "zotero",
+            title: t("Zotero 缺 PDF 回流"),
+            minW: 4,
+            minH: 2,
+            autoHeight: true,
+            node: (
+      <div className="card">
+        <div className="card-head">
+          <span className="card-title">{t("从 Zotero 扫描缺 PDF 条目")}</span>
+          {zoteroMissing ? (
+            <>
+              <span className="badge">{t("缺 PDF {n}", { n: zoteroMissing.total })}</span>
+              <span className="badge warn">
+                {t("无附件 {n}", { n: zoteroMissing.no_pdf_count })}
+              </span>
+              <span className="badge err">
+                {t("断链 {n}", { n: zoteroMissing.broken_link_count })}
+              </span>
+            </>
+          ) : null}
+          <span className="spacer" />
+          <span className="hint-inline">
+            {t("只读：不写 zotero.sqlite、不改 prefs.js")}
+          </span>
+          <button
+            className="icon-btn mini help-dot"
+            title={t("查看 Zotero 联动说明")}
+            onClick={() => onOpenHelp("zotero-setup")}
+          >
+            <CircleHelp size={12} />
+          </button>
+        </div>
+
+        <div className="toolbar">
+          <select
+            className="input select"
+            value={zoteroCollection}
+            disabled={zoteroBusy}
+            title={t("只扫描这个分类")}
+            onChange={(event) => setZoteroCollection(event.target.value)}
+          >
+            <option value="">{t("全部分类")}</option>
+            {zoteroCollectionList.map((entry) => (
+              <option key={entry.key} value={entry.key}>
+                {entry.name}（{entry.item_count}）
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn"
+            disabled={zoteroBusy}
+            title={t("只读扫描：Zotero 里有条目、但磁盘上没有可用 PDF 的文献")}
+            onClick={() => void scanZoteroMissing()}
+          >
+            <SearchCheck size={13} /> {t("扫描 Zotero 缺 PDF")}
+          </button>
+          <span className="spacer" />
+          {zoteroBusy ? (
+            <span className="hint-inline">{t("正在只读扫描 Zotero…")}</span>
+          ) : null}
+          {zoteroNotice ? <span className="hint-inline">{zoteroNotice}</span> : null}
+        </div>
+
+        {zoteroMissing && zoteroMissing.items.length ? (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th className="c-check">
+                    <input
+                      type="checkbox"
+                      checked={zoteroAllPicked}
+                      title={t("全选 / 取消全选")}
+                      onChange={pickAllZotero}
+                    />
+                  </th>
+                  <th>{t("标题")}</th>
+                  <th className="c-year">{t("年")}</th>
+                  <th>DOI</th>
+                  <th className="c-status">{t("原因")}</th>
+                  <th className="c-ops">{t("操作")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {zoteroMissing.items.map((item: ZoteroMissingItem) => (
+                  <tr key={item.item_key}>
+                    <td className="c-check">
+                      <input
+                        type="checkbox"
+                        checked={zoteroPicked.has(item.item_key)}
+                        onChange={() => toggleZoteroItem(item.item_key)}
+                      />
+                    </td>
+                    <td className="ellip" title={item.title}>
+                      {item.title || t("（无标题）")}
+                      <br />
+                      <span className="hint-inline">
+                        {[item.authors.slice(0, 2).join(", "), item.year ?? ""]
+                          .filter(Boolean)
+                          .join(" · ") || t("（无作者）")}
+                        {item.venue ? ` · ${item.venue}` : ""}
+                      </span>
+                    </td>
+                    <td className="c-year">{item.year ?? ""}</td>
+                    <td className="mono ellip" title={item.doi ?? ""}>
+                      {item.doi ?? "—"}
+                    </td>
+                    <td className="c-status">
+                      <span
+                        className={item.missing_reason === "no_pdf" ? "badge warn"
+                          : "badge err"}
+                        title={item.broken_paths.join("\n") || undefined}
+                      >
+                        {item.missing_reason === "no_pdf" ? t("无 PDF") : t("链接失效")}
+                      </span>
+                    </td>
+                    <td className="c-ops">
+                      <button
+                        className="btn tiny subtle"
+                        title={t("用 zotero://select 精确定位到这一条")}
+                        onClick={() => void openInZotero(item.select_uri)}
+                      >
+                        <ExternalLink size={12} /> {t("在 Zotero 中打开")}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="empty-note">
+            {zoteroMissing
+              ? t("没有缺 PDF 的条目：这个范围里每条都有本地 PDF。")
+              : t("还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。")}
+          </p>
+        )}
+
+        <div className="toolbar">
+          <span className="badge">{t("已选 {n} 条", { n: zoteroPicked.size })}</span>
+          {zoteroMissing?.truncated ? (
+            <span className="badge warn">
+              {t("已截断到 {n} 条", { n: zoteroMissing.limit })}
+            </span>
+          ) : null}
+          <span className="spacer" />
+          <select
+            className="input select"
+            value={targetLibrary}
+            disabled={zoteroBusy || !libraries.length}
+            title={t("目标库：导入到这个库的下载队列")}
+            onChange={(event) => setTargetLibrary(event.target.value)}
+          >
+            {libraries.length === 0 ? <option value="">{t("（无库）")}</option> : null}
+            {libraries.map((library) => (
+              <option key={library.id} value={library.id}>
+                {library.name}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn primary"
+            disabled={zoteroBusy || !zoteroPicked.size || !targetLibrary}
+            title={t("只导入元数据并入队：不下载、不写 SUCCESS")}
+            onClick={() => void importZoteroMissing()}
+          >
+            <Download size={13} /> {t("导入已选条目到下载队列")}
+          </button>
+          {zoteroImported ? (
+            <button className="btn" onClick={onOpenQueue}>
+              <Play size={12} /> {t("去下载队列（Stage 2/3）")}
+            </button>
+          ) : null}
+        </div>
       </div>
             ),
           },

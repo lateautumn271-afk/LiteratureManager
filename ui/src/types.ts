@@ -875,3 +875,83 @@ export interface ZoteroLaunchPayload {
   pid?: number;
   anchor: string;
 }
+
+/* ------------------------------------------------------------ V3.3-W18 ---- */
+
+/** `GET /api/zotero/collections` —— 只读分类树，供缺 PDF 面板的下拉使用。 */
+export interface ZoteroCollection {
+  key: string;
+  name: string;
+  parent_key: string | null;
+  item_count: number;
+}
+
+/**
+ * 一条「Zotero 有书目、但没有可用本地 PDF」的条目。
+ * `missing_reason` 只有两种：`no_pdf`（一条 PDF 子附件都没有）与
+ * `broken_link`（有 PDF 记录，但磁盘上的文件不存在）。
+ */
+export interface ZoteroMissingItem {
+  item_key: string;
+  item_type: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  doi: string | null;
+  venue: string;
+  abstract: string;
+  url: string;
+  extra: string;
+  collections: string[];
+  missing_reason: "no_pdf" | "broken_link";
+  /** 断链时我们去找过、但没找到的路径（排查用，不是可点击的链接）。 */
+  broken_paths: string[];
+  select_uri: string;
+}
+
+/** `GET /api/zotero/missing-pdfs` —— 只读反向扫描的结果。 */
+export interface ZoteroMissingPayload {
+  ok: boolean;
+  source: "sqlite" | "local_api";
+  sqlite_path: string;
+  collection_key: string;
+  scanned: number;
+  total: number;
+  no_pdf_count: number;
+  broken_link_count: number;
+  truncated: boolean;
+  limit: number;
+  items: ZoteroMissingItem[];
+  collections: ZoteroCollection[];
+  alignment: ZoteroAlignment;
+  read_only: boolean;
+  anchor: string;
+}
+
+export interface ZoteroCollectionsPayload {
+  ok: boolean;
+  total: number;
+  collections: ZoteroCollection[];
+  read_only: boolean;
+  anchor: string;
+}
+
+/** `POST /api/zotero/import-missing` —— 只把元数据写进库，不写 SUCCESS。 */
+export interface ZoteroImportMissingPayload {
+  ok: boolean;
+  library_id: string;
+  collection_key: string;
+  source: string;
+  scanned: number;
+  missing_total: number;
+  selected: number;
+  imported: number;
+  /** 这次选中的条目里，本来就在 Litman 库里的条数（幂等导入的证据）。 */
+  skipped_existing: number;
+  rejected: number;
+  with_doi: number;
+  without_doi: number;
+  job_id: number | null;
+  work_ids: number[];
+  anchor: string;
+}

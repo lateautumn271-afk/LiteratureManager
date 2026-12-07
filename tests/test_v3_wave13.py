@@ -36,8 +36,12 @@ for _entry in (str(REPO), str(SRC)):
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
+from litman.adoption import run_adoption  # noqa: E402
+from litman.db import Database  # noqa: E402
 from litman.discovery import DOFE_v6, dofe_facade  # noqa: E402
+from litman.portable import init_portable_root  # noqa: E402
 from litman.server import library_api  # noqa: E402
+from litman.server.library_adopt_api import AdoptManager  # noqa: E402
 from tests.style_source import read_stylesheet  # noqa: E402
 
 STYLES = REPO / "ui" / "src" / "styles"
@@ -331,6 +335,87 @@ class DofeFacadeTests(unittest.TestCase):
         lines = len((SRC / "litman" / "discovery" / "DOFE_v6.py")
                     .read_text(encoding="utf-8").splitlines())
         self.assertGreater(lines, 2500, "DOFE_v6 被重写了？Wave 13 只加门面，不动实现")
+
+
+# --------------------------------------------------------------------------- #
+# Wave 13.1 — `running` belongs to the job, not to a phase
+# --------------------------------------------------------------------------- #
+
+
+class AdoptRunningStateTests(unittest.TestCase):
+    """Phase A ends with ``running=False``; the *job* does not.
+
+    Before 13.1 that closing snapshot was copied straight through, so the panel
+    hid the bar in the B1/B2 window and unlocked a start button that could only
+    answer ``409 E_ADOPT_BUSY``. The invariant is one sentence: a snapshot may
+    not say ``running=False`` while ``finished_at`` is still ``None``.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.paths = init_portable_root(self.base / "portable")
+        self.lib = self.base / "lib"
+        self.lib.mkdir()
+        self.db = Database(self.paths.root)
+        self.db.register_library("lib-a", "A", str(self.lib))
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_the_manager_ignores_a_child_phase_that_says_it_is_over(self):
+        manager = AdoptManager()
+        manager._state.update({"running": True, "finished_at": None, "phase": "A"})
+        manager._on_progress({"running": False, "finished_at": None, "phase": "A",
+                              "processed": 7, "total": 7})
+        snapshot = manager.snapshot()
+        self.assertTrue(snapshot["running"], "子阶段不得替任务宣告结束")
+        self.assertIsNone(snapshot["finished_at"])
+        self.assertEqual(snapshot["processed"], 7, "计数器仍然要透传")
+
+    def test_the_manager_still_accepts_the_real_finish(self):
+        manager = AdoptManager()
+        manager._state.update({"running": False, "finished_at": "2026-01-01T00:00:00+00:00"})
+        manager._on_progress({"cancelled": True, "report_path": "r.json"})
+        snapshot = manager.snapshot()
+        self.assertFalse(snapshot["running"])
+        self.assertTrue(snapshot["cancelled"])
+        self.assertEqual(snapshot["report_path"], "r.json")
+
+    def test_running_stays_true_across_both_b_phases(self):
+        seen: list = []
+        result = run_adoption(
+            self.db, self.paths.root, "lib-a",
+            enrich_bib=True, resolve_doi=True, write_report=False,
+            http_client=object(), polite_delay=0.0,
+            on_progress=lambda snapshot: seen.append(dict(snapshot)))
+
+        self.assertTrue(result["ok"])
+        phases = [snapshot.get("phase") for snapshot in seen]
+        self.assertIn("B1", phases)
+        self.assertIn("B2", phases)
+        for phase in ("A", "B1", "B2"):
+            states = {snapshot.get("running")
+                      for snapshot in seen if snapshot.get("phase") == phase}
+            self.assertEqual(states, {True}, "%s 阶段出现过 running=False" % phase)
+        self.assertFalse(seen[-1]["running"], "最后一次回调必须宣告结束")
+
+        # The tearing window is exactly "finished=False while not finished".
+        for index, snapshot in enumerate(seen):
+            if snapshot.get("running") is False:
+                self.assertEqual(index, len(seen) - 1,
+                                 "running=False 只允许出现在最后一条回调里")
+
+    def test_enrich_only_is_also_guarded(self):
+        seen: list = []
+        run_adoption(self.db, self.paths.root, "lib-a", enrich_bib=True,
+                     enrich_only=True, write_report=False, http_client=object(),
+                     polite_delay=0.0,
+                     on_progress=lambda snapshot: seen.append(dict(snapshot)))
+        self.assertTrue(seen)
+        for snapshot in seen[:-1]:
+            self.assertTrue(snapshot.get("running"), snapshot.get("phase"))
 
 
 # --------------------------------------------------------------------------- #

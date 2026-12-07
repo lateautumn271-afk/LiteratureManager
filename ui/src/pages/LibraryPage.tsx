@@ -207,6 +207,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [adoptEnrich, setAdoptEnrich] = useState(false);
   const [adoptResolve, setAdoptResolve] = useState(false);
   const [adoptError, setAdoptError] = useState("");
+  // Wave 13.1: a slow disk keeps the POST open long enough for a second
+  // click to lose the race and come back as 409 E_ADOPT_BUSY.
+  const [adoptStarting, setAdoptStarting] = useState(false);
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   // 组件卸载必须真的断开 SSE：否则服务端会为了一个已经消失的页面一直轮询。
@@ -369,8 +372,9 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
 
   const startAdopt = useCallback(
     async (enrichOnly = false) => {
-      if (!libId) return;
+      if (!libId || adoptStarting) return;
       setAdoptError("");
+      setAdoptStarting(true);
       try {
         const payload = await api.post<{ ok: boolean; status: AdoptStatus }>(
           `/api/libraries/${encodeURIComponent(libId)}/adopt`,
@@ -384,10 +388,28 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
         setAdoptStatus(payload.status);
         setAdoptOpen(true);
       } catch (caught) {
+        // Wave 13.1: "already running" is not a failure to report and forget —
+        // adopt the live status so the bar and the 中止 button appear, instead
+        // of leaving a start button that can only ever answer 409 again.
+        const code = caught instanceof ApiError ? caught.code : "";
+        if (code === "E_ADOPT_BUSY") {
+          try {
+            const live = await api.get<AdoptStatus>("/api/libraries/adopt/status");
+            if (live.running) {
+              setAdoptStatus(live);
+              setAdoptOpen(true);
+              return;
+            }
+          } catch {
+            /* the plain message below is still better than nothing */
+          }
+        }
         setAdoptError(friendlyError(caught, t) || t("启动入库失败"));
+      } finally {
+        setAdoptStarting(false);
       }
     },
-    [libId, adoptEnrich, adoptResolve],
+    [libId, adoptEnrich, adoptResolve, adoptStarting],
   );
 
   const cancelAdopt = useCallback(async () => {
@@ -946,8 +968,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <ScanLine size={13} />
             <span>{t("检测到目录中存在未入库 PDF，是否原地扫描入库？（只读不移动、不改名）")}</span>
             <span className="spacer" />
-            <button className="btn tiny primary" onClick={() => void startAdopt()}>
-              {t("扫描入库")}
+            <button
+              className="btn tiny primary"
+              disabled={adoptStarting}
+              onClick={() => void startAdopt()}
+            >
+              {adoptStarting ? t("启动中…") : t("扫描入库")}
             </button>
           </div>
         ) : null}
@@ -958,7 +984,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                 <input
                   type="checkbox"
                   checked={adoptEnrich}
-                  disabled={adoptRunning}
+                  disabled={adoptRunning || adoptStarting}
                   onChange={(event) => setAdoptEnrich(event.target.checked)}
                 />
                 {t("扫完后批量补齐 DOI 书目（OpenAlex 50 条/批）")}
@@ -967,7 +993,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                 <input
                   type="checkbox"
                   checked={adoptResolve}
-                  disabled={adoptRunning}
+                  disabled={adoptRunning || adoptStarting}
                   onChange={(event) => setAdoptResolve(event.target.checked)}
                 />
                 {t("高置信反查缺失 DOI")}
@@ -975,14 +1001,15 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               <span className="spacer" />
               <button
                 className="btn primary"
-                disabled={adoptRunning}
+                disabled={adoptRunning || adoptStarting}
                 onClick={() => void startAdopt(false)}
               >
-                <ScanLine size={13} /> {t("本地快扫入库（增量）")}
+                <ScanLine size={13} />{' '}
+                {adoptStarting ? t("启动中…") : t("本地快扫入库（增量）")}
               </button>
               <button
                 className="btn"
-                disabled={adoptRunning}
+                disabled={adoptRunning || adoptStarting}
                 onClick={() => void startAdopt(true)}
               >
                 {t("仅补全已有条目")}

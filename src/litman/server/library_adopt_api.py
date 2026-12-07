@@ -129,9 +129,19 @@ class AdoptManager:
             thread.start()
             return True
 
+    #: ``running`` and ``finished_at`` are owned by :meth:`start` and by
+    #: :meth:`_run`'s ``finally`` — never by a progress callback. Wave 13.1:
+    #: Phase A's closing snapshot carries ``running=False`` (it has just
+    #: finished *its* walk) and this used to adopt it verbatim, so the panel
+    #: hid the bar mid-B1/B2 and unlocked a button that then answered
+    #: ``409 E_ADOPT_BUSY``. A child phase may report counters; it may not
+    #: declare the job over.
+    _PROGRESS_IGNORED = frozenset({"running", "finished_at"})
+
     def _on_progress(self, snapshot: dict) -> None:
         with self._lock:
-            self._state.update(snapshot)
+            self._state.update({key: value for key, value in snapshot.items()
+                                if key not in self._PROGRESS_IGNORED})
 
     def _run(self, portable_root: Path, library_id: str, enrich_bib: bool,
              resolve_doi: bool, enrich_only: bool, workers: int | None,

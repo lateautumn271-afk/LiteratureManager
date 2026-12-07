@@ -766,6 +766,7 @@ export const EN: Record<string, string> = {
   /* ---------------------------------------------------- V3.1-W12 ---- */
   "排队中": "Queued",
   "启动中": "Starting",
+  "启动中…": "Starting…",
   "清点文件": "Listing files",
   "分析": "Analysing",
   "计算校验值": "Hashing",

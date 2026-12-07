@@ -711,8 +711,12 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
             pass
 
     def phase_a_progress(snapshot: dict) -> None:
+        # ``running`` is owned here, not by the walk: ``adopt_library`` closes
+        # its own report with ``running=False`` (its part *is* over), and
+        # copying that through used to tell the UI the whole adoption had
+        # finished before B1/B2 had even started — Wave 13.1.
         state.update({key: value for key, value in snapshot.items()
-                      if key not in ("enriched", "resolved_dois")})
+                      if key not in ("enriched", "resolved_dois", "running")})
         emit()
 
     def phase_b_progress(prefix: str):
@@ -774,7 +778,6 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
         result["enriched"] = enrichment["enriched"]
         result["bib_not_found"] = enrichment["not_found"]
         state["enriched"] = enrichment["enriched"]
-        state["running"] = not cancel.is_set()
         emit()
 
     if resolve_doi and not cancel.is_set():

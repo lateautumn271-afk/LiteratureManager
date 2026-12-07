@@ -65,13 +65,16 @@ _WORK_SEARCH = (
     "      THEN json_extract(w.bib_json, '$.authors') END, '')) LIKE ? ESCAPE '\\'"
     " OR LOWER(CAST(COALESCE(CASE WHEN json_valid(w.bib_json)"
     "      THEN json_extract(w.bib_json, '$.year') END, '') AS TEXT)) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(w.abstract, '')) LIKE ? ESCAPE '\\'"
+    " OR LOWER(COALESCE(w.external_ids_json, '')) LIKE ? ESCAPE '\\'"
     " OR EXISTS (SELECT 1 FROM work_files wfx JOIN files fx ON fx.id = wfx.file_id"
     "            WHERE wfx.work_id = w.id AND wfx.library_id = ?"
     "            AND LOWER(fx.rel_path) LIKE ? ESCAPE '\\'))")
 
 _WORK_SELECT = (
     "SELECT w.id AS work_id, w.id AS id, w.doi, w.title, w.first_author_family, w.kind,"
-    " w.bib_json, f.id AS file_id, f.rel_path, f.size_bytes, f.sha256, f.tech_state,"
+    " w.bib_json, w.abstract, w.language, w.fingerprint, w.external_ids_json,"
+    " f.id AS file_id, f.rel_path, f.size_bytes, f.sha256, f.tech_state,"
     " f.validator_version, wf.is_primary, wf.status"
     " FROM work_files wf JOIN works w ON w.id = wf.work_id"
     " JOIN files f ON f.id = wf.file_id")
@@ -96,6 +99,33 @@ def _bib(work_row: dict) -> dict:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _cell(row, key, default=None):
+    """``row[key]`` for a ``sqlite3.Row`` or a plain dict — never raises on a miss.
+
+    The two row shapes reach these helpers (``sqlite3.Row`` from the paged read,
+    ``dict`` from ``_work_rows``); ``sqlite3.Row`` has no ``.get``.
+    """
+    try:
+        return row[key] if row[key] is not None else default
+    except (IndexError, KeyError):
+        return default
+
+
+def _external_ids(work_row) -> dict:
+    """Parsed ``external_ids_json``; a corrupt value reads as "no ids"."""
+    raw = _cell(work_row, "external_ids_json")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(key): str(value) for key, value in parsed.items()
+            if str(value or "").strip()}
 
 
 def _work_rows(database, library_id: str, root: Path) -> list:
@@ -138,6 +168,13 @@ def _rows_to_entries(rows, root: Path) -> list:
                 "journal": bib.get("journal"),
                 "authors": list(bib.get("authors") or []),
                 "kind": row["kind"],
+                # Wave 15: the identity/metadata a Chinese work carries, so the
+                # detail panel can show CSTR/CNKI ids and an abstract without a
+                # second request.
+                "external_ids": _external_ids(row),
+                "abstract": _cell(row, "abstract", "") or "",
+                "language": _cell(row, "language", "") or "",
+                "fingerprint": _cell(row, "fingerprint", "") or "",
                 "files": [],
             }
             grouped[row["work_id"]] = entry
@@ -171,7 +208,9 @@ def _search_clause(query: str, library_id: str) -> tuple:
     if not query:
         return "", []
     pattern = _like_pattern(query)
-    return _WORK_SEARCH, [pattern] * 6 + [library_id, pattern]
+    # Six bibliographic columns + abstract + external ids, then the library scope
+    # and the rel_path subquery.
+    return _WORK_SEARCH, [pattern] * 8 + [library_id, pattern]
 
 
 #: FTS5 clause for one prepared MATCH expression. ``rowid`` is the work id, so
@@ -210,6 +249,52 @@ def _fts_ready(database) -> bool:
         return False
 
 
+#: Trigram index clause. Same shape as ``_FTS_CLAUSE``: rowid is the work id.
+_CJK_FTS_CLAUSE = "w.id IN (SELECT rowid FROM works_fts_cjk WHERE works_fts_cjk MATCH ?)"
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(str(text or "")))
+
+
+def _cjk_fts_ready(database) -> bool:
+    conn = getattr(database, "_conn", None)
+    if conn is None:
+        return False
+    try:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'works_fts_cjk'"
+        ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
+def _trigram_eligible(query: str) -> bool:
+    """Every whitespace-separated term is long enough for a trigram index.
+
+    A trigram index stores 3-character windows, so a 1–2 character Chinese query
+    (``基因``, ``张``) can never match: asking anyway costs a query and returns
+    nothing, and the LIKE path is both correct and fast at this size.
+    """
+    terms = [term for term in str(query or "").split() if term]
+    if not terms:
+        return False
+    return all(len(term) >= 3 for term in terms)
+
+
+def _cjk_fts_query(query: str) -> str | None:
+    """Quoted phrases (implicit AND) for the trigram index, or ``None``."""
+    terms = []
+    for raw in str(query or "").split():
+        cleaned = raw.replace('"', "").replace("\x00", "").strip()
+        if len(cleaned) < 3:
+            return None
+        terms.append('"%s"' % cleaned)
+    return " ".join(terms) or None
+
+
 def _count_with(database, library_id: str, clause: str, params: list) -> int:
     sql = ("SELECT COUNT(DISTINCT wf.work_id) AS n FROM work_files wf"
            " JOIN works w ON w.id = wf.work_id WHERE wf.library_id = ?")
@@ -227,9 +312,25 @@ def _choose_search(database, library_id: str, query: str) -> tuple:
     zero hits fall through to the original LIKE clause, which is what keeps
     every pre-Wave-11 search (``10.1000``-style DOI prefixes, mid-word
     fragments, punctuation) behaving exactly as before.
+
+    Chinese takes a third path (Wave 15). ``works_fts`` (``unicode61``) cannot
+    match inside a Chinese phrase — the whole sentence is one token — so a
+    CJK query of >= 3 characters per term is offered to ``works_fts_cjk``
+    (``trigram``). Anything shorter (``基因``, ``张``) cannot be answered by a
+    trigram index at all and falls straight to LIKE, which now also covers
+    ``abstract`` and ``external_ids_json`` so a CSTR number is searchable.
     """
     if not query:
         return "", [], None
+    if _has_cjk(query):
+        if _trigram_eligible(query) and _cjk_fts_ready(database):
+            expression = _cjk_fts_query(query)
+            if expression:
+                total = _count_with(database, library_id, _CJK_FTS_CLAUSE, [expression])
+                if total:
+                    return _CJK_FTS_CLAUSE, [expression], total
+        clause, params = _search_clause(query, library_id)
+        return clause, params, _count_with(database, library_id, clause, params)
     expression = _fts_query(query)
     if expression and _fts_ready(database):
         total = _count_with(database, library_id, _FTS_CLAUSE, [expression])
@@ -318,6 +419,8 @@ def _matches(entry: dict, needle: str) -> bool:
         entry.get("doi") or "", entry.get("title") or "",
         entry.get("first_author_family") or "", entry.get("journal") or "",
         str(entry.get("year") or ""), " ".join(entry.get("authors") or []),
+        entry.get("abstract") or "",
+        " ".join(str(value) for value in (entry.get("external_ids") or {}).values()),
     ]
     haystack.extend(name.get("rel_path") or "" for name in entry["files"])
     return any(needle in str(value).casefold() for value in haystack)

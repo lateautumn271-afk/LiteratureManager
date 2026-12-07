@@ -300,7 +300,61 @@ def parse_filename_identity(stem: str) -> dict:
         retry = _parse_identity_once(softened)
         if retry["matched"]:
             return retry
+    # Wave 15: Chinese naming conventions have no spaced dash and often no year.
+    cjk = _parse_cjk_filename(text)
+    if cjk["matched"]:
+        return cjk
     return result
+
+
+#: A run of CJK is required before the Chinese patterns below may vote.
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_UNDERSCORE_RUN_RE = re.compile(r"_+")
+#: Trailing words that make a "name" a document label, not a person:
+#: ``……研究_综述.pdf`` is "research overview", not an author called 综述.
+_CNKI_NOT_A_NAME_TAIL = ("综述", "修订", "终稿", "附录", "全文", "摘要", "目录",
+                         "全文下载", "修改稿", "定稿")
+
+
+def _is_cjk_name(value: str, *, low: int = 2, high: int = 4) -> bool:
+    text = str(value or "").strip()
+    return low <= len(text) <= high and all(_CJK_RE.match(ch) for ch in text)
+
+
+def _parse_cjk_filename(text: str) -> dict:
+    """Chinese file names: ``Author_Year_Title`` and CNKI's ``Title_Author``.
+
+    CNKI writes the *title first* and the author last, with no year at all:
+    ``基于CRISPR的基因编辑技术研究_张三.pdf``. That shape is only accepted when
+    the stem has no spaced dash, no four-digit year, a substantial CJK title
+    (>= 4 characters) and a 2–4 character CJK author tail that is not a document
+    label — otherwise a legitimately unsplittable title would be sliced in half.
+    """
+    empty = {"first_author_family": None, "year": None, "title": None, "matched": False}
+    text = str(text or "").strip()
+    if not text or not _CJK_RE.search(text) or _is_doi_like_stem(text):
+        return empty
+
+    parts = [part for part in _UNDERSCORE_RUN_RE.split(text) if part.strip()]
+    if len(parts) >= 3 and _YEAR_TOKEN_RE.match(parts[1].strip()):
+        head = parts[0].strip()
+        title = clean_title(" ".join(parts[2:]))
+        author = head if _is_cjk_name(head, low=1, high=4) else _clean_author_prefix(head)
+        if author and _CJK_RE.search(str(author)) and title:
+            return {"first_author_family": author, "year": int(parts[1].strip()),
+                    "title": title, "matched": True}
+
+    if " - " not in text and not re.search(r"\b(?:18|19|20|21)\d{2}\b", text):
+        left, _, right = text.rpartition("_")
+        left, right = left.strip(), right.strip()
+        if (_CJK_RE.search(left) and len(left) >= 4 and _is_cjk_name(right)
+                and not right.endswith(_CNKI_NOT_A_NAME_TAIL)
+                and _looks_like_author(right)):
+            title = clean_title(left)
+            if title:
+                return {"first_author_family": right, "year": None,
+                        "title": title, "matched": True}
+    return empty
 
 
 def _parse_identity_once(text: str) -> dict:
@@ -498,6 +552,9 @@ class Identity:
     year: int | None = None
     method: str = "adopt_stem"
     evidence: dict = field(default_factory=dict)
+    #: ``cstr`` / ``article_no`` (and ``doi`` when printed) lifted from the PDF's
+    #: own front page. Empty for English PDFs; essential for Chinese ones.
+    external_ids: dict = field(default_factory=dict)
 
     @property
     def unidentified(self) -> bool:
@@ -529,6 +586,8 @@ class Identity:
         if self.evidence.get("metadata_mismatch"):
             payload["adopt_metadata_mismatch"] = True
             payload["adopt_metadata_mismatch_detail"] = self.evidence["metadata_mismatch"]
+        if self.external_ids:
+            payload["external_ids"] = dict(self.external_ids)
         return payload
 
 
@@ -551,6 +610,37 @@ def doi_from_front_text(text: str) -> str | None:
         if candidate:
             return candidate
     return None
+
+
+#: CSTR — the Chinese Science and Technology Resource identifier — on a Chinese
+#: front page: ``CSTR: 32123.14.XXXX-YYYY``. A non-DOI work needs *some* stable
+#: identifier, and this is the one Chinese journals print.
+_CSTR_RE = re.compile(r"CSTR\s*[:：]\s*(\d{4,6}\.\d{2}\.[^\s,;，；]+)", re.IGNORECASE)
+#: ``文章编号`` (article number) as printed by Chinese journals:
+#: ``文章编号：0253-2239(2024)03-0123-07``.
+_ARTICLE_NO_RE = re.compile(r"文章编号\s*[:：]\s*([0-9A-Za-z\-()]+)")
+
+
+def external_ids_from_front_text(text: str) -> dict:
+    """Non-DOI identifiers printed on a Chinese journal's front page.
+
+    ``doi`` is included so one scan answers "what identity does this PDF carry?",
+    but callers usually pop it: a DOI has its own resolution path. ``cstr`` and
+    ``article_no`` are the identifiers that let a Chinese paper be deduplicated
+    even when no DOI exists at all.
+    """
+    window = strip_reference_section(text)
+    out: dict = {}
+    doi = doi_from_front_text(window)
+    if doi:
+        out["doi"] = doi
+    match = _CSTR_RE.search(window)
+    if match:
+        out["cstr"] = match.group(1).strip(" .,;，；")
+    match = _ARTICLE_NO_RE.search(window)
+    if match:
+        out["article_no"] = match.group(1).strip(" .,;，；")
+    return out
 
 
 def _filename_conflict(parsed: dict, probe: PdfProbe):
@@ -611,9 +701,11 @@ def identify(path: Path | str, probe: PdfProbe | None = None) -> Identity:
 
     doi = _doi_from_metadata(probe.metadata)
     source = "adopt_pdf_doi" if doi else None
-    if doi is None:
-        doi = doi_from_front_text(probe.front_text)
-        source = "adopt_pdf_doi" if doi else None
+    external_ids = external_ids_from_front_text(probe.front_text)
+    front_doi = external_ids.pop("doi", None)
+    if doi is None and front_doi:
+        doi = front_doi
+        source = "adopt_pdf_doi"
     if doi is None:
         doi = doi_from_filename(stem)
         source = "adopt_filename_doi" if doi else None
@@ -634,7 +726,7 @@ def identify(path: Path | str, probe: PdfProbe | None = None) -> Identity:
     if conflict is not None and conflict.mismatch:
         evidence["metadata_mismatch"] = conflict.detail()
     return Identity(doi=doi, title=title, first_author_family=author, year=year,
-                    method=method, evidence=evidence)
+                    method=method, evidence=evidence, external_ids=external_ids)
 
 
 __all__ = [
@@ -645,6 +737,7 @@ __all__ = [
     "clean_title",
     "doi_from_filename",
     "doi_from_front_text",
+    "external_ids_from_front_text",
     "identify",
     "parse_filename_identity",
     "probe_pdf",

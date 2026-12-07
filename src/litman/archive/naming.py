@@ -12,6 +12,8 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import zh_pinyin
+
 DEFAULT_TEMPLATE = "{author} - {year} - {title}.pdf"
 ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % i for i in range(1, 10)} | \
@@ -80,7 +82,15 @@ def sanitize_component(text: str, *, fallback: str = "untitled") -> str:
 
 
 def classify_directory(author: str) -> str:
-    """First two letters of the folded family name, e.g. Zhang -> Zh."""
+    """First two letters of the folded family name, e.g. Zhang -> Zh.
+
+    A Chinese name is bucketed by its **surname reading**, not by its first
+    character: ``张``→``Zh``, ``王``→``Wa``, ``曾``→``Ze`` (not ``Ce``),
+    ``欧阳``→``Ou``. That keeps ``张三`` and ``Zhang`` in the same folder, which
+    is what makes a mixed Chinese/English library browseable. A surname outside
+    the built-in table falls back to its single leading character — never to a
+    two-character "surname" made of the given name.
+    """
     text = str(author or "").strip()
     if not text:
         raise NamingError("E_AUTHOR_MISSING", "author field has no usable characters")
@@ -91,6 +101,11 @@ def classify_directory(author: str) -> str:
     folded = "".join(ch for ch in fold_author(text) if ch.isalnum())
     if not folded:
         raise NamingError("E_AUTHOR_MISSING", "author field has no usable characters")
+    if zh_pinyin.has_cjk(folded):
+        bucket = zh_pinyin.zh_surname_bucket(text)
+        if bucket:
+            return bucket
+        return folded[:1]
     head = folded[:DIR_CHARS]
     return head[:1].upper() + head[1:]
 

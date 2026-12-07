@@ -279,6 +279,16 @@ export interface LibraryWork {
   journal: string | null;
   authors: string[];
   kind: string;
+  /** V3.2-W15: CSTR / CNKI / Wanfang / VIP identifiers for a Chinese work that
+   *  has no DOI. Empty object for a normal DOI work. */
+  external_ids?: Record<string, string>;
+  /** V3.2-W15: Chinese journals print an abstract on the landing page; the
+   *  detail panel folds it behind a disclosure so the list stays scannable. */
+  abstract?: string;
+  /** ``zh`` / ``en`` — taken from the source record, never inferred from the title. */
+  language?: string;
+  /** Stable identity for a DOI-less work (`fp:<16 hex>`). */
+  fingerprint?: string;
   files: LibraryWorkFile[];
 }
 

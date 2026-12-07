@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from ..acquisition.sources import sanitize_url
+from ..db import database as db_keys
 
 FIELDS = ("doi", "library_id", "stage", "state", "source", "error_code", "archived_rel_path")
 
@@ -124,6 +125,64 @@ def suggested_staging_filename(doi: str) -> str:
     return stem + ".pdf"
 
 
+#: External-id key → the publisher hint it implies. A Chinese work may carry no
+#: DOI and no landing URL at all, and the Stage-3 prompt groups by publisher, so
+#: the id itself has to be able to say "this one is CNKI".
+EXTERNAL_ID_PUBLISHER = (
+    ("cnki_id", "cnki"),
+    ("wanfang_id", "wanfang"),
+    ("vip_id", "vip"),
+    ("cstr", "chinaxiv"),
+)
+
+#: Host fragments that identify a Chinese platform from its landing URL.
+_PLATFORM_HOSTS = (
+    ("cnki.net", "cnki"),
+    ("cnki.com.cn", "cnki"),
+    ("wanfangdata.com.cn", "wanfang"),
+    ("cqvip.com", "vip"),
+    ("chinaxiv.org", "chinaxiv"),
+    ("cstr.cn", "chinaxiv"),
+)
+
+
+def _platform_from_url(url: str | None) -> str:
+    text = str(url or "").strip().lower()
+    if not text:
+        return ""
+    for fragment, name in _PLATFORM_HOSTS:
+        if fragment in text:
+            return name
+    return ""
+
+
+def work_key_filename(key: str) -> str:
+    """Deterministic staging name for a non-DOI ``work_key``.
+
+    ``fp:0a1b…`` → ``fp__0a1b….pdf`` and ``cstr:32123.14.abc`` →
+    ``cstr__32123.14.abc.pdf``: the same reversible ``__`` convention DOI names
+    use, so the entry bridge can map the file straight back to its candidate.
+    """
+    return suggested_staging_filename(key)
+
+
+def publisher_hint_for(*, doi: str | None, external_ids: dict | None,
+                       landing_url: str | None = None) -> str:
+    """Best publisher hint for an unresolved item, DOI first then Chinese ids.
+
+    The hint only decides execution *order* and grouping in the Stage-3 prompt;
+    it never decides whether a download is legal or allowed.
+    """
+    hint = classify_publisher_hint(doi)
+    if hint != "unknown":
+        return hint
+    for key, name in EXTERNAL_ID_PUBLISHER:
+        if str((external_ids or {}).get(key) or "").strip():
+            return name
+    from_url = _platform_from_url(landing_url)
+    return from_url or "unknown"
+
+
 def _bib_of(row) -> dict:
     raw = row.get("bib_json")
     if not raw:
@@ -133,6 +192,38 @@ def _bib_of(row) -> dict:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _external_ids_of(row, bib: dict) -> dict:
+    """Merged ``external_ids`` for one item: work column first, bib second.
+
+    ``works.external_ids_json`` is the authoritative store; ``bib`` may carry the
+    same dict from the adoption stage (``Identity.bib()``). Column wins, bib fills
+    gaps, and empty values are dropped so the manifest stays tidy.
+    """
+    merged: dict = {}
+    for source in (bib.get("external_ids"), row.get("external_ids_json")):
+        parsed = source
+        if isinstance(source, str):
+            try:
+                parsed = json.loads(source)
+            except (TypeError, ValueError):
+                parsed = None
+        if not isinstance(parsed, dict):
+            continue
+        for key, value in parsed.items():
+            text = str(value or "").strip()
+            if text:
+                merged[str(key)] = text
+    return merged
+
+
+#: ``job_items.doi_key`` prefixes that are *not* a DOI (Wave 15). Defined once in
+#: the database layer; re-exported here because the manifest bridge is what most
+#: callers import from.
+WORK_KEY_PREFIXES = db_keys.WORK_KEY_PREFIXES
+
+_is_work_key = db_keys.is_work_key
 
 
 def _bib_year(bib: dict) -> int | None:
@@ -185,17 +276,28 @@ def collect_unresolved(db, job_id: int) -> dict:
     items = []
     success_rows = 0
     for row in rows:
-        doi = row.get("doi") or None
-        if row.get("state") == "SUCCESS" and _archived_path(db, library_id, doi) is not None:
+        key = str(row.get("doi") or "").strip()
+        doi = key if key and not _is_work_key(key) else None
+        if row.get("state") == "SUCCESS" and _archived_path(db, library_id, key) is not None:
             success_rows += 1
             continue
         bib = _bib_of(row)
         authors = bib.get("authors") or []
+        external_ids = _external_ids_of(row, bib)
+        landing_url = (str(bib.get("landing_url") or bib.get("cnki_url") or "").strip()
+                       or None)
+        if landing_url is None and doi:
+            landing_url = "https://doi.org/%s" % doi
         items.append({
             "job_item_id": row.get("job_item_id"),
             "doi": doi,
-            "landing_url": ("https://doi.org/%s" % doi) if doi else None,
-            "publisher_hint": classify_publisher_hint(doi),
+            # The namespaced identity (``fp:…`` / ``cstr:…``) — equal to the DOI
+            # for a normal work, the only identity for a Chinese one.
+            "work_key": key or None,
+            "external_ids": external_ids,
+            "landing_url": landing_url,
+            "publisher_hint": publisher_hint_for(doi=doi, external_ids=external_ids,
+                                                 landing_url=landing_url),
             "state": row.get("state"),
             "stage": row.get("stage"),
             "error_code": row.get("error_code"),
@@ -207,7 +309,8 @@ def collect_unresolved(db, job_id: int) -> dict:
             "kind": row.get("kind"),
             "isbn": row.get("isbn"),
             "edition": row.get("edition"),
-            "suggested_filename": suggested_staging_filename(doi) if doi else None,
+            "suggested_filename": (suggested_staging_filename(doi) if doi
+                                   else work_key_filename(key) if key else None),
         })
 
     items = sort_unresolved(items)
@@ -264,10 +367,14 @@ def _job(db, job_id: int) -> dict:
     return dict(row)
 
 
-def _archived_path(db, library_id: str, doi: str | None) -> str | None:
-    if not doi:
+def _archived_path(db, library_id: str, key: str | None) -> str | None:
+    """Archived ``rel_path`` for a work key (DOI, ``fp:…``, ``cstr:…``), if any."""
+    if not key:
         return None
-    work = db.get_work_by_doi(doi)
+    lookup = getattr(db, "get_work_by_key", None)
+    work = lookup(key) if callable(lookup) else None
+    if work is None and not _is_work_key(key):
+        work = db.get_work_by_doi(key)
     if work is None:
         return None
     library = db.get_library(library_id)

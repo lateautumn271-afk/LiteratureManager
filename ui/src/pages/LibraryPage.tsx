@@ -50,6 +50,35 @@ interface Props {
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
 
 /**
+ * V3.2-W15：中文文献的外部标识。键与 `works.external_ids_json` 一一对应——
+ * 这些编号是**数据**，不进字典；只有平台的显示名走 `t()`（万方 / 维普 是
+ * 中文品牌名，英文界面下要换写法）。顺序固定，免得同一篇文献在不同的刷新
+ * 里徽章位置乱跳。
+ */
+const EXTERNAL_ID_LABELS: Record<string, string> = {
+  cstr: "CSTR",
+  cnki_id: "CNKI",
+  wanfang_id: "万方",
+  vip_id: "维普",
+  arxiv: "arXiv",
+  pmid: "PMID",
+};
+
+const EXTERNAL_ID_ORDER = ["cstr", "cnki_id", "wanfang_id", "vip_id", "arxiv", "pmid"];
+
+/** Only the ids that carry a value, in the canonical order, unknowns last. */
+function externalIdEntries(work: LibraryWork): Array<[string, string]> {
+  const ids = work.external_ids ?? {};
+  const known = EXTERNAL_ID_ORDER.filter((key) => String(ids[key] ?? "").trim() !== "");
+  const extra = Object.keys(ids)
+    .filter((key) => !EXTERNAL_ID_ORDER.includes(key))
+    .sort();
+  return [...known, ...extra].map((key) => [key, String(ids[key]).trim()] as [string, string]);
+}
+
+const LANGUAGE_LABEL: Record<string, string> = { zh: "中文", en: "英文" };
+
+/**
  * V3.1-W9：锁冲突的原文（``stage-2 batch is running``）是写给日志看的。
  * 一次入库扫描 + 页面浏览同时发生时，用户该看到的是"正在扫描，稍等"，
  * 而不是一句英文断言；其它错误原样透出，免得把真正的失败也糊掉。
@@ -463,6 +492,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const selected: LibraryWork | null = useMemo(
     () => data?.items.find((item) => item.work_id === selectedId) ?? null,
     [data, selectedId],
+  );
+
+  // V3.2-W15：徽章只在有值时出现，所以先算好再渲染，别在 JSX 里跑两遍。
+  const selectedExternalIds = useMemo(
+    () => (selected ? externalIdEntries(selected) : []),
+    [selected],
   );
 
   // Pager arithmetic lives here so the table and the bar can never disagree.
@@ -1238,9 +1273,36 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                 <dd>{selected.journal || "—"}</dd>
                 <dt>DOI</dt>
                 <dd className="mono">{selected.doi ?? "—"}</dd>
+                {selectedExternalIds.length ? (
+                  <>
+                    <dt>{t("标识")}</dt>
+                    <dd className="id-badges">
+                      {selectedExternalIds.map(([key, value]) => (
+                        <span key={key} className="badge id-badge" title={`${key} ${value}`}>
+                          <span className="id-badge-key">
+                            {t(EXTERNAL_ID_LABELS[key] ?? key)}
+                          </span>
+                          <span className="mono id-badge-value">{value}</span>
+                        </span>
+                      ))}
+                    </dd>
+                  </>
+                ) : null}
                 <dt>{t("类型")}</dt>
                 <dd>{selected.kind}</dd>
+                {selected.language ? (
+                  <>
+                    <dt>{t("语言")}</dt>
+                    <dd>{t(LANGUAGE_LABEL[selected.language] ?? selected.language)}</dd>
+                  </>
+                ) : null}
               </dl>
+              {selected.abstract ? (
+                <details className="abstract">
+                  <summary>{t("摘要")}</summary>
+                  <p>{selected.abstract}</p>
+                </details>
+              ) : null}
               <div className="files">
                 {selected.files.map((file) => (
                   <div

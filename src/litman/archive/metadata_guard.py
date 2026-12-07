@@ -27,6 +27,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from ..validation.identity import cjk_bigrams
+
 #: The one code the UI and the review list key on.
 CODE = "E_METADATA_MISMATCH"
 
@@ -67,6 +69,10 @@ with within without via using used use et al doi pdf epub
 _MARKUP_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9]*\b[^>]*>")
 _NON_WORD_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+#: Latin text is tokenised separately from the CJK bigrams so a mixed title
+#: (``基于CRISPR的基因编辑``) yields *both* ``crispr`` and Chinese bigrams instead
+#: of one unusable glued token.
+_LATIN_WORD_RE = re.compile(r"[a-z0-9]{2,}")
 _PDF_SUFFIX_RE = re.compile(r"\.pdf$", re.IGNORECASE)
 
 
@@ -102,7 +108,15 @@ def author_matches(left: Any, right: Any) -> bool | None:
 
     ``None`` is not "no match": a ``Year - Title.pdf`` file has no author to
     compare, and treating that as a mismatch would flag every such file.
+
+    Chinese names are compared by surname, including **across scripts**: a
+    Chinese PDF is often named ``张三 - 2024 - …`` while Crossref/OpenAlex list
+    ``Zhang``. Falling back to "no token shared" there would refuse to organise
+    a correct bilingual file, so ``张三`` vs ``Zhang`` is a match and
+    ``张三`` vs ``Li`` is not.
     """
+    if has_cjk(left) or has_cjk(right):
+        return _author_matches_cjk(left, right)
     mine, theirs = name_tokens(left), name_tokens(right)
     if not mine or not theirs:
         return None
@@ -121,8 +135,69 @@ def author_matches(left: Any, right: Any) -> bool | None:
     return False
 
 
+def _author_matches_cjk(left: Any, right: Any) -> bool | None:
+    """Surname comparison when at least one side is Chinese.
+
+    Same script: ``张三`` = ``张三``, ``张三`` ≈ ``张`` (one is the surname alone),
+    ``张三`` ≠ ``李四``. Cross script: the Chinese side is romanised through the
+    surname table and compared to the Latin family name — ``张三`` ≈ ``Zhang``,
+    ``张三`` ≠ ``Li``. An unknown surname returns ``None`` (cannot judge) rather
+    than ``False`` (a mismatch verdict needs evidence).
+    """
+    from . import zh_pinyin
+
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text:
+        return None
+    left_cjk = zh_pinyin.has_cjk(left_text)
+    right_cjk = zh_pinyin.has_cjk(right_text)
+
+    if left_cjk and right_cjk:
+        a = "".join(_CJK_RE.findall(left_text))
+        b = "".join(_CJK_RE.findall(right_text))
+        if not a or not b:
+            return None
+        if a == b:
+            return True
+        # A surname-only record (``张``) against a full name (``张三``) is the
+        # normal shape of a truncated bibliography entry.
+        if len(a) == 1 or len(b) == 1:
+            return a[0] == b[0]
+        return a.startswith(b) or b.startswith(a)
+
+    cjk_text, latin_text = (left_text, right_text) if left_cjk else (right_text, left_text)
+    found = zh_pinyin.extract_zh_surname(cjk_text)
+    if found is None:
+        return None
+    surname = found[1].casefold()
+    latin_compact = _compact(latin_text)
+    if not latin_compact:
+        return None
+    if latin_compact.startswith(surname):
+        return True
+    # ``Zhang, Wei`` / ``Wei Zhang`` / ``ZHANG W``: the surname is one token.
+    tokens = {token.casefold() for token in name_tokens(latin_text)}
+    return surname in tokens
+
+
 def title_tokens(title: Any) -> set:
-    return {word for word in _words(title) if len(word) >= 2 and word not in _STOPWORDS}
+    """Significant tokens: Latin words, plus overlapping CJK bigrams.
+
+    Chinese has no spaces, so the word-splitter used for English returned one
+    giant token per run and every comparison degenerated to 0 or 1. The bigrams
+    come from :func:`litman.validation.identity.cjk_bigrams` — the very function
+    the identity gate scores titles with, so "the same Chinese title" means the
+    same thing at match time and at rename time. Mixed titles keep their Latin
+    words too (``基于CRISPR的基因编辑`` → ``crispr`` + bigrams), which is what
+    makes a Chinese PDF match an English bibliography entry.
+    """
+    folded = fold(_MARKUP_RE.sub(" ", str(title or ""))).replace("_", " ")
+    tokens: set = cjk_bigrams(folded)
+    for word in _LATIN_WORD_RE.findall(folded):
+        if len(word) >= 2 and word not in _STOPWORDS:
+            tokens.add(word)
+    return tokens
 
 
 def normalize_title(title: Any) -> str:

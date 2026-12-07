@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -39,7 +40,15 @@ STALE_LOCK_SECONDS = 6 * 3600
 #:     existed (the schema file has carried it since v2, but old files did not);
 #:   * ``works_fts`` — one FTS5 row per work, kept in sync by triggers so even
 #:     raw SQL paths (adoption, migration, enrichment) cannot desynchronise it.
-SCHEMA_VERSION = 3
+#:
+#: v4 (Wave 15) makes Chinese literature first class:
+#:   * four nullable/defaulted ``works`` columns — ``fingerprint`` (identity for
+#:     works that have no DOI at all), ``external_ids_json`` (CSTR / CNKI / Wanfang
+#:     / VIP ids), ``abstract`` and ``language``;
+#:   * ``works_fts_cjk`` — a second FTS5 index with the ``trigram`` tokenizer, the
+#:     only tokenizer that can match *inside* a Chinese phrase. English keeps
+#:     ``works_fts`` (``unicode61``) untouched.
+SCHEMA_VERSION = 4
 
 #: The FTS index row for a work: doi / title / first author / authors / journal /
 #: year / every linked rel_path. ``work_id`` is UNINDEXED because it is metadata,
@@ -120,6 +129,102 @@ FTS_UPSERT_SQL = (
     "INSERT OR REPLACE INTO works_fts(rowid, %s) SELECT %s FROM works w WHERE w.id = ?;"
     % (_FTS_COLUMNS, _FTS_SELECT))
 
+# --------------------------------------------------------------------------- #
+# CJK hybrid index (Wave 15)
+# --------------------------------------------------------------------------- #
+
+#: Second FTS5 table, ``trigram`` tokenizer. ``unicode61`` treats a whole Chinese
+#: sentence as one token, so ``MATCH '基因编辑'`` found nothing; ``trigram``
+#: indexes every 3-character window and matches inside a phrase in milliseconds.
+#: It is only useful for queries of >= 3 characters, which is why the browse API
+#: keeps the LIKE path for 1–2 character Chinese queries.
+CJK_FTS_TABLE = "works_fts_cjk"
+
+_CJK_FTS_DDL_COLUMNS = ("work_id UNINDEXED, doi, title, first_author_family, authors,"
+                        " journal, year, rel_paths, abstract, external_ids")
+_CJK_FTS_COLUMNS = ("work_id, doi, title, first_author_family, authors,"
+                    " journal, year, rel_paths, abstract, external_ids")
+
+_CJK_FTS_EXTRA_VALUES = ", new.abstract, new.external_ids_json"
+_CJK_FTS_EXTRA_SELECT = ", w.abstract, w.external_ids_json"
+
+CJK_FTS_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS works_fts_cjk USING fts5(
+    {ddl_columns},
+    tokenize='trigram');
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_ai AFTER INSERT ON works BEGIN
+    INSERT OR REPLACE INTO works_fts_cjk(rowid, {columns}) VALUES ({values});
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_au AFTER UPDATE ON works BEGIN
+    INSERT OR REPLACE INTO works_fts_cjk(rowid, {columns}) VALUES ({values});
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_ad AFTER DELETE ON works BEGIN
+    DELETE FROM works_fts_cjk WHERE rowid = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_wf_ai AFTER INSERT ON work_files BEGIN
+    INSERT OR REPLACE INTO works_fts_cjk(rowid, {columns})
+    SELECT {select} FROM works w WHERE w.id = new.work_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_wf_ad AFTER DELETE ON work_files BEGIN
+    INSERT OR REPLACE INTO works_fts_cjk(rowid, {columns})
+    SELECT {select} FROM works w WHERE w.id = old.work_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS works_fts_cjk_files_au AFTER UPDATE OF rel_path ON files BEGIN
+    INSERT OR REPLACE INTO works_fts_cjk(rowid, {columns})
+    SELECT {select} FROM works w
+    JOIN work_files wf2 ON wf2.work_id = w.id WHERE wf2.file_id = new.id;
+END;
+""".format(ddl_columns=_CJK_FTS_DDL_COLUMNS, columns=_CJK_FTS_COLUMNS,
+           values=_FTS_VALUES + _CJK_FTS_EXTRA_VALUES,
+           select=_FTS_SELECT + _CJK_FTS_EXTRA_SELECT)
+
+CJK_FTS_REBUILD_SQL = (
+    "INSERT INTO works_fts_cjk(rowid, %s) SELECT %s FROM works w;"
+    % (_CJK_FTS_COLUMNS, _FTS_SELECT + _CJK_FTS_EXTRA_SELECT))
+
+CJK_FTS_UPSERT_SQL = (
+    "INSERT OR REPLACE INTO works_fts_cjk(rowid, %s) SELECT %s FROM works w WHERE w.id = ?;"
+    % (_CJK_FTS_COLUMNS, _FTS_SELECT + _CJK_FTS_EXTRA_SELECT))
+
+#: Columns v4 adds to ``works``. ``external_ids_json`` is NOT NULL with a default
+#: so ``ALTER TABLE`` can add it to a populated table without a table rebuild.
+WORK_V4_COLUMNS = (
+    ("fingerprint", "TEXT"),
+    ("external_ids_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("abstract", "TEXT"),
+    ("language", "TEXT"),
+)
+
+#: External-id keys strong enough to identify a work on their own. Ordered —
+#: CSTR is the most specific, VIP the last resort.
+STRONG_EXTERNAL_KEYS = ("cstr", "cnki_id", "wanfang_id", "vip_id")
+
+#: External-id column key → the ``job_items.doi_key`` namespace prefix it uses.
+#: ``cstr:32123.14.abc`` in the key column means ``external_ids_json.cstr``.
+EXTERNAL_ID_NAMESPACES = {
+    "cstr": "cstr",
+    "cnki_id": "cnki",
+    "wanfang_id": "wanfang",
+    "vip_id": "vip",
+}
+
+#: ``job_items.doi_key`` carries one identifier per item and the column is NOT
+#: NULL, so a work without a DOI stores a namespaced key instead. This tuple is
+#: the single source of truth for those prefixes — the export bridge, the entry
+#: bridge and the archive commit path all read it.
+WORK_KEY_PREFIXES = ("fp:", "cstr:", "cnki:", "wanfang:", "vip:")
+
+
+def is_work_key(value) -> bool:
+    """True when ``value`` is a namespaced work key rather than a DOI."""
+    return str(value or "").strip().casefold().startswith(WORK_KEY_PREFIXES)
+
 _FTS5_SUPPORTED: bool | None = None
 
 
@@ -138,6 +243,68 @@ def fts5_available() -> bool:
             if probe is not None:
                 probe.close()
     return bool(_FTS5_SUPPORTED)
+
+
+_TRIGRAM_SUPPORTED: bool | None = None
+
+
+def fts5_trigram_available() -> bool:
+    """True when FTS5 exists *and* supports ``tokenize='trigram'`` (cached).
+
+    ``trigram`` arrived in SQLite 3.34. The bundled interpreter has it; an older
+    system SQLite may not, and a missing tokenizer must degrade to LIKE search
+    rather than fail the migration.
+    """
+    global _TRIGRAM_SUPPORTED
+    if _TRIGRAM_SUPPORTED is None:
+        if not fts5_available():
+            _TRIGRAM_SUPPORTED = False
+        else:
+            probe = None
+            try:
+                probe = sqlite3.connect(":memory:")
+                probe.execute(
+                    "CREATE VIRTUAL TABLE _lm_trigram_probe USING fts5(x, tokenize='trigram')")
+                _TRIGRAM_SUPPORTED = True
+            except sqlite3.Error:
+                _TRIGRAM_SUPPORTED = False
+            finally:
+                if probe is not None:
+                    probe.close()
+    return bool(_TRIGRAM_SUPPORTED)
+
+
+def compute_work_fingerprint(*, title, first_author_family=None, year=None) -> str | None:
+    """``fp:<16 hex>`` — a stable identity for a work with no DOI.
+
+    Title is folded (NFKD, diacritics dropped, case-folded), stripped of every
+    character that is not a letter, digit or CJK ideograph, then hashed together
+    with the first author's family name and the 4-digit year. Chinese characters
+    are preserved because stripping them would make ``基因编辑`` and ``基因表达``
+    collide. Returns ``None`` when there is no usable title — a fingerprint of
+    nothing is not an identity.
+    """
+    import hashlib
+
+    def _core(value) -> str:
+        decomposed = unicodedata.normalize("NFKD", str(value or ""))
+        stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+        return "".join(ch for ch in stripped.casefold()
+                       if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+    title_key = _core(title)
+    if not title_key:
+        return None
+    author_key = _core(first_author_family)
+    year_key = ""
+    try:
+        year_int = int(year) if year not in (None, "") else None
+    except (TypeError, ValueError):
+        year_int = None
+    if year_int is not None and 1000 <= year_int <= 3000:
+        year_key = str(year_int)
+    digest = hashlib.sha256(("%s|%s|%s" % (title_key, author_key, year_key)).encode("utf-8"))
+    return "fp:" + digest.hexdigest()[:16]
 
 #: Tables that must exist before ``user_version`` is trusted. A database that
 #: claims version 2 but lost its tables (truncated, half-restored) still gets
@@ -424,6 +591,7 @@ class Database:
         self._lock = threading.RLock()
         self._healthy = False
         self.fts_available = False
+        self.fts_cjk_available = False
         if lock:
             self._acquire_lock()
         try:
@@ -433,6 +601,7 @@ class Database:
             # One catalog read, cached for the life of this connection: the
             # search path must not pay for it on every request.
             self.fts_available = self._fts_present()
+            self.fts_cjk_available = self._cjk_fts_present()
             self._healthy = True
         except Exception:
             self.close()
@@ -628,6 +797,8 @@ class Database:
         # every open would re-run the migration and re-copy the database.
         if fts5_available() and FTS_TABLE not in names:
             return False
+        if fts5_trigram_available() and CJK_FTS_TABLE not in names:
+            return False
         return True
 
     def _user_version(self) -> int:
@@ -649,13 +820,26 @@ class Database:
             return False
         return row is not None
 
+    def _cjk_fts_present(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (CJK_FTS_TABLE,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None
+
     def _backup_before_v3(self) -> Path | None:
+        """Back-compat alias for the v3-era name; the target is now v4."""
+        return self._backup_before_migration(SCHEMA_VERSION)
+
+    def _backup_before_migration(self, target_version: int) -> Path | None:
         """Copy the pre-migration database once, before any DDL touches it.
 
-        ``backups/pre-v3-<UTC stamp>.sqlite3``: two runs in the same second keep
-        the first copy (the second would be a *post*-migration file, which is
-        worse than useless under that name). A WAL checkpoint first, so the copy
-        contains every committed page rather than a stale main file.
+        ``backups/pre-v<target>-<UTC stamp>.sqlite3``: two runs in the same
+        second keep the first copy (the second would be a *post*-migration file,
+        which is worse than useless under that name). A WAL checkpoint first, so
+        the copy contains every committed page rather than a stale main file.
         """
         try:
             if not self.path.is_file() or self.path.stat().st_size <= 0:
@@ -668,7 +852,7 @@ class Database:
         except OSError as exc:
             raise DatabaseError("E_DB_BACKUP", "cannot create %s" % directory) from exc
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        target = directory / ("pre-v3-%s.sqlite3" % stamp)
+        target = directory / ("pre-v%d-%s.sqlite3" % (int(target_version), stamp))
         if target.exists():
             return target
         try:
@@ -689,21 +873,43 @@ class Database:
         if columns and "mtime_ns" not in columns:
             self._conn.execute("ALTER TABLE files ADD COLUMN mtime_ns INTEGER")
 
+    def _ensure_work_columns(self) -> None:
+        """Add the four v4 identity/metadata columns to an existing ``works``.
+
+        Idempotent: the check reads ``PRAGMA table_info`` first, so a fresh store
+        (which got them from ``schema_v1.sql``) pays two catalog reads and no DDL.
+        """
+        try:
+            columns = {str(row[1]) for row in self._conn.execute("PRAGMA table_info(works)")}
+        except sqlite3.Error:
+            return
+        if not columns:
+            return
+        for name, definition in WORK_V4_COLUMNS:
+            if name in columns:
+                continue
+            self._conn.execute("ALTER TABLE works ADD COLUMN %s %s" % (name, definition))
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_works_fingerprint ON works(fingerprint)")
+
     def _ensure_fts(self, *, rebuild: bool) -> None:
         if not fts5_available():
             return
         try:
             self._conn.executescript(FTS_SQL)
+            if fts5_trigram_available():
+                self._conn.executescript(CJK_FTS_SQL)
         except sqlite3.OperationalError as exc:
-            # Only "this build has no FTS5" is survivable — search then runs on
-            # the LIKE path. Anything else is a real DDL bug and must not leave
-            # a silently unsynchronised index behind.
-            if "fts5" not in str(exc).casefold():
+            # Only "this build has no FTS5 / no trigram" is survivable — search
+            # then runs on the LIKE path. Anything else is a real DDL bug and
+            # must not leave a silently unsynchronised index behind.
+            if "fts5" not in str(exc).casefold() and "trigram" not in str(exc).casefold():
                 raise
             return
         if rebuild:
             self.rebuild_fts()
         self.fts_available = True
+        self.fts_cjk_available = self._cjk_fts_present()
 
     def _apply_schema(self) -> None:
         """Run the DDL once per database, then record ``PRAGMA user_version``.
@@ -712,9 +918,9 @@ class Database:
         was pure overhead: ``user_version`` plus a catalog check answers the
         same question with two reads.
 
-        For a populated store below v3 this is a *migration*, so it backs the
-        file up first and only then adds the column / index. A fresh or empty
-        database skips the backup: there is nothing to lose.
+        For a populated store below the current version this is a *migration*,
+        so it backs the file up first and only then adds the columns / indexes.
+        A fresh or empty database skips the backup: there is nothing to lose.
         """
         try:
             if self._schema_is_current():
@@ -722,7 +928,12 @@ class Database:
             previous = self._user_version()
             rebuild = previous < SCHEMA_VERSION or not self._fts_present()
             if previous < SCHEMA_VERSION:
-                self._backup_before_v3()
+                self._backup_before_migration(SCHEMA_VERSION)
+            # 列要在跑 DDL 之前补：``schema_v1.sql`` 里有
+            # ``CREATE INDEX ... ON works(fingerprint)``，对一个 v2/v3 的旧库
+            # 来说那条语句会在"列还不存在"时直接炸掉。新建库时这张表还不存在，
+            # ``_ensure_work_columns`` 只看得到空 catalog，会立刻返回。
+            self._ensure_work_columns()
             self._conn.executescript(schema_sql())
             self._ensure_mtime_column()
             self._ensure_fts(rebuild=rebuild)
@@ -735,7 +946,7 @@ class Database:
     # -- FTS maintenance ---------------------------------------------------
 
     def sync_work_fts(self, work_id: int) -> bool:
-        """Re-index exactly one work (the trigger body, in Python).
+        """Re-index exactly one work in **both** indexes (the trigger body, in Python).
 
         Triggers already cover every write, so this exists for repairs and for
         callers that built a work row through a path SQLite cannot see (a test
@@ -746,15 +957,21 @@ class Database:
         with self.tx():
             self._conn.execute("DELETE FROM works_fts WHERE rowid = ?", (int(work_id),))
             self._conn.execute(FTS_UPSERT_SQL, (int(work_id),))
+            if self._cjk_fts_present():
+                self._conn.execute("DELETE FROM works_fts_cjk WHERE rowid = ?", (int(work_id),))
+                self._conn.execute(CJK_FTS_UPSERT_SQL, (int(work_id),))
         return True
 
     def rebuild_fts(self) -> int:
-        """Drop and repopulate ``works_fts`` from ``works``; returns rows indexed."""
+        """Drop and repopulate both indexes from ``works``; returns rows indexed."""
         if not self._fts_present():
             return 0
         with self.tx():
             self._conn.execute("DELETE FROM works_fts")
             self._conn.execute(FTS_REBUILD_SQL)
+            if self._cjk_fts_present():
+                self._conn.execute("DELETE FROM works_fts_cjk")
+                self._conn.execute(CJK_FTS_REBUILD_SQL)
             row = self._conn.execute("SELECT COUNT(*) AS n FROM works_fts").fetchone()
         return int(row["n"] or 0) if row is not None else 0
 
@@ -1123,9 +1340,24 @@ class Database:
         sql = ("SELECT i.id AS job_item_id, i.job_id, i.doi_key AS doi, i.source,"
                " i.stage, i.state, i.error_code, j.library_id,"
                " w.id AS work_id, w.title, w.first_author_family, w.kind,"
-               " w.isbn, w.edition, w.bib_json"
+               " w.isbn, w.edition, w.bib_json, w.abstract, w.language,"
+               " w.fingerprint, w.external_ids_json"
                " FROM job_items i JOIN jobs j ON j.id = i.job_id"
-               " LEFT JOIN works w ON w.doi = lower(i.doi_key) WHERE 1 = 1")
+               " LEFT JOIN works w ON (w.doi = lower(i.doi_key)"
+               # Wave 15: a Chinese work has no DOI, so its job key is a
+               # namespaced identifier (``fp:…``, ``cstr:…``, ``cnki:…``). Without
+               # these arms the join returns NULL metadata and the export silently
+               # loses the title the browser bridge needs.
+               "  OR (i.doi_key LIKE 'fp:%' AND w.fingerprint = i.doi_key)"
+               "  OR (i.doi_key LIKE 'cstr:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.cstr') = substr(i.doi_key, 6))"
+               "  OR (i.doi_key LIKE 'cnki:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.cnki_id') = substr(i.doi_key, 6))"
+               "  OR (i.doi_key LIKE 'wanfang:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.wanfang_id') = substr(i.doi_key, 9))"
+               "  OR (i.doi_key LIKE 'vip:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.vip_id') = substr(i.doi_key, 5)))"
+               " WHERE 1 = 1")
         params: list = []
         if job_id is not None:
             sql += " AND i.job_id = ?"
@@ -1198,8 +1430,10 @@ class Database:
         return dict(row) if row else None
 
     def upsert_work(self, *, doi=None, kind="ARTICLE", title=None, first_author_family=None,
-                    isbn=None, edition=None, year=None, bib=None, conn=None) -> int:
-        """One works row per normalised DOI; extra copies live in work_files.
+                    isbn=None, edition=None, year=None, bib=None, conn=None,
+                    external_ids=None, abstract=None, language=None,
+                    fingerprint=None) -> int:
+        """One works row per identity; extra copies live in work_files.
 
         ``bib`` carries structured bibliographic fields plus upstream provenance
         (``authors`` / ``journal`` / ``volume`` / ``pages`` / ``decided_by`` /
@@ -1208,34 +1442,70 @@ class Database:
         re-download that only knows the DOI) must not erase the provenance the
         first pass recorded. Empty values never overwrite non-empty ones, and an
         existing non-empty ``isbn`` is never clobbered.
+
+        Identity order (Wave 15), first hit wins:
+
+        1. a normalised DOI — the pre-existing behaviour, unchanged;
+        2. a strong external id (CSTR → CNKI → Wanfang → VIP) for a work that has
+           no DOI;
+        3. the deterministic ``fingerprint`` over title + first author + year,
+           again only for a DOI-less row.
+
+        Step 3 is what stops a repeated Chinese import from creating a second
+        ``works`` row every time the same PDF is scanned in.
         """
         normalised = (doi or "").strip().lower() or None
         stamp = _now()
         incoming_bib = dict(bib or {})
+        incoming_ids = {str(key).strip(): str(value).strip()
+                        for key, value in dict(external_ids or {}).items()
+                        if str(key or "").strip() and str(value or "").strip()}
+        computed_fp = str(fingerprint or "").strip() or compute_work_fingerprint(
+            title=title, first_author_family=first_author_family, year=year)
         own = conn is None
         ctx = self.tx() if own else _nullctx(conn)
         with ctx as active:
+            row = None
             if normalised:
-                row = active.execute("SELECT id, isbn, bib_json FROM works WHERE doi = ?",
-                                     (normalised,)).fetchone()
-                if row is not None:
-                    merged = _merge_bib(row["bib_json"], year, incoming_bib)
-                    active.execute(
-                        "UPDATE works SET title = COALESCE(?, title),"
-                        " first_author_family = COALESCE(?, first_author_family),"
-                        " kind = ?, edition = COALESCE(?, edition),"
-                        " isbn = COALESCE(NULLIF(isbn, ''), ?), bib_json = ?, updated_at = ?"
-                        " WHERE id = ?",
-                        (title, first_author_family, kind, edition, isbn, merged, stamp,
-                         row["id"]))
-                    return int(row["id"])
+                row = active.execute(
+                    "SELECT id, isbn, bib_json, external_ids_json, abstract, language,"
+                    " fingerprint FROM works WHERE doi = ?", (normalised,)).fetchone()
+            elif incoming_ids:
+                row = _find_work_by_external_ids(active, incoming_ids)
+            if row is None and computed_fp and not normalised:
+                row = active.execute(
+                    "SELECT id, isbn, bib_json, external_ids_json, abstract, language,"
+                    " fingerprint FROM works WHERE fingerprint = ? AND doi IS NULL"
+                    " LIMIT 1", (computed_fp,)).fetchone()
+            if row is not None:
+                merged = _merge_bib(row["bib_json"], year, incoming_bib)
+                merged_ids = _merge_external_ids(row["external_ids_json"], incoming_ids)
+                active.execute(
+                    "UPDATE works SET title = COALESCE(?, title),"
+                    " first_author_family = COALESCE(?, first_author_family),"
+                    " kind = ?, edition = COALESCE(?, edition),"
+                    " isbn = COALESCE(NULLIF(isbn, ''), ?), bib_json = ?,"
+                    " external_ids_json = ?,"
+                    " abstract = COALESCE(NULLIF(abstract, ''), NULLIF(?, '')),"
+                    " language = COALESCE(NULLIF(language, ''), NULLIF(?, '')),"
+                    " fingerprint = COALESCE(fingerprint, ?), updated_at = ?"
+                    " WHERE id = ?",
+                    (title, first_author_family, kind, edition, isbn, merged,
+                     merged_ids, str(abstract or "").strip(), str(language or "").strip(),
+                     computed_fp, stamp, row["id"]))
+                return int(row["id"])
             bib_json = _merge_bib(None, year, incoming_bib)
             try:
                 cursor = active.execute(
                     "INSERT INTO works (doi, isbn, kind, edition, title, first_author_family,"
-                    " bib_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (normalised, isbn, kind, edition, title, first_author_family, bib_json,
-                     stamp, stamp))
+                    " bib_json, external_ids_json, abstract, language, fingerprint,"
+                    " created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (normalised, isbn, kind, edition, title, first_author_family,
+                     bib_json, _merge_external_ids(None, incoming_ids),
+                     str(abstract or "").strip() or None,
+                     str(language or "").strip() or None,
+                     computed_fp, stamp, stamp))
             except sqlite3.IntegrityError as exc:
                 raise DatabaseError("E_WORK_DUPLICATE", str(exc)) from exc
         return int(cursor.lastrowid)
@@ -1245,6 +1515,36 @@ class Database:
         if not normalised:
             return None
         row = self._conn.execute("SELECT * FROM works WHERE doi = ?", (normalised,)).fetchone()
+        return dict(row) if row else None
+
+    def get_work_by_key(self, key: str) -> dict | None:
+        """Resolve a work by DOI, ``fp:`` fingerprint, or ``cstr:``/``cnki:``/…
+
+        ``job_items.doi_key`` is NOT NULL but a Chinese work may have no DOI at
+        all, so the key column carries a namespaced identifier instead. This is
+        the one reader that understands every shape, which keeps
+        ``get_work_by_doi`` honest (it still answers only for real DOIs).
+        """
+        text = str(key or "").strip()
+        if not text:
+            return None
+        lowered = text.casefold()
+        row = None
+        if lowered.startswith("fp:"):
+            row = self._conn.execute(
+                "SELECT * FROM works WHERE fingerprint = ? LIMIT 1", (text,)).fetchone()
+        elif lowered.startswith(("cstr:", "cnki:", "wanfang:", "vip:")):
+            prefix, _, value = text.partition(":")
+            field = {"cstr": "cstr", "cnki": "cnki_id", "wanfang": "wanfang_id",
+                     "vip": "vip_id"}.get(prefix.casefold())
+            if field and value.strip():
+                row = self._conn.execute(
+                    "SELECT * FROM works WHERE json_valid(external_ids_json)"
+                    " AND json_extract(external_ids_json, ?) = ? LIMIT 1",
+                    ("$." + field, value.strip())).fetchone()
+        else:
+            row = self._conn.execute("SELECT * FROM works WHERE doi = ?",
+                                     (lowered,)).fetchone()
         return dict(row) if row else None
 
     def upsert_file(self, *, library_id: str, rel_path: str, size_bytes: int, sha256: str,
@@ -1391,6 +1691,51 @@ def _merge_bib(existing_json, year, incoming: dict) -> str:
     elif "year" not in base:
         base["year"] = None
     return json.dumps(base, sort_keys=True, default=str)
+
+
+def _merge_external_ids(existing_json, incoming: dict) -> str:
+    """Union of external identifiers; an existing value is never erased.
+
+    ``cstr`` / ``cnki_id`` / ``wanfang_id`` / ``vip_id`` / ``arxiv`` / ``pmid``
+    all live in one JSON object. A later pass that only knows the CNKI id must
+    not drop the CSTR recorded earlier, so empty values never overwrite.
+    """
+    base = {}
+    if existing_json:
+        try:
+            parsed = json.loads(existing_json)
+            if isinstance(parsed, dict):
+                base = {str(key): str(value) for key, value in parsed.items()
+                        if str(value or "").strip()}
+        except (TypeError, ValueError):
+            base = {}
+    for key, value in (incoming or {}).items():
+        key_text = str(key or "").strip()
+        value_text = str(value or "").strip()
+        if not key_text or not value_text:
+            continue
+        base[key_text] = value_text
+    return json.dumps(base, sort_keys=True, ensure_ascii=False)
+
+
+def _find_work_by_external_ids(conn, incoming: dict):
+    """First row whose stored external id equals one of the incoming strong ids.
+
+    Tried in :data:`STRONG_EXTERNAL_KEYS` order so a work carrying both a CSTR
+    and a CNKI number is found by the more specific identifier.
+    """
+    for key in STRONG_EXTERNAL_KEYS:
+        value = str(incoming.get(key) or "").strip()
+        if not value:
+            continue
+        row = conn.execute(
+            "SELECT id, isbn, bib_json, external_ids_json, abstract, language, fingerprint"
+            " FROM works WHERE json_valid(external_ids_json)"
+            " AND json_extract(external_ids_json, ?) = ? LIMIT 1",
+            ("$." + key, value)).fetchone()
+        if row is not None:
+            return row
+    return None
 
 
 class _nullctx:

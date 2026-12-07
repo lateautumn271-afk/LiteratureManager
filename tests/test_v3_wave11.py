@@ -177,7 +177,9 @@ class PackagingContract(unittest.TestCase):
 
     def test_data_list_matches_files_that_exist(self):
         names = {source.name for source, _dest in self.tool.DATA}
-        self.assertEqual(names, {"schema_v1.sql", "_vendor"})
+        # Wave 14 把随包技能目录（``skills``）也纳入包数据，便携版才能零配置
+        # 被多个 agent 发现；这里的契约是"列表里的每一项都真实存在"。
+        self.assertEqual(names, {"schema_v1.sql", "_vendor", "skills"})
         for source, _dest in self.tool.DATA:
             self.assertTrue(source.exists(), source)
 
@@ -486,7 +488,9 @@ class SchemaV3(unittest.TestCase):
         db = Database(self.root)
         self.addCleanup(db.close)
         self.assertEqual(db._user_version(), database_module.SCHEMA_VERSION)
-        self.assertEqual(database_module.SCHEMA_VERSION, 3)
+        # v3 是这一波引入的能力（mtime_ns + works_fts）；Wave 15 把版本抬到 4，
+        # 所以这里只要求"至少 v3"，具体代数由 SCHEMA_VERSION 自己说了算。
+        self.assertGreaterEqual(database_module.SCHEMA_VERSION, 3)
         self.assertTrue(db.fts_available)
         columns = {row[1] for row in db._conn.execute("PRAGMA table_info(files)")}
         self.assertIn("mtime_ns", columns)
@@ -536,19 +540,23 @@ class SchemaV3(unittest.TestCase):
         conn.close()
 
         db = Database(self.root)
-        self.assertEqual(db._user_version(), 3)
+        self.assertEqual(db._user_version(), database_module.SCHEMA_VERSION)
         self.assertIn("mtime_ns", {row[1] for row in db._conn.execute(
             "PRAGMA table_info(files)")})
         self.assertEqual(self._match(db, '"legacy"*'), [1], "旧库必须回填 FTS")
         db.close()
 
-        backups = sorted((self.root / "backups").glob("pre-v3-*.sqlite3"))
-        self.assertEqual(len(backups), 1, "迁移前必须留一份 pre-v3 备份")
+        # 备份名跟着当前版本走（v3 时是 pre-v3-*，Wave 15 起是 pre-v4-*），
+        # 断言"每个版本一次"而不是硬编码代数。
+        backups = sorted((self.root / "backups").glob(
+            "pre-v%d-*.sqlite3" % database_module.SCHEMA_VERSION))
+        self.assertEqual(len(backups), 1, "迁移前必须留一份迁移前备份")
         self.assertGreater(backups[0].stat().st_size, 0)
 
         Database(self.root).close()
-        self.assertEqual(len(list((self.root / "backups").glob("pre-v3-*.sqlite3"))), 1,
-                         "已经是 v3 的库不允许再次备份/迁移")
+        self.assertEqual(len(list((self.root / "backups").glob(
+            "pre-v%d-*.sqlite3" % database_module.SCHEMA_VERSION))), 1,
+            "已经是最新版的库不允许再次备份/迁移")
 
     def test_backup_copy_is_a_usable_sqlite_file(self):
         data = self.root / "data"
@@ -558,7 +566,8 @@ class SchemaV3(unittest.TestCase):
         conn.commit()
         conn.close()
         Database(self.root).close()
-        backup = next((self.root / "backups").glob("pre-v3-*.sqlite3"))
+        backup = next((self.root / "backups").glob(
+            "pre-v%d-*.sqlite3" % database_module.SCHEMA_VERSION))
         check = sqlite3.connect(str(backup))
         try:
             version = check.execute("PRAGMA user_version").fetchone()[0]

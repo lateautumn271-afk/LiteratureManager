@@ -203,7 +203,10 @@ class ClassifyDirectoryTests(unittest.TestCase):
     def test_valid_names(self):
         self.assertEqual(classify_directory("Zhang"), "Zh")
         self.assertEqual(classify_directory("O'Brien"), "OB")
-        self.assertEqual(classify_directory("张三"), "张三")
+        # V3.2-W15：中文姓氏按**读音**归目录，``张三`` 与 ``Zhang`` 同一个 ``Zh/``。
+        # 这条断言在 Wave 8 时是 ``"张三"``（当时直接把两个字当目录名），Wave 15
+        # 把它改成了拼音分桶——这是本波要替换的旧契约，不是回归。
+        self.assertEqual(classify_directory("张三"), "Zh")
 
     def test_empty_is_still_missing(self):
         with self.assertRaises(NamingError) as caught:

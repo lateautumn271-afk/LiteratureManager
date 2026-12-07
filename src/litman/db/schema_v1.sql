@@ -23,9 +23,21 @@ CREATE TABLE IF NOT EXISTS works (
     bib_json            TEXT NOT NULL DEFAULT '{}',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
+    -- v4 (Wave 15): identity for works that have no DOI at all. ``fingerprint``
+    -- is "fp:<16 hex>" over the normalised title + first author + year; the
+    -- external ids are CSTR / CNKI / Wanfang / VIP numbers printed on Chinese
+    -- journal front pages. Both are optional, so an English-only library pays
+    -- nothing for them.
+    fingerprint         TEXT,
+    external_ids_json   TEXT NOT NULL DEFAULT '{}',
+    abstract            TEXT,
+    language            TEXT,
     CHECK (doi IS NOT NULL OR isbn IS NOT NULL OR title IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_works_isbn ON works(isbn);
+-- Repeated imports of the same Chinese paper must land on one row; the index
+-- makes that lookup a seek instead of a scan.
+CREATE INDEX IF NOT EXISTS idx_works_fingerprint ON works(fingerprint);
 
 CREATE TABLE IF NOT EXISTS files (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,

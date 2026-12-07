@@ -114,6 +114,66 @@
   user-select: text;
 }
 
+/* V3.2-W15: CSTR / CNKI / Wanfang / VIP badges for a work with no DOI.
+   `.detail dd` is a grid cell, so the badges wrap inside it rather than
+   pushing the label column wider. */
+.id-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.id-badge {
+  height: 20px;
+  padding: 0 7px;
+  gap: 4px;
+}
+
+.id-badge-key {
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  opacity: 0.75;
+}
+
+.id-badge-value {
+  font-size: 10.5px;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The abstract is folded away by default: a Chinese journal abstract is often
+   300+ characters and would push the file list out of the panel. */
+.abstract {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+}
+
+.abstract > summary {
+  cursor: pointer;
+  color: var(--lm-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 0;
+}
+
+.abstract > summary:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--lm-accent) 55%, transparent);
+  outline-offset: 2px;
+  border-radius: var(--lm-radius-sm);
+}
+
+.abstract > p {
+  margin: 6px 0 0;
+  line-height: 1.65;
+  max-height: 12.5em;
+  overflow: auto;
+  user-select: text;
+  padding-right: 4px;
+}
+
 .files {
   display: flex;
   flex-direction: column;

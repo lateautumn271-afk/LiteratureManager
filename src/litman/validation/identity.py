@@ -91,6 +91,47 @@ def title_similarity(left: str | None, right: str | None) -> float:
     return overlap / max(len(left_set), len(right_set))
 
 
+#: A run of two or more CJK ideographs. Chinese has no word spaces, so the
+#: whitespace splitter above returned *one* token for a whole Chinese title and
+#: any two different titles scored 0.0 — a correct Chinese PDF was then refused
+#: as ``INSUFFICIENT_EVIDENCE``. Overlapping 2-grams fix that without a
+#: segmenter (no jieba): ``基因编辑技术`` → {基因, 因编, 编辑, 辑技, 技术}.
+#:
+#: This is the **one** implementation of that idea: :mod:`litman.archive.metadata_guard`
+#: (the rename guard) imports it for its own CJK tokens, so the identity gate and
+#: the guard can never drift apart on what "the same Chinese title" means.
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def has_cjk(text: str | None) -> bool:
+    return bool(_CJK_CHAR_RE.search(str(text or "")))
+
+
+def cjk_bigrams(text: str | None) -> set:
+    """Overlapping 2-grams of every CJK run in ``text`` (folded first)."""
+    folded = _fold(str(text or ""))
+    grams: set = set()
+    for run in _CJK_RUN_RE.findall(folded):
+        for index in range(len(run) - 1):
+            grams.add(run[index:index + 2])
+    return grams
+
+
+def cjk_title_similarity(left: str | None, right: str | None) -> float | None:
+    """2-gram containment over the *larger* set; ``None`` when either side is not CJK.
+
+    Same denominator choice as :func:`title_similarity`: extra words must cost
+    something. Line-broken Chinese titles score ~0.88 while a genuinely different
+    title stays far below the 0.85 threshold, so the existing gate keeps working
+    unchanged — it simply stops treating Chinese as unmeasurable.
+    """
+    mine, theirs = cjk_bigrams(left), cjk_bigrams(right)
+    if not mine or not theirs:
+        return None
+    return round(len(mine & theirs) / max(len(mine), len(theirs)), 4)
+
+
 def normalize_isbn(value: str | None) -> str | None:
     if not value:
         return None
@@ -257,6 +298,14 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                     candidates.append(" ".join(head_words[start:start + size]))
 
     title_score = max((title_similarity(target.title, c) for c in candidates), default=0.0)
+    # 中文标题再按 2-gram 算一次并取较大值：期刊封面把标题折成两三行时，逐词分词
+    # 只会得到两个互不相交的巨型 token，分数是 0；2-gram 重叠能把它算到 0.88 以上。
+    cjk_score = None
+    if has_cjk(target.title):
+        scored = [cjk_title_similarity(target.title, c) for c in candidates]
+        cjk_score = max((s for s in scored if s is not None), default=0.0)
+        if cjk_score > title_score:
+            title_score = cjk_score
     author_hit = bool(target.first_author_family) and \
         _fold(target.first_author_family) in _fold(corpus)
 
@@ -286,7 +335,8 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                    "author_family_found": author_hit, "year_found": year_hit,
                    "year_exact": bool(year_exact),
                    "year_tolerance_used": bool(year_tolerance_used),
-                   "isbn_matched": isbn_hit},
+                   "isbn_matched": isbn_hit,
+                   "title_similarity_cjk": cjk_score},
     }
 
     if not has_text_layer:

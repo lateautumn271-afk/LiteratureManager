@@ -1,9 +1,12 @@
 """外挂依赖的只读状态探测（ADR-0001 / Q3 / Q11）。
 
-DOFE 融合进 v2.0 后，GROBID 与「外部 CLI LLM」从必需依赖降级为**可选外挂**：
-没有它们，PDF 解析退到内置文本层、裁决退到规则链，主流程仍能跑完。所以这里
-只回答「在不在」，不负责安装、不负责修复，也绝不因为探测失败而抛异常——一个
-健康检查把主流程炸掉，比外挂缺失本身更糟。
+DOFE 融合进 v2.0 后，GROBID 从必需依赖降级为**可选外挂**：没有它，PDF 解析退到
+内置文本层，主流程仍能跑完。所以这里只回答「在不在」，不负责安装、不负责修复，
+也绝不因为探测失败而抛异常——一个健康检查把主流程炸掉，比外挂缺失本身更糟。
+
+V3.5 Wave 24 起，``DOFE_LLM_CMD`` 子进程裁决整条退役：引文裁决改由侧栏 Agent
+按 ``reference-adjudication`` 技能完成，脚本只负责写批次与校验结果。因此这里
+不再报告任何 LLM 命令/超时的配置状态——那会让用户以为还有一条没接上的开关。
 
 安全边界：
     * GROBID 只探测本地回环地址，请求强制绕过代理（避免把 127.0.0.1 发给远端
@@ -15,7 +18,6 @@ from __future__ import annotations
 import os
 import urllib.error
 import urllib.request
-from pathlib import Path
 from urllib.parse import urlsplit
 
 # 地址默认值只有一处定义：配置层（portable）。这里复用它，避免两处各写一个
@@ -28,9 +30,7 @@ DEFAULT_GROBID_TIMEOUT = 1.5
 _ALIVE_PATH = "/api/isalive"
 
 # 只读诊断的环境变量名（值一律不回传）。
-ENV_LLM_CMD = "DOFE_LLM_CMD"
 ENV_S2_KEY = "DOFE_S2_KEY"
-ENV_LLM_TIMEOUT = "DOFE_LLM_TIMEOUT"
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"}
 
@@ -94,37 +94,13 @@ def detect_grobid_status(base: str = DEFAULT_GROBID_BASE,
 def detect_dofe_env_status() -> dict:
     """只读检查 DOFE 相关环境变量是否配置；**不回传任何密钥明文**。
 
-    ``llm_cmd_program`` 只给可执行文件名（``basename``，去掉参数），够诊断
-    「配的是哪个命令」，又不至于把命令行里可能带的凭证回显到日志或界面。
+    Wave 24 之后这里只剩 Semantic Scholar 的 Key：它仍然是可选加速项，缺失时
+    该来源静默跳过。LLM 裁决已改走侧栏 Agent，不再有任何进程内命令需要诊断。
     """
-    llm_cmd = (os.environ.get(ENV_LLM_CMD) or "").strip()
     s2_key = (os.environ.get(ENV_S2_KEY) or "").strip()
-    timeout_raw = (os.environ.get(ENV_LLM_TIMEOUT) or "").strip()
-
-    program = ""
-    if llm_cmd:
-        first = llm_cmd.split()[0].strip("\"'")
-        if first:
-            try:
-                program = Path(first).name
-            except (OSError, ValueError):
-                program = ""
-
-    timeout_value = None
-    if timeout_raw:
-        try:
-            parsed = float(timeout_raw)
-            timeout_value = int(parsed) if parsed.is_integer() else parsed
-        except ValueError:
-            timeout_value = None
-
     return {
         # 只答「有没有」，不答「是什么」。
-        "llm_cmd_configured": bool(llm_cmd),
-        "llm_cmd_program": program,
         "s2_key_configured": bool(s2_key),
-        "llm_timeout_configured": bool(timeout_raw),
-        "llm_timeout": timeout_value,
         "optional": True,
     }
 

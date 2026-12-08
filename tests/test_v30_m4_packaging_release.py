@@ -3,7 +3,7 @@
 守六件事：
 
 1. **版本只在一个地方长大**：``__init__`` / ``pyproject`` / ``--version`` 三处
-   必须同时是当前版本（Wave 22 起为 ``3.4.1``），避免打包出来的 EXE 自称旧版本；
+   必须同时是当前版本（Wave 24 起为 ``3.5.0``），避免打包出来的 EXE 自称旧版本；
 2. **两个入口各走各的门**：无参数开窗、其余原样交给 CLI；
    frozen 时前端目录是 ``<exe 所在目录>/web``，开发时仍是 ``<repo>/ui/dist``；
 3. **数据源诊断不再误报**：就绪的来源不把等价别名标成「缺失」，
@@ -97,16 +97,16 @@ PROTECTED_DIRS = ("config", "data", "cache", "logs", "reports", "backups", "temp
 
 class ReleaseVersion(unittest.TestCase):
     def test_package_declares_current_version(self):
-        # Wave 22 把版本推到 3.4.1（中止即时响应）；这里断言的是"包自己报的号"，
+        # Wave 24 把版本推到 3.5.0（侧栏 Agent 裁决）；这里断言的是"包自己报的号"，
         # 不是某个历史值，所以下一次发版只需要改 __init__ / pyproject，tests
         # 不必再跟着改一遍。
-        self.assertEqual(litman.__version__, "3.4.1")
+        self.assertEqual(litman.__version__, "3.5.0")
 
     def test_pyproject_matches_package(self):
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["version"], litman.__version__)
         description = data["project"]["description"]
-        self.assertIn("v3.4", description)
+        self.assertIn("v3.5", description)
         self.assertIn("GUI", description)
 
     def test_cli_version_flag_prints_same_number(self):

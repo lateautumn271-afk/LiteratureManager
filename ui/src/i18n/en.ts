@@ -1055,5 +1055,58 @@ export const EN: Record<string, string> = {
   "开始批量解析": "Start batch parsing",
   "无法切换暂停状态": "Could not toggle the pause state",
   "中止解析失败": "Could not stop the parsing task",
+  /* -------------------------------------------------------- V3.5-W24 ---- */
+  "解析后自动唤起侧栏裁决": "Open sidebar adjudication automatically after parsing",
+  "解析完成后自动写下裁决批次，并把提示词送进侧栏 Agent":
+    "After parsing, write the adjudication batch and send the prompt to the sidebar agent",
+  "侧栏 Agent 裁决（{n} 条待核实）": "Sidebar agent adjudication ({n} to review)",
+  "把这 {n} 条待核实引文写成裁决批次，并唤起侧栏 Agent（结论仍由服务端复核）":
+    "Write these {n} rows as an adjudication batch and open the sidebar agent (verdicts are still re-checked server-side)",
+  "没有待核实条目：全部已确认或未找到之外无需裁决":
+    "Nothing to adjudicate: no row is waiting for review",
+  "正在写裁决批次…": "Writing the adjudication batch…",
+  "写裁决批次失败": "Could not write the adjudication batch",
+  "裁决批次已就绪：{n} 条（择一 {d} / 补 DOI {r}）":
+    "Adjudication batch ready: {n} rows (pick one {d} / recover DOI {r})",
+  "批次已写好，但侧栏终端不可用：请手动把提示词粘贴进终端":
+    "The batch is saved, but the sidebar terminal is unavailable — paste the prompt manually",
+  "等待侧栏 Agent 提交裁决…": "Waiting for the sidebar agent to submit…",
+  "停止等待": "Stop waiting",
+  "Agent 已裁决：确认 {ok} · 恢复 {recovered} · 拒绝 {rejected} · 拦截 {blocked}":
+    "Agent adjudicated: confirmed {ok} · recovered {recovered} · rejected {rejected} · blocked {blocked}",
+  "这份结果不是通过工具提交的，服务端已就地重新过了一遍 ADR-0002 硬门":
+    "This result did not come through a tool, so the server re-ran every ADR-0002 gate on it",
+  "已自动复核": "Auto re-validated",
+  "把 confirmed 的行写进列表并勾选；拦截与拒绝只留理由，状态不变":
+    "Write confirmed rows into the table and select them; blocked and rejected keep only their reason",
+  "应用到列表": "Apply to table",
+  "已应用": "Applied",
+  "忽略": "Dismiss",
+  "已应用 Agent 裁决：确认 {n} 条，其余保留原状态":
+    "Applied the agent verdicts: {n} confirmed, the rest left as they were",
+  "已忽略这批裁决": "Dismissed these verdicts",
+  "由侧栏 Agent 裁决确认（已过服务端硬门）":
+    "Confirmed by the sidebar agent (passed the server-side gates)",
+  "撤销 Agent 确认，回到解析结果": "Revert the agent confirmation to the parsed result",
+  "Agent 裁决理由": "Agent reasoning",
+  /* ------------------------------------------- V3.5-W24 help page ---- */
+  "三个内置便携技能：campus-literature-download（校园网 PDF 补齐）、literature-discovery（中英文文献调研 → 一键入队）与 reference-adjudication（侧栏 Agent 裁决引文）。它们随安装包一起分发，不用另装。":
+    "Three bundled portable skills: campus-literature-download (campus-network PDFs), literature-discovery (bilingual research to a one-click import queue) and reference-adjudication (sidebar-agent citation adjudication). They ship with the installer; nothing to install.",
+  "侧栏 Agent 裁决（替代旧的进程内 LLM）":
+    "Sidebar agent adjudication (replaces the in-process LLM)",
+  "V3.5 起，引文裁决不再由脚本自己拉起模型子进程（旧的环境变量入口已退役），改在「发现与导入」页的侧栏 Agent 里完成：脚本只写批次文件，Agent 读同一份批次，结论再回服务端过门。":
+    "Since V3.5, citation adjudication no longer spawns a model subprocess from the script (the old environment-variable entry point is retired). It happens in the sidebar agent on the Discover & import page: the script only writes a batch file, the agent reads that same batch, and every verdict goes back through the server gates.",
+  "点「侧栏 Agent 裁决（N 条待核实）」，或勾上「解析后自动唤起侧栏裁决」，就会写下一份 lm.adjudicate_request.v1，并把提示词送进侧栏终端。":
+    "Click \"Sidebar agent adjudication (N to review)\", or tick \"Open sidebar adjudication automatically after parsing\": an lm.adjudicate_request.v1 batch is written and the prompt is sent to the sidebar terminal.",
+  "Agent 侧用 reference-adjudication 技能：MCP 工具是 litman_get_adjudication_batch 与 litman_submit_adjudication；没有 MCP 时退化为 litman-cli adjudicate-show / adjudicate-submit。":
+    "The agent uses the reference-adjudication skill: the MCP tools are litman_get_adjudication_batch and litman_submit_adjudication; without MCP it falls back to litman-cli adjudicate-show / adjudicate-submit.",
+  "两类条目、两条硬门：Class A（有候选）只能从真实候选白名单里挑 DOI；Class B（无候选）给出的 DOI 必须由注册机构实际返回该记录，否则一律拦截。作者不一致时还要题名/卷页/年份三项同时成立才允许推翻。":
+    "Two item classes, two hard gates: Class A (with candidates) may only pick a DOI from the real candidate whitelist; Class B (no candidates) must produce a DOI that a registration agency actually returns, or it is blocked. When the author disagrees, an override needs title, volume/pages and year to all agree first.",
+  "结论回来后页面显示「确认 X · 恢复 Y · 拒绝 Z · 拦截 W」：只有确认的行在点「应用到列表」时才入库（档位记为 B），拦截与拒绝只留理由，随时可撤销。":
+    "When verdicts come back the page shows \"confirmed X · recovered Y · rejected Z · blocked W\": only confirmed rows enter the table when you click Apply (tier B); blocked and rejected keep just their reason and stay undoable.",
+  "手写结果文件也没用：没有经过工具提交的结果会被服务端就地重新过一遍 ADR-0002 硬门，再决定是否采信。":
+    "Hand-writing the result file gains nothing: a result that did not come through a tool is re-validated against every ADR-0002 gate on the spot before it is trusted.",
+  "批次文件": "Batch file",
+  "结果文件": "Result file",
 };
 

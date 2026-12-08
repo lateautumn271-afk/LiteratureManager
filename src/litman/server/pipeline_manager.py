@@ -95,11 +95,11 @@ async def _read_json(request: web.Request) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def _default_discover(input_path, *, paths, config, use_grobid, use_llm, offline):
+def _default_discover(input_path, *, paths, config, use_grobid, offline):
     from litman.pipeline.orchestrator import run_discovery
 
     return run_discovery(input_path, paths=paths, config=config,
-                         use_grobid=use_grobid, use_llm=use_llm, offline=offline)
+                         use_grobid=use_grobid, offline=offline)
 
 
 def _default_execute(db, paths, config, library_id, records, **kwargs):
@@ -204,10 +204,10 @@ class PipelineManager:
     # -- discovery (no DB, no lock) ---------------------------------------
 
     def discover(self, input_path: Path | str, *, use_grobid: bool = True,
-                 use_llm: bool = False, offline: bool = False):
+                 offline: bool = False):
         paths = init_portable_root(self.root)
         return self._discover_fn(input_path, paths=paths, config=self.config,
-                                 use_grobid=bool(use_grobid), use_llm=bool(use_llm),
+                                 use_grobid=bool(use_grobid),
                                  offline=bool(offline))
 
     # -- single-DOI lookup (no DB, no lock) --------------------------------
@@ -520,7 +520,6 @@ def _drop(path: Path | None, root: Path) -> None:
 def _options(payload: dict) -> dict:
     return {
         "use_grobid": bool(payload.get("use_grobid", True)),
-        "use_llm": bool(payload.get("use_llm", False)),
         "offline": bool(payload.get("offline", False)),
     }
 
@@ -528,7 +527,7 @@ def _options(payload: dict) -> dict:
 async def _receive_upload(request: web.Request, root: Path) -> tuple[Path, str, dict]:
     """Stream one multipart file to ``<root>/temp/ui_discover/`` (size-capped)."""
     directory = _upload_dir(root)
-    options = {"use_grobid": True, "use_llm": False, "offline": False}
+    options = {"use_grobid": True, "offline": False}
     staged: Path | None = None
     source_name = ""
     try:
@@ -552,7 +551,7 @@ async def _receive_upload(request: web.Request, root: Path) -> tuple[Path, str, 
                             raise PipelineInputError("E_DISCOVER_TOO_LARGE")
                         stream.write(chunk)
                 source_name = filename
-            elif field.name in ("use_grobid", "use_llm", "offline"):
+            elif field.name in ("use_grobid", "offline"):
                 raw = (await field.text()).strip().casefold()
                 options[field.name] = raw in ("1", "true", "yes", "on")
             elif field.name == "file_path":
@@ -878,6 +877,107 @@ async def _lookup_doi(request: web.Request) -> web.Response:
     return _json(result)
 
 
+async def _adjudicate_prepare(request: web.Request) -> web.Response:
+    """``POST /api/discover/adjudicate/prepare`` — 写一批裁决请求（Wave 24）。
+
+    只碰 ``staging_discovery/adjudicate_request.json``：不开库、不持锁、不联网
+    （摘要富化是可选加速项，走公共只读接口）。返回的 ``prompt`` 由前端直接送进
+    侧栏 Agent，Agent 通过 MCP 工具或 CLI 读同一份批次。
+    """
+    from litman.discovery.adjudication import (
+        AdjudicationError, prepare_adjudication_batch,
+    )
+
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        return _json({"ok": False, "error": "E_BAD_RECORDS",
+                      "detail": "records 必须是非空数组"}, 400)
+
+    anchors = payload.get("anchors")
+    if anchors is not None and not isinstance(anchors, list):
+        anchors = None
+    proxy_url = getattr(manager.config, "proxy_url", None) or None
+    try:
+        result = await asyncio.to_thread(
+            prepare_adjudication_batch, manager.root, records,
+            source_name=str(payload.get("source_name") or ""),
+            anchors=anchors,
+            enrich_abstracts=bool(payload.get("enrich_abstracts", True)),
+            proxy_url=proxy_url,
+            abstract_budget=float(payload.get("abstract_budget", 8.0) or 0.0))
+    except AdjudicationError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except Exception as exc:  # noqa: BLE001 - 前端只要稳定码
+        return _json({"ok": False, "error": "E_ADJUDICATE_PREPARE",
+                      "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    return _json(result)
+
+
+async def _adjudicate_result(request: web.Request) -> web.Response:
+    """``GET /api/discover/adjudicate/result?batch_id=…`` — 轮询裁决结果。
+
+    缺文件是正常状态（``found: false``）：Agent 还在读批次。未校验的裸 JSON 会
+    在这里被自动重新过一遍 ADR-0002 硬门，再返回 ``validated: true`` 的结果。
+    """
+    from litman.discovery.adjudication import AdjudicationError, read_adjudication_result
+
+    manager: PipelineManager = request.app[PIPELINE]
+    batch_id = str(request.query.get("batch_id") or "").strip()
+    proxy_url = getattr(manager.config, "proxy_url", None) or None
+    try:
+        result = await asyncio.to_thread(
+            read_adjudication_result, manager.root, batch_id=batch_id or None,
+            proxy_url=proxy_url)
+    except AdjudicationError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"ok": False, "error": "E_ADJUDICATE_READ",
+                      "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    return _json(result)
+
+
+async def _adjudicate_submit(request: web.Request) -> web.Response:
+    """``POST /api/discover/adjudicate/submit`` — 校验并落盘 Agent 的裁决。
+
+    逐条过硬门后才写 ``adjudicate_result.json``；被拦截的条目原样回报原因，
+    前端据此显示「拦截 W」。写入失败一律 400/500，绝不返回一个"看起来成功"的空结果。
+    """
+    from litman.discovery.adjudication import (
+        AdjudicationError, validate_and_save_adjudication,
+    )
+
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    batch_id = str(payload.get("batch_id") or "").strip()
+    if not batch_id:
+        return _json({"ok": False, "error": "E_ADJUDICATE_BATCH",
+                      "detail": "batch_id 不能为空"}, 400)
+    decisions = payload.get("decisions")
+    if decisions is None:
+        decisions = payload.get("items")
+    proxy_url = getattr(manager.config, "proxy_url", None) or None
+    try:
+        result = await asyncio.to_thread(
+            validate_and_save_adjudication, manager.root, batch_id, decisions or [],
+            proxy_url=proxy_url)
+    except AdjudicationError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"ok": False, "error": "E_ADJUDICATE_SUBMIT",
+                      "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    return _json(result)
+
+
 async def _libraries(request: web.Request) -> web.Response:
     """Library list, released immediately; a busy DB degrades instead of hanging."""
     manager: PipelineManager = request.app[PIPELINE]
@@ -1081,6 +1181,10 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router.add_post("/api/discover", _discover)
     router.add_post("/api/discover/start", _discover_start)
     router.add_post("/api/discover/lookup-doi", _lookup_doi)
+    # V3.5-W24：侧栏 Agent 裁决 —— 写批次 / 读结果 / 校验并落盘。
+    router.add_post("/api/discover/adjudicate/prepare", _adjudicate_prepare)
+    router.add_get("/api/discover/adjudicate/result", _adjudicate_result)
+    router.add_post("/api/discover/adjudicate/submit", _adjudicate_submit)
     router.add_get("/api/discovery/candidates", _discovery_candidates)
     router.add_post("/api/discovery/import-candidates", _import_candidates)
     router.add_get("/api/libraries", _libraries)

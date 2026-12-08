@@ -1,4 +1,4 @@
-"""V3.4.1 Wave 22：中止即时响应、明确的「正在中止…」状态、版本号 3.4.1。
+"""V3.4.1 Wave 22：中止即时响应、明确的「正在中止…」状态、版本号三处一致。
 
 这一波只解决一件事——**按下「中止」之后的那几十秒**。以前的取消是"协作式"的
 但不够快：一次在途 HTTP 请求要等满 20 秒超时，退避用的 ``time.sleep`` 叫不醒，
@@ -21,7 +21,7 @@
 4. **前端契约与版本号。** 按钮 disabled + 旋转环 + 「正在中止…」、徽章只在
    ``running && cancelling`` 时出现、「已中止」只在 ``!running && cancelled``
    时出现、英文词条齐全、CSS 有呼吸与旋转两套动画且尊重 prefers-reduced-motion、
-   三处版本号都是 ``3.4.1``。
+   三处版本号都是当前版本（Wave 24 起为 ``3.5.0``）。
 
 全程离线：假 client 记录每一条 URL，没有真实网络。
 """
@@ -490,19 +490,19 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion: reduce", text)
         self.assertIn("animation: none;", text)
 
-    def test_version_is_three_four_one_in_all_three_places(self):
-        self.assertEqual(litman.__version__, "3.4.1")
+    def test_version_is_the_same_in_all_three_places(self):
+        self.assertEqual(litman.__version__, "3.5.0")
         project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(project["project"]["version"], "3.4.1")
+        self.assertEqual(project["project"]["version"], "3.5.0")
         package = json.loads(UI_PKG.read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], "3.4.1")
+        self.assertEqual(package["version"], "3.5.0")
         self.assertNotIn('__version__ = "3.4.0"', (SRC / "litman" / "__init__.py")
                          .read_text(encoding="utf-8"))
 
     def test_the_release_note_in_the_packaging_test_follows_the_bump(self):
         text = (REPO / "tests" / "test_v30_m4_packaging_release.py").read_text(
             encoding="utf-8")
-        self.assertIn('"3.4.1"', text, "打包验收必须断言当前版本，不是历史版本")
+        self.assertIn('"3.5.0"', text, "打包验收必须断言当前版本，不是历史版本")
 
 
 class NoPrivatePathLeakTests(unittest.TestCase):

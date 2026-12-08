@@ -11,7 +11,7 @@ import type { McpConfigPayload } from "../types";
  * 五张卡（语言、CodeBuddy、GROBID、存储… + Agent 引擎整行），把它塞进网格
  * 会多出第六格、把 AgentsCard 挤到下一行。它紧贴 AgentsCard 下方，独占一行。
  *
- * 内容只回答三个问题：能不能接入（路径与同步状态）、接进去有什么（12 个工具）、
+ * 内容只回答三个问题：能不能接入（路径与同步状态）、接进去有什么（14 个工具）、
  * 怎么接（可一键复制的完整 JSON）。配置文件由后端在终端启动时非破坏性合并，
  * 这里永远只读。
  */
@@ -69,7 +69,7 @@ export default function McpCard({ onNotice, onOpenHelp }: Props) {
       <div className="card-head">
         <span className="card-title">{t("MCP 服务集成")}</span>
         <span className="mcp-badge">
-          <Server size={11} /> stdio · {payload?.tool_count ?? 12} {t("个工具")}
+          <Server size={11} /> stdio · {payload?.tool_count ?? 14} {t("个工具")}
         </span>
         <span className="spacer" />
         <button

@@ -249,6 +249,13 @@ export interface BibRecordDict {
   candidates?: DiscoverCandidateDict[];
   /** 脚本给出的判定说明（没有就是空串）。 */
   script_note?: string;
+  /* -------------------------------------------------------- V3.5-W24 ---- */
+  /**
+   * Agent 裁决的理由（`confirmed` 是采纳依据，`blocked` / `rejected` 是拦下原因）。
+   *
+   * 只用于**显示**：它不参与任何判定，也不会被送进下载队列。
+   */
+  adjudication_reason?: string;
 }
 
 export interface DiscoverPayload {
@@ -1139,5 +1146,93 @@ export interface McpConfigPayload {
   tools: McpToolSummary[];
   protocol_versions: string[];
   transport: string;
+}
+
+/* ---------------------------------------------------------- V3.5-W24 ---- */
+/**
+ * 侧栏 Agent 裁决的三种载荷（`lm.adjudicate_request.v1` /
+ * `lm.adjudicate_result.v1`）。
+ *
+ * 契约只有一条：**结论必须由服务端复核**。`verdict` 是校验之后的值，
+ * `blocked` / `rejected` 也是结论，前端不许把它们"升级"成 confirmed。
+ */
+
+/** 请求里的一条真实候选（白名单）：Class A 只能从这里挑 DOI。 */
+export interface AdjudicationCandidate {
+  doi: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string;
+  volume: string;
+  pages: string;
+  kind: string;
+  source: string;
+  abstract: string;
+  /** 脚本的参考意见：题名相似度 / 作者是否一致 / 年份差。 */
+  title_score: number | null;
+  author_ok: boolean | null;
+  year_gap: number | null;
+  type_ok: boolean | null;
+}
+
+/** 一条待核实引文。`mode=decide` 有候选；`recover` 一条都没有。 */
+export interface AdjudicationItem {
+  row_id: string;
+  mode: "decide" | "recover";
+  confirmation_status: string;
+  raw_citation: string;
+  parsed: Record<string, unknown>;
+  script_note: string;
+  candidates: AdjudicationCandidate[];
+}
+
+/** `POST /api/discover/adjudicate/prepare`：写批次 + 一段可直接送进侧栏的提示词。 */
+export interface AdjudicationPreparePayload {
+  ok: boolean;
+  batch_id: string;
+  request_path: string;
+  total: number;
+  decide_count: number;
+  recover_count: number;
+  prompt: string;
+}
+
+/** `GET /api/discover/adjudicate/result`：Agent 还没提交时是 `found: false`。 */
+export interface AdjudicationResultPayload {
+  ok: boolean;
+  found: boolean;
+  validated?: boolean;
+  auto_validated?: boolean;
+  path?: string;
+  batch_id?: string;
+  created_at?: string;
+  source_name?: string;
+  anchors?: string[];
+  reason?: string;
+  summary?: {
+    total: number;
+    decided: number;
+    confirmed: number;
+    recovered: number;
+    rejected: number;
+    blocked: number;
+    ignored: number;
+  };
+  decisions?: AdjudicationDecision[];
+}
+
+/** 一条已过门的结论。`metadata` 才是将来入库的那份书目。 */
+export interface AdjudicationDecision {
+  row_id: string;
+  mode: string;
+  /** `confirmed` 可入库；`rejected` 无结论；`blocked` 没过 ADR-0002 硬门。 */
+  verdict: "confirmed" | "rejected" | "blocked";
+  doi: string | null;
+  reason: string;
+  confidence: number | null;
+  override_used: boolean;
+  recovered: boolean;
+  metadata: Partial<BibRecordDict>;
 }
 

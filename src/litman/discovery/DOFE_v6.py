@@ -1885,8 +1885,8 @@ def assess(ref: Reference, candidate: dict) -> dict:
                       and journal_matches(ref.journal, candidate) and type_ok)
     link_ok = bool(is_doi(doi))
     confirmed = bool(link_ok and (strict or joint or (sim < 0.85 and coordinate)))
-    # A candidate whose metadata was proposed by an LLM was never checked against
-    # a registration agency, so it can never be auto-confirmed — only reviewed.
+    # An outside proposal (an agent manifest, a hand-edited batch) was never checked
+    # against a registration agency, so it can never be auto-confirmed — only reviewed.
     if candidate.get('verified') is False:
         confirmed = False
     return {**candidate,'score':score,'title_score':round(sim,3),
@@ -1971,7 +1971,7 @@ class ApiClient:
         self.counts = {'network': 0, 'cache': 0, 'success': 0}
         # 数据源开关由任务层写入，避免改动 resolve() 的调用约定。
         self.source_flags = {'europepmc': True, 'openalex': True,
-                             'semantic_scholar': True, 'llm': False}
+                             'semantic_scholar': True}
         self.failed_messages = []
         # Crossref 2026 公共池检索为 1 次/秒、并发 1；polite 池为 3 次/秒、并发 3。
         # DOI 单条直查可更快，但与 Crossref 搜索共用并发限制。
@@ -2291,13 +2291,6 @@ class ApiClient:
         return [semantic_scholar_to_candidate(x) for x in data.get('data') or []
                 if isinstance(x, dict)]
 
-    def llm_search(self, ref: Reference) -> list[dict]:
-        """LLM 只产生候选，标记 verified=False，永不参与自动确认。"""
-        from . import doi_llm
-        if not doi_llm.enabled():
-            return []
-        return doi_llm.propose(ref)
-
     def datacite_search(self, ref: Reference) -> list[dict]:
         # DataCite 对 titles.title 的字段检索；移除 Lucene 控制字符。
         terms = norm(ref.title).split()[:18]
@@ -2373,7 +2366,7 @@ def _same_work(a: dict, b: dict) -> bool:
 
 def _candidate_sources(ref: Reference, client: ApiClient, use_datacite: bool = True,
                        use_europepmc: bool = True, use_openalex: bool = True,
-                       use_llm: bool = False, use_semantic: bool = True):
+                       use_semantic: bool = True):
     """按性价比排序的候选来源。每一步都在"还没有确认"时才执行。
 
     书 / 书章 / 学位论文走精简链：Crossref 标题检索对它们几乎无效（实测 6 条书章
@@ -2391,8 +2384,6 @@ def _candidate_sources(ref: Reference, client: ApiClient, use_datacite: bool = T
                 yield 'Semantic Scholar', lambda: client.semantic_scholar_search(ref)
         if use_datacite and hasattr(client, 'datacite_search'):
             yield 'DataCite', lambda: client.datacite_search(ref)
-        if use_llm and hasattr(client, 'llm_search'):
-            yield 'LLM', lambda: client.llm_search(ref)
         return
 
     # 这里用能力探测而不是硬调用：只实现旧接口的客户端（外部适配器、测试替身）
@@ -2423,8 +2414,6 @@ def _candidate_sources(ref: Reference, client: ApiClient, use_datacite: bool = T
     yield 'Crossref 纯标题串', lambda: client.crossref_search(ref, fallback=True)
     if use_datacite and hasattr(client, 'datacite_search'):
         yield 'DataCite', lambda: client.datacite_search(ref)
-    if use_llm and hasattr(client, 'llm_search'):
-        yield 'LLM', lambda: client.llm_search(ref)
 
 
 def _resolve_bibliographic(ref: Reference, client: ApiClient,
@@ -2486,12 +2475,11 @@ def _resolve_bibliographic(ref: Reference, client: ApiClient,
 
 def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
             candidate_callback=None, use_europepmc: bool = True,
-            use_openalex: bool = True, use_llm: bool = False) -> Result:
+            use_openalex: bool = True) -> Result:
     # 任务层可通过 client.source_flags 覆盖开关，而无需改变本函数的调用方式。
     flags = getattr(client, 'source_flags', None) or {}
     use_europepmc = bool(flags.get('europepmc', use_europepmc))
     use_openalex = bool(flags.get('openalex', use_openalex))
-    use_llm = bool(flags.get('llm', use_llm))
     use_semantic = bool(flags.get('semantic_scholar', True))
     results, errors, explicit_notes = [], [], []
     for doi in ref.embedded_dois[:3]:
@@ -2533,7 +2521,7 @@ def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
     seen_dois = {c['doi'].casefold() for c in results if c.get('doi')}
     deadline = time.monotonic() + MAX_RESOLVE_SECONDS
     for label, fetch in _candidate_sources(ref, client, use_datacite,
-                                           use_europepmc, use_openalex, use_llm,
+                                           use_europepmc, use_openalex,
                                            use_semantic):
         if any(x['confirmed'] for x in rated):
             break
@@ -2610,7 +2598,7 @@ def resolve(ref: Reference, client: ApiClient, use_datacite: bool = True,
         reasons.append(f'标题相似度 {best["title_score"]:.2f} 低于确认阈值')
     note = '；'.join(reasons) or '没有足够证据自动确认'
     if best.get('verified') is False:
-        note = '候选由 LLM 生成、未经注册机构校验；' + note
+        note = '候选未经注册机构校验；' + note
     if other_close:
         note = '多个高相似度候选存在歧义'
     if explicit_notes:

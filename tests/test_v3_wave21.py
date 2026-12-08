@@ -8,7 +8,7 @@
    解析这三个源文件的 AST，把"以后随手 import 一个大包"挡在门外。
 2. **stdout 洁癖。** 握手、调用、错误、未知方法全跑一遍，断言 stdout 的每一行
    都是合法 JSON-RPC 帧（没有 banner、没有空行、没有 traceback）。
-3. **永久安全禁区。** ``tools/list`` 必须有且只有 12 个工具，且绝不出现
+3. **永久安全禁区。** ``tools/list`` 必须有且只有 14 个工具，且绝不出现
    apply / delete / scihub / move / overwrite 这类入口；归档只能走
    ``archive_verified``，Zotero 只读，``.mcp.json`` 损坏时原文件一个字节都不改。
 
@@ -74,6 +74,8 @@ EXPECTED_TOOLS = (
     "litman_archive_staging",
     "litman_zotero_export",
     "litman_zotero_push",
+    "litman_get_adjudication_batch",
+    "litman_submit_adjudication",
 )
 
 #: 开发机个人路径由片段拼出，仓库本身也就扫不到完整个人路径。
@@ -301,13 +303,13 @@ class Handshake(unittest.TestCase):
             "jsonrpc": "2.0", "id": 7, "method": "ping"}))
         self.assertEqual(reply["result"], {})
 
-    def test_tools_list_exposes_exactly_twelve(self):
+    def test_tools_list_exposes_exactly_fourteen(self):
         reply = self.server.handle_line(json.dumps({
             "jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
         tools = reply["result"]["tools"]
         names = [tool["name"] for tool in tools]
         self.assertEqual(sorted(names), sorted(EXPECTED_TOOLS))
-        self.assertEqual(len(tools), 12)
+        self.assertEqual(len(tools), 14)
         for tool in tools:
             self.assertTrue(tool["description"].strip())
             self.assertEqual(tool["inputSchema"]["type"], "object")
@@ -469,7 +471,7 @@ class ConfigSync(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 3. 12 个工具逐一离线验证
+# 3. 14 个工具逐一离线验证
 # --------------------------------------------------------------------------- #
 
 
@@ -839,8 +841,8 @@ class HttpSurface(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
         self.assertEqual(body["server_name"], "litman")
-        self.assertEqual(body["tool_count"], 12)
-        self.assertEqual(len(body["tools"]), 12)
+        self.assertEqual(body["tool_count"], 14)
+        self.assertEqual(len(body["tools"]), 14)
         self.assertIn("2025-03-26", body["protocol_versions"])
         self.assertFalse(body["config_exists"])
         parsed = json.loads(body["config_json"])
@@ -852,7 +854,7 @@ class HttpSurface(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, body)
         summary = body["mcp"]
         self.assertTrue(summary["ok"])
-        self.assertEqual(summary["tool_count"], 12)
+        self.assertEqual(summary["tool_count"], 14)
         self.assertFalse(summary["config_exists"])
 
     async def test_mcp_config_reports_corruption_without_rewriting(self):

@@ -538,7 +538,7 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
           </p>
           <ul className="help-ul">
             <li>
-              {t("两个内置便携技能：campus-literature-download（校园网 PDF 补齐）与 literature-discovery（中英文文献调研 → 一键入队）。它们随安装包一起分发，不用另装。")}
+              {t("三个内置便携技能：campus-literature-download（校园网 PDF 补齐）、literature-discovery（中英文文献调研 → 一键入队）与 reference-adjudication（侧栏 Agent 裁决引文）。它们随安装包一起分发，不用另装。")}
             </li>
             <li>
               {t("技能目录会被投影到 .codebuddy/skills、.claude/skills、.agents/skills，CodeBuddy / Claude Code / Codex / OpenCode 都能直接发现，不需要手工复制。")}
@@ -569,6 +569,42 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
             <dd className="mono">CODEX_HOME</dd>
             <dt>Claude Code</dt>
             <dd className="mono">CLAUDE_CONFIG_DIR</dd>
+          </dl>
+        </div>
+
+        <div className="card">
+          <h4 className="help-h4">{t("侧栏 Agent 裁决（替代旧的进程内 LLM）")}</h4>
+          <p className="help-p">
+            {t("V3.5 起，引文裁决不再由脚本自己拉起模型子进程（旧的环境变量入口已退役），改在「发现与导入」页的侧栏 Agent 里完成：脚本只写批次文件，Agent 读同一份批次，结论再回服务端过门。")}
+          </p>
+          <ul className="help-ul">
+            <li>
+              {t("点「侧栏 Agent 裁决（N 条待核实）」，或勾上「解析后自动唤起侧栏裁决」，就会写下一份 lm.adjudicate_request.v1，并把提示词送进侧栏终端。")}
+            </li>
+            <li>
+              {t("Agent 侧用 reference-adjudication 技能：MCP 工具是 litman_get_adjudication_batch 与 litman_submit_adjudication；没有 MCP 时退化为 litman-cli adjudicate-show / adjudicate-submit。")}
+            </li>
+            <li>
+              {t("两类条目、两条硬门：Class A（有候选）只能从真实候选白名单里挑 DOI；Class B（无候选）给出的 DOI 必须由注册机构实际返回该记录，否则一律拦截。作者不一致时还要题名/卷页/年份三项同时成立才允许推翻。")}
+            </li>
+            <li>
+              {t("结论回来后页面显示「确认 X · 恢复 Y · 拒绝 Z · 拦截 W」：只有确认的行在点「应用到列表」时才入库（档位记为 B），拦截与拒绝只留理由，随时可撤销。")}
+            </li>
+            <li>
+              {t("手写结果文件也没用：没有经过工具提交的结果会被服务端就地重新过一遍 ADR-0002 硬门，再决定是否采信。")}
+            </li>
+          </ul>
+          <dl className="help-dl">
+            <dt>{t("批次文件")}</dt>
+            <dd className="mono">
+              {"<PortableRoot>\\staging_discovery\\adjudicate_request.json"}
+            </dd>
+            <dt>{t("结果文件")}</dt>
+            <dd className="mono">
+              {"<PortableRoot>\\staging_discovery\\adjudicate_result.json"}
+            </dd>
+            <dt>{t("命令行等价物")}</dt>
+            <dd className="mono">litman adjudicate-show / adjudicate-submit</dd>
           </dl>
         </div>
       </section>

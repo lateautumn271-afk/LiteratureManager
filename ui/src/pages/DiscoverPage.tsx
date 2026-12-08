@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bot,
   CheckCheck,
   ClipboardPaste,
   CircleHelp,
@@ -25,6 +26,7 @@ import ActivityBar from "../components/ActivityBar";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
 import { formatDuration } from "../components/TaskProgressBar";
 import type {
+  AdjudicationResultPayload,
   BibRecordDict,
   DiscoverPayload,
   DiscoverTaskSnapshot,
@@ -47,6 +49,13 @@ interface Props {
   onOpenSettings: (section: SettingsSection) => void;
   /** Zotero 回流导入后直接跳到下载页：任务已经在库里，不需要再入队一遍。 */
   onOpenQueue: () => void;
+  /**
+   * V3.5-W24：把一段提示词送进侧栏 Agent。
+   *
+   * 裁决不是进程内 LLM：脚本只写批次文件，真正的判断发生在用户看得见的侧栏里，
+   * 结论再由服务端复核。终端起不来时调用方会抛错，页面据此给出「手动粘贴」的提示。
+   */
+  onSendToTerminal: (prompt: string) => Promise<void>;
 }
 
 type Status = "confirmed" | "review" | "not_found";
@@ -178,6 +187,7 @@ export default function DiscoverPage({
   onOpenHelp,
   onOpenSettings,
   onOpenQueue,
+  onSendToTerminal,
 }: Props) {
   const t = useT();
   const [text, setText] = useState("");
@@ -836,6 +846,169 @@ export default function DiscoverPage({
     onQueue(picked);
   }, [records, selected, onQueue]);
 
+  /* --------------------------------------------------------- V3.5-W24 ----
+   * 侧栏 Agent 裁决：脚本只写一个批次文件，真正的判断发生在用户看得见的侧栏里，
+   * 结论回来还要过服务端的 ADR-0002 硬门。这一页只做三件事：送提示词、轮询结果、
+   * 把 confirmed 的行应用到列表（`pristine` 一个字节都不动，撤销随时能回滚）。
+   *
+   * 没有这一层时，"模型说这篇是它"就等于"入库"，那是 v7.2–v7.7 那条子进程链路的
+   * 老毛病；现在 blocked / rejected 也是正式结论，页面上必须如实显示。
+   */
+  const [autoAdjudicate, setAutoAdjudicate] = useState(false);
+  const [adjudicateBusy, setAdjudicateBusy] = useState(false);
+  const [adjudicateNotice, setAdjudicateNotice] = useState("");
+  const [adjudicateBatch, setAdjudicateBatch] = useState("");
+  const [adjudication, setAdjudication] = useState<AdjudicationResultPayload | null>(null);
+  const [adjudicateApplied, setAdjudicateApplied] = useState(false);
+  const autoAdjudicatedRef = useRef<DiscoverPayload | null>(null);
+
+  const pendingCount = useMemo(
+    () => records.filter((record) => record.confirmation_status !== "confirmed").length,
+    [records],
+  );
+
+  const startAdjudication = useCallback(async () => {
+    if (!records.length || adjudicateBusy) return;
+    // `row_id` 是这一轮唯一的对账键。缺了就先补一个（后端对缺省值用同一个公式），
+    // 否则 Agent 提交回来的结论无法安全落回某一行——宁可当场补齐，不做模糊匹配。
+    const staged = records.map((record, index) => (
+      record.row_id
+        ? record
+        : { ...record, row_id: `r${String(index + 1).padStart(4, "0")}` }
+    ));
+    if (staged.some((record, index) => record !== records[index])) setRecords(staged);
+    const anchors = staged
+      .filter((record) => record.confirmation_status === "confirmed" && record.title)
+      .map((record) => String(record.title));
+
+    setAdjudicateBusy(true);
+    setAdjudicateNotice("");
+    setAdjudication(null);
+    setAdjudicateApplied(false);
+    try {
+      const payload = await api.adjudicatePrepare({
+        records: staged,
+        source_name: result?.source_name ?? "",
+        anchors,
+      });
+      setAdjudicateBatch(payload.batch_id);
+      setAdjudicateNotice(
+        t("裁决批次已就绪：{n} 条（择一 {d} / 补 DOI {r}）", {
+          n: payload.total,
+          d: payload.decide_count,
+          r: payload.recover_count,
+        }),
+      );
+      try {
+        await onSendToTerminal(payload.prompt);
+      } catch {
+        // 批次已经落盘了：终端起不来不影响 Agent 自己按技能去读。
+        setAdjudicateNotice(t("批次已写好，但侧栏终端不可用：请手动把提示词粘贴进终端"));
+      }
+    } catch (caught) {
+      setAdjudicateNotice(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("写裁决批次失败"));
+    } finally {
+      setAdjudicateBusy(false);
+    }
+  }, [records, result, onSendToTerminal, adjudicateBusy, t]);
+
+  /* 2.5 秒一轮：Agent 提交是个外部事件，除了轮询没有别的信号。
+     found 一次就停——结果不会原地改写，用户还没点「应用到列表」时更不该再拉。 */
+  useEffect(() => {
+    if (!adjudicateBatch) return undefined;
+    let closed = false;
+    let timer: number | null = null;
+    const tick = async () => {
+      if (closed) return;
+      let landed = false;
+      try {
+        const payload = await api.adjudicateResult(adjudicateBatch);
+        if (closed) return;
+        if (payload.found && (payload.decisions?.length ?? 0) > 0) {
+          setAdjudication(payload);
+          setAdjudicateNotice("");
+          landed = true;
+        }
+      } catch {
+        // 轮询失败不打扰：Agent 可能正写到一半，下一轮再试。
+      }
+      if (closed || landed) return;
+      timer = window.setTimeout(() => void tick(), 2500);
+    };
+    void tick();
+    return () => {
+      closed = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [adjudicateBatch]);
+
+  /* 打开「解析后自动唤起侧栏裁决」时，一次解析只自动发起一次（ref 闸门防重入）。 */
+  useEffect(() => {
+    if (!autoAdjudicate || !result) return;
+    if (autoAdjudicatedRef.current === result) return;
+    autoAdjudicatedRef.current = result;
+    if (records.some((record) => record.confirmation_status !== "confirmed")) {
+      void startAdjudication();
+    }
+  }, [autoAdjudicate, result, records, startAdjudication]);
+
+  const applyAdjudication = useCallback(() => {
+    const decisions = adjudication?.decisions ?? [];
+    if (!decisions.length) return;
+    const byRow = new Map(decisions.map((decision) => [decision.row_id, decision]));
+    // 先算清楚"哪几行真的会变成 confirmed"：setState 的 updater 是延迟执行的，
+    // 在里面累加计数会在 StrictMode 下重复，也会让提示语永远是 0。
+    const acceptedIndexes = new Set<number>();
+    records.forEach((record, index) => {
+      const decision = record.row_id ? byRow.get(record.row_id) : undefined;
+      if (decision?.verdict === "confirmed" && decision.doi) acceptedIndexes.add(index);
+    });
+    setRecords((current) => current.map((record) => {
+      const decision = record.row_id ? byRow.get(record.row_id) : undefined;
+      if (!decision) return record;
+      // blocked / rejected 也是结论：留下理由，不假装它已经确认。
+      if (decision.verdict !== "confirmed" || !decision.doi) {
+        return { ...record, adjudication_reason: decision.reason };
+      }
+      const meta = decision.metadata ?? {};
+      const patched: BibRecordDict = {
+        ...record,
+        doi: decision.doi,
+        confirmation_status: "confirmed",
+        decided_by: "llm",
+        tier: "B",
+        adjudication_reason: decision.reason,
+      };
+      if (meta.title) patched.title = meta.title;
+      if (meta.first_author_family) patched.first_author_family = meta.first_author_family;
+      if (meta.authors?.length) patched.authors = meta.authors;
+      if (typeof meta.year === "number") patched.year = meta.year;
+      if (meta.journal) patched.journal = meta.journal;
+      if (meta.volume) patched.volume = meta.volume;
+      if (meta.pages) patched.pages = meta.pages;
+      if (meta.kind) patched.kind = meta.kind;
+      return patched;
+    }));
+    setSelected((current) => {
+      const next = new Set(current);
+      acceptedIndexes.forEach((index) => next.add(index));
+      return next;
+    });
+    setAdjudicateApplied(true);
+    setAdjudicateNotice(t("已应用 Agent 裁决：确认 {n} 条，其余保留原状态", {
+      n: acceptedIndexes.size,
+    }));
+  }, [adjudication, records, t]);
+
+  const dismissAdjudication = useCallback(() => {
+    setAdjudication(null);
+    setAdjudicateBatch("");
+    setAdjudicateApplied(false);
+    setAdjudicateNotice(t("已忽略这批裁决"));
+  }, [t]);
+
   /* --------------------------------------------------------- V3.2-W16 ----
    * Agent hand-off: `literature-discovery` writes `staging_discovery/candidates.json`;
    * we detect it once on mount, and the user can pull it into this table with one
@@ -1123,7 +1296,7 @@ export default function DiscoverPage({
             <FileText size={13} />
             <input
               className="input bare mono"
-              placeholder={t("粘贴本地路径，多行可批量，如 F:\Papers\ref.pdf")}
+              placeholder={t("粘贴本地路径，多行可批量，如 F:\\Papers\\ref.pdf")}
               value={pathDraft}
               spellCheck={false}
               disabled={live}
@@ -1355,6 +1528,19 @@ export default function DiscoverPage({
               {t("离线")}
             </button>
           </div>
+          {/* V3.5-W24：默认关闭。裁决要花侧栏一轮时间，不能替用户决定"这一轮要不要"。 */}
+          <label
+            className="file-check"
+            title={t("解析完成后自动写下裁决批次，并把提示词送进侧栏 Agent")}
+          >
+            <input
+              type="checkbox"
+              checked={autoAdjudicate}
+              disabled={live}
+              onChange={(event) => setAutoAdjudicate(event.target.checked)}
+            />
+            {t("解析后自动唤起侧栏裁决")}
+          </label>
           <span className="spacer" />
           {error ? <span className="hint-inline err">{error}</span> : null}
           <button className="btn" onClick={clearAll} disabled={live}>
@@ -1795,6 +1981,62 @@ export default function DiscoverPage({
             </label>
           </div>
 
+          {/* V3.5-W24：Agent 交回结论后的摘要条。拦截数必须显示——
+              它才是"模型给了 DOI 但没过门"的可见证据。 */}
+          {adjudication?.summary ? (
+            <div className="toolbar adjudicate-bar">
+              <Bot size={13} className="muted" />
+              <span
+                className="badge accent"
+                title={adjudication.path ? String(adjudication.path) : undefined}
+              >
+                {t("Agent 已裁决：确认 {ok} · 恢复 {recovered} · 拒绝 {rejected} · 拦截 {blocked}", {
+                  ok: adjudication.summary.confirmed,
+                  recovered: adjudication.summary.recovered,
+                  rejected: adjudication.summary.rejected,
+                  blocked: adjudication.summary.blocked,
+                })}
+              </span>
+              {adjudication.auto_validated ? (
+                <span
+                  className="badge warn"
+                  title={t("这份结果不是通过工具提交的，服务端已就地重新过了一遍 ADR-0002 硬门")}
+                >
+                  {t("已自动复核")}
+                </span>
+              ) : null}
+              <span className="spacer" />
+              {adjudicateNotice ? <span className="hint-inline">{adjudicateNotice}</span> : null}
+              <button
+                className="btn tiny primary"
+                disabled={adjudicateApplied}
+                title={t("把 confirmed 的行写进列表并勾选；拦截与拒绝只留理由，状态不变")}
+                onClick={applyAdjudication}
+              >
+                <CheckCheck size={12} /> {adjudicateApplied ? t("已应用") : t("应用到列表")}
+              </button>
+              <button className="btn tiny subtle" onClick={dismissAdjudication}>
+                {t("忽略")}
+              </button>
+            </div>
+          ) : adjudicateBatch || adjudicateNotice ? (
+            <div className="toolbar adjudicate-bar">
+              <Bot size={13} className="muted" />
+              {adjudicateNotice ? (
+                <span className="hint-inline">{adjudicateNotice}</span>
+              ) : null}
+              <span className="spacer" />
+              {adjudicateBatch && !adjudicateNotice ? (
+                <span className="badge">{t("等待侧栏 Agent 提交裁决…")}</span>
+              ) : null}
+              {adjudicateBatch ? (
+                <button className="btn tiny subtle" onClick={dismissAdjudication}>
+                  {t("停止等待")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           <div className="table-wrap">
             <table className="table">
               <thead>
@@ -1877,6 +2119,23 @@ export default function DiscoverPage({
                                   <Undo2 size={12} />
                                 </button>
                               </>
+                            ) : record.decided_by === "llm" ? (
+                              <>
+                                <span
+                                  className="badge ok"
+                                  title={record.adjudication_reason
+                                    || t("由侧栏 Agent 裁决确认（已过服务端硬门）")}
+                                >
+                                  {t("已确认")} · Agent
+                                </span>
+                                <button
+                                  className="icon-btn mini"
+                                  title={t("撤销 Agent 确认，回到解析结果")}
+                                  onClick={() => undoRow(index)}
+                                >
+                                  <Undo2 size={12} />
+                                </button>
+                              </>
                             ) : record.confirmation_status === "review" ? (
                               <button
                                 className="btn tiny"
@@ -1909,6 +2168,12 @@ export default function DiscoverPage({
                                   {record.raw_citation || t("（该条目没有留下原始引文）")}
                                 </p>
                               </div>
+                              {record.adjudication_reason ? (
+                                <div className="review-block">
+                                  <span className="review-label">{t("Agent 裁决理由")}</span>
+                                  <p className="review-meta">{record.adjudication_reason}</p>
+                                </div>
+                              ) : null}
                               <div className="review-block">
                                 <span className="review-label">DOI</span>
                                 <div className="toolbar">
@@ -2020,6 +2285,21 @@ export default function DiscoverPage({
             <span className="badge">{selected.size} {t("已选")}</span>
             {note ? <span className="hint-inline">{note}</span> : null}
             <span className="spacer" />
+            <button
+              className="btn"
+              disabled={adjudicateBusy || !pendingCount}
+              title={pendingCount
+                ? t("把这 {n} 条待核实引文写成裁决批次，并唤起侧栏 Agent（结论仍由服务端复核）", {
+                    n: pendingCount,
+                  })
+                : t("没有待核实条目：全部已确认或未找到之外无需裁决")}
+              onClick={() => void startAdjudication()}
+            >
+              <Bot size={13} />{" "}
+              {adjudicateBusy
+                ? t("正在写裁决批次…")
+                : t("侧栏 Agent 裁决（{n} 条待核实）", { n: pendingCount })}
+            </button>
             <button className="btn" disabled={!pickedDois.length} onClick={() => void copyPickedDois()}>
               <Copy size={13} /> {t("复制 DOI 列表")}
             </button>

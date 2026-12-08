@@ -1,4 +1,7 @@
 import type {
+  AdjudicationPreparePayload,
+  AdjudicationResultPayload,
+  BibRecordDict,
   DiscoverStartBody,
   DiscoverStartPayload,
   DiscoveryCandidatesPayload,
@@ -185,7 +188,7 @@ export const api = {
   }) => request<ImportCandidatesPayload>("POST", "/api/discovery/import-candidates", body),
   /* -------------------------------------------------------- V3.4-W21 ---- */
   /**
-   * 只读的 MCP 配置快照：`.mcp.json` 现状 + 可直接粘贴的完整 JSON + 12 个工具摘要。
+   * 只读的 MCP 配置快照：`.mcp.json` 现状 + 可直接粘贴的完整 JSON + 14 个工具摘要。
    * 服务端不写文件——写入口只有终端启动时的非破坏性合并。
    */
   mcpConfig: () => request<McpConfigPayload>("GET", "/api/mcp/config"),
@@ -220,6 +223,38 @@ export const api = {
       "POST",
       `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
       {},
+    ),
+  /* -------------------------------------------------------- V3.5-W24 ---- */
+  /**
+   * 把待核实条目写成一份裁决批次（`lm.adjudicate_request.v1`），并取回一段
+   * 可直接送进侧栏的提示词。只落 `staging_discovery/` 一个文件：不开库、不联网。
+   */
+  adjudicatePrepare: (body: {
+    records: BibRecordDict[];
+    source_name?: string;
+    anchors?: string[];
+    enrich_abstracts?: boolean;
+    abstract_budget?: number;
+  }) =>
+    request<AdjudicationPreparePayload>(
+      "POST",
+      "/api/discover/adjudicate/prepare",
+      body,
+    ),
+  /** 轮询裁决结果；Agent 还没提交时是 `found: false`，不是错误。 */
+  adjudicateResult: (batchId?: string) =>
+    request<AdjudicationResultPayload>(
+      "GET",
+      `/api/discover/adjudicate/result${
+        batchId ? `?batch_id=${encodeURIComponent(batchId)}` : ""
+      }`,
+    ),
+  /** 校验并落盘：ADR-0002 的硬门全在服务端，前端拿到的就是最终结论。 */
+  adjudicateSubmit: (body: { batch_id: string; decisions: unknown[] }) =>
+    request<AdjudicationResultPayload>(
+      "POST",
+      "/api/discover/adjudicate/submit",
+      body,
     ),
 };
 

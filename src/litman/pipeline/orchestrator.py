@@ -42,7 +42,7 @@ from ..acquisition.temp_workspace import TempBudgetExceeded, TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
 from ..discovery import dofe_facade as dofe
-from ..discovery import doi_llm, doi_pdf_source, doi_storage
+from ..discovery import doi_pdf_source, doi_storage
 from ..discovery.bib_record import (
     BibRecord,
     extract_first_author_family,
@@ -516,6 +516,19 @@ def _metadata_top_up_enabled(allow_network, source_chain, downloader) -> bool:
     return bool(allow_network and source_chain is None and downloader is None)
 
 
+#: Wave 24 之后，进程内 LLM 裁决不再存在。这个常量与 :func:`_llm_retired`
+#: 一起保证旧调用方仍能拿到结构稳定的 ``llm_summary``，而不会被静默误导成
+#: "已经裁决过了"。
+_LLM_RETIRED_NOTE = ("进程内 LLM 裁决已退役：请在「发现与导入」用侧栏 Agent 裁决"
+                     "（reference-adjudication 技能）")
+
+
+def _llm_retired() -> dict:
+    """旧字段的诚实答复：请求没有发生，也没有任何东西被裁决。"""
+    return {"requested": False, "applied": False, "retired": True,
+            "reason": _LLM_RETIRED_NOTE}
+
+
 def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                   use_grobid: bool = True, use_llm: bool = False,
                   offline: bool = False, proxy_url: str | None = None,
@@ -569,8 +582,7 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
     # 解析一份 PDF 可能要几十秒（GROBID），所以暂停/中止必须在动手之前就过一次。
     if not _wait_turn(wait_if_paused, cancel_event):
         return _discovery_result(kind, source_path, [], pdf_tiers={}, grobid_used=False,
-                                 llm_summary={"requested": bool(use_llm), "applied": False,
-                                              "reason": "cancelled"},
+                                 llm_summary=_llm_retired(),
                                  warnings=warnings, cancelled=True)
 
     session = Session()
@@ -597,18 +609,14 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
         records = session_to_bib_records(session)
         return _discovery_result(kind, source_path, records, pdf_tiers=pdf_tiers,
                                  grobid_used=grobid_used,
-                                 llm_summary={"requested": bool(use_llm), "applied": False,
-                                              "reason": "offline：未联网，未做 LLM 裁决"},
+                                 llm_summary=_llm_retired(),
                                  warnings=warnings)
 
-    settings.use_llm = bool(use_llm)
-    settings.use_llm_confirm = bool(use_llm)
     client = api_client or _make_client(settings, proxy_url or config.proxy_url)
     if hasattr(client, "source_flags"):
         client.source_flags = {"europepmc": settings.use_europepmc,
                                "openalex": settings.use_openalex,
-                               "semantic_scholar": getattr(settings, "use_semantic_scholar", True),
-                               "llm": settings.use_llm}
+                               "semantic_scholar": getattr(settings, "use_semantic_scholar", True)}
     try:
         cancelled = _search_session(session, client, settings,
                                     on_progress=on_progress, cancel_event=cancel_event,
@@ -631,16 +639,11 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
             except Exception:  # noqa: BLE001 - 缓存落盘失败不影响已得结果
                 warnings.append("检索缓存保存失败（不影响本次结果）")
 
-    llm_summary = {"requested": bool(use_llm)}
-    if use_llm and not cancelled:
-        if not doi_llm.enabled():
-            llm_summary.update({"applied": False, "reason": "未配置 DOFE_LLM_CMD，已静默跳过"})
-            warnings.append("已请求 LLM 裁决，但未配置 DOFE_LLM_CMD，本轮跳过")
-        else:
-            llm_summary.update({"applied": True, **doi_v7_confirm(session, settings)})
-    elif use_llm and cancelled:
-        # 用户已经按了中止：再起一轮子进程裁决既违背意图，也会拖住任务收尾。
-        llm_summary.update({"applied": False, "reason": "已中止，未执行 LLM 裁决"})
+    # Wave 24：进程内 LLM 裁决整条退役。待核实条目改由侧栏 Agent 按
+    # ``reference-adjudication`` 技能裁决，脚本只写请求、校验结果。
+    llm_summary = _llm_retired()
+    if use_llm:
+        warnings.append(_LLM_RETIRED_NOTE)
 
     records = session_to_bib_records(session)
     candidates_list: list = []
@@ -876,16 +879,6 @@ def _emit_resolve_progress(on_progress, done: int, total: int, ref) -> None:
     raw = str(getattr(ref, "raw", "") or "")
     _notify(on_progress, {"phase": "resolve", "done": done, "total": total,
                           "current_item": title or raw[:80]})
-
-
-def doi_v7_confirm(session: Session, settings: Settings) -> dict:
-    """跑一轮 LLM 裁决（延迟导入，避免无 LLM 场景付出导入成本）。"""
-    from ..discovery import doi_v7_service
-
-    try:
-        return doi_v7_service.llm_confirm_pending(session, settings)
-    except Exception as exc:  # noqa: BLE001 - 裁决失败不应该毁掉已确认的结果
-        return {"applied": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
 
 
 def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm_summary,
@@ -1139,8 +1132,8 @@ def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
 
     * **顺序执行**。并发解析 50 份 PDF 只会把 GROBID 打爆，也不会让人更早看到
       第一份结果；进度条本来就是一条一条往前走的。
-    * **永不传 ``use_llm=True``**。那条路会拉起 ``DOFE_LLM_CMD`` 子进程——在
-      桌面上就是一个弹出来的黑框。批量场景一律交给 Wave 24 的 Agent 裁决。
+    * **永不传 ``use_llm=True``**。进程内裁决已退役（Wave 24），这一位只是
+      为了保持旧调用方签名不变；批量场景一律交给侧栏 Agent 裁决。
     * **单文件失败不终止整批**：记进 ``failed_files`` 与 warnings，接着跑下一个。
 
     ``on_progress`` 收到的是双层进度：``done``/``total`` 是当前文件的引文条数，

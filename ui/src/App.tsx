@@ -308,6 +308,7 @@ export default function App() {
         <DiscoverPage
           onOpenHelp={openHelp}
           onOpenSettings={openSettings}
+          onSendToTerminal={sendPromptToTerminal}
           onQueue={(records) => {
             setQueue(records);
             setNav("download");

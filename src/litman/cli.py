@@ -823,7 +823,7 @@ def cmd_discover(args) -> int:
     try:
         paths, config = _pipeline_paths(args)
         discovery = run_discovery(source, paths=paths, config=config,
-                                  use_grobid=args.grobid, use_llm=args.llm,
+                                  use_grobid=args.grobid,
                                   offline=args.offline, proxy_url=config.proxy_url)
         batch_path = None
         if args.output:
@@ -867,7 +867,7 @@ def cmd_pipeline(args) -> int:
             return EXIT_INVALID
         result = run_pipeline(source, library_id=args.library, db=db, paths=paths,
                               config=config, mode=args.mode, use_grobid=args.grobid,
-                              use_llm=args.llm, offline=args.offline,
+                              offline=args.offline,
                               batch_output=args.batch_output)
     except Exception as exc:  # noqa: BLE001
         _emit({"ok": False, "error": getattr(exc, "code", type(exc).__name__),
@@ -886,6 +886,109 @@ def cmd_pipeline(args) -> int:
                "proxy_configured": bool(config.proxy_url)}
     _emit(payload, args.json)
     return EXIT_OK if result.ok else EXIT_INVALID
+
+
+# --------------------------------------------------------------------------- #
+# adjudicate：侧栏 Agent 裁决的文件协议（V3.5 Wave 24）
+# --------------------------------------------------------------------------- #
+def _offline_registry_lookup(_doi):
+    """``--offline`` 的注入点：注册机构一律"查不到"，Class B 因此必然被拦下。"""
+    return None
+
+
+def _emit_adjudication_table(payload: dict) -> None:
+    """批次页的人读版：Agent 走 ``--json``，终端里的人看这个。"""
+    if not payload.get("found"):
+        _print(payload.get("reason") or "还没有裁决请求")
+        return
+
+    counts = payload.get("counts") or {}
+    _print("批次 %s ｜ 来源 %s ｜ 共 %d 条（裁决 %d / 补 DOI %d）"
+           % (payload.get("batch_id") or "-", payload.get("source_name") or "-",
+              payload.get("total") or 0, counts.get("decide") or 0,
+              counts.get("recover") or 0))
+    if payload.get("anchors"):
+        _print("已在库锚点：%s" % " ｜ ".join(str(item) for item in payload["anchors"]))
+
+    for index, item in enumerate(payload.get("items") or [], start=1):
+        _print("")
+        _print("[%d] row_id=%s  %s  （当前状态 %s）"
+               % (index, item.get("row_id") or "-",
+                  "裁决" if item.get("mode") == "decide" else "补 DOI",
+                  item.get("confirmation_status") or "-"))
+        _print("    原引用: %s" % (item.get("raw_citation") or "-"))
+        if item.get("script_note"):
+            _print("    脚本意见: %s" % item["script_note"])
+        candidates = item.get("candidates") or []
+        if not candidates:
+            _print("    候选: 无（脚本没找到 DOI，只能靠原引用判断）")
+        for cand in candidates:
+            authors = cand.get("authors") or []
+            _print("    - %s  题名分 %.2f ｜ %s %s ｜ %s %s:%s"
+                   % (cand.get("doi") or "-", cand.get("title_score") or 0.0,
+                      authors[0] if authors else "?", cand.get("year") or "?",
+                      cand.get("venue") or "-", cand.get("volume") or "-",
+                      cand.get("pages") or "-"))
+            _print("      %s" % (cand.get("title") or "-"))
+
+    _print("")
+    _print("提交方式：写 {\"decisions\": [{\"row_id\": ..., \"doi\": ..., \"reason\": ...}]}，"
+           "再执行 litman-cli adjudicate-submit --file <该文件> --batch-id %s --json"
+           % (payload.get("batch_id") or "-"))
+
+
+def cmd_adjudicate_show(args) -> int:
+    """``adjudicate-show`` — 打印待裁决批次（无 MCP 时 Agent 的只读入口）。"""
+    from litman.discovery.adjudication import read_adjudication_request
+
+    try:
+        paths, _config = _pipeline_paths(args)
+        payload = read_adjudication_request(paths.root, batch_id=args.batch_id,
+                                            offset=int(args.offset or 0),
+                                            limit=int(args.limit or 25))
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+    if args.json:
+        _emit(payload, True)
+    else:
+        _emit_adjudication_table(payload)
+    return EXIT_OK
+
+
+def cmd_adjudicate_submit(args) -> int:
+    """``adjudicate-submit`` — 校验 Agent 的决定并落盘（ADR-0002 硬门只在这里）。"""
+    from litman.discovery.adjudication import validate_and_save_adjudication
+
+    source = Path(args.file).expanduser()
+    if not source.is_file():
+        _emit({"ok": False, "error": "E_INPUT_MISSING", "detail": str(source)}, args.json)
+        return EXIT_INVALID
+    offline = bool(getattr(args, "offline", False))
+    try:
+        raw = source.read_text(encoding="utf-8-sig")
+        paths, config = _pipeline_paths(args)
+        result = validate_and_save_adjudication(
+            paths.root, args.batch_id, raw,
+            proxy_url=None if offline else getattr(config, "proxy_url", None),
+            lookup_fn=_offline_registry_lookup if offline else None)
+    except Exception as exc:  # noqa: BLE001
+        return _fail(args, exc)
+
+    summary = result["summary"]
+    if args.json:
+        _emit({"ok": True, "batch_id": result["batch_id"],
+               "result_path": result["result_path"], "summary": summary,
+               "decisions": result["decisions"]}, True)
+    else:
+        _print("批次 %s 已校验并落盘：%s" % (result["batch_id"], result["result_path"]))
+        _print("裁决 %d 条 ｜ 确认 %d（注册机构补回 %d）｜ 拒绝 %d ｜ 拦截 %d ｜ 忽略 %d"
+               % (summary["decided"], summary["confirmed"], summary["recovered"],
+                  summary["rejected"], summary["blocked"], summary["ignored"]))
+        for decision in result["decisions"]:
+            _print("  %-10s %-9s %-24s %s"
+                   % (decision["row_id"], decision["verdict"],
+                      decision["doi"] or "-", decision["reason"]))
+    return EXIT_OK
 
 
 def _writable_dir(path) -> bool:
@@ -1236,9 +1339,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--grobid", dest="grobid", action="store_true", default=True,
                             help="use local GROBID when available (degrades silently)")
     p_discover.add_argument("--no-grobid", dest="grobid", action="store_false")
-    p_discover.add_argument("--llm", dest="llm", action="store_true", default=False,
-                            help="run one LLM review round over 'review' entries")
-    p_discover.add_argument("--no-llm", dest="llm", action="store_false")
     p_discover.add_argument("--offline", action="store_true",
                             help="parse/tier only: no network at all")
     p_discover.add_argument("--output", default=None, help="write an lm.bib_batch.v1 file")
@@ -1252,13 +1352,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipeline.add_argument("--mode", choices=["two-stage", "unattended"], default=None)
     p_pipeline.add_argument("--grobid", dest="grobid", action="store_true", default=True)
     p_pipeline.add_argument("--no-grobid", dest="grobid", action="store_false")
-    p_pipeline.add_argument("--llm", dest="llm", action="store_true", default=False)
-    p_pipeline.add_argument("--no-llm", dest="llm", action="store_false")
     p_pipeline.add_argument("--offline", action="store_true")
     p_pipeline.add_argument("--batch-output", default=None,
                             help="write the stage-1 batch here (two-stage hand-off)")
     p_pipeline.add_argument("--json", action="store_true")
     p_pipeline.set_defaults(func=cmd_pipeline)
+
+    p_adj_show = sub.add_parser(
+        "adjudicate-show",
+        help="print the pending Agent adjudication batch (lm.adjudicate_request.v1)")
+    p_adj_show.add_argument("--portable-root", default=None)
+    p_adj_show.add_argument("--batch-id", default=None,
+                            help="only read the batch with this id (mismatch reads as empty)")
+    p_adj_show.add_argument("--offset", type=int, default=0)
+    p_adj_show.add_argument("--limit", type=int, default=25,
+                            help="items per page, 1..50")
+    p_adj_show.add_argument("--json", action="store_true")
+    p_adj_show.set_defaults(func=cmd_adjudicate_show)
+
+    p_adj_submit = sub.add_parser(
+        "adjudicate-submit",
+        help="validate an Agent's decisions and write lm.adjudicate_result.v1")
+    p_adj_submit.add_argument("--portable-root", default=None)
+    p_adj_submit.add_argument("--file", required=True,
+                              help="JSON file holding {\"decisions\": [...]} (or a bare list)")
+    p_adj_submit.add_argument("--batch-id", required=True,
+                              help="the batch id printed by adjudicate-show")
+    p_adj_submit.add_argument("--offline", action="store_true",
+                              help="never contact a registration agency (Class B then blocks)")
+    p_adj_submit.add_argument("--json", action="store_true")
+    p_adj_submit.set_defaults(func=cmd_adjudicate_submit)
 
     p_sources = sub.add_parser("sources", help="manage built-in and custom OA sources")
     sources_sub = p_sources.add_subparsers(dest="sources_command", required=True)

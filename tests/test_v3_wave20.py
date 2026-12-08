@@ -541,13 +541,13 @@ class FolderPickerHelpers(unittest.TestCase):
 class VersionBump(unittest.TestCase):
     """「版本只在一处长大」——断言的是这条不变式，不是某个历史字面值。
 
-    Wave 20 写死了 ``3.4.0``，Wave 22 把号推到 ``3.4.1`` 时这条断言就成了
-    版本库里的绊脚石：它守的其实是"三处一致且仍在 3.4 线上"，而不是"永远
-    停在 3.4.0"。所以这里改成守不变式。
+    Wave 20 写死了 ``3.4.0``，Wave 22 推到 ``3.4.1``、Wave 24 推到 ``3.5.0``
+    之后，这条断言就成了版本库里的绊脚石：它守的其实是"三处一致且仍在 3.5
+    线上"，而不是"永远停在 3.4.0"。所以这里改成守不变式。
     """
 
-    def test_package_version_is_in_the_current_3_4_line(self):
-        self.assertRegex(litman.__version__, r"^3\.4\.\d+$")
+    def test_package_version_is_in_the_current_3_5_line(self):
+        self.assertRegex(litman.__version__, r"^3\.5\.\d+$")
 
     def test_pyproject_matches(self):
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))

@@ -1,4 +1,4 @@
-"""The twelve tools a stdio MCP server exposes for LiteratureManager (Wave 21).
+"""The fourteen tools a stdio MCP server exposes for LiteratureManager.
 
 Two rules shape this file more than any feature:
 
@@ -11,6 +11,12 @@ Two rules shape this file more than any feature:
    desktop app, and ``scihub`` stays ``E_POLICY_LOCKED``. Archiving always runs
    through :func:`litman.archive.archive_verified` via the real import entry
    points, which is the *only* writer of ``SUCCESS``.
+
+The last two tools (``litman_get_adjudication_batch`` /
+``litman_submit_adjudication``) are the V3.5 Wave 24 replacement for the retired
+``DOFE_LLM_CMD`` subprocess: the script writes a batch, the sidebar agent reads
+it here, and every verdict it returns still has to pass the ADR-0002 gates
+server-side — an agent cannot write a DOI into the library by fiat.
 
 A tool is a plain function ``(ctx, params) -> dict``; every failure is a
 :class:`ToolError` carrying a stable code, which the server turns into an MCP
@@ -974,6 +980,54 @@ def zotero_push(ctx: ToolContext, params: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# 13/14. Agent adjudication — the file protocol behind the sidebar skill
+# --------------------------------------------------------------------------- #
+
+
+def _deny_registry_lookup(_doi):
+    """``offline=true`` 的注入点：注册机构一律查不到，Class B 必然被拦下。"""
+    return None
+
+
+def get_adjudication_batch(ctx: ToolContext, params: dict) -> dict:
+    from ..discovery.adjudication import AdjudicationError, read_adjudication_request
+
+    batch_id = _text(params.get("batch_id")) or None
+    offset = _int_param(params, "offset", 0, low=0, high=10_000_000)
+    limit = _int_param(params, "limit", 25, low=1, high=50)
+    try:
+        return read_adjudication_request(ctx.portable_root, batch_id=batch_id,
+                                         offset=offset, limit=limit)
+    except AdjudicationError as exc:
+        raise ToolError(exc.code, exc.detail) from None
+
+
+def submit_adjudication(ctx: ToolContext, params: dict) -> dict:
+    from ..discovery.adjudication import (AdjudicationError,
+                                          validate_and_save_adjudication)
+
+    batch_id = _text(params.get("batch_id"))
+    if not batch_id:
+        raise ToolError("E_BATCH_REQUIRED", "batch_id is required")
+    decisions = params.get("decisions")
+    if decisions in (None, "", [], {}):
+        raise ToolError("E_DECISIONS_REQUIRED", "decisions[] is required")
+    offline = bool(params.get("offline", False))
+    proxy_url = None if offline else getattr(ctx.load_config(), "proxy_url", None)
+    try:
+        result = validate_and_save_adjudication(
+            ctx.portable_root, batch_id, decisions,
+            proxy_url=proxy_url,
+            lookup_fn=_deny_registry_lookup if offline else None)
+    except AdjudicationError as exc:
+        raise ToolError(exc.code, exc.detail) from None
+    # 只回摘要与逐条裁决：整份 result 已经落盘，agent 的重试没必要再搬一遍。
+    return {"ok": True, "batch_id": result["batch_id"],
+            "result_path": result["result_path"], "summary": result["summary"],
+            "decisions": result["decisions"], "wrote_library": False}
+
+
+# --------------------------------------------------------------------------- #
 # registry
 # --------------------------------------------------------------------------- #
 
@@ -1167,6 +1221,53 @@ _TOOLS: tuple[Tool, ...] = (
                          "minItems": 1, "maxItems": MAX_PUSH_WORKS},
         }, ["library_id", "work_ids"]),
         handler=zotero_push,
+        readonly=False,
+    ),
+    Tool(
+        name="litman_get_adjudication_batch",
+        title="Read the pending adjudication batch",
+        description=("只读读取待核实引文批次（lm.adjudicate_request.v1）：每条给出 row_id、"
+                     "mode（decide=从候选择一 / recover=补 DOI）、原引用、脚本解析结果与真实"
+                     "候选白名单 / Read the pending adjudication batch the discovery script "
+                     "wrote. Class A items (mode=decide) list a whitelist of real candidate "
+                     "DOIs you may choose from; Class B items (mode=recover) have none. "
+                     "Read-only."),
+        input_schema=_schema({
+            "batch_id": {"type": "string",
+                         "description": "批次 id；给了就必须匹配，缺省则读最新批次"},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 25},
+        }),
+        handler=get_adjudication_batch,
+        readonly=True,
+    ),
+    Tool(
+        name="litman_submit_adjudication",
+        title="Submit adjudication decisions",
+        description=("提交逐条裁决：{\"row_id\", \"doi\", \"reason\", \"confidence\"}。服务端按 "
+                     "ADR-0002 硬门逐条复核——Class A 的 DOI 必须在候选白名单内，作者不一致时"
+                     "须题名/卷页/年份三项同时成立；Class B 的 DOI 必须由注册机构活着返回记录。"
+                     "结论落盘为 lm.adjudicate_result.json，绝不写库 / Submit one decision per "
+                     "row. Every verdict is re-checked server-side against ADR-0002; blocked "
+                     "rows are reported, never downgraded into an acceptance. Writes only the "
+                     "result file, never the library."),
+        input_schema=_schema({
+            "batch_id": {"type": "string"},
+            "decisions": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "row_id": {"type": "string"},
+                    "doi": {"type": ["string", "null"],
+                            "description": "选不出来就 null，不要猜"},
+                    "reason": {"type": "string"},
+                    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["row_id"],
+            }},
+            "offline": {"type": "boolean", "default": False,
+                        "description": "true = 不联网核验（Class B 会被全部拦下）"},
+        }, ["batch_id", "decisions"]),
+        handler=submit_adjudication,
         readonly=False,
     ),
 )

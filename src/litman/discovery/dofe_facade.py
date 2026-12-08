@@ -88,10 +88,10 @@ def client_for(email: str, delay: float, timeout: float, cache,
 
 def resolve(ref: Reference, client, use_datacite: bool = True,
             candidate_callback=None, use_europepmc: bool = True,
-            use_openalex: bool = True, use_llm: bool = False) -> Result:
+            use_openalex: bool = True) -> Result:
     """Resolve one reference. Pure HTTP + arithmetic: safe on a worker thread."""
     return DOFE_v6.resolve(ref, client, use_datacite,
-                           candidate_callback, use_europepmc, use_openalex, use_llm)
+                           candidate_callback, use_europepmc, use_openalex)
 
 
 __all__ = [

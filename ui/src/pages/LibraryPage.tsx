@@ -7,6 +7,7 @@ import {
   FileSearch,
   FileText,
   FolderOpen,
+  FolderSearch,
   FolderTree,
   Hash,
   ListChecks,
@@ -33,6 +34,7 @@ import type {
   ApplyResultPayload,
   LibraryBrowsePayload,
   LibraryEntry,
+  LibraryRemovePayload,
   LibraryWork,
   LibraryWorkFile,
   LibraryWorksPayload,
@@ -102,6 +104,10 @@ function friendlyError(
   }
   if (code === "E_DB_LOCKED") {
     return t("数据库正被其它任务占用，稍等一下再试");
+  }
+  // V3.4-W20：取消登记在扫描/整理期间会被拒；这不是"库有问题"，是"等一会儿"。
+  if (code === "E_DB_BUSY" || text.includes("a scan or plan is running")) {
+    return t("入库扫描或整理任务正在运行，稍等一下再试");
   }
   return detail || t("操作失败");
 }
@@ -231,6 +237,13 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [regName, setRegName] = useState("");
   const regNameRef = useRef<HTMLInputElement | null>(null);
   const [regPath, setRegPath] = useState("");
+  /* V3.4-W20：原生文件夹选择 + 「取消登记」。三件事都不能靠"看起来像成功"：
+     选择器可能是用户主动取消、也可能是这台机器根本没有 GUI；删除库更是必须
+     先说清楚"只删登记、不删文件"，再让用户按一次确认。 */
+  const [picking, setPicking] = useState(false);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState("");
   const [recursive, setRecursive] = useState(false);
   // V3.1-W12：默认保守——只有"丢失结构"或"元数据冲突"的文件才改名。
   const [strictRename, setStrictRename] = useState(false);
@@ -560,6 +573,80 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
       setBusy(false);
     }
   }, [regName, regPath, loadLibraries, onChanged, onNotice]);
+
+  /**
+   * V3.4-W20：打开系统原生文件夹对话框。
+   *
+   * 服务端把对话框放在工作线程里，这里只等一个结果。三种回答必须分开处理：
+   * 选中（回填路径 + 库名为空时回填文件夹名）、取消（什么都不做，这不是错误）、
+   * 本机没有 GUI（明确告诉用户手动粘贴，而不是抛一句看不懂的异常）。
+   */
+  const pickFolder = useCallback(async () => {
+    if (picking) return;
+    setPicking(true);
+    setError("");
+    try {
+      const payload = await api.pickFolder(regPath.trim() || undefined);
+      if (payload.cancelled || !payload.path) return;
+      setRegPath(payload.path);
+      // 只在用户没写名字时自动填：已经敲进去的库名不能被「选择文件夹」覆盖。
+      setRegName((current) => (current.trim() ? current : payload.suggested_name ?? ""));
+    } catch (caught) {
+      const code = caught instanceof ApiError ? caught.code : "";
+      setError(
+        code === "E_FOLDER_PICKER_UNAVAILABLE"
+          ? t("无法打开系统文件夹选择框（当前环境没有图形界面），请手动粘贴路径")
+          : friendlyError(caught, t),
+      );
+    } finally {
+      setPicking(false);
+    }
+  }, [picking, regPath, t]);
+
+  /** 当前要取消登记的库，以及屏幕上已经算好的计数（弹窗要展示它们）。 */
+  const removeTarget = useMemo(() => {
+    if (!libId) return null;
+    const entry = libraries.find((item) => item.id === libId) ?? null;
+    const counts = data && data.library.id === libId ? data.counts : null;
+    return { entry, counts };
+  }, [libId, libraries, data]);
+
+  /**
+   * V3.4-W20：取消登记（**不是**删除）。
+   *
+   * 只发 `reassign_children: true`：它既是「把落在子库目录下的文件改归子库」的
+   * 指令，也是服务端要求的人工确认信号——非空库没有它会被 409 挡回来。这个接口
+   * 从头到尾没有删除磁盘文件的能力，所以这里也不存在「误删」的分支。
+   */
+  const removeLibraryNow = useCallback(async () => {
+    if (!libId || removing) return;
+    const target = libraries.find((item) => item.id === libId) ?? null;
+    const label = target?.name ?? libId;
+    setRemoving(true);
+    setRemoveError("");
+    try {
+      const payload: LibraryRemovePayload = await api.removeLibrary(libId);
+      setRemoveOpen(false);
+      // 切到列表里剩下的第一个库；一个都不剩就回到空状态。
+      const remaining = libraries.filter((item) => item.id !== libId);
+      await loadLibraries(remaining[0]?.id);
+      onChanged();
+      onNotice(
+        payload.backup_path
+          ? t("已取消登记「{name}」· 已备份数据库 · 硬盘文件未变动", { name: label })
+          : t("已取消登记「{name}」· 硬盘文件未变动", { name: label }),
+      );
+    } catch (caught) {
+      const code = caught instanceof ApiError ? caught.code : "";
+      setRemoveError(
+        code === "E_LIBRARY_NON_EMPTY"
+          ? t("这个库仍有索引文件，已刷新计数，请再确认一次")
+          : friendlyError(caught, t) || t("取消登记失败"),
+      );
+    } finally {
+      setRemoving(false);
+    }
+  }, [libId, removing, libraries, loadLibraries, onChanged, onNotice, t]);
 
   const openFile = useCallback(
     async (relPath: string) => {
@@ -1088,6 +1175,19 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
           >
             <Plus size={13} /> {t("登记库")}
           </button>
+          {/* V3.4-W20：破坏性动作放在最右、单独的危险样式，并带一次二次确认。
+              它只取消登记，硬盘上的 PDF 一个字节都不动。 */}
+          <button
+            className="btn danger"
+            disabled={!libId}
+            title={t("从列表移除这个库的登记；绝不删除硬盘上的 PDF")}
+            onClick={() => {
+              setRemoveError("");
+              setRemoveOpen(true);
+            }}
+          >
+            <Trash2 size={13} /> {t("删除库（取消登记）")}
+          </button>
         </div>
         {zoteroPanel ? (
           <div className="card tight">
@@ -1223,6 +1323,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               spellCheck={false}
               onChange={(event) => setRegPath(event.target.value)}
             />
+            <button
+              className="btn subtle"
+              disabled={picking}
+              title={t("在系统对话框里选择库文件夹，自动填入路径与库名")}
+              onClick={() => void pickFolder()}
+            >
+              <FolderSearch size={13} /> {picking ? t("选择中…") : t("选择文件夹…")}
+            </button>
             <button className="btn primary" disabled={busy} onClick={() => void registerLibrary()}>
               {t("登记")}
             </button>
@@ -1917,6 +2025,97 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               onOpenFile={openFile}
               onOpenDir={openDir}
             />,
+            document.body,
+          )
+        : null}
+
+      {/* V3.4-W20：取消登记的二次确认。与审批面板同理走 portal——`.content` 是
+          查询容器，也是 fixed 子元素的包含块，留在这里会跟着页面滚走。 */}
+      {removeOpen && libId
+        ? createPortal(
+            <div
+              className="modal-back"
+              role="presentation"
+              onClick={() => {
+                if (!removing) setRemoveOpen(false);
+              }}
+            >
+              <div
+                className="modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t("取消登记文献库")}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="modal-head">
+                  <div className="modal-title-row">
+                    <span className="card-title">{t("取消登记文献库")}</span>
+                    <span className="badge warn">{t("不删文件")}</span>
+                  </div>
+                  <div className="modal-summary">
+                    <span className="summary-item summary-grow">
+                      <span className="summary-key">{t("库名")}</span>
+                      <span className="summary-val ellip">
+                        {removeTarget?.entry?.name ?? libId}
+                      </span>
+                    </span>
+                    <span className="summary-item">
+                      <span className="summary-key">{t("已索引文件")}</span>
+                      <span className="summary-val mono">
+                        {removeTarget?.counts?.files ?? "—"}
+                      </span>
+                    </span>
+                    <span className="summary-item">
+                      <span className="summary-key">{t("文献")}</span>
+                      <span className="summary-val mono">
+                        {removeTarget?.counts?.works ?? "—"}
+                      </span>
+                    </span>
+                  </div>
+                  <p
+                    className="hint-inline mono ellip"
+                    title={removeTarget?.entry?.root_path ?? rootPath}
+                  >
+                    {removeTarget?.entry?.root_path ?? rootPath}
+                  </p>
+                </div>
+                <div className="modal-body">
+                  <div className="danger-note">
+                    <strong>{t("仅取消库登记与索引记录")}</strong>
+                    <span>
+                      {t("硬盘上的 PDF 与文件夹一个都不会被删除，也不会被移动或改名。")}
+                    </span>
+                  </div>
+                  <p className="field-hint">
+                    {removeTarget?.counts?.files === 0
+                      ? t("这个库还没有索引文件：取消登记会直接移除登记，不产生数据库备份。")
+                      : t("取消登记前会自动创建一份数据库在线备份；落在子库目录下的文件会改归子库。")}
+                  </p>
+                  {removeError ? <p className="hint-inline err">{removeError}</p> : null}
+                </div>
+                <div className="modal-foot">
+                  <span className="hint-inline">
+                    {t("确认后这个库会从列表消失，但文件仍在原处，可随时重新登记。")}
+                  </span>
+                  <span className="spacer" />
+                  <button
+                    className="btn subtle"
+                    disabled={removing}
+                    onClick={() => setRemoveOpen(false)}
+                  >
+                    {t("取消")}
+                  </button>
+                  <button
+                    className="btn danger"
+                    disabled={removing}
+                    onClick={() => void removeLibraryNow()}
+                  >
+                    <Trash2 size={13} />{" "}
+                    {removing ? t("处理中…") : t("确认取消登记")}
+                  </button>
+                </div>
+              </div>
+            </div>,
             document.body,
           )
         : null}

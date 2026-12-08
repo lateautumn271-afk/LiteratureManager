@@ -958,3 +958,49 @@ export interface ZoteroImportMissingPayload {
   work_ids: number[];
   anchor: string;
 }
+
+/* ------------------------------------------------------------ V3.4-W20 ---- */
+
+/**
+ * `POST /api/system/pick-folder`。
+ *
+ * 三种结果都走 200：`cancelled: true` 是"用户关掉了对话框"，不是失败；
+ * 只有本机根本没有 GUI 选择器时才返回 `E_FOLDER_PICKER_UNAVAILABLE`（501）。
+ */
+export interface FolderPickPayload {
+  ok: boolean;
+  cancelled?: boolean;
+  /** 选中的绝对路径；取消时为空串。 */
+  path?: string;
+  /** 文件夹名，用来回填「库名」——用户仍然可以改。 */
+  suggested_name?: string;
+}
+
+/**
+ * `DELETE /api/libraries/{id}` —— **取消登记**，不是删文件。
+ *
+ * `disk_touched` 永远是 `false`：这个接口只会写数据库，硬盘上的 PDF 一个字节都不动。
+ */
+export interface LibraryRemovePayload {
+  ok: boolean;
+  library_id: string;
+  library?: LibraryEntry;
+  removed_files: number;
+  reassigned_files: number;
+  merged_files?: number;
+  removed_works: number;
+  /** 非空库取消登记前的在线备份；空库为 `""`。 */
+  backup_path: string;
+  disk_touched: boolean;
+}
+
+/** 409 `E_LIBRARY_NON_EMPTY` 的载荷：前端用它把"到底有多少东西"说清楚。 */
+export interface LibraryNonEmptyPayload {
+  ok: false;
+  error: string;
+  detail?: string;
+  library: LibraryEntry;
+  file_count: number;
+  work_count: number;
+  job_count: number;
+}

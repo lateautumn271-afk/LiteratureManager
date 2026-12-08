@@ -214,3 +214,37 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ------------------------------------------------- V3.4-W20 取消登记 (W20) -- */
+
+/* 确认弹窗里那句"不删文件"。左侧竖条 + 底色，滚到哪儿都不可能被忽略。 */
+.danger-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 0 10px;
+  padding: 10px 12px;
+  border-left: 3px solid #c62828;
+  border-radius: var(--lm-radius-sm);
+  background: color-mix(in srgb, #c62828 8%, transparent);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.danger-note strong {
+  font-size: 13px;
+  color: #a3231b;
+}
+
+:root[data-theme="dark"] .danger-note {
+  border-left-color: #ff8a80;
+}
+
+:root[data-theme="dark"] .danger-note strong {
+  color: #ff9d94;
+}
+
+/* .modal-foot 是 flex 行；.spacer 只在 .page-head / .toolbar 下有定义。 */
+.modal-foot .spacer {
+  flex: 1 1 auto;
+}

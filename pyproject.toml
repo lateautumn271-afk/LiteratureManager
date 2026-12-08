@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "literature-manager"
-version = "3.0.0"
-description = "LiteratureManager v3.0：Win11 WebView2 桌面 GUI + CLI 的一体化便携文献管理套件（发现导入 · 下载校验归档 · 文献库浏览 · 内置终端）"
+version = "3.4.0"
+description = "LiteratureManager v3.4：Win11 WebView2 桌面 GUI + CLI 的一体化便携文献管理套件（发现导入 · 下载校验归档 · 文献库浏览 · 内置终端）"
 requires-python = ">=3.11"
 dependencies = []
 

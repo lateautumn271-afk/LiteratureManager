@@ -840,7 +840,7 @@ def _best_parent_library(full_path: Path, others: list) -> dict | None:
 
 
 def remove_library(db, library_id: str, *, reassign_children: bool = False,
-                   backup: bool = True) -> dict:
+                   backup: bool = True, purge_validation_cache: bool = True) -> dict:
     """Deregister a library **without touching a single byte on disk**.
 
     An empty library is removed outright. Otherwise the caller must opt into
@@ -848,6 +848,15 @@ def remove_library(db, library_id: str, *, reassign_children: bool = False,
     re-points every file that lives under an already-registered child library to
     that child (``rel_path`` is recomputed against the child root), and finally
     drops the bookkeeping rows that still referenced the removed registration.
+
+    Wave 20 makes the standalone case first class: a non-empty library with no
+    registered child has *nowhere* to re-point its files, so every one of its
+    ``files`` rows is dropped, every ``work_files`` link goes with it, and each
+    work that is left without a single link is deleted (its
+    ``identity_evidence`` rows go too — explicitly, so the cleanup does not
+    depend on ``PRAGMA foreign_keys`` being on for this connection). No PDF,
+    directory or mtime is read for writing: the whole function only ever issues
+    ``DELETE``/``UPDATE`` against ``litman.sqlite3`` and one online backup copy.
     """
     library = db.get_library(library_id)
     if library is None:
@@ -872,12 +881,14 @@ def remove_library(db, library_id: str, *, reassign_children: bool = False,
     reassigned = 0
     merged = 0
     dropped = 0
+    orphaned_shas: set = set()
+    removed_works: list = []
     with db.tx() as conn:
         library_root = Path(library["root_path"])
         others = [dict(row) for row in conn.execute(
             "SELECT id, root_path FROM libraries WHERE id != ?", (library_id,))]
         rows = conn.execute(
-            "SELECT id, rel_path FROM files WHERE library_id = ? ORDER BY rel_path",
+            "SELECT id, rel_path, sha256 FROM files WHERE library_id = ? ORDER BY rel_path",
             (library_id,)).fetchall()
         touched_works: set = set()
         for row in rows:
@@ -890,6 +901,8 @@ def remove_library(db, library_id: str, *, reassign_children: bool = False,
             if target is None:
                 conn.execute("DELETE FROM work_files WHERE file_id = ?", (file_id,))
                 conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                if row["sha256"]:
+                    orphaned_shas.add(str(row["sha256"]))
                 dropped += 1
                 continue
             new_rel = _rel_posix(full, Path(target["root_path"]))
@@ -906,6 +919,8 @@ def remove_library(db, library_id: str, *, reassign_children: bool = False,
                         (link["work_id"], existing["id"], target["id"]))
                 conn.execute("DELETE FROM work_files WHERE file_id = ?", (file_id,))
                 conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                if row["sha256"]:
+                    orphaned_shas.add(str(row["sha256"]))
                 merged += 1
                 continue
             conn.execute("UPDATE files SET library_id = ?, rel_path = ? WHERE id = ?",
@@ -927,11 +942,29 @@ def remove_library(db, library_id: str, *, reassign_children: bool = False,
             ).fetchone()["n"]
             if not remaining:
                 conn.execute("DELETE FROM works WHERE id = ?", (work_id,))
+                removed_works.append(int(work_id))
                 orphans += 1
+        # ``identity_evidence.work_id`` is declared ON DELETE CASCADE, but the
+        # cascade is only as reliable as this connection's ``PRAGMA foreign_keys``
+        # — and an orphaned evidence row is a permanent lie about a work that no
+        # longer exists. Deleting them by id is two extra statements, so: do it.
+        for work_id in removed_works:
+            conn.execute("DELETE FROM identity_evidence WHERE work_id = ?", (work_id,))
+        # The probe cache is keyed by sha256 and shared by every library. A row is
+        # only garbage once *no* surviving file still carries that digest, which
+        # is exactly what the NOT EXISTS guard asks — so a duplicate that was
+        # merged into a child keeps its cache entry.
+        if purge_validation_cache and orphaned_shas:
+            for sha in sorted(orphaned_shas):
+                conn.execute(
+                    "DELETE FROM validation_cache WHERE sha256 = ?"
+                    " AND NOT EXISTS (SELECT 1 FROM files WHERE sha256 = ?)",
+                    (sha, sha))
         conn.execute("DELETE FROM libraries WHERE id = ?", (library_id,))
 
     return {"ok": True, "removed": library_id, "files_reassigned": reassigned,
             "files_merged": merged, "files_dropped": dropped,
+            "files_removed": dropped + merged,
             "works_removed": orphans, "backup": backup_info, "files_touched": 0}
 
 

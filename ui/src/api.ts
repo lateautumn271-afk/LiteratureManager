@@ -1,6 +1,8 @@
 import type {
   DiscoveryCandidatesPayload,
+  FolderPickPayload,
   ImportCandidatesPayload,
+  LibraryRemovePayload,
   ZoteroCollectionsPayload,
   ZoteroExportPayload,
   ZoteroImportMissingPayload,
@@ -62,7 +64,8 @@ export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
-  remove: <T>(path: string) => request<T>("DELETE", path),
+  /** DELETE 也可以带 body（部分客户端/REST 约定需要）；不带时行为不变。 */
+  remove: <T>(path: string, body?: unknown) => request<T>("DELETE", path, body),
   /** multipart upload: the browser sets Content-Type (with its boundary) itself. */
   upload: async <T>(path: string, form: FormData): Promise<T> => {
     const response = await fetch(path, {
@@ -146,6 +149,27 @@ export const api = {
     item_keys?: string[];
     collection_key?: string;
   }) => request<ZoteroImportMissingPayload>("POST", "/api/zotero/import-missing", body),
+  /* -------------------------------------------------------- V3.4-W20 ---- */
+  /**
+   * 打开系统原生文件夹选择框。
+   *
+   * 对话框是模态的、可能开很久，所以后端把它丢到工作线程；这里只需要等。
+   * `initial_dir` 只是"从哪儿开始"，不存在时后端会忽略它。
+   */
+  pickFolder: (initialDir?: string) =>
+    request<FolderPickPayload>("POST", "/api/system/pick-folder",
+      initialDir ? { initial_dir: initialDir } : {}),
+  /**
+   * 取消登记一个库：只删数据库里的登记与索引，**绝不删硬盘上的 PDF**。
+   *
+   * `reassign_children: true` 同时是两件事——把落在子库目录下的文件改归子库，
+   * 以及服务端要求的"人工已确认"信号。不传 `force`：这个按钮不打算跳过任何
+   * 安全闸门，只想把该说的话说清楚。
+   */
+  removeLibrary: (libraryId: string, body?: { force?: boolean; reassign_children?: boolean }) =>
+    request<LibraryRemovePayload>(
+      "DELETE", `/api/libraries/${encodeURIComponent(libraryId)}`,
+      { reassign_children: true, ...(body ?? {}) }),
   /** One-click import: metadata + a `CANDIDATE_IMPORT` job, no downloads. */
   importCandidates: (body: {
     library_id: string;

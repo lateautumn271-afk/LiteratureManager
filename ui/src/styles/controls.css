@@ -140,3 +140,27 @@
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 10px;
 }
+
+/* ------------------------------------------------- V3.4-W20 危险按钮 (W20) -- */
+
+/* 「删除库（取消登记）」是破坏性的**观感**、非破坏性的**行为**：它只摘掉登记与
+   索引行，硬盘一个字节都不动。所以它需要一眼可辨的红边，但不该用填充红——那在
+   深色主题下看起来像"立即删除"。 */
+.btn.danger {
+  border-color: color-mix(in srgb, #c62828 52%, transparent);
+  color: #a3231b;
+}
+
+.btn.danger:hover {
+  background: color-mix(in srgb, #c62828 10%, var(--lm-bg-card));
+  border-color: color-mix(in srgb, #c62828 70%, transparent);
+}
+
+:root[data-theme="dark"] .btn.danger {
+  border-color: color-mix(in srgb, #ff8a80 44%, transparent);
+  color: #ff9d94;
+}
+
+:root[data-theme="dark"] .btn.danger:hover {
+  background: color-mix(in srgb, #ff8a80 14%, var(--lm-bg-card));
+}

@@ -36,6 +36,7 @@ from litman.portable import (
 )
 from . import db_access
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
+from .folder_picker import FolderPickerUnavailable, default_folder_picker, suggested_library_name
 from .grobid_manager import GrobidManager, GrobidStartError
 from .library_api import add_routes as add_library_routes
 from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
@@ -99,6 +100,9 @@ GROBID_STARTER = web.AppKey("grobid_starter", object)
 #: Set in ``create_app``; one place that pushes a freshly saved config into the
 #: live managers, so the agent API cannot forget the terminal or the pipeline.
 SYNC_CONFIG = web.AppKey("sync_config", object)
+#: Wave 20: ``Callable[[str | None], str | None]`` — the native folder chooser.
+#: Injected here so a test never opens a real dialog (and never blocks on one).
+FOLDER_PICKER = web.AppKey("folder_picker", object)
 
 #: 帮助页展示的教程锚点。自检结果里的 ``anchor`` 一律取自这张表，前端只需滚动。
 GROBID_ANCHOR = "grobid-setup"
@@ -273,6 +277,7 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                which_fn=None,
                grobid_starter=None,
                zotero_service=None,
+               folder_picker=None,
                prefers_dark: bool | None = None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
@@ -289,6 +294,11 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     codebuddy binary on PATH" without touching the network or the real PATH.
     ``grobid_starter`` does the same for ``POST /api/grobid/start``: tests get a
     fake process object instead of a real JVM.
+
+    ``folder_picker`` is a ``Callable[[str | None], str | None]`` — Wave 20's
+    native folder chooser. Left at ``None`` the platform default is used, which
+    is a *real* dialog on Windows; every unit test injects a fake so the suite
+    stays offline and never waits on a human.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -310,6 +320,7 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[WHICH_FN] = which_fn or shutil.which
     app[GROBID_STARTER] = grobid_starter
     app[GROBID_MANAGER] = GrobidManager(root, starter=grobid_starter)
+    app[FOLDER_PICKER] = folder_picker or default_folder_picker
 
     # V3.3 Wave 17: Zotero is a *neighbour*, so it is constructed lazily and its
     # real implementation is created here — an injected one (tests) wins.
@@ -354,6 +365,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     # 可能几百毫秒），所以handler 内部一律 to_thread。
     r.add_get("/api/grobid/status", _grobid_status)
     r.add_post("/api/grobid/start", _grobid_start)
+    # V3.4 Wave 20: the native folder chooser behind 「选择文件夹…」. Declared with
+    # the other system routes so it can never be shadowed by a catch-all.
+    r.add_post("/api/system/pick-folder", _system_pick_folder)
     # Stage-1/2 (discover + live pipeline) and Stage-3 (browser bridge) routes.
     add_pipeline_routes(app, pipeline, guard)
     add_stage3_routes(app, bridge)
@@ -775,6 +789,36 @@ async def _grobid_start(request: web.Request) -> web.Response:
     return _json(payload)
 
 
+async def _system_pick_folder(request: web.Request) -> web.Response:
+    """``POST /api/system/pick-folder`` — the native chooser, off the event loop.
+
+    The dialog is modal and a human may stare at it for minutes, so the handler
+    never awaits it: the injected callable is handed to a worker thread. A closed
+    dialog is a *successful* answer (``cancelled: true``); an environment with no
+    GUI chooser at all is not, and says so with a stable code the UI can explain
+    rather than dumping a Tcl traceback into a toast.
+    """
+    payload = await _read_json(request)
+    initial = str(payload.get("initial_dir") or "").strip() or None
+    picker = request.app.get(FOLDER_PICKER)
+    if not callable(picker):
+        return _json({"ok": False, "error": "E_FOLDER_PICKER_UNAVAILABLE",
+                      "detail": "no native folder chooser is wired into this process"}, 501)
+    try:
+        picked = await asyncio.to_thread(picker, initial)
+    except FolderPickerUnavailable as exc:
+        return _json({"ok": False, "error": "E_FOLDER_PICKER_UNAVAILABLE",
+                      "detail": str(exc)[:400]}, 501)
+    except Exception as exc:  # noqa: BLE001 - a broken picker is a 500, not a crash
+        return _json({"ok": False, "error": "E_FOLDER_PICKER_FAILED",
+                      "detail": type(exc).__name__}, 500)
+    text = str(picked or "").strip()
+    if not text:
+        return _json({"ok": True, "cancelled": True, "path": ""})
+    return _json({"ok": True, "cancelled": False, "path": text,
+                  "suggested_name": suggested_library_name(text)})
+
+
 def _agents_view(config: PortableConfig, request: web.Request) -> dict:
     return {
         "ok": True,
@@ -1048,6 +1092,7 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                        pipeline_manager: PipelineManager | None = None,
                        stage3_bridge: Stage3Bridge | None = None,
                        opener=None, env_refresher=None,
+                       folder_picker=None,
                        prefers_dark: bool | None = None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
@@ -1055,6 +1100,7 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                      terminal_manager=terminal_manager,
                      pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge,
                      opener=opener, env_refresher=env_refresher,
+                     folder_picker=folder_picker,
                      prefers_dark=prefers_dark)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()

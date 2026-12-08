@@ -24,6 +24,7 @@ from pathlib import Path
 
 from litman.portable import default_portable_root, init_portable_root
 from litman.server.app import start_server
+from litman.server.folder_picker import FolderPickerSlot, webview_folder_picker
 
 TITLE = "LiteratureManager"
 WINDOW_WIDTH = 1280
@@ -47,10 +48,14 @@ def default_web_dir() -> Path:
 class ServerThread(threading.Thread):
     """Runs the aiohttp app on its own loop, for the life of the window."""
 
-    def __init__(self, portable_root: Path | str, web_dir: Path | str | None) -> None:
+    def __init__(self, portable_root: Path | str, web_dir: Path | str | None,
+                 folder_picker=None) -> None:
         super().__init__(name="litman-server", daemon=True)
         self.portable_root = str(portable_root)
         self.web_dir = str(web_dir) if web_dir else None
+        # The window does not exist yet (the port has to be bound first so the
+        # URL is known), so this is the mutable slot the window will upgrade.
+        self.folder_picker = folder_picker
         self.handle = None
         self.error: BaseException | None = None
         self._ready = threading.Event()
@@ -63,7 +68,8 @@ class ServerThread(threading.Thread):
         asyncio.set_event_loop(self._loop)
         try:
             self.handle = self._loop.run_until_complete(
-                start_server(self.portable_root, self.web_dir))
+                start_server(self.portable_root, self.web_dir,
+                             folder_picker=self.folder_picker))
         except BaseException as exc:  # noqa: BLE001 - reported to the caller
             self.error = exc
             self._ready.set()
@@ -209,7 +215,7 @@ def _theme_watch(handle, hwnd: int, stop: threading.Event) -> None:
         stop.wait(1.5)
 
 
-def _run_webview(handle, portable_root: Path | str) -> int:  # pragma: no cover - GUI
+def _run_webview(handle, portable_root: Path | str, picker=None) -> int:  # pragma: no cover - GUI
     import webview
 
     from litman.gui import dwm
@@ -218,6 +224,17 @@ def _run_webview(handle, portable_root: Path | str) -> int:  # pragma: no cover 
     window = webview.create_window(
         TITLE, handle.url, width=WINDOW_WIDTH, height=WINDOW_HEIGHT,
         min_size=MIN_SIZE, background_color=bg_hex, text_select=True)
+    # V3.4-W20: upgrade 「选择文件夹…」 from the platform fallback to the
+    # window-owned dialog. It is attached to *this* window, so the chooser is
+    # modal to the app and can never appear behind it. Attached before
+    # ``webview.start`` so the very first click after the page loads is already
+    # served by the native, foreground dialog.
+    attach = getattr(picker, "attach", None)
+    if callable(attach):
+        try:
+            attach(webview_folder_picker(window))
+        except Exception as exc:  # noqa: BLE001 - a missing dialog must not block the UI
+            print("warn: 原生文件夹选择不可用（%s），改用系统回退。" % type(exc).__name__)
     stop = threading.Event()
 
     def _on_start(win) -> None:
@@ -250,7 +267,8 @@ def run(portable_root: Path | str | None = None, *, browser: bool = False,
     if not (resolved_web / "index.html").is_file():
         print("warn: %s 还没有构建产物，界面会显示构建提示。" % resolved_web)
 
-    server = ServerThread(root, resolved_web)
+    picker = FolderPickerSlot()
+    server = ServerThread(root, resolved_web, folder_picker=picker)
     server.start()
     if not server.wait_ready():
         print("error: 本地服务启动失败：%s" % (server.error,))
@@ -261,7 +279,7 @@ def run(portable_root: Path | str | None = None, *, browser: bool = False,
             print("LiteratureManager: %s" % handle.url)
             return open_browser_window(handle.url)
         try:
-            return _run_webview(handle, root)
+            return _run_webview(handle, root, picker)
         except Exception as exc:  # noqa: BLE001 - WebView2 missing, etc.
             print("warn: WebView2 窗口不可用（%s），改用浏览器窗口。" % type(exc).__name__)
             return open_browser_window(handle.url)

@@ -9,7 +9,8 @@ module; nothing here does work of its own:
   three slices quote (page size, probe budget, missing-``stat`` budget).
 * :mod:`~litman.server.library_browse_api` — registration, ``/works`` search
   (FTS5 with a LIKE fallback), single-level ``/browse``, ``/open-file``,
-  ``/open-dir`` and the bounded ``/unindexed-probe``.
+  ``/open-dir``, the bounded ``/unindexed-probe`` and the Wave-20
+  ``DELETE /api/libraries/{id}`` deregistration.
 * :mod:`~litman.server.library_plan_api` — ``/plan``, ``/apply`` and their
   ``/start`` twins, i.e. everything that writes an ADR-0003 approval.
 * :mod:`~litman.server.library_adopt_api` — :class:`AdoptManager` and the three
@@ -74,11 +75,14 @@ from .library_browse_api import (
     _count_works,
     _create_library,
     _create_library_payload,
+    _delete_library,
+    _delete_library_payload,
     _entry_present,
     _external_ids,
     _fts_query,
     _fts_ready,
     _has_cjk,
+    _library_counts,
     _library_id_from,
     _library_works,
     _like_pattern,
@@ -94,6 +98,7 @@ from .library_browse_api import (
     _rows_to_entries,
     _search_clause,
     _trigram_eligible,
+    _truthy,
     _unindexed_probe,
     _work_rows,
     _works_payload,
@@ -190,6 +195,7 @@ __all__ = [
     "_open_file_payload", "_open_file", "_resolve_relative_dir", "_HINT_CHUNK",
     "_browse_hints", "_absorb_hints", "_browse_payload", "_browse",
     "_open_dir_payload", "_open_dir", "_probe_payload", "_unindexed_probe",
+    "_delete_library", "_delete_library_payload", "_truthy", "_library_counts",
     # plan slice
     "_plan_with", "_plan_payload", "_plan_task", "_apply_with", "_apply_payload",
     "_apply_task", "_read_plan_request", "_task_conflict", "_plan", "_plan_start",

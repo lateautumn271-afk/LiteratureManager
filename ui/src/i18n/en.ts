@@ -945,4 +945,38 @@ export const EN: Record<string, string> = {
     "Reverse scan: Zotero items that exist in the library but have no local PDF can be pushed into the download queue from Discover → Zotero missing-PDF. The CLI equivalent is litman zotero-missing. It writes metadata and one QUEUED job only — never a SUCCESS, never a file move.",
   "只读体检不改 prefs.js：本系统对 Zotero 的任何结论——探测、断链、附件根目录对齐——都只输出建议，改设置这件事永远由你在 Zotero 里完成。":
     "Every verdict about Zotero — detection, broken links, attachment-base alignment — is advisory and never touches prefs.js; changing a setting is always something you do inside Zotero.",
+  /* ---------------------------------------------------------- V3.4-W20 ---- */
+  "选择文件夹…": "Choose folder…",
+  "选择中…": "Choosing…",
+  "在系统对话框里选择库文件夹，自动填入路径与库名":
+    "Pick the library folder in the system dialog; the path and name are filled in for you",
+  "删除库（取消登记）": "Remove library (deregister)",
+  "从列表移除这个库的登记；绝不删除硬盘上的 PDF":
+    "Drop this library's registration from the list; never deletes a PDF on disk",
+  "无法打开系统文件夹选择框（当前环境没有图形界面），请手动粘贴路径":
+    "Cannot open the system folder dialog (no graphical desktop in this environment); paste the path manually",
+  "取消登记文献库": "Deregister library",
+  "不删文件": "No file is deleted",
+  "库名": "Library name",
+  "已索引文件": "Indexed files",
+  "仅取消库登记与索引记录": "Registration and index rows only",
+  "硬盘上的 PDF 与文件夹一个都不会被删除，也不会被移动或改名。":
+    "Not a single PDF or folder on disk is deleted, moved or renamed.",
+  "这个库还没有索引文件：取消登记会直接移除登记，不产生数据库备份。":
+    "This library has no indexed file yet: deregistering removes the registration only and takes no backup.",
+  "取消登记前会自动创建一份数据库在线备份；落在子库目录下的文件会改归子库。":
+    "An online database backup is taken first; any file that lives under a registered child library is re-pointed to that child.",
+  "确认后这个库会从列表消失，但文件仍在原处，可随时重新登记。":
+    "After confirming, the library disappears from this list while its files stay exactly where they are — you can register it again at any time.",
+  "处理中…": "Working…",
+  "确认取消登记": "Confirm deregistration",
+  "已取消登记「{name}」· 已备份数据库 · 硬盘文件未变动":
+    "Deregistered “{name}” · database backed up · no file on disk was touched",
+  "已取消登记「{name}」· 硬盘文件未变动":
+    "Deregistered “{name}” · no file on disk was touched",
+  "这个库仍有索引文件，已刷新计数，请再确认一次":
+    "This library still has indexed files; the counts are refreshed, please confirm again",
+  "取消登记失败": "Deregistration failed",
+  "入库扫描或整理任务正在运行，稍等一下再试":
+    "A scan or organise task is running; try again in a moment",
 };

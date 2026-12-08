@@ -857,6 +857,110 @@ async def _unindexed_probe(request: web.Request) -> web.Response:
     return _json(body, status)
 
 
+def _truthy(value) -> bool:
+    """Query/JSON flag parsing: only an explicit yes is a yes."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().casefold() in ("1", "true", "yes", "on")
+
+
+def _library_counts(database, library_id: str) -> dict:
+    """What the confirmation dialog needs: files, distinct works, queued jobs."""
+    row = database._conn.execute(
+        "SELECT COUNT(*) AS n FROM files WHERE library_id = ?", (library_id,)).fetchone()
+    file_count = int(row["n"] or 0) if row is not None else 0
+    row = database._conn.execute(
+        "SELECT COUNT(DISTINCT work_id) AS n FROM work_files WHERE library_id = ?",
+        (library_id,)).fetchone()
+    work_count = int(row["n"] or 0) if row is not None else 0
+    row = database._conn.execute(
+        "SELECT COUNT(*) AS n FROM jobs WHERE library_id = ?", (library_id,)).fetchone()
+    job_count = int(row["n"] or 0) if row is not None else 0
+    return {"file_count": file_count, "work_count": work_count, "job_count": job_count}
+
+
+def _delete_library_payload(root_key: Path, library_id: str, *, force: bool,
+                            reassign_children: bool) -> tuple:
+    """Sync body of :func:`_delete_library` — runs on a worker thread.
+
+    **Deregistration, never deletion.** The only thing this can destroy is the
+    library's *registration* plus the index rows that pointed into it; every PDF,
+    every folder and every mtime on disk stays exactly where it is. A non-empty
+    library is refused until the caller confirms, because "remove this library"
+    and "throw away 6,000 index rows" must never be the same click.
+    """
+    from ..adoption.adopt import remove_library
+
+    if db_access.maintenance_busy() or db_access.adopt_busy() or db_access.stage2_busy():
+        return 409, {"ok": False, "error": "E_DB_BUSY",
+                     "detail": "a scan or plan is running; retry when it finishes",
+                     "busy": True}
+    confirmed = bool(force or reassign_children)
+    try:
+        with db_access.short_db(root_key) as database:
+            library = database.get_library(library_id)
+            if library is None:
+                return 404, {"ok": False, "error": "E_LIBRARY_MISSING",
+                             "detail": library_id}
+            counts = _library_counts(database, library_id)
+            if (counts["file_count"] or counts["job_count"]) and not confirmed:
+                return 409, {
+                    "ok": False,
+                    "error": "E_LIBRARY_NON_EMPTY",
+                    "detail": "library %s still owns %d files and %d works; pass "
+                              "force=true (or reassign_children=true) to deregister it"
+                              % (library_id, counts["file_count"], counts["work_count"]),
+                    "library": library,
+                    **counts,
+                }
+            # ``reassign_children=True`` is what makes this safe *and* lossless:
+            # it takes the online backup first, hands every file that lives under
+            # a still-registered child library to that child, and only then drops
+            # the rows nobody else claims.
+            result = remove_library(database, library_id, reassign_children=True,
+                                    backup=True)
+    except DatabaseError as exc:
+        if exc.code == "E_LIBRARY_MISSING":
+            return 404, {"ok": False, "error": exc.code, "detail": exc.detail}
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+
+    backup = result.get("backup") or {}
+    return 200, {
+        "ok": True,
+        "library_id": library_id,
+        "library": {"id": library["id"], "name": library["name"],
+                    "root_path": library["root_path"]},
+        "removed_files": int(result.get("files_removed") or 0),
+        "reassigned_files": int(result.get("files_reassigned") or 0),
+        "merged_files": int(result.get("files_merged") or 0),
+        "removed_works": int(result.get("works_removed") or 0),
+        "backup_path": str(backup.get("path") or ""),
+        # The contract, spelled out in the payload so the UI can print it without
+        # trusting its own copy of the sentence.
+        "disk_touched": False,
+    }
+
+
+async def _delete_library(request: web.Request) -> web.Response:
+    """``DELETE /api/libraries/{lib_id}`` — unregister, never unlink.
+
+    Flags arrive either as query parameters or in a JSON body (``force`` /
+    ``reassign_children``), because a fetch with a body on DELETE is legal but
+    some clients still refuse to send one.
+    """
+    payload = await _read_json(request)
+    try:
+        status, body = await asyncio.to_thread(
+            _delete_library_payload, request.app[ROOT], request.match_info["lib_id"],
+            force=_truthy(payload.get("force", request.query.get("force"))),
+            reassign_children=_truthy(payload.get(
+                "reassign_children", request.query.get("reassign_children"))))
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    return _json(body, status)
+
+
 def add_routes(app: web.Application) -> None:
     """Mount the read side; called once by :func:`library_api.add_routes`.
 
@@ -872,3 +976,7 @@ def add_routes(app: web.Application) -> None:
     router.add_get("/api/libraries/{lib_id}/browse", _browse)
     router.add_post("/api/libraries/{lib_id}/open-file", _open_file)
     router.add_post("/api/libraries/{lib_id}/open-dir", _open_dir)
+    # V3.4 Wave 20: deregistration. Declared last, and it can never swallow the
+    # literal three-segment paths above — ``DELETE /api/libraries/adopt/status``
+    # has one more segment than this pattern.
+    router.add_delete("/api/libraries/{lib_id}", _delete_library)

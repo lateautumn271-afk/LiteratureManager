@@ -118,6 +118,8 @@ class LibraryApiSplitTests(unittest.TestCase):
                  for route in app.router.routes() if route.method != "HEAD"}
         self.assertEqual(table, {
             ("POST", "/api/libraries"),
+            # V3.4-W20：取消登记。只删登记与索引，绝不删硬盘文件。
+            ("DELETE", "/api/libraries/{lib_id}"),
             ("GET", "/api/libraries/adopt/status"),
             ("POST", "/api/libraries/adopt/cancel"),
             ("POST", "/api/libraries/plans/open"),

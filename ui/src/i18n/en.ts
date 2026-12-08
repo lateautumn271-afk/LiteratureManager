@@ -674,6 +674,8 @@ export const EN: Record<string, string> = {
   "启动入库失败": "Could not start the scan",
   "没有正在运行的入库任务": "No adoption job is running",
   "中止失败": "Could not stop the job",
+  "正在中止：等待当前网络请求/批次安全落盘后停止（已等待 {secs}s，已入库条目不会丢失）":
+    "Stopping: waiting for the request in flight and the current batch to be written safely (waited {secs}s; entries already indexed are kept)",
   "已有的 PDF 文件夹怎么一键入库？": "How do I index an existing PDF folder?",
   "「文献库」里选中库后点「扫描入库」：只读扫描、原地登记，不移动也不改名。可以顺带补齐 DOI 书目或高置信反查缺失 DOI，完成后给出体检报告（含损坏、单页、扫描件与重复分组）。整个过程有统一进度条（已用时间 / 预计剩余 / 当前文件），随时可以中止。":
     "Select the library under Libraries and click Scan into library: it reads the files in place and registers them without moving or renaming anything. You can also fill in the DOI bibliography or run a high-confidence lookup for missing DOIs; a health report (corrupt, single-page, scans, duplicate groups) is written at the end. The whole run has one progress bar (elapsed, ETA, current file) and can be stopped at any time.",

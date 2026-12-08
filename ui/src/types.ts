@@ -518,7 +518,22 @@ export interface AdoptStatus {
   /* V3.3-W19：OpenAlex 429 熔断后由 Crossref / Europe PMC / DataCite 接力。 */
   openalex_quota_exhausted?: boolean;
   sources_used?: Record<string, number>;
+  /* V3.4.1：中止是一个"窗口"，不是一个瞬间。
+   * `cancelling` 只在 `running && cancel_requested_at` 时为真——它是"请求已受理、
+   * 线程仍在收尾"；`cancelled` 在按下按钮的那一刻就为真（乐观状态需要它），所以
+   * 它**不能**同时表示"已经停下"。`cancel_elapsed_ms` 是这段收尾等待的毫秒数，
+   * 没在取消中时为 `null`。 */
+  cancelling?: boolean;
+  cancel_elapsed_ms?: number | null;
 }
+
+/**
+ * `POST /api/libraries/adopt/cancel` 与 `GET /api/libraries/adopt/status` 的载荷。
+ *
+ * 与 {@link AdoptStatus} 是同一个形状：别名存在的意义只是让调用处读起来像
+ * "一份 status 载荷"，而不是另一个需要同步维护的接口。
+ */
+export type AdoptStatusPayload = AdoptStatus;
 
 export interface JobEntry {
   id: number;

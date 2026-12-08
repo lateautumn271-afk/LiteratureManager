@@ -28,6 +28,15 @@ whole module is testable offline; the default client is ``urllib`` with a polite
 delay and never logs a key or an e-mail. **The OpenAlex key is attached to the
 OpenAlex host only** — leaking a credential to Crossref is worse than a missing
 field, so every relay URL is built with ``openalex=False``.
+
+Wave 22 (V3.4.1) makes cancellation *instant*, which is a latency contract rather
+than a flag: every polite pause goes through :func:`_wait_delay`, which waits on
+the cancel event instead of sleeping, and the flag is re-read **before every
+attempt, every fallback source and every single-DOI request**. Before this, 中止
+could take a minute to take effect — one in-flight HTTP call at 20 s, then a
+backoff nobody could interrupt, then a full Crossref → Europe PMC → DataCite
+relay the user had already cancelled. Nothing here is written for a cancelled
+batch or row: a half-asked lookup is not a verdict, and ``not_found`` would stick.
 """
 
 from __future__ import annotations
@@ -161,9 +170,17 @@ def _quota_hint(payload) -> bool:
 
 @dataclass
 class UrllibJsonClient:
-    """Minimal JSON GET client: loopback-free, key-free in logs, proxy-aware."""
+    """Minimal JSON GET client: loopback-free, key-free in logs, proxy-aware.
 
-    timeout: float = 20.0
+    V3.4.1 lowers the socket timeout from 20s to 10s. Twenty seconds was chosen
+    when a hung relay was indistinguishable from a slow one; in practice a dead
+    connection then cost *three* 20-second attempts before the batch gave up,
+    which is a full minute in which the 中止 button looked broken. Ten seconds
+    still clears every real OpenAlex/Crossref answer — and it caps how long a
+    cancellation has to wait for the request already in flight.
+    """
+
+    timeout: float = 10.0
     proxy_url: str | None = None
     user_agent: str = USER_AGENT
 
@@ -334,19 +351,61 @@ def _filter_safe(doi: str) -> bool:
 TRANSIENT_STATUSES = frozenset({0, 429, 500, 502, 503, 504})
 
 
+def _cancelled(cancel_event) -> bool:
+    """``True`` when the caller asked us to stop; ``None`` means "never".
+
+    Kept as a function instead of inlining ``cancel_event is not None and
+    cancel_event.is_set()`` a dozen times: every one of those twelve call sites
+    is a place where forgetting the ``is not None`` would crash the scan on the
+    CLI path, which never passes an event at all.
+    """
+    return bool(cancel_event is not None and cancel_event.is_set())
+
+
+def _wait_delay(seconds: float, cancel_event=None) -> bool:
+    """Polite pause that a cancellation can cut short.
+
+    ``time.sleep`` is not interruptible: a stop request that lands one
+    millisecond into a two-second backoff still waits the full two seconds, and
+    the UI has no way to tell "finishing the current request" from "frozen".
+    Waiting on the event itself means the thread wakes the instant the user
+    presses 中止 (and the caller can then stop *before* spending the next
+    request).
+
+    Returns ``True`` when the wait ran to completion, ``False`` when it was cut
+    short — i.e. the caller is now cancelled and must not continue.
+    """
+    if not seconds or seconds <= 0:
+        return not _cancelled(cancel_event)
+    if cancel_event is None:
+        time.sleep(seconds)
+        return True
+    # ``Event.wait`` returns ``True`` only when the flag was set during the wait.
+    return not cancel_event.wait(seconds)
+
+
 def _get_with_retry(client, url: str, *, attempts: int = 3,
-                    polite_delay: float = 0.2) -> tuple:
-    """Two retries with linear backoff; ``polite_delay=0`` stays instant for tests."""
+                    polite_delay: float = 0.2,
+                    cancel_event=None) -> tuple:
+    """Two retries with linear backoff; ``polite_delay=0`` stays instant for tests.
+
+    V3.4.1: the wait is *interruptible* and cancellation is checked **before
+    every attempt**, so a stop request costs zero extra requests. The old code
+    slept out its backoff with ``time.sleep`` and only noticed the cancel flag
+    after the sleep — up to a full extra second plus one more doomed GET.
+    """
     status, payload = 0, {}
     for attempt in range(max(1, attempts)):
+        if _cancelled(cancel_event):
+            return 0, {}
         try:
             status, payload = client.get(url)
         except Exception:  # noqa: BLE001 - a broken transport is a transient failure
             status, payload = 0, {}
         if status not in TRANSIENT_STATUSES or attempt >= attempts - 1:
             break
-        if polite_delay:
-            time.sleep(polite_delay * (attempt + 1))
+        if polite_delay and not _wait_delay(polite_delay * (attempt + 1), cancel_event):
+            return 0, {}
     return status, payload
 
 
@@ -362,7 +421,7 @@ def _raw_get(client, url: str) -> tuple:
 
 
 def _openalex_get(client, url: str, *, quota: "QuotaState | None",
-                  polite_delay: float = 0.2) -> tuple:
+                  polite_delay: float = 0.2, cancel_event=None) -> tuple:
     """One OpenAlex GET that trips the breaker the moment the allowance is gone.
 
     * ``429`` **with** a daily/credit/rate-limit notice in the body is conclusive
@@ -373,9 +432,15 @@ def _openalex_get(client, url: str, *, quota: "QuotaState | None",
     * ``402``/``403`` (paid/credit wall) trip immediately.
     * ``500/502/503/504/0`` keep the normal short retry and never trip — a flaky
       gateway is not a quota.
+
+    V3.4.1: ``cancel_event`` is honoured before every attempt and the backoff is
+    an interruptible :func:`_wait_delay`, so a cancelled run issues no retry at
+    all and returns ``(0, {})`` instead of inventing a quota verdict.
     """
     attempts = 0
     while True:
+        if _cancelled(cancel_event):
+            return 0, {}
         attempts += 1
         status, payload = _raw_get(client, url)
         if quota is not None:
@@ -385,8 +450,8 @@ def _openalex_get(client, url: str, *, quota: "QuotaState | None",
                 if quota is not None:
                     quota.trip("http_429")
                 return status, payload
-            if polite_delay:
-                time.sleep(polite_delay * attempts)
+            if polite_delay and not _wait_delay(polite_delay * attempts, cancel_event):
+                return 0, {}
             continue
         if status in PAYWALL_STATUSES:
             if quota is not None:
@@ -398,8 +463,8 @@ def _openalex_get(client, url: str, *, quota: "QuotaState | None",
             if quota is not None and _quota_hint(payload):
                 quota.trip("quota_hint_%d" % status)
             return status, payload
-        if polite_delay:
-            time.sleep(polite_delay * attempts)
+        if polite_delay and not _wait_delay(polite_delay * attempts, cancel_event):
+            return 0, {}
 
 
 def _openalex_record(key: str, item: dict) -> dict:
@@ -598,21 +663,27 @@ def _europepmc_payload_items(payload) -> list:
 
 
 def _relay_batch(client, dois: list[str], records: dict, quota: QuotaState, *,
-                 polite_delay: float = 0.2) -> bool:
+                 polite_delay: float = 0.2, cancel_event=None) -> bool:
     """Ask Crossref → Europe PMC → DataCite for whatever OpenAlex did not answer.
 
     Returns ``True`` when at least one relay gave a real ``200`` for this batch —
     that is what turns "unknown" into "answered, therefore ``not_found``".
     Sources are asked in order and each keeps only the DOIs still missing, so a
     batch costs at most three requests plus one DataCite call per last-resort DOI.
+
+    V3.4.1: the flag is re-checked **before every fallback source and before
+    every single-DOI request**. Previously a cancel that arrived during the
+    Crossref call still paid for Europe PMC *and* up to 25 DataCite lookups —
+    up to 27 requests the user had already asked us not to make.
     """
-    if not dois:
+    if not dois or _cancelled(cancel_event):
         return False
     answered = False
     wanted = set(dois)
 
     status, payload = _get_with_retry(
-        client, _crossref_batch_url(dois[:BATCH_SIZE]), polite_delay=polite_delay)
+        client, _crossref_batch_url(dois[:BATCH_SIZE]), polite_delay=polite_delay,
+        cancel_event=cancel_event)
     if status == 200:
         answered = True
         added = 0
@@ -625,9 +696,10 @@ def _relay_batch(client, dois: list[str], records: dict, quota: QuotaState, *,
         quota.note("crossref", added)
 
     missing = [doi for doi in dois if doi not in records]
-    if missing:
+    if missing and not _cancelled(cancel_event):
         status, payload = _get_with_retry(
-            client, _europepmc_batch_url(missing[:BATCH_SIZE]), polite_delay=polite_delay)
+            client, _europepmc_batch_url(missing[:BATCH_SIZE]), polite_delay=polite_delay,
+            cancel_event=cancel_event)
         if status == 200:
             answered = True
             added = 0
@@ -641,8 +713,11 @@ def _relay_batch(client, dois: list[str], records: dict, quota: QuotaState, *,
 
     missing = [doi for doi in dois if doi not in records]
     for doi in missing[:DATACITE_MAX_LOOKUPS]:
+        if _cancelled(cancel_event):
+            break
         status, payload = _get_with_retry(client, _datacite_url(doi),
-                                          polite_delay=polite_delay)
+                                          polite_delay=polite_delay,
+                                          cancel_event=cancel_event)
         if status != 200:
             continue
         answered = True
@@ -658,7 +733,12 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
                             cancel_event=None, on_progress: Callable | None = None,
                             polite_delay: float = 0.2, limit: int | None = None,
                             quota: QuotaState | None = None) -> dict:
-    """Fill in missing bibliographic fields for works that already carry a DOI."""
+    """Fill in missing bibliographic fields for works that already carry a DOI.
+
+    ``cancel_event`` is honoured between batches, before each single-DOI request
+    and inside :func:`_relay_batch`; a cancelled batch writes nothing at all, so
+    the next run asks about exactly the same works.
+    """
     from ..archive import metadata_guard
 
     client = client or UrllibJsonClient()
@@ -691,7 +771,7 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
     transient_errors = 0
     total = len(pending)
     for start in range(0, total, BATCH_SIZE):
-        if cancel_event is not None and cancel_event.is_set():
+        if _cancelled(cancel_event):
             break
         batch = pending[start:start + BATCH_SIZE]
         dois = [(normalize_doi(row["doi"]) or "") for row in batch]
@@ -708,7 +788,12 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
         if safe_dois and not breaker.openalex_tripped:
             status, payload = _openalex_get(
                 client, _openalex_batch_url(safe_dois), quota=breaker,
-                polite_delay=polite_delay)
+                polite_delay=polite_delay, cancel_event=cancel_event)
+            if _cancelled(cancel_event):
+                # Stop before the batch is judged: writing ``not_found`` for works
+                # we never finished asking about would be a lie the next run
+                # cannot undo (the flag short-circuits re-asking).
+                break
             if status == 200 and isinstance(payload, dict):
                 answered = True
                 for item in payload.get("results") or []:
@@ -721,12 +806,13 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
 
         for doi in unsafe_dois:
             # A DOI containing ``|``/``,`` cannot join the batch filter, so it is
-            # asked one at a time — but never once the allowance is gone.
-            if breaker.openalex_tripped:
+            # asked one at a time — but never once the allowance is gone, and
+            # never once the user has asked us to stop.
+            if breaker.openalex_tripped or _cancelled(cancel_event):
                 break
             single_status, single = _openalex_get(
                 client, _openalex_single_url(doi), quota=breaker,
-                polite_delay=polite_delay)
+                polite_delay=polite_delay, cancel_event=cancel_event)
             if single_status != 200:
                 openalex_failed = True
                 continue
@@ -745,17 +831,21 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
         # When OpenAlex answers ``200`` with zero hits for the entire batch the
         # batch verdict stays authoritative: that is the Wave-5/5.1 contract
         # (``not_found``) and it keeps a 51-DOI sweep at two requests.
-        if missing and (breaker.openalex_tripped or openalex_failed or records):
+        if missing and not _cancelled(cancel_event) and (
+                breaker.openalex_tripped or openalex_failed or records):
             if _relay_batch(client, missing, records, breaker,
-                            polite_delay=polite_delay):
+                            polite_delay=polite_delay, cancel_event=cancel_event):
                 answered = True
+
+        if _cancelled(cancel_event):
+            break
 
         if not answered:
             # A transport/HTTP failure is *not* evidence that the work is missing.
             # Leave every row in this batch pending and let the next run ask again.
             transient_errors += 1
-            if polite_delay:
-                time.sleep(polite_delay)
+            if polite_delay and not _wait_delay(polite_delay, cancel_event):
+                break
             continue
 
         for row in batch:
@@ -806,7 +896,8 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
             except Exception:  # noqa: BLE001
                 pass
         if polite_delay and start + BATCH_SIZE < total:
-            time.sleep(polite_delay)
+            if not _wait_delay(polite_delay, cancel_event):
+                break
 
     return {"enriched": enriched, "not_found": not_found, "total": total,
             "mismatched": mismatched, "transient_errors": transient_errors,
@@ -823,12 +914,12 @@ def enrich_doi_bibliography(db, library_id: str, *, client=None,
 
 
 def _openalex_candidates(client, title: str, *, polite_delay: float = 0.2,
-                         quota: QuotaState | None = None) -> tuple:
+                         quota: QuotaState | None = None, cancel_event=None) -> tuple:
     query = urllib.parse.urlencode({"search": title, "per-page": "5",
                                     "select": "doi,title,publication_year,authorships"})
     status, payload = _openalex_get(
         client, _with_identity_params("%s?%s" % (OPENALEX_WORKS, query)),
-        quota=quota, polite_delay=polite_delay)
+        quota=quota, polite_delay=polite_delay, cancel_event=cancel_event)
     if status != 200 or not isinstance(payload, dict):
         return [], status
     out = []
@@ -846,11 +937,12 @@ def _openalex_candidates(client, title: str, *, polite_delay: float = 0.2,
     return out, status
 
 
-def _crossref_candidates(client, title: str, *, polite_delay: float = 0.2) -> tuple:
+def _crossref_candidates(client, title: str, *, polite_delay: float = 0.2,
+                         cancel_event=None) -> tuple:
     query = urllib.parse.urlencode({"query.bibliographic": title, "rows": "5"})
     status, payload = _get_with_retry(
         client, _with_identity_params("%s?%s" % (CROSSREF_WORKS, query), openalex=False),
-        polite_delay=polite_delay)
+        polite_delay=polite_delay, cancel_event=cancel_event)
     if status != 200 or not isinstance(payload, dict):
         return [], status
     message = payload.get("message") or {}
@@ -867,7 +959,8 @@ def _crossref_candidates(client, title: str, *, polite_delay: float = 0.2) -> tu
     return out, status
 
 
-def _europepmc_candidates(client, title: str, *, polite_delay: float = 0.2) -> tuple:
+def _europepmc_candidates(client, title: str, *, polite_delay: float = 0.2,
+                          cancel_event=None) -> tuple:
     """Europe PMC title search — free, no key, and strong on the life sciences."""
     query = urllib.parse.urlencode({
         "query": 'TITLE:"%s"' % _lucene_safe(title),
@@ -876,7 +969,7 @@ def _europepmc_candidates(client, title: str, *, polite_delay: float = 0.2) -> t
     })
     status, payload = _get_with_retry(
         client, _with_identity_params("%s?%s" % (EUROPEPMC_SEARCH, query), openalex=False),
-        polite_delay=polite_delay)
+        polite_delay=polite_delay, cancel_event=cancel_event)
     if status != 200:
         return [], status
     out = []
@@ -972,7 +1065,12 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
                          polite_delay: float = 0.2,
                          limit: int | None = None,
                          quota: QuotaState | None = None) -> dict:
-    """Look up DOIs for un-identified works; refuse anything below the gate."""
+    """Look up DOIs for un-identified works; refuse anything below the gate.
+
+    ``cancel_event`` is re-checked before *every* source for *every* row: a
+    cancelled row is left untouched (no ``not_found``, no ``unverified``), which
+    is the only honest answer for a question we never finished asking.
+    """
     client = client or UrllibJsonClient()
     breaker = quota if quota is not None else QuotaState()
     rows = db._conn.execute(
@@ -997,7 +1095,7 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
     review: list[dict] = []
     total = len(pending)
     for index, row in enumerate(pending):
-        if cancel_event is not None and cancel_event.is_set():
+        if _cancelled(cancel_event):
             break
         title = (row["title"] or "").strip()
         family = row["first_author_family"]
@@ -1013,7 +1111,12 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
 
         if not breaker.openalex_tripped:
             openalex_hits, openalex_status = _openalex_candidates(
-                client, title, polite_delay=polite_delay, quota=breaker)
+                client, title, polite_delay=polite_delay, quota=breaker,
+                cancel_event=cancel_event)
+            if _cancelled(cancel_event):
+                # Nothing is written for this row: a cancelled lookup is not a
+                # verdict, and ``not_found``/``unverified`` would stick.
+                break
             attempted.append(openalex_status)
             seen.extend(openalex_hits)
             best, best_score = _best_candidate(openalex_hits, title=title,
@@ -1021,27 +1124,35 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
         # Wave 5.1: a source returning unrelated low-confidence hits is *not* a
         # reason to give up — Crossref often has the same work. Fall back
         # whenever no candidate passed the gate, not only when the list is empty.
-        if best is None:
+        if best is None and not _cancelled(cancel_event):
             crossref_hits, crossref_status = _crossref_candidates(
-                client, title, polite_delay=polite_delay)
+                client, title, polite_delay=polite_delay, cancel_event=cancel_event)
+            if _cancelled(cancel_event):
+                break
             attempted.append(crossref_status)
             seen.extend(crossref_hits)
             best, best_score = _best_candidate(crossref_hits, title=title,
                                                family=family, year=year)
-        if best is None:
+        if best is None and not _cancelled(cancel_event):
             europepmc_hits, europepmc_status = _europepmc_candidates(
-                client, title, polite_delay=polite_delay)
+                client, title, polite_delay=polite_delay, cancel_event=cancel_event)
+            if _cancelled(cancel_event):
+                break
             attempted.append(europepmc_status)
             seen.extend(europepmc_hits)
             best, best_score = _best_candidate(europepmc_hits, title=title,
                                                family=family, year=year)
+
+        if _cancelled(cancel_event):
+            break
 
         if best is None:
             if any(status != 200 for status in attempted):
                 # Unknown, not absent: leave the row pending for the next run.
                 transient_errors += 1
                 if polite_delay and index + 1 < total:
-                    time.sleep(polite_delay)
+                    if not _wait_delay(polite_delay, cancel_event):
+                        break
                 continue
             if seen:
                 unverified += 1
@@ -1053,7 +1164,8 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
                 not_found += 1
                 _mark_bib(db, int(row["id"]), "adopt_doi_lookup", "not_found")
             if polite_delay and index + 1 < total:
-                time.sleep(polite_delay)
+                if not _wait_delay(polite_delay, cancel_event):
+                    break
             continue
 
         doi = best["doi"]
@@ -1089,7 +1201,8 @@ def resolve_missing_dois(db, library_id: str, *, client=None, cancel_event=None,
             except Exception:  # noqa: BLE001
                 pass
         if polite_delay and index + 1 < total:
-            time.sleep(polite_delay)
+            if not _wait_delay(polite_delay, cancel_event):
+                break
 
     return {"resolved": resolved, "unverified": unverified, "not_found": not_found,
             "transient_errors": transient_errors,

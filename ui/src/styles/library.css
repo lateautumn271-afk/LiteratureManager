@@ -670,3 +670,26 @@
   color: var(--lm-fg-muted);
   vertical-align: -2px;
 }
+
+/* ------------------------------------- V3.4.1: 中止中的活体反馈 ---- */
+/* 取消是"窗口"不是瞬间：按下后还要等在途请求返回、当前批次落盘。下面几条只做
+   一件事——让这几秒看起来"在动"，既不像卡死，也不像"已经停下"。 */
+.adopt-cancelling-badge { animation: lm-adopt-breathe 1.9s ease-in-out infinite; }
+@keyframes lm-adopt-breathe { 0%, 100% { opacity: 0.6; } 50% { opacity: 1; } }
+/* 11px 旋转环：currentColor 描边，浅/深色主题都不必另配颜色。 */
+.adopt-spinner { display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, currentColor 26%, transparent);
+  border-top-color: currentColor; animation: lm-adopt-spin 720ms linear infinite; }
+@keyframes lm-adopt-spin { to { transform: rotate(360deg); } }
+/* 通用 .btn:disabled 会把它压到 45% 透明，那正好读成"死了"。 */
+.btn.is-cancelling:disabled { opacity: 1; color: var(--lm-fg-muted); cursor: progress; }
+/* 「已等待 Xs」用等宽数字：秒数变化不该把整行宽度抖一遍。 */
+.adopt-cancel-hint { color: var(--lm-fg-muted); font-variant-numeric: tabular-nums;
+  white-space: normal; }
+.adopt-panel .progress.is-cancelling > .progress-fill {
+  background: color-mix(in srgb, var(--lm-fg-muted) 55%, transparent);
+  animation: lm-adopt-breathe 1.9s ease-in-out infinite; transition: none; }
+/* 减少动态：脉冲与旋转都停下，文字与图标仍然说明状态。 */
+@media (prefers-reduced-motion: reduce) {
+  .adopt-cancelling-badge, .adopt-panel .progress.is-cancelling > .progress-fill,
+  .adopt-spinner { animation: none; } }

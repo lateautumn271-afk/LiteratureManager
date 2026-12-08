@@ -5,6 +5,14 @@ database, which is what keeps the progress panel answering while the scan holds
 the portable DB lock for minutes. The counters are the same ones the scan has
 always produced; ``_with_derived_progress`` adds the percentage, elapsed time
 and ETA where the data is, instead of leaving every client to invent them.
+
+Wave 22 (V3.4.1) separates *asking to stop* from *having stopped*. The button
+used to raise ``cancelled`` and the panel read that as "已中止" while the thread
+was still finishing a request — so a working cancel looked like a finished scan,
+and a slow one looked like a hang. Now ``cancelling`` is derived from
+``running`` plus a request timestamp, ETA is withdrawn while it is set, and the
+worker clears it in ``finally``: the client can render 正在中止… honestly, and
+only ever shows 已中止 once nothing is running.
 """
 
 from __future__ import annotations
@@ -38,6 +46,11 @@ def _parse_stamp(value) -> datetime | None:
         return None
 
 
+def _utc_now() -> str:
+    """Millisecond precision on purpose: ``cancel_elapsed_ms`` is a stopwatch."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 def _with_derived_progress(state: dict) -> dict:
     """Add the four fields every progress bar needs, in one place.
 
@@ -45,6 +58,14 @@ def _with_derived_progress(state: dict) -> dict:
     had to invent a percentage, an elapsed time and an ETA on the client — which
     is why it could show ``0/0`` while walking 15,000 files. The numbers are the
     same; they are just derived where the data is.
+
+    V3.4.1 adds the cancel window. While a stop request is outstanding the job is
+    **still running** — a network request is in flight and one batch is being
+    written — so ``cancelling`` is derived from ``running and cancel_requested_at``
+    rather than from ``cancelled``. ``cancelled`` is set the instant the button is
+    pressed (and the UI needs that for its optimistic state), which is exactly why
+    it cannot also mean "it has stopped". ETA is suppressed for the same reason:
+    counting down "39:12 remaining" at a job that is on its way out is a lie.
     """
     total = int(state.get("total") or 0)
     done = int(state.get("processed") or 0)
@@ -58,8 +79,17 @@ def _with_derived_progress(state: dict) -> dict:
         elapsed_ms = int(((finished or datetime.now(timezone.utc)) - started)
                          .total_seconds() * 1000)
     state["elapsed_ms"] = max(0, elapsed_ms)
+
+    running = bool(state.get("running"))
+    requested = _parse_stamp(state.get("cancel_requested_at"))
+    cancelling = bool(running and requested is not None)
+    state["cancelling"] = cancelling
+    state["cancel_elapsed_ms"] = (
+        max(0, int((datetime.now(timezone.utc) - requested).total_seconds() * 1000))
+        if cancelling else None)
+
     eta_ms = None
-    if state.get("running") and total and done and total > done:
+    if running and not cancelling and total and done and total > done:
         eta_ms = int(state["elapsed_ms"] * (total - done) / done)
     state["eta_ms"] = eta_ms
     state["current_item"] = state.get("current_item")
@@ -84,6 +114,7 @@ class AdoptManager:
             "processed": 0, "adopted": 0, "updated": 0, "skipped": 0, "with_doi": 0,
             "without_doi": 0, "enriched": 0, "resolved_dois": 0, "corrupt": 0,
             "single_page": 0, "report_path": None, "error": None, "cancelled": False,
+            "cancelling": False, "cancel_requested_at": None,
             "dry_run": False, "started_at": None, "finished_at": None,
             "openalex_quota_exhausted": False, "sources_used": {},
         }
@@ -98,11 +129,21 @@ class AdoptManager:
         return bool(thread is not None and thread.is_alive())
 
     def cancel(self) -> bool:
+        """Ask the scan to stop; the answer is "requested", not "done".
+
+        V3.4.1: a stop is now a *window*, not an instant. ``cancelled`` stays set
+        here for backwards compatibility with every caller that treats it as
+        "a stop was requested", while ``cancelling`` (derived: running + a
+        request timestamp) is what tells the UI apart "on its way out" from
+        "已经停下". The worker clears ``cancelling`` in its own ``finally``.
+        """
         if not self.busy():
             return False
         self._cancel.set()
         with self._lock:
             self._state["cancelled"] = True
+            self._state["cancelling"] = True
+            self._state["cancel_requested_at"] = _utc_now()
         return True
 
     def start(self, portable_root: Path, library_id: str, *, enrich_bib: bool,
@@ -117,7 +158,8 @@ class AdoptManager:
                 "adopted": 0, "updated": 0, "skipped": 0, "with_doi": 0,
                 "without_doi": 0, "enriched": 0, "resolved_dois": 0, "corrupt": 0,
                 "single_page": 0, "report_path": None, "error": None,
-                "cancelled": False, "dry_run": False,
+                "cancelled": False, "cancelling": False, "cancel_requested_at": None,
+                "dry_run": False,
                 "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "finished_at": None,
                 "openalex_quota_exhausted": False, "sources_used": {},
@@ -138,7 +180,11 @@ class AdoptManager:
     #: hid the bar mid-B1/B2 and unlocked a button that then answered
     #: ``409 E_ADOPT_BUSY``. A child phase may report counters; it may not
     #: declare the job over.
-    _PROGRESS_IGNORED = frozenset({"running", "finished_at"})
+    #:
+    #: V3.4.1 adds the cancel window to that list for the same reason: a phase
+    #: callback must not be able to clear a stop request the user just made.
+    _PROGRESS_IGNORED = frozenset({"running", "finished_at", "cancelling",
+                                   "cancel_requested_at"})
 
     def _on_progress(self, snapshot: dict) -> None:
         with self._lock:
@@ -190,6 +236,7 @@ class AdoptManager:
             db_access.set_adopt_busy(False)
             with self._lock:
                 self._state["running"] = False
+                self._state["cancelling"] = False
                 self._state["phase"] = "done"
                 self._state["finished_at"] = datetime.now(
                     timezone.utc).isoformat(timespec="seconds")

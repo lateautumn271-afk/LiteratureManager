@@ -12,7 +12,8 @@
    上。``create_app(..., folder_picker=...)`` 让整条链路 100% 离线：选中、取消、
    没有 GUI 三种结果各有一条断言；没有 token 的调用一律被拒。
 3. **版本只在一处长大。** ``litman.__version__`` / ``pyproject.toml`` /
-   ``ui/package.json`` 三处必须都是 ``3.4.0``。
+   ``ui/package.json`` 三处必须一致（Wave 20 发的是 ``3.4.0``；Wave 22 起
+   这条断言改成守"三处一致 + 仍在 3.4 线"，见 ``VersionBump``）。
 4. **前端契约是行为，不是观感。** 页面必须真的调用这两个接口，并且确认弹窗必须
    出现"不删硬盘文件 + 会先备份"的原话；``en.ts`` 的词条缺一条就等于英文界面
    里露出一句中文。
@@ -538,8 +539,15 @@ class FolderPickerHelpers(unittest.TestCase):
 
 
 class VersionBump(unittest.TestCase):
-    def test_package_version_is_3_4_0(self):
-        self.assertEqual(litman.__version__, "3.4.0")
+    """「版本只在一处长大」——断言的是这条不变式，不是某个历史字面值。
+
+    Wave 20 写死了 ``3.4.0``，Wave 22 把号推到 ``3.4.1`` 时这条断言就成了
+    版本库里的绊脚石：它守的其实是"三处一致且仍在 3.4 线上"，而不是"永远
+    停在 3.4.0"。所以这里改成守不变式。
+    """
+
+    def test_package_version_is_in_the_current_3_4_line(self):
+        self.assertRegex(litman.__version__, r"^3\.4\.\d+$")
 
     def test_pyproject_matches(self):
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))

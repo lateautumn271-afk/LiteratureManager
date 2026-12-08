@@ -283,6 +283,12 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   // Wave 13.1: a slow disk keeps the POST open long enough for a second
   // click to lose the race and come back as 409 E_ADOPT_BUSY.
   const [adoptStarting, setAdoptStarting] = useState(false);
+  /* V3.4.1：中止必须"按下去就有反应"。后端要等当前网络请求返回、当前批次落盘
+     才能真的停下，所以按钮先乐观切到「正在中止…」，再由 `adopt.cancelling`
+     接管；两者任一为真即视为取消中。 */
+  const [adoptCancelPending, setAdoptCancelPending] = useState(false);
+  const [cancelWaitMs, setCancelWaitMs] = useState(0);
+  const cancelRequestedAtRef = useRef(0);
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   // 组件卸载必须真的断开 SSE：否则服务端会为了一个已经消失的页面一直轮询。
@@ -435,6 +441,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
           setAdoptStatus(payload);
           if (!payload.running) {
             window.clearInterval(timer);
+            setAdoptCancelPending(false);
             void refreshAfterAdopt();
           }
         })
@@ -443,11 +450,31 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     return () => window.clearInterval(timer);
   }, [adoptStatus?.running, refreshAfterAdopt]);
 
+  /* V3.4.1：取消一旦被受理，界面必须"活着"——「已等待 3s」得真的在动。
+     权威值来自后端 `cancel_elapsed_ms`；乐观阶段（POST 还没回来）先按本地按下
+     的时刻自己走秒，这样即使后端要等 10 秒网络超时，用户也立刻看到时间在走。 */
+  const adoptCancelLive = Boolean(
+    adoptStatus?.running && (adoptCancelPending || adoptStatus?.cancelling),
+  );
+  useEffect(() => {
+    if (!adoptCancelLive) {
+      setCancelWaitMs(0);
+      return undefined;
+    }
+    const startedAt = cancelRequestedAtRef.current || Date.now();
+    const tick = () => setCancelWaitMs(Math.max(0, Date.now() - startedAt));
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [adoptCancelLive]);
+
   const startAdopt = useCallback(
     async (enrichOnly = false) => {
       if (!libId || adoptStarting) return;
       setAdoptError("");
       setAdoptStarting(true);
+      setAdoptCancelPending(false);
+      cancelRequestedAtRef.current = 0;
       try {
         const payload = await api.post<{ ok: boolean; status: AdoptStatus }>(
           `/api/libraries/${encodeURIComponent(libId)}/adopt`,
@@ -486,12 +513,23 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   );
 
   const cancelAdopt = useCallback(async () => {
+    // 乐观响应：先让按钮变成「正在中止…」并开始计时，再等后端确认。后端要等
+    // 在途请求返回 + 当前批次落盘，这几秒里界面绝不能看起来没反应。
+    setAdoptCancelPending(true);
+    cancelRequestedAtRef.current = Date.now();
     try {
-      const payload = await api.post<{ ok: boolean; cancelled: boolean }>(
+      const payload = await api.post<{ ok: boolean; cancelled: boolean; status?: AdoptStatus }>(
         "/api/libraries/adopt/cancel",
       );
-      if (!payload.cancelled) onNotice(t("没有正在运行的入库任务"));
+      if (payload.status) setAdoptStatus(payload.status);
+      if (!payload.cancelled) {
+        setAdoptCancelPending(false);
+        cancelRequestedAtRef.current = 0;
+        onNotice(t("没有正在运行的入库任务"));
+      }
     } catch (caught) {
+      setAdoptCancelPending(false);
+      cancelRequestedAtRef.current = 0;
       setAdoptError(caught instanceof Error ? caught.message : t("中止失败"));
     }
   }, [onNotice]);
@@ -911,11 +949,23 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     "";
 
   const adoptRunning = Boolean(adoptStatus?.running);
+  /* V3.4.1：`running && (乐观本地 || 后端 cancelling)`。真正的「已中止」只有
+     `!running && cancelled` —— 一个还在收尾的任务不许冒充"已经停下"。 */
+  const adoptCancelling = Boolean(
+    adoptRunning && (adoptCancelPending || adoptStatus?.cancelling),
+  );
   // V3.1-W12：百分比、ETA、当前文件都由服务端派生。前端再算一次的结果必然
   // 与进度条不一致，而 walk 阶段（total 尚为 0）前端只能算出 0%——就是那个
   // 让人以为死机的「0/0」。
   const adoptPercent = adoptStatus?.percent ?? null;
-  const adoptEta = adoptStatus?.eta_ms ?? null;
+  // 取消中不显示「预计剩余」：一个正在退出的任务没有"剩余"，只有"还要等几秒"。
+  const adoptEta = adoptCancelling ? null : adoptStatus?.eta_ms ?? null;
+  const adoptCancelSecs = adoptCancelling
+    ? Math.max(
+        Math.floor(cancelWaitMs / 1000),
+        Math.floor((adoptStatus?.cancel_elapsed_ms ?? 0) / 1000),
+      )
+    : 0;
   const adoptCurrent = adoptStatus?.current_item ?? "";
   const adoptReportName = adoptStatus?.report_path
     ? adoptStatus.report_path.split(/[\\/]/).pop() ?? adoptStatus.report_path
@@ -1388,8 +1438,20 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                 {t("仅补全已有条目")}
               </button>
               {adoptRunning ? (
-                <button className="btn" onClick={() => void cancelAdopt()}>
-                  {t("中止")}
+                <button
+                  className={`btn${adoptCancelling ? " is-cancelling" : ""}`}
+                  disabled={adoptCancelling}
+                  aria-busy={adoptCancelling}
+                  onClick={() => void cancelAdopt()}
+                >
+                  {adoptCancelling ? (
+                    <>
+                      <span className="adopt-spinner" aria-hidden="true" />
+                      {t("正在中止…")}
+                    </>
+                  ) : (
+                    t("中止")
+                  )}
                 </button>
               ) : null}
             </div>
@@ -1416,7 +1478,18 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                       {t("异常 {n}", { n: adoptStatus.corrupt })}
                     </span>
                   ) : null}
-                  {adoptStatus.cancelled ? <span className="badge warn">{t("已中止")}</span> : null}
+                  {adoptStatus.cancelled && !adoptRunning ? (
+                    <span className="badge warn">{t("已中止")}</span>
+                  ) : null}
+                  {adoptCancelling ? (
+                    <span
+                      className="badge warn adopt-cancelling-badge"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      {t("正在中止…")}
+                    </span>
+                  ) : null}
                   {adoptStatus.openalex_quota_exhausted ? (
                     <span
                       className="badge warn"
@@ -1426,7 +1499,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                     </span>
                   ) : null}
                   <span className="spacer" />
-                  {adoptRunning ? (
+                  {adoptRunning && !adoptCancelling ? (
                     <span className="hint-inline mono">
                       {t("已用 {elapsed}", { elapsed: formatDuration(adoptStatus.elapsed_ms) })}
                       {adoptEta !== null && adoptEta !== undefined
@@ -1434,10 +1507,24 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                         : ""}
                     </span>
                   ) : null}
+                  {adoptCancelling ? (
+                    <span
+                      className="hint-inline adopt-cancel-hint"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      {t(
+                        "正在中止：等待当前网络请求/批次安全落盘后停止（已等待 {secs}s，已入库条目不会丢失）",
+                        { secs: adoptCancelSecs },
+                      )}
+                    </span>
+                  ) : null}
                 </div>
                 {/* percent 为 null 时画不确定波纹条——它必须与「停在 0%」不同。 */}
                 <div
-                  className={`progress task-bar-track${adoptPercent === null && adoptRunning ? " is-indeterminate" : ""}`}
+                  className={`progress task-bar-track${
+                    adoptPercent === null && adoptRunning ? " is-indeterminate" : ""
+                  }${adoptCancelling ? " is-cancelling" : ""}`}
                   title={adoptPercent === null ? t("计数中") : `${adoptPercent}%`}
                 >
                   <div

@@ -699,7 +699,7 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
         "total": 0, "processed": 0, "adopted": 0, "updated": 0, "skipped": 0,
         "with_doi": 0, "without_doi": 0, "enriched": 0, "resolved_dois": 0,
         "corrupt": 0, "single_page": 0, "report_path": None, "error": None,
-        "cancelled": False,
+        "cancelled": False, "openalex_quota_exhausted": False, "sources_used": {},
     }
 
     def emit() -> None:
@@ -732,6 +732,11 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
             for key in ("total", "processed", "current_item"):
                 if snapshot.get(key) is not None:
                     state[key] = snapshot[key]
+            if snapshot.get("openalex_quota_exhausted") is not None:
+                state["openalex_quota_exhausted"] = bool(
+                    snapshot["openalex_quota_exhausted"])
+            if isinstance(snapshot.get("sources_used"), dict):
+                state["sources_used"] = dict(snapshot["sources_used"])
             if prefix == "B1":
                 state["enriched"] = snapshot.get("enriched", state.get("enriched", 0))
             else:
@@ -765,6 +770,13 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
     if http_client is None and (enrich_bib or resolve_doi):
         http_client = _default_http_client(portable_root)
 
+    # Wave 19: one breaker for the whole run. A 429 in B1 means the daily
+    # allowance is spent, so B2 must not spend a single request rediscovering
+    # that fact — and the per-source hit counts stay comparable across phases.
+    from .enrich import QuotaState
+
+    quota = QuotaState()
+
     if enrich_bib:
         state["phase"] = "B1"
         state.update(processed=0, total=0, current_item=None)
@@ -774,9 +786,10 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
         enrichment = enrich_doi_bibliography(
             db, library_id, client=http_client, cancel_event=cancel,
             on_progress=phase_b_progress("B1"),
-            polite_delay=polite_delay)
+            polite_delay=polite_delay, quota=quota)
         result["enriched"] = enrichment["enriched"]
         result["bib_not_found"] = enrichment["not_found"]
+        result["openalex_quota_exhausted"] = enrichment["openalex_quota_exhausted"]
         state["enriched"] = enrichment["enriched"]
         emit()
 
@@ -789,12 +802,21 @@ def run_adoption(db, portable_root: Path | str, library_id: str, *,
         resolution = resolve_missing_dois(
             db, library_id, client=http_client, cancel_event=cancel,
             on_progress=phase_b_progress("B2"),
-            polite_delay=polite_delay)
+            polite_delay=polite_delay, quota=quota)
         result["resolved_dois"] = resolution["resolved"]
         result["doi_unverified"] = resolution["unverified"]
         result["doi_not_found"] = resolution["not_found"]
         result["doi_candidates"] = resolution["candidates"][:MAX_REPORT_ITEMS]
         state["resolved_dois"] = resolution["resolved"]
+
+    # Reported even when only one phase ran: the UI badge says "OpenAlex was
+    # rate-limited, the free relays finished the job", which is exactly the
+    # thing a user should not have to infer from a lower ``enriched`` count.
+    result["openalex_quota_exhausted"] = bool(quota.openalex_tripped)
+    result["openalex_quota_reason"] = quota.openalex_reason
+    result["sources_used"] = quota.sources_used()
+    state["openalex_quota_exhausted"] = bool(quota.openalex_tripped)
+    state["sources_used"] = quota.sources_used()
 
     state.update(running=False, phase="done", cancelled=cancel.is_set())
     emit()

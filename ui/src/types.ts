@@ -515,6 +515,9 @@ export interface AdoptStatus {
   elapsed_ms?: number;
   eta_ms?: number | null;
   current_item?: string | null;
+  /* V3.3-W19：OpenAlex 429 熔断后由 Crossref / Europe PMC / DataCite 接力。 */
+  openalex_quota_exhausted?: boolean;
+  sources_used?: Record<string, number>;
 }
 
 export interface JobEntry {

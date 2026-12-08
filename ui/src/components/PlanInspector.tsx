@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Copy, Ellipsis, FileText, FolderOpen, Hash, Type } from "lucide-react";
 import { api } from "../api";
 import { useT } from "../i18n";
 import type { PlanAction, PlanOpenResult, PlanPayload, PlanReviewItem, TaskSnapshot } from "../types";
-import { copyText } from "./ContextMenu";
+import { ContextMenu, copyText, useContextMenu, type MenuItem } from "./ContextMenu";
 import { TaskProgressBar } from "./TaskProgressBar";
 
 /**
@@ -21,6 +22,13 @@ import { TaskProgressBar } from "./TaskProgressBar";
  * 组件本身**不**建 portal：``.content`` 是 query container，也就是 fixed 子元素的
  * containing block，所以弹层必须由页面 portal 到 ``document.body``。把这一步留在
  * 调用方，是为了让"哪个页面盖住了什么"始终在页面文件里读得到。
+ *
+ * V3.3 Wave 19：审批人核对「需人工处理」时最常问的两个问题是"这两个文件是不是
+ * 同一篇"和"这到底是哪个文件"。为此这一页接了与文献库同一套右键菜单
+ * （``useContextMenu`` + ``<ContextMenu>``），但**只提供只读操作**：打开 PDF、
+ * 在资源管理器里定位、复制路径/文件名/标题/DOI。ADR-0003 的红线没有被这条近路
+ * 绕开——菜单里没有一个能改名、移动或删除文件的项，审批的执行路径仍然只有
+ * 底部那一个「确认审批并执行」。
  */
 
 const PAGE_SIZE = 50;
@@ -67,6 +75,13 @@ interface Props {
   onAbort?: () => void;
   /** 中止之后的结果说明（已完成 / 剩余未改动）。 */
   abortNote?: string;
+  /**
+   * V3.3-W19：只读定位。相对库根路径，与 ``LibraryPage`` 的 ``open-file`` /
+   * ``open-dir`` 端点一一对应。两个都是可选的——审批面板在没有它们的宿主里
+   * 仍然能用，只是菜单里少了那两个入口。
+   */
+  onOpenFile?: (relPath: string) => void;
+  onOpenDir?: (relPath: string) => void;
 }
 
 function sha12(value: string): string {
@@ -90,6 +105,27 @@ function relativeTo(path: string | null, root: string | undefined): string {
 function matches(haystack: string, needle: string): boolean {
   if (!needle) return true;
   return haystack.toLowerCase().includes(needle);
+}
+
+/** ``Zh/a.pdf`` → ``Zh``；根目录的文件得到 ``""``（``open-dir`` 的空串即库根）。 */
+function dirOf(relPath: string): string {
+  const index = relPath.lastIndexOf("/");
+  return index < 0 ? "" : relPath.slice(0, index);
+}
+
+/** ``Zh/a.pdf`` → ``a.pdf``。 */
+function baseOf(relPath: string): string {
+  const index = relPath.lastIndexOf("/");
+  return index < 0 ? relPath : relPath.slice(index + 1);
+}
+
+/** 拼回绝对路径：菜单里的「复制完整路径」是给人粘到资源管理器地址栏的。 */
+function joinFull(root: string | undefined, relPath: string): string {
+  const base = String(root ?? "").replace(/[\\/]+$/, "");
+  if (!base) return relPath;
+  if (!relPath) return base;
+  const sep = base.includes("\\") ? "\\" : "/";
+  return `${base}${sep}${relPath.replace(/[\\/]+/g, sep)}`;
 }
 
 /* --------------------------------------------------- 字符级路径差异高亮 ---- */
@@ -315,8 +351,11 @@ export function PlanInspector({
   aborting = false,
   onAbort,
   abortNote,
+  onOpenFile,
+  onOpenDir,
 }: Props) {
   const t = useT();
+  const { menu, openMenu, closeMenu } = useContextMenu();
   const [tab, setTab] = useState<Tab>("actions");
   const [query, setQuery] = useState("");
   const [opFilter, setOpFilter] = useState<OpFilter>("ALL");
@@ -341,16 +380,25 @@ export function PlanInspector({
   }, [reasonFilter, reviewQuery, plan.plan_sha256]);
 
   // Esc 关闭（但不绕过勾选）：急停永远可用，提交仍然需要显式确认。
+  //
+  // V3.3-W19：右键菜单开着时 Esc 只该关那个浮层。菜单自己会处理 Esc，但它只
+  // preventDefault、不阻断冒泡，所以这个 window 监听器同样会收到那次按键——不
+  // 加判断就会出现"想撤掉一个菜单，结果把整张审批单关掉、勾选也一起丢了"。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key !== "Escape") return;
+      if (menu) {
+        event.preventDefault();
         event.stopPropagation();
-        onCancel();
+        closeMenu();
+        return;
       }
+      event.stopPropagation();
+      onCancel();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  }, [closeMenu, menu, onCancel]);
 
   useEffect(() => {
     try {
@@ -431,13 +479,195 @@ export function PlanInspector({
     }
   }, [plan.plan_sha256, onNotice]);
 
+  const copy = useCallback(
+    async (value: string | null | undefined, label: string) => {
+      const ok = await copyText(String(value ?? ""));
+      if (ok) onNotice?.(t("已复制 {item}", { item: t(label) }));
+      else onNotice?.(t("复制失败：剪贴板不可用"));
+    },
+    [onNotice, t],
+  );
+
+  /**
+   * 「需人工处理」一行的菜单。
+   *
+   * 这一页存在的理由就是"这两个文件到底是不是同一篇"——所以当计划里带了被占用
+   * 的目标路径（``E_TARGET_EXISTS`` 的 ``target``）时，菜单会把两个文件都变成
+   * 可定位的：先看源、再看目标，或者干脆把两份都打开对比。全都是只读动作。
+   */
+  const reviewMenu = useCallback(
+    (item: PlanReviewItem): MenuItem[] => {
+      const rel = relativeTo(item.path ?? "", root);
+      const conflict = relativeTo(item.target ?? "", root);
+      const entries: MenuItem[] = [
+        {
+          id: "open",
+          label: t("打开 PDF"),
+          icon: <FileText size={13} />,
+          disabled: !onOpenFile || !rel,
+          onSelect: () => {
+            if (onOpenFile && rel) onOpenFile(rel);
+          },
+        },
+        {
+          id: "reveal",
+          label: t("在资源管理器打开所在文件夹"),
+          icon: <FolderOpen size={13} />,
+          disabled: !onOpenDir || !rel,
+          onSelect: () => {
+            if (onOpenDir && rel) onOpenDir(dirOf(rel));
+          },
+        },
+      ];
+      if (conflict) {
+        entries.push(
+          {
+            id: "open-conflict",
+            label: t("打开冲突目标 PDF"),
+            icon: <FileText size={13} />,
+            separatorBefore: true,
+            disabled: !onOpenFile,
+            onSelect: () => {
+              if (onOpenFile) onOpenFile(conflict);
+            },
+          },
+          {
+            id: "reveal-conflict",
+            label: t("打开目标所在文件夹"),
+            icon: <FolderOpen size={13} />,
+            disabled: !onOpenDir,
+            onSelect: () => {
+              if (onOpenDir) onOpenDir(dirOf(conflict));
+            },
+          },
+        );
+      }
+      entries.push(
+        {
+          id: "path",
+          label: t("复制完整路径"),
+          icon: <Copy size={13} />,
+          separatorBefore: true,
+          disabled: !rel,
+          onSelect: () => void copy(joinFull(root, rel), t("完整路径")),
+        },
+        {
+          id: "name",
+          label: t("复制文件名"),
+          icon: <Type size={13} />,
+          disabled: !rel,
+          onSelect: () => void copy(baseOf(rel), t("文件名")),
+        },
+      );
+      if (item.title) {
+        entries.push({
+          id: "title",
+          label: t("复制标题"),
+          icon: <Type size={13} />,
+          onSelect: () => void copy(item.title, t("标题")),
+        });
+      }
+      if (item.doi) {
+        entries.push({
+          id: "doi",
+          label: t("复制 DOI"),
+          icon: <Hash size={13} />,
+          onSelect: () => void copy(item.doi, " DOI"),
+        });
+      }
+      return entries;
+    },
+    [copy, onOpenDir, onOpenFile, root, t],
+  );
+
+  /** 「动作明细」一行的菜单：源永远有，目标只有 MOVE/REPLACE 才有。 */
+  const actionMenu = useCallback(
+    (action: PlanAction): MenuItem[] => {
+      const source = relativeTo(action.source_path, root);
+      const target = action.target_path ? relativeTo(action.target_path, root) : "";
+      const entries: MenuItem[] = [
+        {
+          id: "open-source",
+          label: t("打开源文件 PDF"),
+          icon: <FileText size={13} />,
+          disabled: !onOpenFile || !source,
+          onSelect: () => {
+            if (onOpenFile && source) onOpenFile(source);
+          },
+        },
+        {
+          id: "reveal-source",
+          label: t("在资源管理器打开源文件所在文件夹"),
+          icon: <FolderOpen size={13} />,
+          disabled: !onOpenDir || !source,
+          onSelect: () => {
+            if (onOpenDir && source) onOpenDir(dirOf(source));
+          },
+        },
+      ];
+      if (target && onOpenDir) {
+        entries.push({
+          id: "reveal-target",
+          label: t("打开目标所在文件夹"),
+          icon: <FolderOpen size={13} />,
+          onSelect: () => onOpenDir(dirOf(target)),
+        });
+      }
+      entries.push({
+        id: "copy-source",
+        label: t("复制源完整路径"),
+        icon: <Copy size={13} />,
+        separatorBefore: true,
+        disabled: !source,
+        onSelect: () => void copy(joinFull(root, source), t("完整路径")),
+      });
+      if (target) {
+        entries.push({
+          id: "copy-target",
+          label: t("复制目标完整路径"),
+          icon: <Copy size={13} />,
+          onSelect: () => void copy(joinFull(root, target), t("完整路径")),
+        });
+      }
+      if (action.work_doi) {
+        entries.push({
+          id: "copy-doi",
+          label: t("复制 DOI"),
+          icon: <Hash size={13} />,
+          onSelect: () => void copy(action.work_doi, " DOI"),
+        });
+      }
+      return entries;
+    },
+    [copy, onOpenDir, onOpenFile, root, t],
+  );
+
+  /** 双击=打开那份 PDF；没有回调就什么都不做（绝不假装打开）。 */
+  const openPdf = useCallback(
+    (path: string | null | undefined) => {
+      if (!onOpenFile || !path) return;
+      const rel = relativeTo(path, root);
+      if (rel) onOpenFile(rel);
+    },
+    [onOpenFile, root],
+  );
+
   const summaryBits = Object.entries(plan.summary.by_type ?? {})
     .filter(([, count]) => count)
     .map(([name, count]) => `${name} ${count}`)
     .join(" · ");
 
   return (
-    <div className="modal-back" onMouseDown={onCancel} data-testid="plan-inspector">
+    <div
+      className="modal-back"
+      // 只有点在遮罩*本身*上才算「取消」。右键菜单是 portal 到 body 的，而在
+      // React 的事件树里它仍然是这个 div 的后代，所以不比对 target 的话，点一下
+      // 菜单项就会被当成"点了遮罩"，先把审批弹窗关掉再执行菜单动作。
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+      data-testid="plan-inspector"
+    >
       <div
         ref={panelRef}
         className="modal modal-wide"
@@ -548,11 +778,18 @@ export function PlanInspector({
                     <th className="c-op">{t("动作")}</th>
                     <th>{t("源")}</th>
                     <th>{t("目标")}</th>
+                    <th className="c-menu" />
                   </tr>
                 </thead>
                 <tbody>
                   {pageRows.map((action, index) => (
-                    <tr key={`${action.source_path}-${safePage}-${index}`}>
+                    <tr
+                      key={`${action.source_path}-${safePage}-${index}`}
+                      onContextMenu={(event) =>
+                        openMenu(event, actionMenu(action), baseOf(
+                          relativeTo(action.source_path, root)))
+                      }
+                    >
                       <td className="c-op">
                         <span className={`badge${action.op_type === "DELETE" ? " warn" : ""}`}>
                           {t(OP_LABEL[action.op_type] ?? action.op_type)}
@@ -562,6 +799,19 @@ export function PlanInspector({
                         source={relativeTo(action.source_path, root)}
                         target={action.target_path ? relativeTo(action.target_path, root) : ""}
                       />
+                      <td className="c-menu">
+                        <button
+                          className="icon-btn"
+                          title={t("更多操作")}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openMenu(event, actionMenu(action), baseOf(
+                              relativeTo(action.source_path, root)));
+                          }}
+                        >
+                          <Ellipsis size={14} />
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -634,26 +884,49 @@ export function PlanInspector({
                     <tr>
                       <th>{t("文件")}</th>
                       <th className="c-op">{t("原因")}</th>
+                      <th className="c-menu" />
                     </tr>
                   </thead>
                   <tbody>
-                    {reviewRows.map((item, index) => (
-                      <tr key={`${item.path ?? item.work_id ?? index}-${safeReviewPage}`}>
-                        <td className="mono ellip" title={item.path ?? ""}>
-                          <div>{relativeTo(item.path ?? "", root) || "—"}</div>
-                          {item.target ? (
-                            <div className="review-target ellip" title={item.target}>
-                              → {relativeTo(item.target, root)}
-                            </div>
-                          ) : null}
-                        </td>
-                        <td className="c-op">
-                          <span className="badge warn">
-                            {t(REASON_LABEL[String(item.reason)] ?? String(item.reason))}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {reviewRows.map((item, index) => {
+                      const rel = relativeTo(item.path ?? "", root);
+                      const label = item.title ?? baseOf(rel);
+                      return (
+                        <tr
+                          key={`${item.path ?? item.work_id ?? index}-${safeReviewPage}`}
+                          className="is-clickable"
+                          onContextMenu={(event) => openMenu(event, reviewMenu(item), label)}
+                          onDoubleClick={() => openPdf(item.path)}
+                        >
+                          <td className="mono ellip" title={item.path ?? ""}>
+                            <div>{rel || "—"}</div>
+                            {item.target ? (
+                              <div className="review-target ellip" title={item.target}>
+                                → {relativeTo(item.target, root)}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="c-op">
+                            <span className="badge warn">
+                              {t(REASON_LABEL[String(item.reason)] ?? String(item.reason))}
+                            </span>
+                          </td>
+                          <td className="c-menu">
+                            <button
+                              className="icon-btn"
+                              title={t("更多操作")}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openMenu(event, reviewMenu(item), label);
+                              }}
+                              onDoubleClick={(event) => event.stopPropagation()}
+                            >
+                              <Ellipsis size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -728,6 +1001,11 @@ export function PlanInspector({
           </button>
         </footer>
       </div>
+
+      {/* 挂在同一个 React 子树里（DOM 上它 portal 到 body，``.ctx-menu`` 的
+          ``z-index: 9000`` 高于 ``.modal-back`` 的 40），所以菜单永远在弹层之上；
+          遮罩的 onMouseDown 已经按 target 比对过，点菜单项不会顺手关掉审批窗。 */}
+      <ContextMenu menu={menu} onClose={closeMenu} />
     </div>
   );
 }

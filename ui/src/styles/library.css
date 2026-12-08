@@ -87,6 +87,24 @@
   width: 76px;
 }
 
+/* V3.3-W19：行末「⋯」。44px 只够放一个 24px 的图标按钮，不抢「原因」/「目标」
+   两列的宽度——审批表靠的是路径看得清，不是按钮多。 */
+.table .c-menu {
+  width: 44px;
+  padding-left: 0;
+  padding-right: 6px;
+}
+
+.table .c-menu .icon-btn {
+  width: 24px;
+  height: 24px;
+  color: var(--lm-fg-muted);
+}
+
+.table .c-menu .icon-btn:hover {
+  color: var(--lm-fg);
+}
+
 .table tbody tr.is-clickable {
   cursor: pointer;
 }

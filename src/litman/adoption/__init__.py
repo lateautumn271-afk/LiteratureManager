@@ -19,7 +19,12 @@ Public surface:
 from __future__ import annotations
 
 from .adopt import AdoptOptions, adopt_library, remove_library, run_adoption
-from .enrich import enrich_doi_bibliography, resolve_missing_dois
+from .enrich import (
+    ProviderBreaker,
+    QuotaState,
+    enrich_doi_bibliography,
+    resolve_missing_dois,
+)
 from .extract import (
     PROBE_VERSION,
     Identity,
@@ -34,6 +39,8 @@ __all__ = [
     "Identity",
     "PdfProbe",
     "PROBE_VERSION",
+    "ProviderBreaker",
+    "QuotaState",
     "adopt_library",
     "enrich_doi_bibliography",
     "identify",

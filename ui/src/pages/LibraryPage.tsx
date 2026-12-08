@@ -173,6 +173,22 @@ function dirname(relPath: string): string {
   return index < 0 ? "" : relPath.slice(0, index);
 }
 
+/**
+ * V3.3-W19：「OpenAlex 额度已限流」徽章的 tooltip。
+ *
+ * 补全阶段被 429 挡下来时，界面最不该做的是安静地把数字变小。徽章说清"换源
+ * 了"，tooltip 再把每个源各自命中多少摊开——这样"补得少"与"源没数据"能分开看。
+ */
+function openAlexSourceHint(
+  sources: Record<string, number> | undefined,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+): string {
+  const headline = t("OpenAlex 额度已限流，已自动切换免费源（Crossref / Europe PMC / DataCite）接力完成");
+  const entries = Object.entries(sources ?? {}).filter(([, count]) => count);
+  if (!entries.length) return headline;
+  return `${headline} · ${entries.map(([name, count]) => `${name} ${count}`).join(" · ")}`;
+}
+
 function humanSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -1293,6 +1309,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                     </span>
                   ) : null}
                   {adoptStatus.cancelled ? <span className="badge warn">{t("已中止")}</span> : null}
+                  {adoptStatus.openalex_quota_exhausted ? (
+                    <span
+                      className="badge warn"
+                      title={openAlexSourceHint(adoptStatus.sources_used, t)}
+                    >
+                      {t("OpenAlex 额度已限流 · 免费源接力")}
+                    </span>
+                  ) : null}
                   <span className="spacer" />
                   {adoptRunning ? (
                     <span className="hint-inline mono">
@@ -1890,6 +1914,8 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               task={applyTask}
               aborting={aborting}
               onAbort={() => void abortTask(applyTask?.task_id)}
+              onOpenFile={openFile}
+              onOpenDir={openDir}
             />,
             document.body,
           )

@@ -85,6 +85,7 @@ class AdoptManager:
             "without_doi": 0, "enriched": 0, "resolved_dois": 0, "corrupt": 0,
             "single_page": 0, "report_path": None, "error": None, "cancelled": False,
             "dry_run": False, "started_at": None, "finished_at": None,
+            "openalex_quota_exhausted": False, "sources_used": {},
         }
 
     def snapshot(self) -> dict:
@@ -119,6 +120,7 @@ class AdoptManager:
                 "cancelled": False, "dry_run": False,
                 "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "finished_at": None,
+                "openalex_quota_exhausted": False, "sources_used": {},
             }
             cancel = self._cancel
             thread = threading.Thread(
@@ -175,6 +177,9 @@ class AdoptManager:
                     "single_page": result.get("single_page", self._state["single_page"]),
                     "report_path": result.get("report_path", self._state["report_path"]),
                     "cancelled": bool(result.get("cancelled")),
+                    "openalex_quota_exhausted": bool(
+                        result.get("openalex_quota_exhausted", False)),
+                    "sources_used": dict(result.get("sources_used") or {}),
                 })
         except Exception as exc:  # noqa: BLE001 - the UI must show a code, not a traceback
             with self._lock:

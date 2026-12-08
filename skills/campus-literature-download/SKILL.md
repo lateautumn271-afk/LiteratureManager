@@ -46,6 +46,30 @@ if (-not $env:LITMAN_CHROME_PORT) { $env:LITMAN_CHROME_PORT = '9333' }
 * If `LITMAN_GUI_MANAGED` is not `1` you may raise your own desktop notification; if it is
   `1` the app owns the toast, so **stay silent** and only print the marker line (see below).
 
+## MCP first, CLI second (V3.4)
+
+If the running agent has the **`litman` MCP server** connected, drive the hand-off with
+tools rather than a command line. The portable root is already bound, so no `--portable-root`
+is needed:
+
+| Task | MCP tool |
+| --- | --- |
+| which works are still unresolved | `litman_get_unresolved` |
+| confirm a downloaded PDF belongs to work X | `litman_locate_pdf` (`doi` / `work_key` / `title`) |
+| one-shot free/legal OA fetch | `litman_run_oa_download` (`dois[]`, max 50) |
+| archive the staging folder | `litman_archive_staging` |
+| later: export / push to Zotero | `litman_zotero_export`, `litman_zotero_push` |
+
+`litman_archive_staging` is the same `manual_import` path as the GUI button: it validates
+each PDF and only `archive_verified` writes `SUCCESS`. It returns `archived`, `duplicate`
+and `rejected` counts — report those numbers, never a claim you did not read.
+
+The MCP surface never exposes `scihub` (it stays `E_POLICY_LOCKED`) and never exposes
+a destructive tool: no tool moves, renames or overwrites a user's existing PDF.
+
+If the MCP server is not connected, use the CLI commands in the steps below. Never mix
+the two halfway through a batch: pick one channel per run and say which one you used.
+
 ## Step 0 — prepare (no browser yet)
 
 ```powershell

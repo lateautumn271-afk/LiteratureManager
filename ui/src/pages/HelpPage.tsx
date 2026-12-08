@@ -573,6 +573,39 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
         </div>
       </section>
 
+      {/* -------------------------------------------------- 6.5 MCP 接入 ---- */}
+      <section id="mcp-integration" className={anchorClass("mcp-integration")}>
+        <h3 className="help-h">{t("内置 MCP 服务（stdio）")}</h3>
+        <div className="card">
+          <p className="help-p">
+            {t("本应用自带一个纯标准库的 MCP Server。连接后，Agent 可以直接检索书目、定位已归档 PDF 的绝对路径、导入候选清单、跑受控 OA 下载并调用归档，而不必反复敲命令行。")}
+          </p>
+          <ul className="help-ul">
+            <li>{t("接入方式有三种，任选其一即可：")}</li>
+            <li>
+              {t("便携根目录下的 .mcp.json 会在打开 Agent 终端时自动、非破坏性地合并（只写入 litman 一项，保留你已有的其他 server）。")}
+            </li>
+            <li>
+              {t("在设置 → 常规 → MCP 服务集成里点「一键复制 MCP 配置」，粘贴到任意客户端的配置文件。")}
+            </li>
+            <li>
+              {t("命令行等价物：litman-cli mcp --portable-root <便携根目录>（stdout 只输出 JSON-RPC 帧，日志全部走 stderr）。")}
+            </li>
+            <li>
+              {t("安全边界：MCP 不暴露 apply / delete 等破坏性工具，scihub 永久锁定，归档一律走 archive_verified，Zotero 保持只读。")}
+            </li>
+          </ul>
+          <pre className="help-code mono">{`{
+  "mcpServers": {
+    "litman": {
+      "command": "litman-cli.exe",
+      "args": ["mcp", "--portable-root", "<portable root>"]
+    }
+  }
+}`}</pre>
+        </div>
+      </section>
+
       {/* --------------------------------------------------------- 7 FAQ ---- */}
       <section id="faq" className={anchorClass("faq")}>
         <h3 className="help-h">{groups[6].label}</h3>

@@ -777,6 +777,24 @@ def cmd_where(args) -> int:
     return EXIT_OK
 
 
+def cmd_mcp(args) -> int:
+    """``mcp`` — 纯标准库 stdio MCP Server（V3.4 Wave 21）。
+
+    stdout 是协议通道：这里**绝不**打印 banner、版本号或调试日志，任何异常都
+    写到 stderr 并以非零码退出，否则客户端会把第一帧当成非法 JSON 直接断开。
+    """
+    from litman.mcp.server import serve_stdio
+    from litman.portable import default_portable_root
+
+    raw = getattr(args, "portable_root", None)
+    root = Path(raw).expanduser() if raw else default_portable_root()
+    try:
+        return serve_stdio(root)
+    except Exception as exc:  # noqa: BLE001 - stdout must stay clean
+        print("litman mcp: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return EXIT_RUNTIME
+
+
 def _pipeline_paths(args):
     """解析便携根：显式传入就用它，否则按冻结/源码规则取默认根。"""
     from litman.portable import default_portable_root, init_portable_root, load_config
@@ -1205,6 +1223,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_where = sub.add_parser("where", help="show the default portable root (diagnostics)")
     p_where.add_argument("--json", action="store_true")
     p_where.set_defaults(func=cmd_where)
+
+    p_mcp = sub.add_parser(
+        "mcp", help="run the stdlib stdio MCP server (JSON-RPC 2.0, newline-delimited)")
+    p_mcp.add_argument("--portable-root", default=None,
+                       help="portable root the tools operate on (default: auto-detected)")
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_discover = sub.add_parser("discover", help="stage 1: parse PDF/citations into BibRecords")
     p_discover.add_argument("--input", required=True)

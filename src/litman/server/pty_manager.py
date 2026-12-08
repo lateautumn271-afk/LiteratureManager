@@ -28,6 +28,7 @@ from pathlib import Path
 from litman.portable import PortableConfig, effective_agents
 
 from .skill_sync import bundled_skills_dir, sync_agent_skills
+from litman.mcp.config_sync import sync_mcp_config
 
 #: Kept for callers that predate the Wave-7 registry; ``TerminalManager.agents()``
 #: is the live answer. ``powershell`` is always available, an agent only when
@@ -297,6 +298,8 @@ class TerminalManager:
         self._spawn = spawn_factory or self._default_spawn
         self._observer = output_observer
         self._closed = False
+        # V3.4 Wave 21: the outcome of the last `.mcp.json` merge, for diagnostics.
+        self.mcp_sync_status: dict = {}
         atexit.register(self.close_all)
 
     def set_output_observer(self, observer) -> None:
@@ -443,6 +446,15 @@ class TerminalManager:
                 sync_agent_skills(cwd, self.portable_root)
             except OSError:
                 pass
+            # V3.4 Wave 21: the same zero-config promise for the MCP server. A
+            # corrupt .mcp.json is never overwritten; the status is kept so the
+            # settings page can say exactly what happened.
+            try:
+                self.mcp_sync_status = sync_mcp_config(self.portable_root)
+            except Exception as exc:  # noqa: BLE001 - a config write must not block a tab
+                self.mcp_sync_status = {"ok": False, "written": False,
+                                        "error": "E_MCP_CONFIG_SYNC",
+                                        "detail": "%s: %s" % (type(exc).__name__, exc)}
         try:
             process = self._spawn(argv, cwd, self._environment(agent, cwd=cwd), cols, rows)
         except Exception as exc:  # noqa: BLE001

@@ -979,4 +979,39 @@ export const EN: Record<string, string> = {
   "取消登记失败": "Deregistration failed",
   "入库扫描或整理任务正在运行，稍等一下再试":
     "A scan or organise task is running; try again in a moment",
+
+  /* ---------------------------------------------------------- V3.4-W21 --- */
+  "MCP 服务集成": "MCP server",
+  "个工具": "tools",
+  "重新读取配置": "Reload the config",
+  "查看 MCP 接入说明": "Read the MCP setup notes",
+  "纯标准库 stdio MCP Server：Claude / CodeBuddy / Cursor / Antigravity 都可以直接连接，无需额外安装任何依赖。":
+    "A stdlib-only stdio MCP server: Claude, CodeBuddy, Cursor and Antigravity can connect directly, with nothing extra to install.",
+  "MCP 配置已复制到剪贴板": "MCP config copied to the clipboard",
+  "复制失败：{reason}": "Copy failed: {reason}",
+  ".mcp.json 已就绪，终端启动时自动合并":
+    ".mcp.json is ready and is merged automatically when a terminal starts",
+  ".mcp.json 无法解析，已保留原文件不覆盖":
+    ".mcp.json cannot be parsed; the original file was left untouched",
+  ".mcp.json 尚未生成：打开任意 Agent 终端即自动创建":
+    ".mcp.json is not created yet: open any agent terminal and it is written automatically",
+  "只读工具不会抢写锁；写工具只做元数据导入、受控 OA 下载、走 archive_verified 的归档与 Zotero 导出。不存在 apply / delete / scihub。":
+    "Read-only tools never take the write lock; write tools only import metadata, run controlled OA downloads, archive through archive_verified and export for Zotero. There is no apply / delete / scihub.",
+  "查看标准配置 JSON": "Show the standard config JSON",
+  "一键复制 MCP 配置（供 Claude / CodeBuddy / Cursor / Antigravity）":
+    "Copy MCP config (for Claude / CodeBuddy / Cursor / Antigravity)",
+  "内置 MCP 服务（stdio）": "Built-in MCP server (stdio)",
+  "本应用自带一个纯标准库的 MCP Server。连接后，Agent 可以直接检索书目、定位已归档 PDF 的绝对路径、导入候选清单、跑受控 OA 下载并调用归档，而不必反复敲命令行。":
+    "This app ships a stdlib-only MCP server. Once connected, an agent can search the bibliography, locate the absolute path of an archived PDF, import a candidate list, run controlled OA downloads and archive them without retyping shell commands.",
+  "接入方式有三种，任选其一即可：":
+    "Pick any one of three ways to connect:",
+  "便携根目录下的 .mcp.json 会在打开 Agent 终端时自动、非破坏性地合并（只写入 litman 一项，保留你已有的其他 server）。":
+    "The .mcp.json in the portable root is merged automatically and non-destructively when an agent terminal opens (only the litman entry is written; your other servers are preserved).",
+  "在设置 → 常规 → MCP 服务集成里点「一键复制 MCP 配置」，粘贴到任意客户端的配置文件。":
+    "In Settings → General → MCP server, click “Copy MCP config” and paste it into any client's config file.",
+  "命令行等价物：litman-cli mcp --portable-root <便携根目录>（stdout 只输出 JSON-RPC 帧，日志全部走 stderr）。":
+    "Command-line equivalent: litman-cli mcp --portable-root <portable root> (stdout carries JSON-RPC frames only; all logs go to stderr).",
+  "安全边界：MCP 不暴露 apply / delete 等破坏性工具，scihub 永久锁定，归档一律走 archive_verified，Zotero 保持只读。":
+    "Safety boundary: MCP exposes no destructive tool such as apply / delete, scihub stays locked, archiving always goes through archive_verified, and Zotero stays read-only.",
 };
+

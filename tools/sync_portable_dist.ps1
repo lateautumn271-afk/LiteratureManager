@@ -10,7 +10,7 @@
   同时把用户数据目录（config / data / cache / logs / reports / backups / temp / themes）与
   运行态目录（staging_browser / staging_discovery / chrome-profile，以及 .codebuddy /
   .claude / .agents 三个 Agent 技能目录）连同 .litman.lock、unresolved.json、
-  chrome-launch.log 三个运行文件排除在镜像范围外——这些是用户数据与运行态，绝不能被
+  chrome-launch.log、.mcp.json 四个运行文件排除在镜像范围外——这些是用户数据与运行态，绝不能被
   "删旧文件" 的逻辑波及。脚本在同步前后各取一次快照，逐目录核对，发现变化即报错退出。
   skills/ 刻意不设保护：它随打包产物一起升级，旧引用文件必须被镜像清掉。
 
@@ -49,7 +49,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::Default } catch { }
 $ProtectedDirs  = @('config', 'data', 'cache', 'logs', 'reports', 'backups', 'temp', 'themes',
                     'staging_browser', 'staging_discovery', 'chrome-profile',
                     '.codebuddy', '.claude', '.agents')
-$ProtectedFiles = @('.litman.lock', 'unresolved.json', 'chrome-launch.log')
+$ProtectedFiles = @('.litman.lock', 'unresolved.json', 'chrome-launch.log', '.mcp.json')
 $ExeName        = 'LiteratureManager.exe'
 
 # 退出码约定：0 成功；2 参数错误；8 起为 robocopy 失败；20 为用户数据被改动（红线）

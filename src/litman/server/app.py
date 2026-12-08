@@ -342,6 +342,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     r = app.router
     r.add_get("/api/health", _health)
     r.add_get("/api/diagnostics", _diagnostics)
+    # V3.4 Wave 21: paste-ready MCP config for the settings page. Read-only: the
+    # file itself is only ever written by the terminal manager (or the user).
+    r.add_get("/api/mcp/config", _mcp_config)
     r.add_get("/api/overview", _overview)
     r.add_get("/api/themes", _themes_list)
     r.add_post("/api/themes/select", _themes_select)
@@ -435,9 +438,91 @@ async def _health(request: web.Request) -> web.Response:
     })
 
 
+async def _mcp_config(request: web.Request) -> web.Response:
+    """``GET /api/mcp/config`` — the paste-ready MCP block (V3.4 Wave 21).
+
+    Read-only by design: it reports what ``.mcp.json`` says and what we *would*
+    write, and never writes. A corrupt file is reported verbatim; the settings
+    card can still show the correct entry for the user to paste elsewhere.
+    """
+    root: Path = request.app[PORTABLE_ROOT]
+    payload = await asyncio.to_thread(_mcp_config_payload, root)
+    return _json(payload)
+
+
+def _mcp_config_payload(root: Path) -> dict:
+    from ..mcp import (MCP_CONFIG_FILENAME, PROTOCOL_VERSIONS, SERVER_NAME,
+                       build_mcp_server_entry, read_mcp_config, tool_summaries)
+
+    entry = build_mcp_server_entry(root)
+    current = read_mcp_config(root)
+    servers: dict = {}
+    config_text = ""
+    merged_ok = False
+    if current["ok"]:
+        existing = current["payload"].get("mcpServers")
+        if existing is None or isinstance(existing, dict):
+            servers = dict(existing or {})
+            servers[SERVER_NAME] = entry
+            merged_ok = True
+            config_text = json.dumps({"mcpServers": servers}, ensure_ascii=False,
+                                     indent=2) + "\n"
+    if not config_text:
+        servers = {SERVER_NAME: entry}
+        config_text = json.dumps({"mcpServers": servers}, ensure_ascii=False,
+                                 indent=2) + "\n"
+    tools = tool_summaries()
+    return {
+        "ok": True,
+        "server_name": SERVER_NAME,
+        "server": entry,
+        "config_path": str(root / MCP_CONFIG_FILENAME),
+        "config_relative": MCP_CONFIG_FILENAME,
+        "config_exists": bool(current["exists"]),
+        "config_ok": bool(current["ok"]),
+        "config_error": current.get("error") or "",
+        "config_detail": current.get("detail") or "",
+        "merged_ok": merged_ok,
+        "server_names": sorted(servers),
+        "config_json": config_text,
+        "mcpServers": servers,
+        "tool_count": len(tools),
+        "tools": tools,
+        "protocol_versions": list(PROTOCOL_VERSIONS),
+        "transport": "stdio (JSON-RPC 2.0, newline-delimited UTF-8)",
+    }
+
+
+def _mcp_summary(root: Path, terminals=None) -> dict:
+    """A three-field probe for ``/api/diagnostics``: never writes, never probes."""
+    from ..mcp import MCP_CONFIG_FILENAME
+
+    path = root / MCP_CONFIG_FILENAME
+    try:
+        exists = path.is_file()
+    except OSError:
+        exists = False
+    summary = {"ok": True, "transport": "stdio", "tool_count": _mcp_tool_count(),
+               "config_exists": bool(exists), "config_path": str(path)}
+    status = getattr(terminals, "mcp_sync_status", None)
+    if isinstance(status, dict) and status:
+        summary["last_sync"] = {"ok": bool(status.get("ok")),
+                                "written": bool(status.get("written")),
+                                "error": str(status.get("error") or "")}
+    return summary
+
+
+def _mcp_tool_count() -> int:
+    try:
+        from ..mcp.tools import TOOLS
+
+        return len(TOOLS)
+    except Exception:  # noqa: BLE001 - diagnostics is allowed to be approximate
+        return 0
+
+
 async def _diagnostics(request: web.Request) -> web.Response:
     """只读环境自检：帮助页「环境自检」卡片的唯一数据源。
-
     三条纪律：不联网（GROBID 只探回环）、不写库（短连接只读，锁按需释放）、
     **绝不回传任何环境变量的值**——只回传"有/没有"。同样绝不出现任何开发机
     个人路径：建议路径要么来自 ``shutil.which`` 的真实命中，要么是便携结构。
@@ -501,6 +586,8 @@ async def _diagnostics(request: web.Request) -> web.Response:
         # a loopback ping plus two small files; the library index (which copies
         # ``zotero.sqlite``) is deliberately NOT read on this endpoint.
         "zotero": await asyncio.to_thread(_zotero_summary, app, root),
+        # V3.4 Wave 21: stdio MCP server availability (no file writes, no probe).
+        "mcp": _mcp_summary(root, app.get(TERMINALS)),
         # Names only: a diagnostic payload must never turn into a file listing of
         # somebody's disk.
         "bundled_skills": [str(entry.get("name")) for entry in bundled_in_root],

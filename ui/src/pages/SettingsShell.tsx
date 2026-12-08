@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../api";
 import AgentsCard from "../components/AgentsCard";
+import McpCard from "../components/McpCard";
 import { useI18n } from "../i18n";
 import HelpPage from "./HelpPage";
 import SettingsSources from "./SettingsSources";
@@ -770,6 +771,10 @@ export default function SettingsShell(props: Props) {
               {/* V3.1 Wave 8：Agent 引擎是"多行表单"，塞进 2×2 网格会让同一行
                   差出几百像素的空白。它自己占满一整行。 */}
               <AgentsCard onNotice={onNotice} onOpenHelp={onOpenHelp} />
+
+              {/* V3.4 Wave 21：MCP 卡片在网格之外，紧贴 Agent 卡下方，
+                  从而保持 Wave 8 的 5 卡片网格契约不被破坏。 */}
+              <McpCard onNotice={onNotice} onOpenHelp={onOpenHelp} />
             </div>
           ) : null}
 

@@ -1004,3 +1004,44 @@ export interface LibraryNonEmptyPayload {
   work_count: number;
   job_count: number;
 }
+
+/* ------------------------------------------------------------ V3.4-W21 ---- */
+
+/** 一个 MCP 工具的摘要（只用于设置页展示，真正的 schema 在服务端）。 */
+export interface McpToolSummary {
+  name: string;
+  title: string;
+  description: string;
+  readonly: boolean;
+}
+
+/**
+ * `GET /api/mcp/config` —— 只读：报告 `.mcp.json` 现状和"将会写入"的配置。
+ *
+ * `config_ok: false` 表示用户手改坏了这个文件；后端**不会**覆盖它，
+ * `config_error` / `config_detail` 是原样交回的原因。
+ */
+export interface McpConfigPayload {
+  ok: boolean;
+  server_name: string;
+  server: { command: string; args: string[]; env?: Record<string, string> };
+  config_path: string;
+  config_relative: string;
+  config_exists: boolean;
+  config_ok: boolean;
+  config_error?: string;
+  config_detail?: string;
+  merged_ok: boolean;
+  server_names: string[];
+  /** 可直接粘贴进任意客户端的完整 JSON（保留用户已有的其他 server）。 */
+  config_json: string;
+  mcpServers: Record<
+    string,
+    { command: string; args: string[]; env?: Record<string, string> }
+  >;
+  tool_count: number;
+  tools: McpToolSummary[];
+  protocol_versions: string[];
+  transport: string;
+}
+

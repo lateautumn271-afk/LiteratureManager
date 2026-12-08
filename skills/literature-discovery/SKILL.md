@@ -29,6 +29,35 @@ on a portable USB root.
 Never use port `9222`: it is a common default for other tools and attaching to it
 would drive a browser the user did not give us.
 
+## MCP first, CLI second (V3.4)
+
+When this terminal has the **`litman` MCP server** connected, use the tools instead of
+shelling out. They run in-process against the same portable root, take structured
+arguments, and return compact JSON an agent can read directly:
+
+| Task | MCP tool | CLI fallback |
+| --- | --- | --- |
+| see which libraries exist | `litman_list_libraries` | `& $env:LITMAN_CLI library list --portable-root $Root --json` |
+| search what is already archived | `litman_search_works` | `& $env:LITMAN_CLI library list …` + GUI |
+| find the PDF of a paper | `litman_locate_pdf` | `& $env:LITMAN_CLI export …` |
+| inspect one record | `litman_get_work` | — |
+| hand the shortlist over | `litman_import_candidates` | `& $env:LITMAN_CLI import-candidates …` |
+| fetch free/legal OA copies | `litman_run_oa_download` | `& $env:LITMAN_CLI pipeline --mode unattended …` |
+| export for Zotero | `litman_zotero_export` / `litman_zotero_push` | `& $env:LITMAN_CLI zotero-export …` |
+
+`litman_locate_pdf` is the important one for this skill: before proposing a paper, check
+whether it is already on disk (`doi`, `work_key`, `work_id` or fuzzy `title`). A paper
+that already has a local PDF must never be offered as "new".
+
+The MCP surface never exposes `apply` or any destructive tool, and `scihub` stays
+locked (`E_POLICY_LOCKED`). Archiving happens only through `litman_archive_staging`
+(which calls `archive_verified`); destructive plan execution stays behind a human
+approval in the desktop app.
+
+If no `litman` MCP server is connected, fall back to the `LITMAN_CLI` commands shown
+below — the contract and the JSON shapes are identical. Do not stop because a tool is
+missing; report which path was used so the user knows.
+
 ## Hard rule: no invention, ever (ADR-0002)
 
 **Every field you show MUST come from a live response you can point at.**

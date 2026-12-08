@@ -250,21 +250,6 @@
   margin-bottom: 6px;
 }
 
-/* ---------------------------------------------- V3.0 Wave 3: 人工核实 ---- */
-
-/* 行内操作列：确认 / 撤销 / 核对都留在这一行，不给表格再加一行高度。 */
-.table .c-ops {
-  width: 176px;
-}
-
-.row-ops {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  white-space: nowrap;
-}
-
 .btn.tiny {
   height: 22px;
   padding: 0 7px;
@@ -278,76 +263,6 @@
   background: color-mix(in srgb, var(--lm-accent) 12%, transparent);
 }
 
-/* 展开中的那一行要"钉住"，否则下面的核对面板看起来像另一条记录。 */
-.table tbody tr.is-open td {
-  background: color-mix(in srgb, var(--lm-accent) 8%, transparent);
-}
-
-.table tbody tr.review-row:hover td {
-  background: transparent;
-}
-
-.table tbody tr.review-row > td {
-  padding: 0;
-  white-space: normal;
-}
-
-.review-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 4px 8px 10px;
-  padding: 10px 12px;
-  border-radius: var(--lm-radius);
-  border: 1px solid color-mix(in srgb, var(--lm-accent) 30%, var(--lm-border));
-  background: color-mix(in srgb, var(--lm-accent) 5%, var(--lm-bg-card));
-}
-
-.review-block {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.review-label {
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--lm-fg-muted);
-}
-
-/* 原始引文可能是一整段杂乱文本：要能读、要能选、要能复制。 */
-.review-raw {
-  margin: 0;
-  padding: 6px 8px;
-  border-radius: var(--lm-radius-sm);
-  border: 1px solid var(--lm-border);
-  background: var(--lm-bg-card);
-  font-family: var(--lm-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 132px;
-  overflow: auto;
-  user-select: text;
-}
-
-.review-meta {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--lm-fg);
-}
-
-/* 状态芯片与档位芯片之间留一道浅分隔：两套口径混在一个 chips 里会看错。 */
-.chip-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--lm-border);
-  flex: 0 0 auto;
-}
-
 /* 页面级一句话说明：只在需要区分两个"核实"入口时出现，不抢标题的位置。 */
 .stage-note {
   margin: 2px 0 10px;
@@ -355,7 +270,6 @@
   line-height: 1.6;
   color: var(--lm-fg-muted);
 }
-
 /* ======================================================== Wave 4 · 帮助与引导 ==== */
 
 /* 新手引导条：一条就够了，别做成一整块欢迎页挡住真正的内容。 */
@@ -490,7 +404,6 @@
   color: var(--lm-fg);
   word-break: break-all;
 }
-
 
 /* 锚点跳转后的短暂高亮：给眼睛一个落点，1.9s 后自己消退。 */
 .help-section {
@@ -645,106 +558,6 @@
 }
 .mcp-tool.is-write { border-color: var(--lm-accent); }
 .mcp-json summary { cursor: pointer; font-size: 12px; color: var(--lm-accent); }
-
-/* ------------------------------------------------------- V3.5-W23 batch -- */
-
-/* 批量暂存区：数量徽章 + 可换行芯片。窄屏时芯片整体下移，按钮仍在一行内。 */
-.file-bar {
-  align-items: flex-start;
-  flex-wrap: wrap;
-  row-gap: 6px;
-}
-
-.file-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--lm-fg-muted);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.file-chips {
-  flex: 1 1 220px;
-  min-width: 0;
-  max-height: 62px;
-  overflow-y: auto;
-}
-
-/* 单个已选文件：长文件名截断，删除按钮永远留在右边可见。 */
-.file-chip {
-  max-width: 220px;
-  gap: 5px;
-  padding-right: 4px;
-}
-
-.file-chip-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chip-x {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: inherit;
-  opacity: 0.55;
-  cursor: pointer;
-}
-
-.chip-x:hover {
-  opacity: 1;
-  background: color-mix(in srgb, var(--lm-fg) 12%, transparent);
-}
-
-/* 暂停后进度条改成停住的实心条：波纹会让人以为它还在跑。 */
-.task-bar.is-paused .progress-fill {
-  background: color-mix(in srgb, var(--lm-fg-muted) 55%, transparent);
-  animation: none;
-}
-
-/* 结果表的「来源」列：只放一个紧凑徽章，完整文件名靠 title 展开。 */
-.c-source {
-  width: 96px;
-  max-width: 96px;
-}
-
-.source-badge {
-  display: inline-block;
-  max-width: 88px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10.5px;
-  vertical-align: middle;
-}
-
-/* 运行说明条：完成 / 中止 / 失败三种结局共用，靠 is-warn 区分语气。 */
-.run-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--lm-radius-sm);
-  border: 1px dashed var(--lm-border);
-  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
-  font-size: 12px;
-}
-
-.run-strip.is-warn {
-  border-color: color-mix(in srgb, #d9a441 55%, var(--lm-border));
-}
 
 /* 设置页的 JSON 预览与帮助页的配置片段同源：等宽、限高、可滚动。 */
 .mcp-json pre, .help-code {

@@ -191,7 +191,7 @@ class LibraryApiRoutingTests(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 EXPECTED_CASCADE = ["shell", "controls", "themes", "help", "terminal", "pipeline",
-                    "library", "workspace", "pages", "appearance", "tasks"]
+                    "library", "workspace", "pages", "discover", "appearance", "tasks"]
 
 
 def _strip_comments(text: str) -> str:

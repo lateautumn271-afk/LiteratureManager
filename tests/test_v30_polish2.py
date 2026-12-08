@@ -534,7 +534,10 @@ class FrontendContracts(unittest.TestCase):
 
     def test_discover_row_is_a_single_compact_strip(self):
         self.assertIn("ClipboardPaste", self.discover)
-        self.assertIn("file_path: path", self.discover)
+        # V3.5-W23/24：单文件 `file_path: path` 已被批量契约取代——一次任务只认
+        # 一种输入，路径走 `file_paths: paths`（后端同一个 discover 入口）。
+        self.assertIn("file_paths: paths", self.discover)
+        self.assertIn("api.discoverStart", self.discover)
         self.assertIn("looksLikePath", self.discover)
         self.assertIn("onPaste", self.discover)
         self.assertNotIn("dropzone", self.discover)

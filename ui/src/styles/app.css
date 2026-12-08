@@ -19,5 +19,8 @@
 @import "./library.css";
 @import "./workspace.css";
 @import "./pages.css";
+/* V3.5.0: 「发现与导入」页专属规则从 pages.css 拆出（700 行上限），位置紧贴
+ * 它原来的宿主，层叠顺序与拆分前逐条一致。 */
+@import "./discover.css";
 @import "./appearance.css";
 @import "./tasks.css";

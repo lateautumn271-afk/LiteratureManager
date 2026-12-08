@@ -1,9 +1,12 @@
 import type {
+  DiscoverStartBody,
+  DiscoverStartPayload,
   DiscoveryCandidatesPayload,
   FolderPickPayload,
   ImportCandidatesPayload,
   LibraryRemovePayload,
   McpConfigPayload,
+  TaskControlPayload,
   ZoteroCollectionsPayload,
   ZoteroExportPayload,
   ZoteroImportMissingPayload,
@@ -61,37 +64,39 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return payload as T;
 }
 
+/** multipart upload: the browser sets Content-Type (with its boundary) itself. */
+async function uploadForm<T>(path: string, form: FormData): Promise<T> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { [TOKEN_HEADER]: getToken() },
+    body: form,
+    credentials: "omit",
+    cache: "no-store",
+  });
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const record = (payload ?? {}) as Record<string, unknown>;
+    throw new ApiError(
+      String(record.error ?? "E_HTTP"),
+      String(record.detail ?? record.error ?? `HTTP ${response.status}`),
+      response.status,
+    );
+  }
+  return payload as T;
+}
+
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
   /** DELETE 也可以带 body（部分客户端/REST 约定需要）；不带时行为不变。 */
   remove: <T>(path: string, body?: unknown) => request<T>("DELETE", path, body),
-  /** multipart upload: the browser sets Content-Type (with its boundary) itself. */
-  upload: async <T>(path: string, form: FormData): Promise<T> => {
-    const response = await fetch(path, {
-      method: "POST",
-      headers: { [TOKEN_HEADER]: getToken() },
-      body: form,
-      credentials: "omit",
-      cache: "no-store",
-    });
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
-    }
-    if (!response.ok) {
-      const record = (payload ?? {}) as Record<string, unknown>;
-      throw new ApiError(
-        String(record.error ?? "E_HTTP"),
-        String(record.detail ?? record.error ?? `HTTP ${response.status}`),
-        response.status,
-      );
-    }
-    return payload as T;
-  },
+  upload: uploadForm,
   /* -------------------------------------------------------- V3.2-W16 ---- */
   /** Detect the agent's `candidates.json` (pass `path` to inspect a specific file). */
   discoveryCandidates: (path?: string) =>
@@ -184,6 +189,38 @@ export const api = {
    * 服务端不写文件——写入口只有终端启动时的非破坏性合并。
    */
   mcpConfig: () => request<McpConfigPayload>("GET", "/api/mcp/config"),
+  /* -------------------------------------------------------- V3.5-W23 ---- */
+  /**
+   * 把发现任务变成后端长任务：立即返回 202 + 快照，进度走 SSE。
+   *
+   * 单文件、多路径、目录扫描、粘贴文本共用这一个入口——批量的上限、合并与
+   * 去重都在服务端做，前端只负责"选了哪些"。
+   */
+  discoverStart: (body: DiscoverStartBody) =>
+    request<DiscoverStartPayload>("POST", "/api/discover/start", body),
+  /** 多文件上传走 multipart：每个文件一个 `file` 字段。 */
+  discoverStartUpload: (form: FormData) =>
+    uploadForm<DiscoverStartPayload>("/api/discover/start", form),
+  /** 冻结一个可暂停的任务；已暂停或已结束都是 200，不是错误。 */
+  pauseTask: (taskId: string) =>
+    request<TaskControlPayload>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/pause`,
+      {},
+    ),
+  resumeTask: (taskId: string) =>
+    request<TaskControlPayload>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/resume`,
+      {},
+    ),
+  /** 中止：任务自己决定在下一个检查点停下，已完成的条目会保留。 */
+  cancelTask: (taskId: string) =>
+    request<TaskControlPayload>(
+      "POST",
+      `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+      {},
+    ),
 };
 
 export function wsUrl(path: string): string {

@@ -646,6 +646,106 @@
 .mcp-tool.is-write { border-color: var(--lm-accent); }
 .mcp-json summary { cursor: pointer; font-size: 12px; color: var(--lm-accent); }
 
+/* ------------------------------------------------------- V3.5-W23 batch -- */
+
+/* 批量暂存区：数量徽章 + 可换行芯片。窄屏时芯片整体下移，按钮仍在一行内。 */
+.file-bar {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.file-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--lm-fg-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.file-chips {
+  flex: 1 1 220px;
+  min-width: 0;
+  max-height: 62px;
+  overflow-y: auto;
+}
+
+/* 单个已选文件：长文件名截断，删除按钮永远留在右边可见。 */
+.file-chip {
+  max-width: 220px;
+  gap: 5px;
+  padding-right: 4px;
+}
+
+.file-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+.chip-x:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--lm-fg) 12%, transparent);
+}
+
+/* 暂停后进度条改成停住的实心条：波纹会让人以为它还在跑。 */
+.task-bar.is-paused .progress-fill {
+  background: color-mix(in srgb, var(--lm-fg-muted) 55%, transparent);
+  animation: none;
+}
+
+/* 结果表的「来源」列：只放一个紧凑徽章，完整文件名靠 title 展开。 */
+.c-source {
+  width: 96px;
+  max-width: 96px;
+}
+
+.source-badge {
+  display: inline-block;
+  max-width: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  vertical-align: middle;
+}
+
+/* 运行说明条：完成 / 中止 / 失败三种结局共用，靠 is-warn 区分语气。 */
+.run-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px dashed var(--lm-border);
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+  font-size: 12px;
+}
+
+.run-strip.is-warn {
+  border-color: color-mix(in srgb, #d9a441 55%, var(--lm-border));
+}
+
 /* 设置页的 JSON 预览与帮助页的配置片段同源：等宽、限高、可滚动。 */
 .mcp-json pre, .help-code {
   margin: 6px 0 0; padding: 8px 10px; max-height: 220px; overflow: auto;

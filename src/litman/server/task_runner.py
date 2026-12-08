@@ -33,13 +33,16 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-STATES = ("queued", "running", "done", "cancelled", "error")
+STATES = ("queued", "running", "paused", "done", "cancelled", "error")
 TERMINAL = frozenset({"done", "cancelled", "error"})
 
 #: ``progress`` for anything still moving; the rest map one-to-one.
+#: ``paused`` is *not* terminal: the worker thread is alive and waiting, so the
+#: stream keeps the connection open and a resume is still possible.
 _EVENT_OF_STATE = {
     "queued": "progress",
     "running": "progress",
+    "paused": "progress",
     "done": "done",
     "cancelled": "cancelled",
     "error": "error",
@@ -53,6 +56,11 @@ class TaskCancelled(RuntimeError):
     """Raised by a worker that noticed ``cancel_event`` and stopped early."""
 
     code = "E_TASK_CANCELLED"
+
+
+#: How long ``wait_if_paused`` sleeps between checks. Short enough that a cancel
+#: frees a paused worker promptly, long enough not to spin a core.
+PAUSE_POLL_SECONDS = 0.05
 
 
 def _utc_now() -> str:
@@ -70,6 +78,9 @@ class TaskRunner:
         self._order: list[str] = []
         self._threads: dict[str, threading.Thread] = {}
         self._cancels: dict[str, threading.Event] = {}
+        #: One gate per *pausable* task: set = running, clear = paused. Tasks that
+        #: never asked to be pausable have no entry here at all.
+        self._pauses: dict[str, threading.Event] = {}
         self._keep_finished = max(1, int(keep_finished))
         self._poll_seconds = max(0.01, float(poll_seconds))
         self._heartbeat_seconds = max(0.05, float(heartbeat_seconds))
@@ -86,18 +97,26 @@ class TaskRunner:
 
     # -- lifecycle ----------------------------------------------------------
 
-    def start(self, kind: str, worker: Callable[[Callable[[dict], None], threading.Event], Any],
+    def start(self, kind: str, worker: Callable[..., Any],
               *, library_id: str | None = None, total: int | None = None,
-              message: str = "", cancellable: bool = True) -> dict:
+              message: str = "", cancellable: bool = True,
+              pausable: bool = False) -> dict:
         """Run ``worker(emit, cancel_event)`` on a thread; return the first snapshot.
 
         ``emit`` takes a partial dict (``phase`` / ``done`` / ``total`` /
-        ``current_item`` / ``message``) and merges it into the snapshot. Fields
-        omitted by the worker keep their previous value, so a phase change does
-        not have to restate ``done``.
+        ``current_item`` / ``message`` / ``meta``) and merges it into the
+        snapshot. Fields omitted by the worker keep their previous value, so a
+        phase change does not have to restate ``done``.
+
+        ``pausable=True`` opts the worker into a third argument:
+        ``worker(emit, cancel_event, wait_if_paused)``. The default stays
+        ``False`` so every existing two-argument worker keeps working untouched
+        — a pause button on a job that cannot pause is worse than no button.
         """
         task_id = uuid.uuid4().hex
         cancel = threading.Event()
+        pause_event = threading.Event()
+        pause_event.set()  # "set" means running; paused clears it
         record = {
             "task_id": task_id,
             "kind": str(kind or "task"),
@@ -110,6 +129,8 @@ class TaskRunner:
             "message": str(message or ""),
             "cancellable": bool(cancellable),
             "cancelled": False,
+            "pausable": bool(pausable),
+            "meta": {},
             "result": None,
             "error": None,
             "started_at": _utc_now(),
@@ -122,31 +143,51 @@ class TaskRunner:
             self._tasks[task_id] = record
             self._order.append(task_id)
             self._cancels[task_id] = cancel
+            if record["pausable"]:
+                self._pauses[task_id] = pause_event
             self._prune()
             snapshot = self._public(record)
         thread = threading.Thread(
             target=self._run, name="litman-task-%s" % record["kind"], daemon=True,
-            args=(task_id, worker, cancel))
+            args=(task_id, worker, cancel, pause_event, record["pausable"]))
         with self._lock:
             self._threads[task_id] = thread
         thread.start()
         return snapshot
 
-    def _run(self, task_id: str, worker, cancel: threading.Event) -> None:
+    def _run(self, task_id: str, worker, cancel: threading.Event,
+             pause_event: threading.Event, pausable: bool) -> None:
         def emit(update: dict | None = None, **fields) -> None:
             payload = dict(update or {})
             payload.update(fields)
             self.update(task_id, **payload)
 
+        def wait_if_paused() -> bool:
+            """Block while paused; ``False`` means "stop, the job was cancelled".
+
+            Polling instead of a single blocking ``wait()`` is deliberate: a
+            cancel must free the worker even if nobody ever resumes it, and
+            ``cancel()`` sets the same event for exactly that reason.
+            """
+            if cancel.is_set():
+                return False
+            while not pause_event.wait(PAUSE_POLL_SECONDS):
+                if cancel.is_set():
+                    return False
+            return not cancel.is_set()
+
         try:
             self.update(task_id, state="running", phase="start")
-            result = worker(emit, cancel)
+            result = worker(emit, cancel, wait_if_paused) if pausable else worker(emit, cancel)
         except TaskCancelled:
             self._finish(task_id, "cancelled")
         except Exception as exc:  # noqa: BLE001 - a task must never kill the app
             self._finish(task_id, "error", error=getattr(exc, "code", None) or type(exc).__name__,
                          message=str(exc)[:400] or type(exc).__name__)
         else:
+            # A worker that noticed the cancel itself still returns its partial
+            # payload; keep it. ``done`` would have retconned a stopped job into
+            # a completed one, so the state stays ``cancelled``.
             self._finish(task_id, "cancelled" if cancel.is_set() else "done", result=result)
 
     def update(self, task_id: str, **fields) -> dict | None:
@@ -164,6 +205,10 @@ class TaskRunner:
                 record["done"] = max(0, int(fields["done"]))
             if "total" in fields and fields["total"] is not None:
                 record["total"] = max(0, int(fields["total"]))
+            if isinstance(fields.get("meta"), dict):
+                # Shallow merge: a batch job republishes file_index/ref_done every
+                # tick, and restating the whole map would be wasteful and racy.
+                record["meta"].update(fields["meta"])
             if fields.get("cancelled"):
                 record["cancelled"] = True
             if fields.get("state") in ("running", "queued"):
@@ -229,12 +274,55 @@ class TaskRunner:
             if not record["cancellable"]:
                 return False
             event = self._cancel_event(task_id)
+            pause_event = self._pauses.get(task_id)
             record["cancelled"] = True
             record["message"] = record["message"] or "cancelling"
             record["revision"] += 1
         if event is not None:
             event.set()
+        # A paused worker is parked inside ``wait_if_paused``. Without this the
+        # cancel would sit in the queue until someone happened to resume the job.
+        if pause_event is not None:
+            pause_event.set()
         return True
+
+    def pause(self, task_id: str) -> bool:
+        """Freeze a pausable running task. ``False`` when it cannot be paused.
+
+        The worker is *not* interrupted mid-write: it only blocks at the next
+        ``wait_if_paused()`` checkpoint, which is exactly the guarantee the
+        worker author opted into by passing ``pausable=True``.
+        """
+        with self._lock:
+            record = self._tasks.get(task_id)
+            if record is None or record["state"] in TERMINAL:
+                return False
+            if not record["pausable"] or record["cancelled"]:
+                return False
+            if record["state"] != "running":
+                return False
+            event = self._pauses.get(task_id)
+            if event is None:
+                return False
+            event.clear()
+            record["state"] = "paused"
+            record["revision"] += 1
+            return True
+
+    def resume(self, task_id: str) -> bool:
+        """Let a paused task continue. ``False`` when it was not paused."""
+        with self._lock:
+            record = self._tasks.get(task_id)
+            if record is None or record["state"] in TERMINAL:
+                return False
+            if record["state"] != "paused" or record["cancelled"]:
+                return False
+            event = self._pauses.get(task_id)
+            if event is not None:
+                event.set()
+            record["state"] = "running"
+            record["revision"] += 1
+            return True
 
     def cancel_event(self, task_id: str) -> threading.Event | None:
         with self._lock:
@@ -266,6 +354,7 @@ class TaskRunner:
             self._tasks.pop(task_id, None)
             self._threads.pop(task_id, None)
             self._cancels.pop(task_id, None)
+            self._pauses.pop(task_id, None)
             with contextlib.suppress(ValueError):
                 self._order.remove(task_id)
 
@@ -277,9 +366,12 @@ class TaskRunner:
         percent = None
         if total:
             percent = int(round(min(done, total) * 100.0 / total))
+        cancelled = bool(record["cancelled"])
         eta_ms = None
-        if (record["state"] == "running" and total and percent is not None
-                and done > 0 and total > done):
+        # A cancelled job is winding down, not progressing: any ETA would be a
+        # lie the user can see ticking.
+        if (record["state"] == "running" and not cancelled and total
+                and percent is not None and done > 0 and total > done):
             eta_ms = int(elapsed_ms * (total - done) / done)
         return {
             "task_id": record["task_id"],
@@ -295,7 +387,10 @@ class TaskRunner:
             "elapsed_ms": elapsed_ms,
             "eta_ms": eta_ms,
             "cancellable": record["cancellable"] and record["state"] not in TERMINAL,
-            "cancelled": record["cancelled"],
+            "cancelled": cancelled,
+            "pausable": bool(record.get("pausable")) and record["state"] not in TERMINAL,
+            "paused": record["state"] == "paused",
+            "meta": dict(record.get("meta") or {}),
             "result": record["result"],
             "error": record["error"],
             "started_at": record["started_at"],
@@ -343,6 +438,33 @@ def add_routes(app, runner: TaskRunner) -> None:
         runner.cancel(task_id)
         return _json({"ok": True, "cancelled": True, "task": runner.snapshot(task_id)}, 202)
 
+    async def _pause(request):
+        """``POST /api/tasks/{id}/pause`` — 202 when it actually froze."""
+        task_id = request.match_info["task_id"]
+        snapshot = runner.snapshot(task_id)
+        if snapshot is None:
+            return _json({"ok": False, "error": "E_TASK_MISSING"}, 404)
+        if snapshot["state"] in TERMINAL:
+            return _json({"ok": True, "paused": False, "task": snapshot})
+        if not snapshot["pausable"]:
+            return _json({"ok": False, "error": "E_TASK_NOT_PAUSABLE",
+                          "task": snapshot}, 409)
+        started = runner.pause(task_id)
+        current = runner.snapshot(task_id) or snapshot
+        return _json({"ok": True, "paused": current["paused"] is True, "task": current},
+                     202 if started else 200)
+
+    async def _resume(request):
+        """``POST /api/tasks/{id}/resume`` — 202 when a paused task restarted."""
+        task_id = request.match_info["task_id"]
+        snapshot = runner.snapshot(task_id)
+        if snapshot is None:
+            return _json({"ok": False, "error": "E_TASK_MISSING"}, 404)
+        resumed = runner.resume(task_id)
+        current = runner.snapshot(task_id) or snapshot
+        return _json({"ok": True, "resumed": resumed, "task": current},
+                     202 if resumed else 200)
+
     async def _events(request):
         task_id = request.match_info["task_id"]
         if runner.snapshot(task_id) is None:
@@ -383,6 +505,9 @@ def add_routes(app, runner: TaskRunner) -> None:
     router.add_get("/api/tasks/{task_id}", _one)
     router.add_get("/api/tasks/{task_id}/events", _events)
     router.add_post("/api/tasks/{task_id}/cancel", _cancel)
+    router.add_post("/api/tasks/{task_id}/pause", _pause)
+    router.add_post("/api/tasks/{task_id}/resume", _resume)
 
 
-__all__ = ["STATES", "TASKS", "TERMINAL", "TaskCancelled", "TaskRunner", "add_routes"]
+__all__ = ["PAUSE_POLL_SECONDS", "STATES", "TASKS", "TERMINAL", "TaskCancelled",
+           "TaskRunner", "add_routes"]

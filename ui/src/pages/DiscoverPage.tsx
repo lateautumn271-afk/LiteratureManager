@@ -8,21 +8,26 @@ import {
   ExternalLink,
   FileText,
   Filter,
+  FolderOpen,
+  Pause,
   Play,
   RefreshCw,
   Search,
   SearchCheck,
   ShieldCheck,
+  Square,
   Undo2,
   Upload,
   X,
 } from "lucide-react";
-import { ApiError, api } from "../api";
+import { ApiError, api, streamTask } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import { formatDuration } from "../components/TaskProgressBar";
 import type {
   BibRecordDict,
   DiscoverPayload,
+  DiscoverTaskSnapshot,
   DiscoveryCandidatesPayload,
   GrobidStatus,
   LibraryEntry,
@@ -60,6 +65,12 @@ const STATUS_CLASS: Record<Status, string> = {
 
 /** 芯片顺序固定：DIRECT（引文自带）→ A（自动）→ B（人工/模型）→ C（未定）。 */
 const TIER_ORDER: ReadonlyArray<string> = ["DIRECT", "A", "B", "C"];
+
+/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出的部分在前端就挡掉，不发请求。 */
+const MAX_STAGE_FILES = 50;
+
+/** 任务落地状态：SSE 收到其中之一就立刻收尾并断开流。 */
+const TERMINAL_STATES = new Set(["done", "cancelled", "error"]);
 
 const PRESETS: GridPreset[] = [
   {
@@ -138,6 +149,30 @@ function defaultSelection(rows: BibRecordDict[]): Set<number> {
   return picked;
 }
 
+/** 路径的显示名：`F:\Papers\ref.pdf` → `ref.pdf`（两种分隔符都认）。 */
+function baseName(path: string): string {
+  const normalized = cleanPath(path).replace(/[\\/]+$/, "");
+  const cut = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+  return cut === -1 ? normalized : normalized.slice(cut + 1) || normalized;
+}
+
+/** 同一个文件被拖两次不该变成两份上传：按名字+大小+修改时间认身份。 */
+function fileKey(file: File): string {
+  return `${file.name}::${file.size}::${file.lastModified}`;
+}
+
+/**
+ * 入队时剥掉批量专用字段。
+ *
+ * Stage-2 只认 `BibRecord` 的字段，`row_id` / `sources` / `candidates` 是发现页
+ * 自己的账本；留在请求体里虽然会被后端过滤掉，但没有理由让它上路。
+ */
+function toQueueRecord(record: BibRecordDict): BibRecordDict {
+  const { row_id: _rowId, sources: _sources, source_count: _count,
+    candidates: _candidates, script_note: _note, ...rest } = record;
+  return rest;
+}
+
 export default function DiscoverPage({
   onQueue,
   onOpenHelp,
@@ -146,14 +181,27 @@ export default function DiscoverPage({
 }: Props) {
   const t = useT();
   const [text, setText] = useState("");
-  const [filePath, setFilePath] = useState("");
-  const [file, setFile] = useState<File | null>(null);
+  /* V3.5-W23：一次可以选多份文件、多个路径，或者一个文件夹（三选一）。
+     混着选没有语义——后端每个任务只认一种输入，界面也就不假装能混。 */
+  const [files, setFiles] = useState<File[]>([]);
+  const [paths, setPaths] = useState<string[]>([]);
+  const [folder, setFolder] = useState("");
+  const [recursive, setRecursive] = useState(false);
+  const [pathDraft, setPathDraft] = useState("");
+  const [capNotice, setCapNotice] = useState("");
   const [useGrobid, setUseGrobid] = useState(true);
-  const [useLlm, setUseLlm] = useState(false);
   const [offline, setOffline] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<DiscoverPayload | null>(null);
+
+  /* 长任务：task_id 非空 = 正在跑；快照来自 SSE，暂停/继续/中止都靠它渲染。 */
+  const [taskId, setTaskId] = useState("");
+  const [task, setTask] = useState<DiscoverTaskSnapshot | null>(null);
+  const [aborting, setAborting] = useState(false);
+  const [runNotice, setRunNotice] = useState("");
+  const [runTone, setRunTone] = useState<"ok" | "warn">("ok");
+  const [failures, setFailures] = useState<{ name: string; error: string }[]>([]);
 
   /* V3.1 Wave 8：GROBID 的实时状态。开着开关却连不上服务，是这一页最常见的
      "为什么解析不出 PDF 字段"——所以状态要直接摆在开关旁边。 */
@@ -168,6 +216,8 @@ export default function DiscoverPage({
   const [tier, setTier] = useState("all");
   const [status, setStatus] = useState<"all" | Status>("all");
   const [query, setQuery] = useState("");
+  /** 批量结果的「来源文件」筛选：`all` 或某个文件名。 */
+  const [sourceFilter, setSourceFilter] = useState("all");
   const [dropping, setDropping] = useState(false);
 
   /* 核对面板：一次只展开一条，草稿 DOI 与查询结果跟着它走。 */
@@ -255,78 +305,292 @@ export default function DiscoverPage({
     hint: preset.hint ? t(preset.hint) : undefined,
   }));
 
-  const pickFile = (next: File | null) => {
-    setFile(next);
-    if (next) setFilePath("");
-    setError("");
-  };
-
-  const usePath = (value: string) => {
-    setFile(null);
-    setFilePath(value);
-    setError("");
-  };
-
   const resetDerived = () => {
     setTier("all");
     setStatus("all");
     setQuery("");
+    setSourceFilter("all");
     setOpenIndex(null);
     setLookup(null);
     setNote("");
   };
 
-  const parse = useCallback(async () => {
-    const path = cleanPath(filePath);
-    if (!file && !path && !text.trim()) {
-      setError(t("请粘贴路径、选择文件或输入内容"));
-      return;
-    }
-    setBusy(true);
+  /* --------------------------------------------------------- V3.5-W23 ----
+   * 三种输入共用一个暂存区：选文件 / 选文件夹 / 贴多行路径都只是"换一种来源"。
+   * 切换来源时清掉另外两种，因为一个发现任务只认一种输入；留着会让人以为
+   * 会一起跑。
+   */
+  const stageFiles = useCallback((incoming: File[]) => {
     setError("");
-    try {
-      let payload: DiscoverPayload;
-      if (file) {
-        const form = new FormData();
-        form.append("file", file);
-        form.append("use_grobid", useGrobid ? "1" : "0");
-        form.append("use_llm", useLlm ? "1" : "0");
-        form.append("offline", offline ? "1" : "0");
-        payload = await api.upload<DiscoverPayload>("/api/discover", form);
-      } else if (path) {
-        payload = await api.post<DiscoverPayload>("/api/discover", {
-          file_path: path,
-          use_grobid: useGrobid,
-          use_llm: useLlm,
-          offline,
-        });
-      } else {
-        payload = await api.post<DiscoverPayload>("/api/discover", {
-          text,
-          use_grobid: useGrobid,
-          use_llm: useLlm,
-          offline,
-        });
+    setPaths([]);
+    setFolder("");
+    setCapNotice("");
+    if (!incoming.length) return;
+    setFiles((current) => {
+      const known = new Set(current.map(fileKey));
+      const accepted: File[] = [];
+      let dropped = 0;
+      for (const item of incoming) {
+        const key = fileKey(item);
+        if (known.has(key)) continue;
+        if (current.length + accepted.length >= MAX_STAGE_FILES) {
+          dropped += 1;
+          continue;
+        }
+        known.add(key);
+        accepted.push(item);
       }
+      if (dropped) {
+        setCapNotice(t("最多 {n} 个文件，已忽略多出的 {m} 个", {
+          n: MAX_STAGE_FILES,
+          m: dropped,
+        }));
+      }
+      return accepted.length ? [...current, ...accepted] : current;
+    });
+  }, [t]);
+
+  const stagePaths = useCallback((incoming: string[]) => {
+    const cleaned = incoming.map(cleanPath).filter(Boolean);
+    if (!cleaned.length) return;
+    setError("");
+    setFiles([]);
+    setFolder("");
+    setCapNotice("");
+    setPaths((current) => {
+      const merged = [...current];
+      let dropped = 0;
+      for (const item of cleaned) {
+        if (merged.includes(item)) continue;
+        if (merged.length >= MAX_STAGE_FILES) {
+          dropped += 1;
+          continue;
+        }
+        merged.push(item);
+      }
+      if (dropped) {
+        setCapNotice(t("最多 {n} 个文件，已忽略多出的 {m} 个", {
+          n: MAX_STAGE_FILES,
+          m: dropped,
+        }));
+      }
+      return merged;
+    });
+  }, [t]);
+
+  const stageFolder = useCallback((path: string) => {
+    const value = cleanPath(path);
+    if (!value) return;
+    setError("");
+    setFiles([]);
+    setPaths([]);
+    setFolder(value);
+    setRecursive(false);
+    setCapNotice("");
+  }, []);
+
+  const removeFile = (index: number) => {
+    setFiles((current) => current.filter((_item, position) => position !== index));
+    setCapNotice("");
+  };
+
+  const removePath = (index: number) => {
+    setPaths((current) => current.filter((_item, position) => position !== index));
+    setCapNotice("");
+  };
+
+  const pickFolder = useCallback(async () => {
+    try {
+      const payload = await api.pickFolder(folder || undefined);
+      if (payload?.cancelled) return;
+      if (payload?.path) stageFolder(payload.path);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("无法打开文件夹选择框"));
+    }
+  }, [folder, stageFolder, t]);
+
+  const commitPathDraft = useCallback(() => {
+    const lines = pathDraft.split(/[\r\n]+/).map(cleanPath).filter(Boolean);
+    if (!lines.length) return;
+    stagePaths(lines);
+    setPathDraft("");
+  }, [pathDraft, stagePaths]);
+
+  /* 结果落地：一次把 result / records / pristine / selected 全部对齐。 */
+  const applyTerminal = useCallback((snapshot: DiscoverTaskSnapshot) => {
+    setTaskId("");
+    setTask(snapshot);
+    setBusy(false);
+    setAborting(false);
+    const payload = (snapshot.result ?? null) as DiscoverPayload | null;
+    if (payload && Array.isArray(payload.records)) {
       setResult(payload);
       setRecords(payload.records);
       setPristine(payload.records);
       setSelected(defaultSelection(payload.records));
       resetDerived();
-    } catch (caught) {
-      setResult(null);
-      setRecords([]);
-      setPristine([]);
-      setSelected(new Set());
-      resetDerived();
-      setError(caught instanceof Error ? caught.message : t("解析失败"));
-    } finally {
-      setBusy(false);
     }
-  }, [file, filePath, text, useGrobid, useLlm, offline]);
+    setFailures(payload?.failed_files ?? []);
+    if (snapshot.state === "error") {
+      setRunTone("warn");
+      setRunNotice(snapshot.message || t("解析失败"));
+      return;
+    }
+    const stopped = snapshot.state === "cancelled" || Boolean(payload?.cancelled);
+    if (stopped) {
+      setRunTone("warn");
+      setRunNotice(t("已中止 · 已保留已完成条目（{n} 条）", {
+        n: payload?.records?.length ?? 0,
+      }));
+      return;
+    }
+    setRunTone("ok");
+    setRunNotice(t("解析完成：{n} 条", { n: payload?.records?.length ?? 0 }));
+  }, [t]);
 
-  /** One icon, three inputs: a local path goes to the path box, everything else
-      (DOI list, citation, JSON batch) is appended to the text area. */
+  /* SSE 断线的兜底：先补一次快照，还没落地就按 1 秒轮询，直到终态或卸载。 */
+  const refetchTask = useCallback(async (id: string) => {
+    try {
+      const payload = await api.get<{ ok: boolean; task: DiscoverTaskSnapshot }>(
+        `/api/tasks/${encodeURIComponent(id)}`,
+      );
+      if (!payload?.task) throw new Error("missing task");
+      setTask(payload.task);
+      if (TERMINAL_STATES.has(payload.task.state)) applyTerminal(payload.task);
+      return payload.task.state;
+    } catch {
+      return "";
+    }
+  }, [applyTerminal]);
+
+  /**
+   * 跟随一个发现任务到终态。
+   *
+   * 必须真的断开：`streamTask` 返回的是 abort 函数，卸载或换任务时调用它，
+   * 否则服务端会一直轮询到任务结束，页面切走也停不下来。
+   */
+  useEffect(() => {
+    if (!taskId) return undefined;
+    let closed = false;
+    let detach: (() => void) | null = null;
+    let timer: number | null = null;
+
+    const stop = () => {
+      closed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      detach?.();
+    };
+
+    const poll = async () => {
+      if (closed) return;
+      const state = await refetchTask(taskId);
+      if (closed || TERMINAL_STATES.has(state)) return;
+      timer = window.setTimeout(() => void poll(), 1000);
+    };
+
+    detach = streamTask(taskId, {
+      onEvent: (event, raw) => {
+        if (closed) return;
+        const snapshot = raw as DiscoverTaskSnapshot;
+        if (!snapshot || typeof snapshot.state !== "string") return;
+        setTask(snapshot);
+        const terminal = TERMINAL_STATES.has(snapshot.state)
+          || event === "done" || event === "cancelled" || event === "error";
+        if (terminal) {
+          stop();
+          applyTerminal(snapshot);
+        }
+      },
+      onClose: () => {
+        if (!closed) void poll();
+      },
+      onError: () => {
+        if (!closed) void poll();
+      },
+    });
+
+    return stop;
+  }, [taskId, applyTerminal, refetchTask]);
+
+  const parse = useCallback(async () => {
+    const stagedCount = files.length + paths.length;
+    if (!stagedCount && !folder && !text.trim()) {
+      setError(t("请粘贴路径、选择文件或输入内容"));
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setRunNotice("");
+    setFailures([]);
+    setAborting(false);
+    setResult(null);
+    setRecords([]);
+    setPristine([]);
+    setSelected(new Set());
+    resetDerived();
+    try {
+      let payload;
+      if (files.length) {
+        const form = new FormData();
+        for (const item of files) form.append("file", item);
+        form.append("use_grobid", useGrobid ? "1" : "0");
+        form.append("offline", offline ? "1" : "0");
+        payload = await api.discoverStartUpload(form);
+      } else if (folder) {
+        payload = await api.discoverStart({
+          folder_path: folder,
+          recursive,
+          use_grobid: useGrobid,
+          offline,
+        });
+      } else if (paths.length) {
+        payload = await api.discoverStart({
+          file_paths: paths,
+          use_grobid: useGrobid,
+          offline,
+        });
+      } else {
+        payload = await api.discoverStart({
+          text,
+          use_grobid: useGrobid,
+          offline,
+        });
+      }
+      setTask(payload.task);
+      setTaskId(payload.task_id);
+    } catch (caught) {
+      setBusy(false);
+      setError(caught instanceof Error ? caught.message : t("解析失败"));
+    }
+  }, [files, paths, folder, recursive, text, useGrobid, offline, t]);
+
+  const togglePause = useCallback(async () => {
+    if (!taskId) return;
+    try {
+      if (task?.paused) await api.resumeTask(taskId);
+      else await api.pauseTask(taskId);
+    } catch (caught) {
+      setError(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("无法切换暂停状态"));
+    }
+  }, [taskId, task?.paused, t]);
+
+  const abortTask = useCallback(async () => {
+    if (!taskId || aborting) return;
+    setAborting(true);
+    try {
+      await api.cancelTask(taskId);
+    } catch (caught) {
+      setAborting(false);
+      setError(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("中止解析失败"));
+    }
+  }, [taskId, aborting, t]);
+
+  /** One icon, three inputs: local paths are staged, everything else (DOI list,
+      citation, JSON batch) is appended to the text area. */
   const pasteClipboard = useCallback(async () => {
     let raw = "";
     try {
@@ -340,23 +604,32 @@ export default function DiscoverPage({
       setError(t("剪贴板是空的"));
       return;
     }
-    if (looksLikePath(value)) {
-      usePath(cleanPath(value));
+    const lines = value.split(/[\r\n]+/).map(cleanPath).filter(Boolean);
+    if (lines.length && lines.every(looksLikePath)) {
+      stagePaths(lines);
       return;
     }
-    setFile(null);
+    setFiles([]);
+    setPaths([]);
+    setFolder("");
     setText((current) => (current.trim() ? `${current.trim()}\n${value}` : value));
     setError("");
-  }, []);
+  }, [stagePaths]);
 
   const clearAll = () => {
     setText("");
-    pickFile(null);
-    setFilePath("");
+    setPathDraft("");
+    setFiles([]);
+    setPaths([]);
+    setFolder("");
+    setRecursive(false);
+    setCapNotice("");
     setResult(null);
     setRecords([]);
     setPristine([]);
     setSelected(new Set());
+    setFailures([]);
+    setRunNotice("");
     setError("");
     resetDerived();
   };
@@ -388,12 +661,22 @@ export default function DiscoverPage({
     return [...known, ...extra];
   }, [tierCounts]);
 
+  /** 批量结果的来源清单：后端给的顺序就是合并顺序，不重排。 */
+  const sourceNames = useMemo(() => result?.sources ?? [], [result]);
+
+  /* 只有在"确实是批量"时才多画一列：单文件解析多一列空白纯属噪音。 */
+  const showSourceColumn = useMemo(
+    () => sourceNames.length > 1 || records.some((record) => (record.source_count ?? 0) >= 2),
+    [sourceNames, records],
+  );
+
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const out: Array<{ record: BibRecordDict; index: number }> = [];
     records.forEach((record, index) => {
       if (tier !== "all" && (record.tier ?? "C") !== tier) return;
       if (status !== "all" && record.confirmation_status !== status) return;
+      if (sourceFilter !== "all" && !(record.sources ?? []).includes(sourceFilter)) return;
       if (needle) {
         const hay = `${record.doi ?? ""} ${record.title ?? ""} ${record.raw_citation ?? ""}`
           .toLowerCase();
@@ -402,7 +685,7 @@ export default function DiscoverPage({
       out.push({ record, index });
     });
     return out;
-  }, [records, tier, status, query]);
+  }, [records, tier, status, query, sourceFilter]);
 
   const selectable = (record: BibRecordDict) =>
     record.confirmation_status === "confirmed" && Boolean(record.doi);
@@ -546,9 +829,9 @@ export default function DiscoverPage({
   };
 
   const queue = useCallback(() => {
-    const picked = records.filter(
-      (record, index) => selected.has(index) && selectable(record),
-    );
+    const picked = records
+      .filter((record, index) => selected.has(index) && selectable(record))
+      .map(toQueueRecord);
     if (!picked.length) return;
     onQueue(picked);
   }, [records, selected, onQueue]);
@@ -743,21 +1026,45 @@ export default function DiscoverPage({
     }
   }, [t, targetLibrary, zoteroCollection, zoteroPicked]);
 
-  const hasLocalInput = Boolean(file || filePath.trim());
-  const stageText = [
-    hasLocalInput
-      ? offline
-        ? t("正在离线本地解析文件…")
-        : useGrobid
-          ? t("正在解析文件（GROBID → 交叉核验）…")
-          : t("正在解析文件…")
-      : offline
-        ? t("正在离线本地解析…")
-        : t("正在解析 DOI / 引文…"),
-    useLlm ? t("→ LLM 裁决") : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const stagedCount = files.length + paths.length + (folder ? 1 : 0);
+  const hasLocalInput = stagedCount > 0;
+  const stageText = hasLocalInput
+    ? offline
+      ? t("正在离线本地解析文件…")
+      : useGrobid
+        ? t("正在解析文件（GROBID → 交叉核验）…")
+        : t("正在解析文件…")
+    : offline
+      ? t("正在离线本地解析…")
+      : t("正在解析 DOI / 引文…");
+
+  /* --------------------------------------------------------- V3.5-W23 ----
+   * 双层进度：文件层（第几份 / 共几份）与条目层（当前文件里核验到第几条）。
+   *
+   * 进度条按"已完成文件数 + 当前文件内的比例"折算——引文总数要等每份 PDF
+   * 解析完才知道，拿不到就别假装有分母。解析（extract）阶段一律走不确定波纹。
+   */
+  const live = Boolean(taskId);
+  const meta = (task?.meta ?? {}) as Record<string, unknown>;
+  const metaNumber = (key: string): number => {
+    const value = Number(meta[key]);
+    return Number.isFinite(value) ? value : 0;
+  };
+  const fileIndex = metaNumber("file_index");
+  const fileTotal = metaNumber("file_total") || Number(task?.total) || 0;
+  const refDone = metaNumber("ref_done");
+  const refTotal = metaNumber("ref_total");
+  const filePhase = String(meta["file_phase"] ?? "");
+  const fileName = String(meta["file_name"] ?? "") || (task?.current_item ?? "");
+  const extracting = live && (filePhase === "extract" || task?.state === "queued");
+  const livePercent = (() => {
+    if (!fileTotal) return 0;
+    const fraction = refTotal > 0 ? Math.min(1, refDone / refTotal) : 0;
+    const completed = Math.max(0, fileIndex - 1) + fraction;
+    return Math.round(Math.min(1, completed / fileTotal) * 100);
+  })();
+  const paused = Boolean(task?.paused) || task?.state === "paused";
+  const stopping = aborting || Boolean(task?.cancelled);
 
   const grobidDot = !grobidStatus
     ? "dot"
@@ -777,8 +1084,14 @@ export default function DiscoverPage({
     <div className="page">
       <div className="page-head">
         <h2 className="page-title">{t("发现与导入")}</h2>
-        {result ? <span className="badge accent">{result.source_name}</span> : null}
+        {result?.source_name ? <span className="badge accent">{result.source_name}</span> : null}
+        {result && (result.file_count ?? 0) > 1 ? (
+          <span className="badge" title={(result.sources ?? []).join("\n")}>
+            {t("{n} 个文件", { n: result.file_count ?? 0 })}
+          </span>
+        ) : null}
         {result ? <span className="badge">{result.input_kind}</span> : null}
+        {result?.cancelled ? <span className="badge warn">{t("部分结果")}</span> : null}
       </div>
 
       <ModuleGrid
@@ -801,41 +1114,41 @@ export default function DiscoverPage({
         onDrop={(event) => {
           event.preventDefault();
           setDropping(false);
-          const dropped = event.dataTransfer.files?.[0] ?? null;
-          if (dropped) pickFile(dropped);
+          const dropped = Array.from(event.dataTransfer.files ?? []);
+          if (dropped.length) stageFiles(dropped);
         }}
       >
         <div className="toolbar">
-          <label className="search is-grow" title={t("本地文件完整路径")}>
+          <label className="search is-grow" title={t("本地文件完整路径（可多行）")}>
             <FileText size={13} />
             <input
               className="input bare mono"
-              placeholder={t("粘贴或输入本地路径，如 F:\Papers\ref.pdf")}
-              value={file ? file.name : filePath}
+              placeholder={t("粘贴本地路径，多行可批量，如 F:\Papers\ref.pdf")}
+              value={pathDraft}
               spellCheck={false}
-              onChange={(event) => usePath(event.target.value)}
+              disabled={live}
+              onChange={(event) => setPathDraft(event.target.value)}
               onPaste={(event) => {
                 const pasted = event.clipboardData.getData("text");
-                if (!looksLikePath(pasted)) return;
+                const lines = pasted.split(/[\r\n]+/).map(cleanPath).filter(Boolean);
+                if (!lines.length || !lines.every(looksLikePath)) return;
                 event.preventDefault();
-                usePath(cleanPath(pasted));
+                stagePaths(lines);
+                setPathDraft("");
               }}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
-                  void parse();
+                  commitPathDraft();
                 }
-                if (event.key === "Escape") usePath("");
+                if (event.key === "Escape") setPathDraft("");
               }}
             />
-            {file || filePath ? (
+            {pathDraft ? (
               <button
                 className="icon-btn mini"
                 title={t("清空")}
-                onClick={() => {
-                  pickFile(null);
-                  setFilePath("");
-                }}
+                onClick={() => setPathDraft("")}
               >
                 <X size={12} />
               </button>
@@ -843,14 +1156,8 @@ export default function DiscoverPage({
           </label>
           <button
             className="icon-btn"
-            title={t("从剪贴板导入（路径 / DOI / 引文 / JSON）")}
-            onClick={() => void pasteClipboard()}
-          >
-            <ClipboardPaste size={15} />
-          </button>
-          <button
-            className="icon-btn"
-            title={t("选择文件（PDF / TXT / JSON）")}
+            title={t("选择文件（PDF / TXT / JSON，可多选）")}
+            disabled={live}
             onClick={() => inputRef.current?.click()}
           >
             <Upload size={15} />
@@ -859,13 +1166,100 @@ export default function DiscoverPage({
             ref={inputRef}
             className="sr-only"
             type="file"
+            multiple
             accept=".pdf,.txt,.json"
             onChange={(event) => {
-              pickFile(event.target.files?.[0] ?? null);
+              stageFiles(Array.from(event.target.files ?? []));
               event.target.value = "";
             }}
           />
+          <button
+            className="icon-btn"
+            title={t("选择文件夹（批量解析其中的 PDF / TXT / JSON）")}
+            disabled={live}
+            onClick={() => void pickFolder()}
+          >
+            <FolderOpen size={15} />
+          </button>
+          <button
+            className="icon-btn"
+            title={t("从剪贴板导入（路径 / DOI / 引文 / JSON）")}
+            disabled={live}
+            onClick={() => void pasteClipboard()}
+          >
+            <ClipboardPaste size={15} />
+          </button>
         </div>
+
+        {/* 批量暂存区：一行芯片，数量徽章 + 逐项移除。超过上限时给出明确提示。 */}
+        {stagedCount ? (
+          <div className="toolbar file-bar">
+            <span className="badge accent">
+              {t("{n} 个文件", { n: stagedCount })}
+            </span>
+            {folder ? (
+              <label className="file-check" title={t("连同子文件夹一起解析")}>
+                <input
+                  type="checkbox"
+                  checked={recursive}
+                  disabled={live}
+                  onChange={(event) => setRecursive(event.target.checked)}
+                />
+                {t("包含子文件夹")}
+              </label>
+            ) : null}
+            <div className="chips file-chips">
+              {files.map((item, index) => (
+                <span className="chip file-chip" key={fileKey(item)} title={item.name}>
+                  <span className="file-chip-name">{item.name}</span>
+                  {live ? null : (
+                    <button
+                      className="chip-x"
+                      title={t("移除")}
+                      onClick={() => removeFile(index)}
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </span>
+              ))}
+              {paths.map((item, index) => (
+                <span className="chip file-chip mono" key={item} title={item}>
+                  <span className="file-chip-name">{baseName(item)}</span>
+                  {live ? null : (
+                    <button
+                      className="chip-x"
+                      title={t("移除")}
+                      onClick={() => removePath(index)}
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </span>
+              ))}
+              {folder ? (
+                <span className="chip file-chip" title={folder}>
+                  <FolderOpen size={11} />
+                  <span className="file-chip-name">{baseName(folder)}</span>
+                  {live ? null : (
+                    <button
+                      className="chip-x"
+                      title={t("移除")}
+                      onClick={() => {
+                        setFolder("");
+                        setRecursive(false);
+                      }}
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </span>
+              ) : null}
+            </div>
+            <span className="spacer" />
+            {capNotice ? <span className="badge warn">{capNotice}</span> : null}
+          </div>
+        ) : null}
 
         <textarea
           className="input area"
@@ -873,6 +1267,7 @@ export default function DiscoverPage({
           placeholder={t("DOI、引文或 JSON 批次")}
           value={text}
           spellCheck={false}
+          disabled={live}
           onChange={(event) => setText(event.target.value)}
         />
 
@@ -953,13 +1348,6 @@ export default function DiscoverPage({
               <CircleHelp size={12} />
             </button>
             <button
-              className={`seg-item${useLlm ? " is-on" : ""}`}
-              onClick={() => setUseLlm((value) => !value)}
-              title={t(useLlm ? "LLM 兜底裁决：开启" : "LLM 兜底裁决：关闭")}
-            >
-              LLM
-            </button>
-            <button
               className={`seg-item${offline ? " is-on" : ""}`}
               onClick={() => setOffline((value) => !value)}
               title={t(offline ? "离线仅本地解析：开启" : "离线仅本地解析：关闭")}
@@ -969,14 +1357,134 @@ export default function DiscoverPage({
           </div>
           <span className="spacer" />
           {error ? <span className="hint-inline err">{error}</span> : null}
-          <button className="btn" onClick={clearAll} disabled={busy}>
+          <button className="btn" onClick={clearAll} disabled={live}>
             {t("清空")}
           </button>
-          <button className="btn primary" onClick={() => void parse()} disabled={busy}>
-            <FileText size={13} /> {t("开始解析")}
+          <button
+            className="btn primary"
+            onClick={() => void parse()}
+            disabled={live}
+            title={hasLocalInput
+              ? t("批量解析：逐份解析后合并去重，可暂停 / 中止")
+              : t("解析粘贴的 DOI / 引文")}
+          >
+            <FileText size={13} /> {hasLocalInput ? t("开始批量解析") : t("开始解析")}
           </button>
         </div>
-        {busy ? <ActivityBar label={stageText} /> : null}
+
+        {/* V3.5-W23：活进度条。两层标签（文件 / 条目）+ 暂停 + 中止。 */}
+        {live ? (
+          <div
+            className={`task-bar${paused ? " is-paused" : ""}${stopping ? " is-cancelled" : ""}`}
+            data-testid="discover-progress"
+            data-state={task?.state ?? "running"}
+          >
+            <div className="task-bar-row">
+              <span className={`badge ${paused ? "warn" : "accent"}`}>
+                {paused ? t("已暂停") : extracting ? t("正在解析文件") : t("正在联网核验")}
+              </span>
+              {fileTotal > 0 ? (
+                <span className="badge mono task-bar-count">
+                  {t("文件 {done}/{total}", { done: Math.max(1, fileIndex), total: fileTotal })}
+                </span>
+              ) : null}
+              {fileName ? (
+                <span className="hint-inline ellip task-bar-msg" title={fileName}>
+                  {fileName}
+                </span>
+              ) : null}
+              <span className="spacer" />
+              <span className="task-bar-time mono">
+                {t("已用 {elapsed}", { elapsed: formatDuration(task?.elapsed_ms) })}
+              </span>
+              {task?.pausable ? (
+                <button
+                  className="btn tiny"
+                  onClick={() => void togglePause()}
+                  title={paused
+                    ? t("继续：从暂停处接着核验")
+                    : t("暂停：在下一个条目之前停下，已完成的不会丢")}
+                >
+                  {paused ? <Play size={11} /> : <Pause size={11} />}
+                  {paused ? t("继续") : t("暂停")}
+                </button>
+              ) : null}
+              {stopping ? (
+                <span className="badge warn">{t("正在中止…")}</span>
+              ) : task?.cancellable ? (
+                <button
+                  className="btn tiny"
+                  onClick={() => void abortTask()}
+                  title={t("中止：保留已完成条目，未开始的保持不动")}
+                >
+                  <Square size={10} /> {t("中止")}
+                </button>
+              ) : null}
+            </div>
+
+            <div
+              className={`progress task-bar-track${extracting && !paused ? " is-indeterminate" : ""}`}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={extracting ? undefined : livePercent}
+            >
+              <div
+                className="progress-fill"
+                style={extracting ? { width: "38%" } : { width: `${livePercent}%` }}
+              />
+            </div>
+
+            <div className="task-bar-row">
+              <span className="badge mono">
+                {t("联网核验 {done}/{total}", {
+                  done: refDone,
+                  total: refTotal || 0,
+                })}
+              </span>
+              <span className="badge ok">
+                {t("已确认 {n}", { n: metaNumber("confirmed") })}
+              </span>
+              <span className="badge warn">
+                {t("待核实 {n}", { n: metaNumber("review") })}
+              </span>
+              <span className="badge">
+                {t("未找到 {n}", { n: metaNumber("not_found") })}
+              </span>
+              <span className="spacer" />
+              {String(task?.current_item ?? "") && !extracting ? (
+                <span
+                  className="hint-inline ellip mono"
+                  title={String(task?.current_item ?? "")}
+                >
+                  {String(task?.current_item ?? "")}
+                </span>
+              ) : null}
+            </div>
+          </div>
+        ) : busy ? (
+          <ActivityBar label={stageText} />
+        ) : null}
+
+        {runNotice ? (
+          <div className={`run-strip${runTone === "warn" ? " is-warn" : " is-ok"}`}>
+            <span className={`badge ${runTone === "warn" ? "warn" : "ok"}`}>
+              {runNotice}
+            </span>
+            {failures.length ? (
+              <span
+                className="hint-inline ellip"
+                title={failures.map((item) => `${item.name}: ${item.error}`).join("\n")}
+              >
+                {t("有 {n} 份文件解析失败", { n: failures.length })}
+              </span>
+            ) : null}
+            <span className="spacer" />
+            <button className="btn tiny subtle" onClick={() => setRunNotice("")}>
+              {t("收起")}
+            </button>
+          </div>
+        ) : null}
         {grobidOffline ? (
           <div className="grobid-strip">
             <span className={`dot ${grobidWarming ? "warn" : "err"}`} />
@@ -1261,6 +1769,21 @@ export default function DiscoverPage({
               ))}
             </div>
             <span className="spacer" />
+            {sourceNames.length > 1 ? (
+              <select
+                className="input select"
+                value={sourceFilter}
+                title={t("只看来自某一份文件的条目")}
+                onChange={(event) => setSourceFilter(event.target.value)}
+              >
+                <option value="all">{t("全部来源")}</option>
+                {sourceNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            ) : null}
             <label className="search">
               <Search size={13} />
               <input
@@ -1282,6 +1805,7 @@ export default function DiscoverPage({
                   <th className="c-status">{t("状态")}</th>
                   <th>DOI</th>
                   <th>{t("标题")}</th>
+                  {showSourceColumn ? <th className="c-source">{t("来源")}</th> : null}
                   <th className="c-year">{t("年")}</th>
                   <th className="c-ops">{t("操作")}</th>
                 </tr>
@@ -1323,6 +1847,20 @@ export default function DiscoverPage({
                         <td className="ellip" title={record.title ?? ""}>
                           {record.title || record.raw_citation || "—"}
                         </td>
+                        {showSourceColumn ? (
+                          <td className="c-source">
+                            {(record.sources?.length ?? 0) > 0 ? (
+                              <span
+                                className="badge source-badge"
+                                title={(record.sources ?? []).join("\n")}
+                              >
+                                {(record.sources?.length ?? 0) >= 2
+                                  ? `×${record.sources?.length}`
+                                  : baseName(record.sources?.[0] ?? "")}
+                              </span>
+                            ) : null}
+                          </td>
+                        ) : null}
                         <td className="c-year">{record.year ?? ""}</td>
                         <td className="c-ops">
                           <div className="row-ops">
@@ -1363,7 +1901,7 @@ export default function DiscoverPage({
                       </tr>
                       {isOpen ? (
                         <tr className="review-row">
-                          <td colSpan={8}>
+                          <td colSpan={showSourceColumn ? 9 : 8}>
                             <div className="review-panel">
                               <div className="review-block">
                                 <span className="review-label">{t("原始引文")}</span>

@@ -204,6 +204,24 @@ export type SettingsSection = "appearance" | "general" | "sources" | "help";
 
 export type Tier = "A" | "B" | "C" | "DIRECT";
 
+/** 一条待核实条目带走的候选（`POST /api/discover/start` 的合并结果）。 */
+export interface DiscoverCandidateDict {
+  doi?: string;
+  title?: string;
+  authors?: string[];
+  first_author_family?: string;
+  year?: number;
+  venue?: string;
+  journal?: string;
+  volume?: string;
+  page?: string;
+  kind?: string;
+  source?: string;
+  score?: number;
+  title_score?: number;
+  [key: string]: unknown;
+}
+
 export interface BibRecordDict {
   doi?: string | null;
   title?: string;
@@ -221,6 +239,16 @@ export interface BibRecordDict {
   source?: string;
   tier?: Tier;
   raw_citation?: string;
+  /* ---------------------------------------------------- V3.5-W23 batch ---- */
+  /** 合并表里的稳定行号（`r0001`…）；单文件解析没有这个字段。 */
+  row_id?: string;
+  /** 这一行来自哪些文件（去重、按首次出现顺序）。 */
+  sources?: string[];
+  source_count?: number;
+  /** 仅 `review` 行有：前 5 条候选，供下一步裁决。 */
+  candidates?: DiscoverCandidateDict[];
+  /** 脚本给出的判定说明（没有就是空串）。 */
+  script_note?: string;
 }
 
 export interface DiscoverPayload {
@@ -233,6 +261,15 @@ export interface DiscoverPayload {
   grobid_used: boolean;
   llm_summary: Record<string, unknown>;
   warnings: string[];
+  /* ---------------------------------------------------- V3.5-W23 batch ---- */
+  /** 参与本次批量的文件名（后端顺序）——结果表的「来源文件」筛选就靠它。 */
+  sources?: string[];
+  /** 用户选了几份文件（含失败的）；比 `sources` 大时有文件没产出任何条目。 */
+  file_count?: number;
+  completed_files?: number;
+  failed_files?: { name: string; error: string }[];
+  /** 用户按了「中止」：`records` 是**已完成的**那部分，不是完整结果。 */
+  cancelled?: boolean;
 }
 
 /** 单条 DOI 的注册接口查询结果（`POST /api/discover/lookup-doi`）。 */
@@ -427,7 +464,7 @@ export interface TaskSnapshot {
   task_id: string;
   kind: string;
   library_id: string | null;
-  state: "queued" | "running" | "done" | "cancelled" | "error";
+  state: "queued" | "running" | "paused" | "done" | "cancelled" | "error";
   phase: string;
   done: number;
   total: number;
@@ -438,11 +475,55 @@ export interface TaskSnapshot {
   eta_ms: number | null;
   cancellable: boolean;
   cancelled: boolean;
+  /** V3.5-W23：只有申请过暂停能力的任务才是 `true`。 */
+  pausable?: boolean;
+  paused?: boolean;
+  /** 批量的双层进度（文件序号 / 当前文件内的条目计数）。 */
+  meta?: Record<string, unknown>;
   result: unknown;
   error: string | null;
   started_at: string;
   finished_at: string | null;
   revision: number;
+}
+
+/** `POST /api/tasks/{id}/pause|resume|cancel` 的响应。 */
+export interface TaskControlPayload {
+  ok: boolean;
+  paused?: boolean;
+  resumed?: boolean;
+  cancelled?: boolean;
+  task: TaskSnapshot;
+}
+
+/**
+ * `POST /api/discover/start` —— 发现任务的快照。
+ *
+ * 与通用 `TaskSnapshot` 的区别只有三个字段，但它们正是「暂停/继续」与双层
+ * 进度所需要的：没有 `pausable` 就不该画暂停按钮，没有 `meta` 就画不出
+ * 「文件 2/5 · 联网核验 18/42」。
+ */
+export interface DiscoverTaskSnapshot extends TaskSnapshot {
+  pausable: boolean;
+  paused: boolean;
+  meta: Record<string, unknown>;
+}
+
+export interface DiscoverStartPayload {
+  ok: boolean;
+  task_id: string;
+  task: DiscoverTaskSnapshot;
+}
+
+/** `POST /api/discover/start` 的 JSON 请求体（四选一，优先级由后端决定）。 */
+export interface DiscoverStartBody {
+  text?: string;
+  folder_path?: string;
+  recursive?: boolean;
+  file_paths?: string[];
+  file_path?: string;
+  use_grobid?: boolean;
+  offline?: boolean;
 }
 
 /** `POST .../plan/start` 与 `POST .../apply/start` 的 202 响应。 */

@@ -36,6 +36,7 @@ from litman.portable import PortableConfig, PortableError, init_portable_root
 
 from . import db_access
 from .auth import AccessGuard
+from .task_runner import TASKS
 
 PIPELINE = web.AppKey("pipeline", object)
 
@@ -585,6 +586,130 @@ def _clean_path_input(raw) -> str:
     return text.strip()
 
 
+async def _receive_uploads(request: web.Request,
+                           root: Path) -> tuple[list[tuple[Path, str]], dict]:
+    """Stream **every** ``file`` field of one multipart body into the staging dir.
+
+    Same per-file cap and suffix gate as the single-file endpoint, plus the batch
+    count cap. On any failure every file staged so far is dropped: a half-received
+    batch must not leave orphan blobs behind.
+    """
+    from litman.pipeline.orchestrator import MAX_BATCH_FILES
+
+    directory = _upload_dir(root)
+    options = {"use_grobid": True, "offline": False}
+    staged: list[tuple[Path, str]] = []
+    try:
+        reader = await request.multipart()
+        async for field in reader:
+            if field.name == "file":
+                if len(staged) >= MAX_BATCH_FILES:
+                    raise PipelineInputError(
+                        "E_BATCH_TOO_MANY", "最多 %d 个文件" % MAX_BATCH_FILES)
+                filename = Path(field.filename or "").name
+                suffix = Path(filename).suffix.lower()
+                if suffix not in DISCOVER_SUFFIXES:
+                    raise PipelineInputError(
+                        "E_DISCOVER_TYPE", "只接受 %s" % ", ".join(DISCOVER_SUFFIXES))
+                target = directory / ("%s%s" % (uuid.uuid4().hex[:12], suffix))
+                written = 0
+                with target.open("wb") as stream:
+                    while True:
+                        chunk = await field.read_chunk(UPLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > DISCOVER_MAX_BYTES:
+                            raise PipelineInputError("E_DISCOVER_TOO_LARGE", filename)
+                        stream.write(chunk)
+                staged.append((target, filename or target.name))
+            elif field.name in options:
+                raw = (await field.text()).strip().casefold()
+                options[field.name] = raw in ("1", "true", "yes", "on")
+            else:
+                # Anything else (notably ``file_path``) is deliberately ignored:
+                # uploaded bytes are what the user just picked.
+                await field.read()
+        if not staged:
+            raise PipelineInputError("E_DISCOVER_NO_FILE")
+    except BaseException:
+        for path, _name in staged:
+            _drop(path, root)
+        raise
+    return staged, options
+
+
+def _checked_local_file(raw: str) -> tuple[Path, str]:
+    """One user-typed local path → (file, display name); never modified or copied.
+
+    Deliberately no suffix check: a path the user typed is read and classified by
+    *content* (a ``.txt`` full of DOIs is a DOI list), which is what the legacy
+    single-file endpoint has always done. Folder scans do filter by suffix.
+    """
+    candidate = Path(raw).expanduser()
+    try:
+        candidate = candidate.resolve()
+    except (OSError, ValueError):
+        raise PipelineInputError("E_DISCOVER_PATH", raw) from None
+    if not candidate.is_file():
+        raise PipelineInputError("E_DISCOVER_PATH", raw)
+    try:
+        if candidate.stat().st_size > DISCOVER_MAX_BYTES:
+            raise PipelineInputError("E_DISCOVER_TOO_LARGE", raw)
+    except OSError:
+        raise PipelineInputError("E_DISCOVER_PATH", raw) from None
+    return candidate, candidate.name
+
+
+def _prepare_batch_input(payload: dict,
+                         root: Path) -> tuple[list[tuple[Path, str]], dict, bool]:
+    """JSON body → ``([(文件, 展示名)], options, disposable)``.
+
+    Four shapes, in priority order: pasted text, folder scan, explicit path list,
+    and a ``file_path`` that may itself contain several newline-separated paths
+    (what the desktop shell's drag-and-drop produces).
+    """
+    from litman.pipeline.orchestrator import MAX_BATCH_FILES, collect_batch_files
+
+    options = {
+        "use_grobid": bool(payload.get("use_grobid", True)),
+        "offline": bool(payload.get("offline", False)),
+    }
+
+    text = payload.get("text")
+    if isinstance(text, str) and text.strip():
+        staged = _upload_dir(root) / ("%s.txt" % uuid.uuid4().hex[:12])
+        staged.write_text(text, encoding="utf-8", newline="\n")
+        return [(staged, "粘贴文本")], options, True
+
+    folder = _clean_path_input(payload.get("folder_path"))
+    if folder:
+        found = collect_batch_files(folder, recursive=bool(payload.get("recursive", False)))
+        return [(path, path.name) for path in found], options, False
+
+    raw_list = payload.get("file_paths")
+    if isinstance(raw_list, (list, tuple)) and raw_list:
+        cleaned = [_clean_path_input(item) for item in raw_list]
+        cleaned = [item for item in cleaned if item]
+        if not cleaned:
+            raise PipelineInputError("E_DISCOVER_NO_INPUT")
+        if len(cleaned) > MAX_BATCH_FILES:
+            raise PipelineInputError(
+                "E_BATCH_TOO_MANY", "%d > %d" % (len(cleaned), MAX_BATCH_FILES))
+        return [_checked_local_file(item) for item in cleaned], options, False
+
+    raw_path = payload.get("file_path")
+    if isinstance(raw_path, str) and raw_path.strip():
+        lines = [_clean_path_input(line) for line in raw_path.splitlines()]
+        lines = [line for line in lines if line]
+        if len(lines) > MAX_BATCH_FILES:
+            raise PipelineInputError(
+                "E_BATCH_TOO_MANY", "%d > %d" % (len(lines), MAX_BATCH_FILES))
+        return [_checked_local_file(item) for item in lines], options, False
+
+    raise PipelineInputError("E_DISCOVER_NO_INPUT")
+
+
 def _prepare_json_input(payload: dict, root: Path) -> tuple[Path, str, dict, bool]:
     """Materialise pasted text (disposable) or validate an existing local path."""
     options = _options(payload)
@@ -664,6 +789,66 @@ async def _discover(request: web.Request) -> web.Response:
         if staged is not None and (disposable or staged.is_relative_to(
                 manager.root / "temp" / "ui_discover")):
             _drop(staged, manager.root)
+
+
+async def _discover_start(request: web.Request) -> web.Response:
+    """``POST /api/discover/start`` — batch discovery as a background task (Wave 23).
+
+    Returns 202 immediately: 50 PDFs take minutes, and the browser must be able
+    to show a progress bar (and a pause button) instead of a spinner on a request
+    that will outlive the gateway timeout.
+
+    Everything the user picked is resolved to a concrete ``[(path, name)]`` list
+    here — before the task starts — so a bad path is still a clean 400 rather
+    than a task that fails ten seconds later.
+    """
+    from litman.pipeline.orchestrator import MAX_BATCH_FILES, run_discovery_batch
+
+    manager: PipelineManager = request.app[PIPELINE]
+    runner = request.app[TASKS]
+    ctype = (request.headers.get("Content-Type") or "").casefold()
+    entries: list[tuple[Path, str]] = []
+    disposable: list[Path] = []
+    try:
+        if ctype.startswith("multipart/"):
+            entries, options = await _receive_uploads(request, manager.root)
+            disposable = [path for path, _name in entries]
+        else:
+            payload = await _read_json(request)
+            entries, options, temporary = _prepare_batch_input(payload, manager.root)
+            if temporary:
+                disposable = [path for path, _name in entries]
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except PortableError as exc:  # collect_batch_files: empty / too many / missing
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    paths = init_portable_root(manager.root)
+    config = manager.config
+
+    def worker(emit, cancel, wait_if_paused):
+        # ``finally`` is the whole point: a cancelled or failed batch must not
+        # leave the uploaded copies in ``temp/ui_discover`` for the next run to
+        # trip over.
+        try:
+            return run_discovery_batch(
+                entries, paths=paths, config=config,
+                use_grobid=bool(options.get("use_grobid", True)),
+                offline=bool(options.get("offline", False)),
+                on_progress=emit, cancel_event=cancel, wait_if_paused=wait_if_paused)
+        finally:
+            for path in disposable:
+                _drop(path, manager.root)
+
+    try:
+        snapshot = runner.start("discover", worker, pausable=True, cancellable=True,
+                                total=min(len(entries), MAX_BATCH_FILES),
+                                message="discover")
+    except Exception:  # pragma: no cover - the runner itself never raises today
+        for path in disposable:
+            _drop(path, manager.root)
+        raise
+    return _json({"ok": True, "task_id": snapshot["task_id"], "task": snapshot}, 202)
 
 
 async def _lookup_doi(request: web.Request) -> web.Response:
@@ -894,6 +1079,7 @@ def add_routes(app: web.Application, manager: PipelineManager,
     app[GUARD_KEY] = guard
     router = app.router
     router.add_post("/api/discover", _discover)
+    router.add_post("/api/discover/start", _discover_start)
     router.add_post("/api/discover/lookup-doi", _lookup_doi)
     router.add_get("/api/discovery/candidates", _discovery_candidates)
     router.add_post("/api/discovery/import-candidates", _import_candidates)

@@ -24,7 +24,7 @@ from __future__ import annotations
 import collections
 import os
 import shutil
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -48,12 +48,18 @@ from ..discovery.bib_record import (
     extract_first_author_family,
     load_bib_batch,
     map_dofe_kind,
+    normalize_doi,
     save_bib_batch,
     session_to_bib_records,
 )
 from ..discovery.doi_service import Settings
 from ..discovery.doi_session import Session
-from ..portable import PortableConfig, init_portable_root, normalize_workflow_mode
+from ..portable import (
+    PortableConfig,
+    PortableError,
+    init_portable_root,
+    normalize_workflow_mode,
+)
 from ..runtime_log import write_runtime_log
 from ..validation import validate_candidate
 from ..validation.pdf_tech import sha256_of
@@ -61,6 +67,19 @@ from .metadata import resolve_work_target
 
 INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text")
 MODES = ("two-stage", "unattended")
+
+# --------------------------------------------------------------------------- #
+# 批量发现（V3.5 Wave 23）
+# --------------------------------------------------------------------------- #
+#: 一次批量发现最多接受的文件数。上限不是性能问题而是**可解释性**问题：
+#: 50 份 PDF 的解析结果已经需要人工过一遍，再多就没人会认真看这条进度条了。
+MAX_BATCH_FILES = 50
+
+#: 批量目录扫描认的扩展名——与 ``DISCOVER_SUFFIXES`` 保持一致，同一份判定。
+BATCH_SUFFIXES = (".pdf", ".txt", ".json")
+
+#: 每条待核实条目随结果带走的候选上限（Wave 24 的裁决白名单）。
+MAX_ROW_CANDIDATES = 5
 
 # 多源聚合后最多依次尝试的镜像数。V2.2 起提到 10：单个站点（例如被 Cloudflare
 # 拦成 403 的 Europe PMC）不该挤占后面合法机构库的尝试名额。
@@ -92,6 +111,13 @@ class DiscoveryResult:
     grobid_used: bool = False
     llm_summary: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    #: 用户在中途按了「中止」。已完成的条目仍然有效，所以这不是错误状态：
+    #: 记录原样带出，只多一个"这不是完整结果"的标记。
+    cancelled: bool = False
+    #: ``collect_candidates=True`` 时才有值，下标与 ``session_to_bib_records``
+    #: 一一对应（被 skip 的条目本来就不进 records，这里同样跳过）。
+    candidates_list: list = field(default_factory=list)
+    script_notes: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -106,6 +132,7 @@ class DiscoveryResult:
             "grobid_used": self.grobid_used,
             "llm_summary": dict(self.llm_summary),
             "warnings": list(self.warnings),
+            "cancelled": bool(self.cancelled),
         }
 
 
@@ -184,6 +211,60 @@ def classify_input(path) -> str:
     if lines and all(doi_of_line(line) for line in lines):
         return "doi_list"
     return "text"
+
+
+def collect_batch_files(folder: Path | str, *, recursive: bool = False,
+                        max_files: int = MAX_BATCH_FILES) -> list[Path]:
+    """一个文件夹 → 批量发现真正会去读的那串文件（有序、有上限）。
+
+    排序用相对路径（POSIX 分隔符、小写折叠），所以同一棵树在 Windows 与
+    Linux 上给出同一个顺序，任务进度条不会因为盘符大小写而抖动。
+
+    拒绝是明确的：空目录给 ``E_BATCH_EMPTY``，超限给 ``E_BATCH_TOO_MANY``，
+    路径不存在给 ``E_BATCH_PATH``——前端据此说人话，而不是静默跑一个 0 条结果。
+    """
+    base = Path(folder).expanduser()
+    try:
+        base = base.resolve()
+    except (OSError, ValueError):
+        raise PortableError("E_BATCH_PATH", str(folder)) from None
+    if not base.is_dir():
+        raise PortableError("E_BATCH_PATH", str(folder))
+    wanted = tuple(suffix.casefold() for suffix in BATCH_SUFFIXES)
+    walker = base.rglob("*") if recursive else base.iterdir()
+    found = [path for path in walker
+             if path.is_file() and path.suffix.casefold() in wanted]
+    found.sort(key=lambda path: path.relative_to(base).as_posix().casefold())
+    if not found:
+        raise PortableError("E_BATCH_EMPTY", str(base))
+    limit = max(1, int(max_files))
+    if len(found) > limit:
+        raise PortableError("E_BATCH_TOO_MANY", "%d > %d" % (len(found), limit))
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# 暂停 / 中止检查点（Wave 23）
+# --------------------------------------------------------------------------- #
+def _wait_turn(wait_if_paused, cancel_event) -> bool:
+    """过一道检查点：暂停时阻塞，被中止时返回 ``False``。
+
+    顺序是刻意的——先等（可能要等很久），再问取消。反过来的话，一个在暂停
+    期间被中止的作业要等到下次恢复才会发现这件事。
+    """
+    if wait_if_paused is not None and not wait_if_paused():
+        return False
+    return not (cancel_event is not None and cancel_event.is_set())
+
+
+def _notify(on_progress, payload: dict) -> None:
+    """进度回调只允许"锦上添花"：它抛异常绝不能毁掉已经完成的检索结果。"""
+    if on_progress is None:
+        return
+    try:
+        on_progress(payload)
+    except Exception:  # noqa: BLE001 - 见上
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -439,8 +520,15 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                   use_grobid: bool = True, use_llm: bool = False,
                   offline: bool = False, proxy_url: str | None = None,
                   api_client=None, settings: Settings | None = None,
-                  grobid_base: str | None = None) -> DiscoveryResult:
-    """把一份输入变成 `BibRecord` 列表；两段式与无人值守共用这一段。"""
+                  grobid_base: str | None = None,
+                  on_progress=None, cancel_event=None, wait_if_paused=None,
+                  collect_candidates: bool = False) -> DiscoveryResult:
+    """把一份输入变成 `BibRecord` 列表；两段式与无人值守共用这一段。
+
+    Wave 23 起这里也负责"能不能停下来"：``wait_if_paused`` 阻塞式检查点 +
+    ``cancel_event``。中止不是失败——已完成的条目照样带出，只把
+    ``cancelled`` 标成真，调用方据此显示"这是部分结果"。
+    """
     config = config or PortableConfig()
     # 必须先绑定：Settings 的默认 output_dir / cache_path 在实例化时取值。
     doi_storage.bind_portable_paths(paths)
@@ -478,6 +566,13 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                                  llm_summary={"requested": False}, warnings=warnings)
 
     # PDF / 自由引文文本：先构造 Session。
+    # 解析一份 PDF 可能要几十秒（GROBID），所以暂停/中止必须在动手之前就过一次。
+    if not _wait_turn(wait_if_paused, cancel_event):
+        return _discovery_result(kind, source_path, [], pdf_tiers={}, grobid_used=False,
+                                 llm_summary={"requested": bool(use_llm), "applied": False,
+                                              "reason": "cancelled"},
+                                 warnings=warnings, cancelled=True)
+
     session = Session()
     if kind == "pdf":
         # 显式参数 → 设置页里的回环地址 → load_pdf 自带默认值。以前只有显式
@@ -515,8 +610,20 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                                "semantic_scholar": getattr(settings, "use_semantic_scholar", True),
                                "llm": settings.use_llm}
     try:
-        _search_session(session, client, settings)
-    finally:
+        cancelled = _search_session(session, client, settings,
+                                    on_progress=on_progress, cancel_event=cancel_event,
+                                    wait_if_paused=wait_if_paused)
+    except Exception:
+        # 检索阶段炸了就是整体失败：先把缓存尽力落盘，再把异常原样抛出——
+        # 悄悄吞掉会让上游以为拿到的是"部分结果"而不是"出错了"。
+        saver = getattr(client, "save", None)
+        if callable(saver):
+            try:
+                saver()
+            except Exception:  # noqa: BLE001 - 缓存落盘失败不影响异常本身
+                pass
+        raise
+    else:
         saver = getattr(client, "save", None)
         if callable(saver):
             try:
@@ -525,17 +632,25 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                 warnings.append("检索缓存保存失败（不影响本次结果）")
 
     llm_summary = {"requested": bool(use_llm)}
-    if use_llm:
+    if use_llm and not cancelled:
         if not doi_llm.enabled():
             llm_summary.update({"applied": False, "reason": "未配置 DOFE_LLM_CMD，已静默跳过"})
             warnings.append("已请求 LLM 裁决，但未配置 DOFE_LLM_CMD，本轮跳过")
         else:
             llm_summary.update({"applied": True, **doi_v7_confirm(session, settings)})
+    elif use_llm and cancelled:
+        # 用户已经按了中止：再起一轮子进程裁决既违背意图，也会拖住任务收尾。
+        llm_summary.update({"applied": False, "reason": "已中止，未执行 LLM 裁决"})
 
     records = session_to_bib_records(session)
+    candidates_list: list = []
+    script_notes: list = []
+    if collect_candidates:
+        candidates_list, script_notes = _session_candidate_lists(session, records)
     return _discovery_result(kind, source_path, records, pdf_tiers=pdf_tiers,
                              grobid_used=grobid_used, llm_summary=llm_summary,
-                             warnings=warnings)
+                             warnings=warnings, cancelled=cancelled,
+                             candidates_list=candidates_list, script_notes=script_notes)
 
 
 # B 档题名进入自动检索的门槛：这是"值不值得花一次接口"的**入口闸**，
@@ -650,7 +765,9 @@ def _resolve_one(ref, client, settings: Settings) -> tuple:
     return result, candidates
 
 
-def _search_session(session: Session, client, settings: Settings) -> None:
+def _search_session(session: Session, client, settings: Settings, *,
+                    on_progress=None, cancel_event=None,
+                    wait_if_paused=None) -> bool:
     """逐条检索。``workers > 1`` 且 ``delay == 0`` 时并发，结果仍严格按原序落库。
 
     V2.5：阶段一从串行改为并发（8 学科实测：44 条 PDF 引文的检索占了绝大部分
@@ -660,28 +777,105 @@ def _search_session(session: Session, client, settings: Settings) -> None:
     * 工作线程**只**调 ``dofe.resolve``（HTTP + 纯计算），``session.apply`` 全部
       回到主线程按 ``session.start()`` 的原始顺序执行，因此结果 100% 确定、
       且不会出现 Session 的并发写。
+
+    V3.5-W23：并发改成"有界在途窗口"（最多 ``workers`` 个请求在飞），补位之前
+    过一次暂停/中止检查点。这样暂停之后不会再发出任何新请求，而已经发出的
+    请求会照常返回并计入结果——暂停不该丢掉在途成果。返回 ``True`` 表示被中止。
     """
     items = session.start()
     workers = max(1, min(8, int(getattr(settings, "workers", 4) or 4)))
     delay = float(getattr(settings, "delay", 0.0) or 0.0)
+    if cancel_event is not None and hasattr(client, "cancel"):
+        # DOFE 的 ApiClient 自己认这个事件：在途请求会立刻放弃，中止不必等超时。
+        client.cancel = cancel_event
 
-    if len(items) > 1 and workers > 1 and delay <= 0:
-        resolved: list = []
-        with ThreadPoolExecutor(max_workers=min(len(items), workers)) as pool:
-            futures = [pool.submit(_resolve_one, item[3], client, settings) for item in items]
-            for future in futures:
-                try:
-                    resolved.append(future.result())
-                except Exception as exc:  # noqa: BLE001 - 线程内异常也绝不能中断整批
-                    resolved.append((dofe.Result("", "查询失败", "", None, "", "", "",
-                                                 "%s: %s" % (type(exc).__name__, exc), ""), []))
-        for (reference_id, revision, job_id, _ref), (result, candidates) in zip(items, resolved):
+    total = len(items)
+    cancelled = False
+    if total > 1 and workers > 1 and delay <= 0:
+        resolved, cancelled = _resolve_concurrent(
+            items, client, settings, workers=workers, on_progress=on_progress,
+            cancel_event=cancel_event, wait_if_paused=wait_if_paused)
+        # 按原始下标落库：完成顺序不影响结果，重跑一次逐字段一致。
+        for index in sorted(resolved):
+            reference_id, revision, job_id, _ref = items[index]
+            result, candidates = resolved[index]
             session.apply(reference_id, revision, job_id, result, candidates)
     else:
-        for reference_id, revision, job_id, ref in items:
+        for index, (reference_id, revision, job_id, ref) in enumerate(items):
+            if not _wait_turn(wait_if_paused, cancel_event):
+                cancelled = True
+                break
             result, candidates = _resolve_one(ref, client, settings)
             session.apply(reference_id, revision, job_id, result, candidates)
+            _emit_resolve_progress(on_progress, index + 1, total, ref)
     session.finish()
+    return cancelled
+
+
+def _resolve_concurrent(items: list, client, settings: Settings, *, workers: int,
+                        on_progress, cancel_event, wait_if_paused) -> tuple[dict, bool]:
+    """有界在途窗口的并发检索（调度与 ``doi_v7_service.search_pending`` 同源）。
+
+    返回 ``({原始下标: (result, candidates)}, cancelled)``。用下标而不是追加列表
+    收集结果，正是为了让调用方能按原序 apply。
+    """
+    results: dict[int, tuple] = {}
+    pending: dict = {}
+    scheduled = 0
+    completed = 0
+    cancelled = not _wait_turn(wait_if_paused, cancel_event)
+    pool = ThreadPoolExecutor(max_workers=workers)
+
+    def submit() -> bool:
+        nonlocal scheduled
+        if scheduled >= len(items):
+            return False
+        index = scheduled
+        scheduled += 1
+        pending[pool.submit(_resolve_one, items[index][3], client, settings)] = index
+        return True
+
+    try:
+        while not cancelled and len(pending) < workers and submit():
+            pass
+        while pending and not cancelled:
+            done, _ = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                results[index] = _settled(future)
+                completed += 1
+                _emit_resolve_progress(on_progress, completed, len(items), items[index][3])
+            # 检查点只挡"新"工作：在途请求照常回来，回来就计入结果。
+            if not _wait_turn(wait_if_paused, cancel_event):
+                cancelled = True
+                break
+            while len(pending) < workers and submit():
+                pass
+    finally:
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True)
+    return results, cancelled
+
+
+def _settled(future) -> tuple:
+    """一个 future 的 ``(result, candidates)``；线程内异常折算成同形状的失败结果。"""
+    try:
+        return future.result()
+    except Exception as exc:  # noqa: BLE001 - 线程内异常也绝不能中断整批
+        return (_failed_result("%s: %s" % (type(exc).__name__, exc)), [])
+
+
+def _failed_result(detail: str):
+    return dofe.Result("", "查询失败", "", None, "", "", "", detail, "")
+
+
+def _emit_resolve_progress(on_progress, done: int, total: int, ref) -> None:
+    """``resolve`` 阶段的单条进度：计数 + 当前条目的题名（没有就取引文前 80 字）。"""
+    title = str(getattr(ref, "title", "") or "").strip()
+    raw = str(getattr(ref, "raw", "") or "")
+    _notify(on_progress, {"phase": "resolve", "done": done, "total": total,
+                          "current_item": title or raw[:80]})
 
 
 def doi_v7_confirm(session: Session, settings: Settings) -> dict:
@@ -695,7 +889,8 @@ def doi_v7_confirm(session: Session, settings: Settings) -> dict:
 
 
 def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm_summary,
-                      warnings) -> DiscoveryResult:
+                      warnings, cancelled: bool = False, candidates_list=None,
+                      script_notes=None) -> DiscoveryResult:
     confirmed = [r for r in records if r.is_confirmed]
     review = [r for r in records if r.confirmation_status == "review"]
     not_found = [r for r in records if r.confirmation_status == "not_found"]
@@ -709,7 +904,353 @@ def _discovery_result(kind, source_path, records, *, pdf_tiers, grobid_used, llm
                            confirmed=confirmed, review=review, not_found=not_found,
                            tier_counts=tier_counts, pdf_tiers=dict(pdf_tiers),
                            grobid_used=grobid_used, llm_summary=dict(llm_summary),
-                           warnings=list(warnings))
+                           warnings=list(warnings), cancelled=bool(cancelled),
+                           candidates_list=list(candidates_list or []),
+                           script_notes=list(script_notes or []))
+
+
+# --------------------------------------------------------------------------- #
+# 批量发现：候选白名单、合并去重、多文件跑批（V3.5 Wave 23）
+# --------------------------------------------------------------------------- #
+#: 候选里值得越过线程/接口边界的字段。DOFE 的候选 dict 还带着 type_ok、
+#: corporate_authors 之类内部判定，全量搬过去只会让载荷膨胀、让下游误以为
+#: 那些结论有跨会话效力——裁决要的是"候选是什么"，不是"当时怎么算的"。
+_CANDIDATE_TEXT_FIELDS = ("doi", "title", "venue", "journal", "volume", "page",
+                          "pages", "kind", "source", "url", "first_author_family")
+_CANDIDATE_NUMBER_FIELDS = ("score", "title_score")
+_CANDIDATE_FLAG_FIELDS = ("author_ok", "confirmed", "type_ok", "verified")
+
+_STATUS_RANK = {"confirmed": 3, "review": 2, "not_found": 1}
+_TIER_RANK = {"DIRECT": 4, "A": 3, "B": 2, "C": 1}
+#: 合并同一 DOI 时可以从"较弱的副本"里补的空位（ADR-0002：只补空，不覆盖）。
+_FILL_FIELDS = ("title", "authors", "first_author_family", "year", "journal",
+                "volume", "pages")
+
+
+def _sanitize_candidate(candidate) -> dict:
+    """一条候选 → 只含已知字段、JSON 安全的浅字典（去掉内部判定）。"""
+    if not isinstance(candidate, dict):
+        return {}
+    clean: dict = {}
+    for key in _CANDIDATE_TEXT_FIELDS:
+        value = candidate.get(key)
+        if isinstance(value, str) and value.strip():
+            clean[key] = value.strip()[:400]
+    authors = _author_names(candidate.get("authors") or candidate.get("author") or ())
+    if authors:
+        clean["authors"] = authors[:50]
+    for key in _CANDIDATE_NUMBER_FIELDS:
+        value = candidate.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            clean[key] = value
+    for key in _CANDIDATE_FLAG_FIELDS:
+        value = candidate.get(key)
+        if isinstance(value, bool):
+            clean[key] = value
+    return clean
+
+
+def _candidate_whitelist(entry, limit: int = MAX_ROW_CANDIDATES) -> list:
+    """一个条目的前 ``limit`` 条候选（DOFE 已按分数排序，这里只做去重与截断）。"""
+    out: list = []
+    seen: set = set()
+    for candidate in getattr(entry, "candidates", None) or []:
+        clean = _sanitize_candidate(candidate)
+        if not clean:
+            continue
+        doi = normalize_doi(clean.get("doi"))
+        if doi:
+            if doi in seen:
+                continue
+            seen.add(doi)
+            clean["doi"] = doi
+        elif not clean.get("title"):
+            continue
+        out.append(clean)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _session_candidate_lists(session, records) -> tuple[list, list]:
+    """按 ``session_to_bib_records`` 的顺序取出候选白名单与脚本备注。
+
+    对齐靠的是"同一份 entries（跳过 skip）"，不是 DOI 索引：两条引文可能指向
+    同一个 DOI，只有下标能保证 Wave 24 拿到的是**这一行**的候选。
+    """
+    entries = [entry for entry in getattr(session, "entries", None) or []
+               if not getattr(entry, "skip", False)]
+    candidates_list: list = []
+    script_notes: list = []
+    for entry, record in zip(entries, records):
+        if getattr(record, "confirmation_status", "") == "review":
+            candidates_list.append(_candidate_whitelist(entry))
+        else:
+            candidates_list.append([])
+        script_notes.append(str(getattr(entry, "decision_note", "") or ""))
+    return candidates_list, script_notes
+
+
+def _coerce_record(raw) -> BibRecord:
+    """``BibRecord`` / dict → ``BibRecord``；枚举字段坏了就夹回合法值再试一次。
+
+    一张合并表不该因为某一行的 ``tier`` 是 ``"B?"`` 就整体消失。
+    """
+    if isinstance(raw, BibRecord):
+        return raw
+    if not isinstance(raw, dict):
+        raise TypeError("记录必须是 BibRecord 或 dict")
+    try:
+        return BibRecord.from_dict(raw)
+    except ValueError:
+        patched = dict(raw)
+        if str(patched.get("confirmation_status")) not in ("confirmed", "review", "not_found"):
+            patched["confirmation_status"] = "review"
+        if str(patched.get("kind")) not in ("ARTICLE", "BOOK", "CHAPTER"):
+            patched["kind"] = "ARTICLE"
+        if str(patched.get("tier")) not in ("A", "B", "C", "DIRECT"):
+            patched["tier"] = "C"
+        if str(patched.get("decided_by")) not in ("auto", "human", "llm", "direct_doi", ""):
+            patched["decided_by"] = ""
+        return BibRecord.from_dict(patched)
+
+
+def _is_blank(value) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, set, dict)):
+        return not value
+    return False
+
+
+def _absorb(entry: dict, incoming: dict) -> None:
+    """把一条同键记录并进已有那条：状态更高者为准，空字段从另一份补。
+
+    ``(confirmation_status, tier)`` 字典序比较是刻意的：一份"已确认但只到 C
+    档"的记录仍然比"待核实 A 档"更可信——档位说的是怎么确认的，不是确没确认。
+    """
+    current = entry["record"]
+    incoming_rank = (_STATUS_RANK.get(str(incoming.get("confirmation_status")), 0),
+                     _TIER_RANK.get(str(incoming.get("tier")), 0))
+    current_rank = (_STATUS_RANK.get(str(current.get("confirmation_status")), 0),
+                    _TIER_RANK.get(str(current.get("tier")), 0))
+    base, filler = (incoming, current) if incoming_rank > current_rank else (current, incoming)
+    merged = dict(base)
+    for key in _FILL_FIELDS:
+        if _is_blank(merged.get(key)) and not _is_blank(filler.get(key)):
+            merged[key] = filler[key]
+    entry["record"] = merged
+
+
+def _merge_key(payload: dict, source: str, index: int, merged: dict) -> tuple:
+    """一条记录在合并表里的身份：有 DOI 用 DOI，没有就只在跨文件同文时才合并。"""
+    doi = normalize_doi(payload.get("doi"))
+    if doi:
+        return ("doi", doi)
+    title = str(payload.get("title") or "").strip()
+    raw = str(payload.get("raw_citation") or "").strip()
+    if title and raw:
+        key = ("text", title.casefold(), raw.casefold())
+        existing = merged.get(key)
+        # 同一份文件里两条一模一样的无 DOI 引文是两条独立条目，不该被折叠。
+        if existing is None or source not in existing["sources"]:
+            return key
+    return ("row", source, index)
+
+
+def merge_discovery_records(file_batches: list[dict]) -> tuple[list[dict], list[str]]:
+    """多文件发现结果 → 一张去重合并表（Wave 23）。
+
+    合并规则只有三条，都是为了"同一篇文献被两份 PDF 各引一次"这个真实场景：
+
+    1. 有 DOI 就按规范化 DOI 合并（大小写折叠）；
+    2. 没 DOI 的条目保持独立，只有 ``(title, raw_citation)`` 完全相同且来自
+       不同文件时才折叠——那是同一份文献清单被重复提交，不是两篇同题文章；
+    3. 合并时状态更高（``confirmed > review > not_found``）与档位更高
+       （``DIRECT > A > B > C``）的那一份说了算，空字段从另一份补齐。
+
+    每条输出既是 ``BibRecord.to_dict()`` 的完整形状（``BibRecord.from_dict``
+    必定能读回），又带 ``row_id`` / ``sources`` / ``source_count`` /
+    ``candidates`` / ``script_note`` 五个交付字段。
+    """
+    merged: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    warnings: list[str] = []
+    for batch in file_batches or []:
+        batch = batch or {}
+        source = str(batch.get("source_name") or "").strip()
+        records = list(batch.get("records") or [])
+        candidates_list = list(batch.get("candidates_list") or [])
+        script_notes = list(batch.get("script_notes") or [])
+        for index, raw in enumerate(records):
+            try:
+                payload = _coerce_record(raw).to_dict()
+            except (TypeError, ValueError) as exc:
+                warnings.append("%s: 第 %d 条无法归一化（%s）"
+                                % (source or "?", index + 1, exc))
+                continue
+            key = _merge_key(payload, source, index, merged)
+            entry = merged.get(key)
+            if entry is None:
+                entry = {"record": payload, "sources": [], "candidates": [],
+                         "script_note": ""}
+                merged[key] = entry
+                order.append(key)
+            else:
+                _absorb(entry, payload)
+            if source and source not in entry["sources"]:
+                entry["sources"].append(source)
+            if not entry["candidates"] and payload.get("confirmation_status") == "review":
+                fresh = candidates_list[index] if index < len(candidates_list) else []
+                entry["candidates"] = [clean for clean in
+                                       (_sanitize_candidate(item) for item in (fresh or []))
+                                       if clean][:MAX_ROW_CANDIDATES]
+            note = script_notes[index] if index < len(script_notes) else ""
+            if not entry["script_note"] and str(note or "").strip():
+                entry["script_note"] = str(note).strip()
+
+    rows: list[dict] = []
+    for position, key in enumerate(order, start=1):
+        entry = merged[key]
+        try:
+            payload = BibRecord.from_dict(entry["record"]).to_dict()
+        except (TypeError, ValueError):  # pragma: no cover - _coerce_record 已兜过
+            continue
+        payload["row_id"] = "r%04d" % position
+        payload["sources"] = list(entry["sources"])
+        payload["source_count"] = len(payload["sources"])
+        payload["candidates"] = (list(entry["candidates"])
+                                  if payload.get("confirmation_status") == "review" else [])
+        payload["script_note"] = entry["script_note"]
+        rows.append(payload)
+    return rows, warnings
+
+
+def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
+                        config: PortableConfig | None = None, use_grobid: bool = True,
+                        offline: bool = False, proxy_url: str | None = None,
+                        on_progress=None, cancel_event=None, wait_if_paused=None,
+                        discover_fn=None) -> dict:
+    """逐个文件跑发现，再把结果合并成一张表（Wave 23）。
+
+    三条纪律：
+
+    * **顺序执行**。并发解析 50 份 PDF 只会把 GROBID 打爆，也不会让人更早看到
+      第一份结果；进度条本来就是一条一条往前走的。
+    * **永不传 ``use_llm=True``**。那条路会拉起 ``DOFE_LLM_CMD`` 子进程——在
+      桌面上就是一个弹出来的黑框。批量场景一律交给 Wave 24 的 Agent 裁决。
+    * **单文件失败不终止整批**：记进 ``failed_files`` 与 warnings，接着跑下一个。
+
+    ``on_progress`` 收到的是双层进度：``done``/``total`` 是当前文件的引文条数，
+    ``meta`` 里带文件序号、文件名、文件阶段与该文件内的细化计数。
+    """
+    config = config or PortableConfig()
+    run_one = discover_fn or run_discovery
+    file_total = len(inputs or [])
+    warnings: list[str] = []
+    failed_files: list[dict] = []
+    batches: list[dict] = []
+    completed_files = 0
+    grobid_used = False
+    cancelled = False
+    tallies = {"confirmed": 0, "review": 0, "not_found": 0}
+
+    def file_progress(payload: dict, *, index: int, name: str, phase: str) -> None:
+        record = dict(payload or {})
+        meta = dict(record.get("meta") or {})
+        meta.update({
+            "file_index": index,
+            "file_total": file_total,
+            "file_name": name,
+            "file_phase": phase,
+            "ref_done": int(record.get("done") or 0),
+            "ref_total": int(record.get("total") or 0),
+            "confirmed": tallies["confirmed"],
+            "review": tallies["review"],
+            "not_found": tallies["not_found"],
+        })
+        record["meta"] = meta
+        _notify(on_progress, record)
+
+    for index, (path, display_name) in enumerate(inputs or [], start=1):
+        name = str(display_name or Path(path).name)
+        if not _wait_turn(wait_if_paused, cancel_event):
+            cancelled = True
+            break
+        file_progress({"phase": "extract", "done": 0, "total": 0, "current_item": name},
+                      index=index, name=name, phase="extract")
+        try:
+            result = run_one(
+                path, paths=paths, config=config, use_grobid=use_grobid,
+                use_llm=False, offline=offline, proxy_url=proxy_url,
+                on_progress=lambda payload, _i=index, _n=name: file_progress(
+                    payload, index=_i, name=_n, phase="resolve"),
+                cancel_event=cancel_event, wait_if_paused=wait_if_paused,
+                collect_candidates=True)
+        except Exception as exc:  # noqa: BLE001 - 一份坏文件不该毁掉整批
+            detail = "%s: %s" % (type(exc).__name__, exc)
+            failed_files.append({"name": name, "error": detail})
+            warnings.append("%s: %s" % (name, exc))
+            file_progress({"phase": "error", "done": 0, "total": 0, "current_item": name},
+                          index=index, name=name, phase="done")
+            continue
+
+        records = list(getattr(result, "records", []) or [])
+        batches.append({
+            "source_name": name,
+            "records": records,
+            "candidates_list": list(getattr(result, "candidates_list", []) or []),
+            "script_notes": list(getattr(result, "script_notes", []) or []),
+        })
+        completed_files += 1
+        grobid_used = grobid_used or bool(getattr(result, "grobid_used", False))
+        for record in records:
+            status = str(getattr(record, "confirmation_status", "review"))
+            tallies[status] = tallies.get(status, 0) + 1
+        warnings.extend(str(item) for item in (getattr(result, "warnings", []) or []))
+        file_progress({"phase": "done", "done": len(records), "total": len(records),
+                       "current_item": name}, index=index, name=name, phase="done")
+        if getattr(result, "cancelled", False):
+            cancelled = True
+            break
+
+    rows, merge_warnings = merge_discovery_records(batches)
+    warnings.extend(merge_warnings)
+    sources: list[str] = []
+    for row in rows:
+        for source in row.get("sources") or []:
+            if source not in sources:
+                sources.append(source)
+    if not sources:
+        sources = [str(name or Path(path).name) for path, name in (inputs or [])]
+
+    counts = {"total": len(rows), "confirmed": 0, "review": 0, "not_found": 0}
+    tier_counts = {name: 0 for name in ("A", "B", "C", "DIRECT")}
+    for row in rows:
+        status = str(row.get("confirmation_status") or "review")
+        counts[status] = counts.get(status, 0) + 1
+        tier = str(row.get("tier") or "C")
+        tier_counts[tier] = tier_counts.get(tier, 0) + 1
+
+    return {
+        "ok": True,
+        "input_kind": "batch",
+        "source_name": sources[0] if len(sources) == 1 else "",
+        "records": rows,
+        "counts": counts,
+        "tier_counts": tier_counts,
+        "grobid_used": grobid_used,
+        "llm_summary": {"requested": False, "applied": False,
+                        "reason": "batch：不做 LLM 裁决（由后续 Agent 统一裁决）"},
+        "warnings": warnings,
+        "sources": sources,
+        "file_count": file_total,
+        "completed_files": completed_files,
+        "failed_files": failed_files,
+        "cancelled": cancelled,
+    }
 
 
 # --------------------------------------------------------------------------- #

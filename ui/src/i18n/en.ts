@@ -1015,5 +1015,45 @@ export const EN: Record<string, string> = {
     "Command-line equivalent: litman-cli mcp --portable-root <portable root> (stdout carries JSON-RPC frames only; all logs go to stderr).",
   "安全边界：MCP 不暴露 apply / delete 等破坏性工具，scihub 永久锁定，归档一律走 archive_verified，Zotero 保持只读。":
     "Safety boundary: MCP exposes no destructive tool such as apply / delete, scihub stays locked, archiving always goes through archive_verified, and Zotero stays read-only.",
+  /* ---------------------------------------------------- V3.5-W23 batch ---- */
+  "{n} 个文件": "{n} files",
+  "全部来源": "All sources",
+  "只看来自某一份文件的条目": "Show rows from one source file only",
+  "部分结果": "Partial",
+  "包含子文件夹": "Include subfolders",
+  "连同子文件夹一起解析": "Parse subfolders too",
+  "最多 {n} 个文件，已忽略多出的 {m} 个":
+    "At most {n} files; {m} extra were ignored",
+  "本地文件完整路径（可多行）": "Full local paths (multiple lines allowed)",
+  "粘贴本地路径，多行可批量，如 F:\\Papers\\ref.pdf":
+    "Paste local paths — one per line for a batch, e.g. F:\\Papers\\ref.pdf",
+  "选择文件（PDF / TXT / JSON，可多选）": "Choose files (PDF / TXT / JSON, multi-select)",
+  "选择文件夹（批量解析其中的 PDF / TXT / JSON）":
+    "Choose a folder (parses the PDF / TXT / JSON inside)",
+  "无法打开文件夹选择框": "Could not open the folder picker",
+  "正在解析文件": "Parsing the file",
+  "正在联网核验": "Resolving online",
+  "文件 {done}/{total}": "File {done}/{total}",
+  "联网核验 {done}/{total}": "Resolving {done}/{total}",
+  "已确认 {n}": "Confirmed {n}",
+  "待核实 {n}": "To review {n}",
+  "未找到 {n}": "Not found {n}",
+  "已暂停": "Paused",
+  "继续": "Resume",
+  "继续：从暂停处接着核验": "Resume: continue verifying where it stopped",
+  "暂停：在下一个条目之前停下，已完成的不会丢":
+    "Pause: stop before the next item; finished work is kept",
+  "中止：保留已完成条目，未开始的保持不动":
+    "Stop: keep finished rows and leave the rest untouched",
+  "已中止 · 已保留已完成条目（{n} 条）":
+    "Stopped · kept {n} completed rows",
+  "解析完成：{n} 条": "Parsing finished: {n} rows",
+  "有 {n} 份文件解析失败": "{n} files could not be parsed",
+  "批量解析：逐份解析后合并去重，可暂停 / 中止":
+    "Batch parsing: parse each file, then merge and dedupe — pausable and stoppable",
+  "解析粘贴的 DOI / 引文": "Parse the pasted DOIs / citations",
+  "开始批量解析": "Start batch parsing",
+  "无法切换暂停状态": "Could not toggle the pause state",
+  "中止解析失败": "Could not stop the parsing task",
 };
 

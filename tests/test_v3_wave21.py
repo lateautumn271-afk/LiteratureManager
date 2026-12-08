@@ -751,7 +751,57 @@ class Tools(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 4. HTTP 端点与诊断
+# 4. 跨进程只读并发：桌面端持锁扫描时，MCP 仍必须能读
+# --------------------------------------------------------------------------- #
+
+
+class CrossProcessReadOnly(unittest.TestCase):
+    """MCP 是独立子进程，``db_access`` 的进程内 busy 标志在它这里永远是空的。
+
+    这里用一个**未关闭**的 ``Database`` 模拟"另一个进程正持有 .litman.lock"
+    （同进程第二次获取会走同一个互斥路径，报的也是 ``E_DB_LOCKED``）：只读工具
+    必须照常返回结果，写工具必须继续被锁挡在门外。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.portable = _Portable(Path(self._tmp.name))
+        self.holder = Database(self.portable.root)
+        self.addCleanup(self.holder.close)
+        self.ctx = _ctx(self.portable)
+
+    def test_read_only_tools_survive_a_held_lock(self):
+        libraries = _call("litman_list_libraries", {}, self.ctx)
+        self.assertTrue(libraries["ok"])
+        self.assertEqual(libraries["libraries"][0]["work_count"], 3)
+
+        found = _call("litman_search_works", {"query": "relay"}, self.ctx)
+        self.assertTrue(found["ok"])
+        self.assertTrue(any(item["doi"] == "10.1000/relay.2021.7"
+                            for item in found["items"]))
+
+        located = _call("litman_locate_pdf", {"doi": "10.1000/relay.2021.7"},
+                        self.ctx)
+        self.assertTrue(located["found"])
+        self.assertTrue(Path(located["matches"][0]["pdf_path"]).is_file())
+
+        work = _call("litman_get_work", {"work_id": self.portable.cstr_work},
+                     self.ctx)
+        self.assertTrue(work["found"])
+        self.assertEqual(work["work"]["title"], "中继网络可靠传输研究")
+
+    def test_write_tools_still_refuse_with_db_busy(self):
+        with self.assertRaises(ToolError) as caught:
+            _call("litman_import_candidates", {
+                "library_id": "main",
+                "items": [{"doi": "10.2000/blocked.1", "title": "Blocked"}],
+            }, self.ctx)
+        self.assertEqual(caught.exception.code, "E_DB_BUSY")
+
+
+# --------------------------------------------------------------------------- #
+# 5. HTTP 端点与诊断
 # --------------------------------------------------------------------------- #
 
 
@@ -817,7 +867,7 @@ class HttpSurface(unittest.IsolatedAsyncioTestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 5. CLI / 同步脚本 / 技能 / 前端 / 隐私
+# 6. CLI / 同步脚本 / 技能 / 前端 / 隐私
 # --------------------------------------------------------------------------- #
 
 

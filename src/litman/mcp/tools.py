@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from ..db.database import EXTERNAL_ID_NAMESPACES, WORK_KEY_PREFIXES, is_work_key
+from ..db.database import DB_FILENAME, EXTERNAL_ID_NAMESPACES, WORK_KEY_PREFIXES, is_work_key
 from ..portable import PortableConfig, init_portable_root, load_config
 
 #: A single MCP call is an agent turn, not a bulk job. 50 keeps a 15k-work
@@ -82,9 +82,35 @@ def _int_param(params: dict, key: str, default: int, *, low: int, high: int) -> 
 
 @contextmanager
 def _db(portable_root: Path, *, readonly: bool):
-    """One short connection; a busy writer becomes ``E_DB_BUSY``, never a hang."""
+    """One short connection; a busy writer becomes ``E_DB_BUSY``, never a hang.
+
+    **Read-only tools must not fight a cross-process writer.** ``short_readonly_db``
+    only takes its ``mode=ro`` path when *this* process has raised a busy flag; an
+    MCP server is a separate ``litman-cli.exe mcp`` child, so while the desktop app
+    runs an adoption scan the flag is invisible here and the helper fell back to
+    ``short_db`` — every read then failed with ``E_DB_BUSY`` even though SQLite can
+    serve them. When the database file exists we therefore open
+    :class:`db_access._ReadOnlyDatabase` directly: ``mode=ro``, no ``.litman.lock``,
+    so browsing and ``locate_pdf`` keep working next to a live scan.
+
+    Writes never take this path: ``readonly=False`` still goes through ``short_db``
+    and the single-writer lock stays absolute.
+    """
     from ..db import DatabaseError
     from ..server import db_access
+
+    if readonly and (Path(portable_root) / "data" / DB_FILENAME).is_file():
+        database = None
+        try:
+            database = db_access._ReadOnlyDatabase(portable_root)
+        except DatabaseError:
+            database = None
+        if database is not None:
+            try:
+                yield database
+            finally:
+                database.close()
+            return
 
     context = (db_access.short_readonly_db(portable_root) if readonly
                else db_access.short_db(portable_root))
@@ -354,8 +380,15 @@ def search_works(ctx: ToolContext, params: dict) -> dict:
         root = Path(library["root_path"])
         payload = None
         if gui_search is not None:
-            payload = gui_search(ctx.portable_root, library["id"], query, "all",
-                                 limit + offset, 0)
+            try:
+                payload = gui_search(ctx.portable_root, library["id"], query, "all",
+                                     limit + offset, 0)
+            except Exception:  # noqa: BLE001
+                # The GUI helper opens its own connection and falls back to
+                # ``short_db`` when *its* process has no busy flag — which is
+                # exactly the cross-process case. A held ``.litman.lock`` must
+                # demote to the plain-LIKE read below, never to an error.
+                payload = None
         if payload is None:
             payload = _fallback_search(ctx.portable_root, library["id"], query,
                                        limit + offset, 0)

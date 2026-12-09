@@ -883,6 +883,10 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
     只碰 ``staging_discovery/adjudicate_request.json``：不开库、不持锁、不联网
     （摘要富化是可选加速项，走公共只读接口）。返回的 ``prompt`` 由前端直接送进
     侧栏 Agent，Agent 通过 MCP 工具或 CLI 读同一份批次。
+
+    V4.0 Wave 26：可选 ``exclude_row_ids``——前端已经裁决过的行号。批次里再出现
+    它们就意味着"同一批被拒条目被无限重发"，所以这条参数是游标前进的显式契约；
+    服务端同时按 ``adjudication_verdict`` 自查一遍，两道防线互不依赖。
     """
     from litman.discovery.adjudication import (
         AdjudicationError, prepare_adjudication_batch,
@@ -902,6 +906,9 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
     anchors = payload.get("anchors")
     if anchors is not None and not isinstance(anchors, list):
         anchors = None
+    raw_excluded = payload.get("exclude_row_ids")
+    exclude_row_ids = ([str(item) for item in raw_excluded if str(item or "").strip()]
+                       if isinstance(raw_excluded, list) else None)
     proxy_url = getattr(manager.config, "proxy_url", None) or None
     try:
         result = await asyncio.to_thread(
@@ -910,7 +917,8 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
             anchors=anchors,
             enrich_abstracts=bool(payload.get("enrich_abstracts", True)),
             proxy_url=proxy_url,
-            abstract_budget=float(payload.get("abstract_budget", 8.0) or 0.0))
+            abstract_budget=float(payload.get("abstract_budget", 8.0) or 0.0),
+            exclude_row_ids=exclude_row_ids)
     except AdjudicationError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
     except Exception as exc:  # noqa: BLE001 - 前端只要稳定码

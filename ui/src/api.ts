@@ -229,6 +229,9 @@ export const api = {
   /**
    * 把待核实条目写成一份裁决批次（`lm.adjudicate_request.v1`），并取回一段
    * 可直接送进侧栏的提示词。只落 `staging_discovery/` 一个文件：不开库、不联网。
+   *
+   * V4.0-W26：`exclude_row_ids` 是游标——已经裁决过（含被拒/被拦）的行号。
+   * 服务端也会按 `adjudication_verdict` 自查一遍，两道路径互为兜底。
    */
   adjudicatePrepare: (body: {
     records: BibRecordDict[];
@@ -236,6 +239,7 @@ export const api = {
     anchors?: string[];
     enrich_abstracts?: boolean;
     abstract_budget?: number;
+    exclude_row_ids?: string[];
   }) =>
     request<AdjudicationPreparePayload>(
       "POST",

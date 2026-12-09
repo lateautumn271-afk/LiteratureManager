@@ -479,6 +479,79 @@
   font-size: 12px;
 }
 
+/* ------------------------------------------- V4.0-W26 音效与动效 ------- */
+
+/* 音量滑块：Fluent 2 的细轨 + 实心拇指。`accent-color` 只影响原生控件内部，
+   轨道与拇指仍需自己画，否则深色主题下是一条几乎看不见的灰线。 */
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sound-volume {
+  flex: 1;
+  justify-content: flex-end;
+  max-width: 420px;
+}
+
+.range {
+  flex: 1;
+  min-width: 120px;
+  height: 20px;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}
+
+.range::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 70%, var(--lm-border));
+  background: var(--lm-accent);
+  box-shadow: 0 1px 3px color-mix(in srgb, #000000 28%, transparent);
+  transition: transform var(--lm-dur-fast, 140ms) var(--lm-ease-out, ease-out);
+}
+
+.range:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+.range:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}
+
+.range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: none;
+  background: var(--lm-accent);
+}
+
+.sound-volume-n {
+  width: 42px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
 .appearance-preview {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

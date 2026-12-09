@@ -1,0 +1,475 @@
+/* V4.0 Wave 26 — Fluent 2 foundation: 表面、镜面细线、Reveal 微光、动效与弹层。
+ *
+ * 为什么单独一张表：`tests/test_v3_wave13.py` 给每张样式表划了 700 行天花板，
+ * 而这一层是**横切**的——它不属于导航、也不属于某一张页面。放在 `pages.css`
+ * 里会把它顶到上限，放在 `shell.css` 里会让"壳"和"控件语言"混在一起。
+ *
+ * 层叠位置在 `tasks.css` 之后（`app.css` 的最后一条 import）：这里的规则要么是
+ * 新选择器，要么是对 `.nav-item` / `.btn.primary` 这类已有规则的**增强**，排在
+ * 最后才能保证 `--lm-*` 令牌与动效覆盖不会被前面的旧规则盖掉。
+ *
+ * 一条纪律：**颜色一律从 `--lm-bg` / `--lm-fg` / `--lm-accent` / `--lm-border`
+ * 派生**（`color-mix()`）。Dracula、Win11 Dark、GitHub Light 用的是同一套规则，
+ * 所以深色主题不会出现"白色玻璃边"，浅色主题也不会出现"看不见的描边"。
+ */
+
+/* ------------------------------------------------------------- tokens ---- */
+
+:root {
+  /* Fluent 2 的两条缓动曲线：出场（快进慢出）与弹性（轻微过冲）。 */
+  --lm-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --lm-ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --lm-dur-fast: 140ms;
+  --lm-dur-mid: 200ms;
+  /* 镜面细线：深色下 10% 白；浅色主题要更亮才看得见（见下方覆盖）。 */
+  --lm-rim: color-mix(in srgb, #ffffff 10%, transparent);
+  --lm-rim-strong: color-mix(in srgb, #ffffff 18%, transparent);
+  /* 卡片＝一层环境光 + 一层接触影；弹层再多一层扩散。 */
+  --lm-shadow-card: 0 1px 2px color-mix(in srgb, #000000 14%, transparent),
+    0 8px 24px color-mix(in srgb, #000000 10%, transparent);
+  --lm-shadow-flyout: 0 2px 6px color-mix(in srgb, #000000 16%, transparent),
+    0 18px 44px color-mix(in srgb, #000000 24%, transparent);
+  /* 抬升表面：顶部微亮渐变 + 卡片底色。弹层表面：Acrylic 半透明底。 */
+  --lm-surface-elevated: linear-gradient(180deg,
+      color-mix(in srgb, #ffffff 6%, transparent), transparent 42%),
+    var(--lm-bg-card);
+  --lm-surface-flyout: color-mix(in srgb, var(--lm-bg-card) 88%, var(--lm-bg));
+}
+
+/* 浅色主题：白玻璃边必须更实，否则浅底上的 1px 高光等于不存在。 */
+:root[data-theme="light"] {
+  --lm-rim: rgba(255, 255, 255, 0.65);
+  --lm-rim-strong: rgba(255, 255, 255, 0.9);
+  --lm-shadow-card: 0 1px 2px color-mix(in srgb, #000000 8%, transparent),
+    0 6px 20px color-mix(in srgb, #000000 7%, transparent);
+  --lm-shadow-flyout: 0 2px 6px color-mix(in srgb, #000000 10%, transparent),
+    0 16px 40px color-mix(in srgb, #000000 14%, transparent);
+}
+
+/* 高对比度：镜面细线换成前景色描边，"层次靠透明度"改成"层次靠实线"。 */
+:root[data-contrast="high"] {
+  --lm-rim: color-mix(in srgb, var(--lm-fg) 34%, transparent);
+  --lm-rim-strong: color-mix(in srgb, var(--lm-fg) 55%, transparent);
+}
+
+/* ------------------------------------------------------ surfaces / rim ---- */
+
+/* 顶部 1px 镜面高光 + 1px 外描边：Fluent 2 的"材质感"就来自这两条线。 */
+.card,
+.popover-flyout,
+.collapsible-bar { box-shadow: inset 0 1px 0 var(--lm-rim), var(--lm-shadow-card); }
+
+.card { background: var(--lm-surface-elevated); }
+
+/* Reveal 微光：指针位置由 App.tsx 的一个 document 级监听写进 `--rx` / `--ry`，
+   这里只负责画。它只出现在少量大目标上——表格行逐行挂监听会在 500 行时把主线程
+   吃满，所以列表行永远没有这一层。 */
+.btn.primary,
+.nav-item,
+.cmd-trigger { position: relative; isolation: isolate; }
+
+.btn.primary::after,
+.nav-item::after,
+.cmd-trigger::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  z-index: -1;
+  background: radial-gradient(120px circle at var(--rx, 50%) var(--ry, 50%),
+      var(--lm-rim-strong), transparent 70%);
+  transition: opacity var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+.btn.primary:hover::after,
+.nav-item:hover::after,
+.cmd-trigger:hover::after { opacity: 1; }
+
+/* ------------------------------------------------------------- motion ---- */
+
+/* 活动指示条：不是"换背景色"，而是一条会滑动的小竖条。 */
+.nav-item.is-active::before {
+  transition: height var(--lm-dur-mid) var(--lm-ease-spring),
+    background var(--lm-dur-fast) linear;
+}
+
+.nav-item.is-active {
+  transition: background var(--lm-dur-fast) var(--lm-ease-out),
+    font-weight var(--lm-dur-fast) linear;
+}
+
+.btn,
+.popover-anchor,
+.collapsible-toggle,
+.seg-control button {
+  transition: background var(--lm-dur-fast) var(--lm-ease-out),
+    border-color var(--lm-dur-fast) var(--lm-ease-out),
+    color var(--lm-dur-fast) var(--lm-ease-out),
+    transform var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+/* 微按压：0.985 的缩放足够"有手感"，又不会让文字抖。 */
+.btn:active:not(:disabled),
+.popover-anchor:active:not(:disabled),
+.collapsible-toggle:active,
+.seg-control button:active { transform: scale(0.985); }
+
+@keyframes lm-pop-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ----------------------------------------------- de-cluttered primitives -- */
+
+/* 单行极简命令条：左边一句现状，右边最多四个控件。 */
+.cmd-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.cmd-bar .spacer { flex: 1; }
+.cmd-bar .cmd-title { font-size: 12px; font-weight: 600; white-space: nowrap; }
+
+.cmd-bar .cmd-meta {
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 命令条里的紧凑触发按钮（图标 + 可选文字），与 .btn 同高但不抢视线。 */
+.cmd-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lm-fg-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cmd-trigger:hover,
+.cmd-trigger.is-open {
+  color: var(--lm-fg);
+  border-color: var(--lm-border);
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+}
+
+/* 干净的分段切换器：无边框药丸，选中项浮起一层，而不是描一圈粗边。 */
+.seg-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+}
+
+.seg-control button {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+  white-space: nowrap;
+}
+
+.seg-control button:hover { color: var(--lm-fg); }
+
+.seg-control button.is-active {
+  color: var(--lm-fg);
+  font-weight: 600;
+  background: var(--lm-bg-card);
+  box-shadow: inset 0 1px 0 var(--lm-rim),
+    0 1px 3px color-mix(in srgb, #000000 18%, transparent);
+}
+
+.seg-control .seg-n {
+  margin-left: 4px;
+  font-family: var(--lm-mono);
+  font-size: 10.5px;
+  opacity: 0.7;
+}
+
+/* 安静的统计行：数字与标签同一行，替代"一摞粗徽章"。 */
+.stat-inline {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+  white-space: nowrap;
+}
+
+.stat-inline b {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lm-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-inline.is-ok b { color: color-mix(in srgb, #35c46a 72%, var(--lm-fg)); }
+.stat-inline.is-warn b { color: color-mix(in srgb, #f5b64b 76%, var(--lm-fg)); }
+
+/* 指示点：二级筛选生效时贴在触发按钮右上角。 */
+.dot-indicator {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--lm-accent);
+  box-shadow: 0 0 0 2px var(--lm-bg-card);
+}
+
+/* ------------------------------------------------------------ popover ---- */
+
+.popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid var(--lm-border);
+  background: var(--lm-bg-card);
+  font-size: 12px;
+  color: var(--lm-fg);
+  white-space: nowrap;
+}
+
+.popover-anchor:hover,
+.popover-anchor.is-open {
+  border-color: color-mix(in srgb, var(--lm-fg) 26%, transparent);
+  background: color-mix(in srgb, var(--lm-fg) 5%, var(--lm-bg-card));
+}
+
+.popover-anchor.is-icon { width: 28px; padding: 0; justify-content: center; }
+
+.popover-anchor .popover-caret {
+  color: var(--lm-fg-muted);
+  transition: transform var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+.popover-anchor.is-open .popover-caret { transform: rotate(180deg); }
+
+/* 面板渲染进 body：`.content` 是 container-type，fixed 后代会被它当包含块。 */
+.popover-flyout {
+  position: fixed;
+  z-index: 60;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--lm-border);
+  background: var(--lm-surface-flyout);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  box-shadow: inset 0 1px 0 var(--lm-rim), var(--lm-shadow-flyout);
+  max-height: min(70vh, 560px);
+  overflow: auto;
+}
+
+.popover-flyout.is-placed { animation: lm-pop-in var(--lm-dur-mid) var(--lm-ease-spring); }
+
+.popover-heading {
+  padding: 4px 8px 6px;
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--lm-fg-muted);
+}
+
+.popover-items,
+.popover-body { display: flex; flex-direction: column; gap: 1px; }
+
+.popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--lm-fg);
+  text-align: left;
+}
+
+.popover-item:hover:not(:disabled) { background: color-mix(in srgb, var(--lm-fg) 8%, transparent); }
+.popover-item.is-checked { background: color-mix(in srgb, var(--lm-accent) 12%, transparent); }
+.popover-item.is-danger { color: #b3261e; }
+.popover-item:disabled { opacity: 0.45; cursor: default; }
+
+:root[data-theme="dark"] .popover-item.is-danger { color: #ff9d94; }
+
+.popover-item .popover-icon { display: inline-flex; color: var(--lm-fg-muted); }
+
+.popover-item .popover-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popover-item .popover-hint {
+  font-family: var(--lm-mono);
+  font-size: 10.5px;
+  color: var(--lm-fg-muted);
+}
+
+.popover-item .popover-check { color: var(--lm-accent); }
+.popover-sep { height: 1px; margin: 5px 6px; background: var(--lm-border); }
+
+/* 自由面板内容：开关行 + 说明，节奏与设置页一致。 */
+.popover-body { gap: 8px; padding: 2px; }
+
+.popover-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 6px;
+  font-size: 12.5px;
+}
+
+.popover-row .popover-row-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.popover-note { padding: 0 6px; font-size: 11px; line-height: 1.45; color: var(--lm-fg-muted); }
+
+/* -------------------------------------------------------- collapsible ---- */
+
+.collapsible-bar {
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius);
+  background: var(--lm-bg-card);
+  overflow: hidden;
+}
+
+.collapsible-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 8px 0 4px;
+}
+
+.collapsible-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: var(--lm-radius-sm);
+  text-align: left;
+}
+
+.collapsible-toggle:hover { background: color-mix(in srgb, var(--lm-fg) 5%, transparent); }
+
+.collapsible-caret {
+  flex: 0 0 auto;
+  color: var(--lm-fg-muted);
+  transition: transform var(--lm-dur-mid) var(--lm-ease-spring);
+}
+
+.collapsible-bar.is-open .collapsible-caret { transform: rotate(90deg); }
+.collapsible-icon { display: inline-flex; color: var(--lm-fg-muted); }
+.collapsible-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+
+.collapsible-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.collapsible-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--lm-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.collapsible-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+
+/* 0fr → 1fr 的网格行高动画：不量高度，内容变化也不会跳。 */
+.collapsible-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--lm-dur-mid) var(--lm-ease-out);
+}
+
+.collapsible-bar.is-open .collapsible-body { grid-template-rows: 1fr; }
+
+.collapsible-inner {
+  min-height: 0;
+  overflow: hidden;
+  /* 收起时彻底移出 Tab 顺序：0fr 只是视觉上没了，焦点还进得去。 */
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity var(--lm-dur-fast) linear;
+}
+
+.collapsible-bar.is-open .collapsible-inner { visibility: visible; opacity: 1; }
+
+.collapsible-inner > .card {
+  border: 0;
+  border-top: 1px solid var(--lm-border);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 12px;
+}
+
+/* -------------------------------------------------- reduced motion ------ */
+
+/* 两条入口是同一条分支：系统偏好，以及设置里的「动效模式 = 减弱」。减弱时保留
+   淡入（它帮助理解"东西从哪来"），只去掉位移、缩放与旋转。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-motion="reduced"] .popover-flyout.is-placed,
+:root[data-motion="reduced"] .collapsible-bar.is-open .collapsible-caret,
+:root[data-motion="reduced"] .btn:active:not(:disabled),
+:root[data-motion="reduced"] .popover-anchor:active:not(:disabled),
+:root[data-motion="reduced"] .collapsible-toggle:active,
+:root[data-motion="reduced"] .seg-control button:active { animation: none; transform: none; }

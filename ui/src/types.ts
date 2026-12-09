@@ -44,6 +44,16 @@ export interface UiSettings {
   ui_font_family: "system" | "segoe" | "yahei" | "inter" | "mono";
   ui_font_size: number;
   ui_theme_overrides: Record<string, string>;
+  /**
+   * V4.0-W26：动效与微交互音效。
+   *
+   * 三者都是纯装饰：`ui_sound_enabled` 关掉后 `sound.ts` 一次都不合成；
+   * `ui_motion === "reduced"` 把根节点写成 `data-motion="reduced"`，与
+   * `prefers-reduced-motion` 走同一条 CSS 分支。
+   */
+  ui_sound_enabled: boolean;
+  ui_sound_volume: number;
+  ui_motion: "full" | "reduced";
   /** V3.1 Wave 8：GROBID 外挂。地址只接受回环，启动脚本可选。 */
   grobid_base: string;
   grobid_launch_cmd: string;
@@ -256,6 +266,16 @@ export interface BibRecordDict {
    * 只用于**显示**：它不参与任何判定，也不会被送进下载队列。
    */
   adjudication_reason?: string;
+  /**
+   * V4.0-W26：这一行已经拿到过的正式裁决结论。
+   *
+   * 它是**游标**，不是状态：`confirmed` / `rejected` / `blocked` 三者都表示"这一
+   * 行已经有结论了，下一批不要再送"。此前只按 `confirmation_status !== "confirmed"`
+   * 过滤，导致 92 条被拒条目每批都原样重发，游标永远停在 378。
+   *
+   * 只在发现页内使用：`toQueueRecord()` 会剥掉它，`pristine` 不记录它。
+   */
+  adjudication_verdict?: "confirmed" | "rejected" | "blocked";
 }
 
 export interface DiscoverPayload {
@@ -1225,6 +1245,8 @@ export interface AdjudicationPreparePayload {
   total: number;
   decide_count: number;
   recover_count: number;
+  /** V4.0-W26：这一批之后还剩多少条待裁决（游标是否前进的可见证据）。 */
+  remaining?: number;
   prompt: string;
 }
 

@@ -21,7 +21,8 @@
   --lm-radius-sm: 4px;
   --lm-nav-width: 248px;
   --lm-nav-collapsed: 56px;
-  --lm-topbar: 48px;
+  /* V4.0-W26：44px 单行顶栏。页面标题归顶栏所有，页面内不再重复 H1。 */
+  --lm-topbar: 44px;
   --lm-speed: 120ms;
 
   --lm-font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",

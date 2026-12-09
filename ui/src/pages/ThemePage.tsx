@@ -1,15 +1,39 @@
 import { useState } from "react";
-import { ChevronRight, FileCode2, FolderOpen, Monitor, Moon, RefreshCw, RotateCcw, Sun } from "lucide-react";
+import {
+  ChevronRight,
+  FileCode2,
+  FolderOpen,
+  Monitor,
+  Moon,
+  RefreshCw,
+  RotateCcw,
+  Sun,
+  Volume2,
+  Zap,
+} from "lucide-react";
 import type { ThemeSummary, ThemesPayload, UiSettings } from "../types";
 import { resolveTokens } from "../theme";
 import { useT } from "../i18n";
+import { configureSound, playSound } from "../sound";
+
+/** 外观面板负责的四个偏好 + V4.0-W26 的动效/音效三件套。 */
+type Prefs = Pick<
+  UiSettings,
+  | "ui_contrast"
+  | "ui_font_family"
+  | "ui_font_size"
+  | "ui_theme_overrides"
+  | "ui_sound_enabled"
+  | "ui_sound_volume"
+  | "ui_motion"
+>;
 
 interface Props {
   payload: ThemesPayload | null;
   systemDark: boolean;
   busy: boolean;
   status?: string;
-  prefs: Pick<UiSettings, "ui_contrast" | "ui_font_family" | "ui_font_size" | "ui_theme_overrides">;
+  prefs: Prefs;
   onPrefs: (patch: Partial<UiSettings>) => void;
   onSelect: (id: string) => void;
   onReload: () => void;
@@ -144,6 +168,104 @@ export default function ThemePage(props: Props) {
           </div>
           <pre className="preview-code">{`@article{zhang2024,\n  title = {Preview},\n  year  = {2024}\n}`}</pre>
         </div>
+      </section>
+
+      <section className="card settings-rows">
+        <div className="card-head">
+          <span className="card-title">{t("动效与微交互音效")}</span>
+          <span className="spacer" />
+          <span className="hint-inline">{t("纯本地合成 · 无音频文件")}</span>
+        </div>
+
+        {/* 音效开关：关掉后 sound.ts 一次都不合成，不只是静音。 */}
+        <div className="setting-row">
+          <span className="setting-label">{t("微交互音效")}</span>
+          <div className="field-row">
+            <button
+              className={`switch${prefs.ui_sound_enabled !== false ? " is-on" : ""}`}
+              role="switch"
+              aria-checked={prefs.ui_sound_enabled !== false}
+              title={t("点击、切换、展开、完成时给一记很轻的合成音")}
+              onClick={() => {
+                const next = prefs.ui_sound_enabled === false;
+                onPrefs({ ui_sound_enabled: next });
+                // 立刻同步，试听/后续点击不用等一次保存往返。
+                configureSound({ enabled: next, volume: prefs.ui_sound_volume });
+                if (next) playSound("toggle");
+              }}
+            >
+              <span className="knob" />
+            </button>
+            <span className="hint-inline">
+              {prefs.ui_sound_enabled !== false ? t("已开启") : t("已关闭")}
+            </span>
+          </div>
+        </div>
+
+        {/* 音量：0–100% 滑块 + 一记试听（tap → success）。 */}
+        <div className="setting-row">
+          <span className="setting-label">{t("音量")}</span>
+          <div className="field-row sound-volume">
+            <input
+              type="range"
+              className="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round((prefs.ui_sound_volume ?? 0.35) * 100)}
+              disabled={prefs.ui_sound_enabled === false}
+              aria-label={t("音量")}
+              onChange={(event) => {
+                const volume = Math.round(Number(event.target.value)) / 100;
+                onPrefs({ ui_sound_volume: volume });
+                configureSound({ enabled: prefs.ui_sound_enabled !== false, volume });
+              }}
+              onPointerUp={() => {
+                if (prefs.ui_sound_enabled !== false) playSound("tap");
+              }}
+            />
+            <span className="mono sound-volume-n">
+              {Math.round((prefs.ui_sound_volume ?? 0.35) * 100)}%
+            </span>
+            <button
+              className="btn tiny"
+              disabled={prefs.ui_sound_enabled === false || (prefs.ui_sound_volume ?? 0) <= 0}
+              title={t("按当前音量试听：轻叩 → 完成音")}
+              onClick={() => {
+                configureSound({
+                  enabled: true,
+                  volume: prefs.ui_sound_volume ?? 0.35,
+                });
+                playSound("tap");
+                window.setTimeout(() => playSound("success"), 180);
+              }}
+            >
+              <Volume2 size={12} /> {t("试听")}
+            </button>
+          </div>
+        </div>
+
+        {/* 动效模式：与系统 prefers-reduced-motion 走同一条 CSS 分支。 */}
+        <div className="setting-row">
+          <span className="setting-label">{t("动效模式")}</span>
+          <div className="seg">
+            {(["full", "reduced"] as const).map((option) => (
+              <button
+                key={option}
+                className={`seg-item${(prefs.ui_motion ?? "full") === option ? " is-active" : ""}`}
+                onClick={() => onPrefs({ ui_motion: option })}
+                title={option === "full"
+                  ? t("滑动、弹入、按压反馈全开")
+                  : t("只保留淡入，去掉位移与缩放")}
+              >
+                <Zap size={12} /> {t(option === "full" ? "完整" : "减弱")}
+              </button>
+            ))}
+          </div>
+        </div>
+        <span className="field-hint">
+          {t("音效只在点击、切换、展开与完成时响；悬停与键盘输入永远静音")}
+        </span>
       </section>
 
       <section className="card settings-rows">

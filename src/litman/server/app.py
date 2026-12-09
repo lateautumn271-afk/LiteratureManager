@@ -68,6 +68,10 @@ UI_SETTING_KEYS = (
     "ui_font_family",
     "ui_font_size",
     "ui_theme_overrides",
+    # V4.0 Wave 26：动效与微交互音效。前端只把它们当装饰层；后端只负责持久化。
+    "ui_sound_enabled",
+    "ui_sound_volume",
+    "ui_motion",
     # V3.1 Wave 8：GROBID 外挂的地址、启动脚本与自动启动开关。
     "grobid_base",
     "grobid_launch_cmd",

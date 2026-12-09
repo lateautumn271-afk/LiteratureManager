@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Download, FileJson, FolderOpen, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, FileJson, FolderOpen, LayoutGrid, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import ActivityBar from "../components/ActivityBar";
-import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
+import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
+import { playSound } from "../sound";
 import type {
   JobEntry,
   ReviewItem,
@@ -144,6 +146,9 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
     label: t(preset.label),
     hint: preset.hint ? t(preset.hint) : undefined,
   }));
+  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进命令条右侧的一个图标。 */
+  const gridRef = useRef<GridHandle>(null);
+  const [gridPreset, setGridPreset] = useState("balanced");
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [jobId, setJobId] = useState<string>("latest");
   const [filter, setFilter] = useState("attention");
@@ -219,8 +224,10 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
           format,
           job_id: data?.job_id ?? jobId,
         });
+        playSound("success");
         onNotice(payload.path);
       } catch (caught) {
+        playSound("warn");
         setError(caught instanceof Error ? caught.message : t("导出失败"));
       } finally {
         setExportStep("");
@@ -238,24 +245,36 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
     }
   }, [onNotice]);
 
+  /* 「导出 ▾」：四个导出格式原来各占一个按钮，加上刷新与打开目录，工具条里
+     一共六个同权重按钮；现在只留一个弹层入口。 */
+  const exportItems: PopoverEntry[] = EXPORTS.map((item) => ({
+    id: `export-${item.format}`,
+    label: t(item.label),
+    icon: <Download size={13} />,
+    hint: item.format.toUpperCase(),
+    disabled: Boolean(exportStep),
+    onSelect: () => void exportReport(item.format),
+  }));
+
+  const layoutItems: PopoverEntry[] = presets.map((preset) => ({
+    id: `layout-${preset.id}`,
+    label: preset.label,
+    icon: <LayoutGrid size={13} />,
+    hint: preset.hint,
+    checked: gridPreset === preset.id,
+    onSelect: () => gridRef.current?.choosePreset(preset.id),
+  }));
+
   return (
     <div className="page">
-      <div className="page-head">
-        <h2 className="page-title">{t("待核实与报告")}</h2>
-        <span className="badge">{data?.counts.total ?? 0} {t("条目")}</span>
-        {data ? <span className="badge accent">{data.counts.shown}</span> : null}
-        <span className="spacer" />
-        {error ? <span className="hint-inline err">{error}</span> : null}
-      </div>
-
-      {/* 两个页面都叫"核实"，很容易互相找错门：这里说清楚谁管哪一段。 */}
-      <p className="stage-note">
-        {t("阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、审批请求与作业报告。")}
-      </p>
-
+      {/* Single-Header Law：标题只在顶栏出现一次；原来那句「待核实与报告」＋
+          两个计数徽章把这一页的垂直起点推到了 100px 以下。 */}
       <ModuleGrid
+        ref={gridRef}
         page="review"
+        hideBar
         presets={presets}
+        onPresetChange={setGridPreset}
         modules={[
           {
             id: "toolbar",
@@ -264,7 +283,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
             minH: 1,
             node: (
               <div className="card tight">
-                <div className="toolbar">
+                <div className="cmd-bar">
                   <select
                     className="input select"
                     value={jobId}
@@ -278,43 +297,74 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                       </option>
                     ))}
                   </select>
-                  <div className="chips">
+                  <div className="seg-control" role="tablist" aria-label={t("筛选")}>
                     {FILTERS.map((item) => (
                       <button
                         key={item.id}
-                        className={`chip${filter === item.id ? " is-active" : ""}`}
-                        onClick={() => setFilter(item.id)}
+                        role="tab"
+                        aria-selected={filter === item.id}
+                        className={filter === item.id ? "is-active" : ""}
+                        onClick={() => {
+                          if (filter !== item.id) playSound("tap");
+                          setFilter(item.id);
+                        }}
                       >
                         {t(item.label)}
                       </button>
                     ))}
                   </div>
+                  <span className="stat-inline">
+                    <b>{data?.counts.total ?? 0}</b> {t("条目")} ·{" "}
+                    <b>{data?.counts.shown ?? 0}</b> {t("当前")}
+                  </span>
                   <span className="spacer" />
-                  <button
-                    className="icon-btn"
-                    title={t("刷新")}
-                    onClick={() => void loadItems()}
-                    disabled={busy}
+                  {error ? (
+                    <span className="cmd-meta is-warn ellip" title={error}>{error}</span>
+                  ) : null}
+                  {/* 两个页面都叫"核实"，很容易互相找错门：这句话留在命令条里，
+                      不再单独占一行（完整句子在 title 里）。 */}
+                  <span
+                    className="cmd-meta ellip"
+                    title={t("阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、审批请求与作业报告。")}
                   >
-                    <RefreshCw size={15} />
-                  </button>
-                  {EXPORTS.map((item) => (
-                    <button
-                      key={item.format}
-                      className="btn"
-                      title={t("导出 {item}", { item: t(item.label) })}
-                      disabled={Boolean(exportStep)}
-                      onClick={() => void exportReport(item.format)}
-                    >
-                      <Download size={12} /> {t(item.label)}
-                    </button>
-                  ))}
+                    {t("阶段一的引文核对在「发现与导入」里确认；本页只展示阶段二的 NEED_REVIEW、审批请求与作业报告。")}
+                  </span>
+                  <PopoverMenu
+                    label={t("导出")}
+                    trigger={<><Download size={13} /> {t("导出")}</>}
+                    items={exportItems}
+                    active={Boolean(exportStep)}
+                    disabled={Boolean(exportStep)}
+                    width={230}
+                    align="end"
+                  />
                   <button
-                    className="btn subtle"
+                    className="cmd-trigger"
                     title={t("打开报告目录")}
-                    onClick={() => void openReports()}
+                    onClick={() => {
+                      playSound("tap");
+                      void openReports();
+                    }}
                   >
                     <FolderOpen size={13} />
+                  </button>
+                  <PopoverMenu
+                    label={t("布局")}
+                    iconOnly
+                    trigger={<LayoutGrid size={15} />}
+                    items={layoutItems}
+                    width={220}
+                  />
+                  <button
+                    className="cmd-trigger"
+                    title={t("刷新")}
+                    onClick={() => {
+                      playSound("tap");
+                      void loadItems();
+                    }}
+                    disabled={busy}
+                  >
+                    <RefreshCw size={14} />
                   </button>
                 </div>
                 {exportStep ? <ActivityBar label={exportStep} stepKey={exportStep} /> : null}

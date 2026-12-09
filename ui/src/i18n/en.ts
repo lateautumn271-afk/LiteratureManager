@@ -1025,8 +1025,8 @@ export const EN: Record<string, string> = {
   "最多 {n} 个文件，已忽略多出的 {m} 个":
     "At most {n} files; {m} extra were ignored",
   "本地文件完整路径（可多行）": "Full local paths (multiple lines allowed)",
-  "粘贴本地路径，多行可批量，如 F:\\Papers\\ref.pdf":
-    "Paste local paths — one per line for a batch, e.g. F:\\Papers\\ref.pdf",
+  "粘贴本地路径，多行可批量，如 …\\Papers\\ref.pdf":
+    "Paste local paths — one per line for a batch, e.g. …\\Papers\\ref.pdf",
   "选择文件（PDF / TXT / JSON，可多选）": "Choose files (PDF / TXT / JSON, multi-select)",
   "选择文件夹（批量解析其中的 PDF / TXT / JSON）":
     "Choose a folder (parses the PDF / TXT / JSON inside)",
@@ -1176,5 +1176,52 @@ export const EN: Record<string, string> = {
   "只推送已选的 {n} 篇": "Push only the {n} selected works",
   "已接收文献库的 {n} 个 PDF，点「解析」开始":
     "Received {n} PDFs from the library — click Parse to start",
+  // ---- V4.0 Wave 26: 命令行式输入条 / 折叠栏 / 裁决游标 / 动效与音效 ----
+  "筛选": "Filter",
+  "布局": "Layout",
+  "解析选项": "Parse options",
+  "按状态筛选": "Filter by status",
+  "扫描范围": "Scan scope",
+  "{n} 条": "{n} items",
+  "已解析": "Parsed",
+  "已拒": "Rejected",
+  "已拦截": "Blocked",
+  "Agent 已拒 ({n})": "Agent rejected ({n})",
+  "只看 Agent 已拒": "Show Agent-rejected only",
+  "含 {n} 份失败": "including {n} failed",
+  "展开输入": "Expand input",
+  "重置裁决标记": "Clear adjudication marks",
+  "已重置 {n} 条裁决标记": "Cleared {n} adjudication marks",
+  "没有待裁决条目：全部都有结论了": "Nothing left to adjudicate — everything has a verdict",
+  "从 Zotero 扫描缺 PDF": "Scan Zotero for missing PDFs",
+  "缺 PDF {n} · 无附件 {m} · 断链 {k}":
+    "No PDF {n} · no attachment {m} · broken link {k}",
+  "只读扫描 · 不写 zotero.sqlite、不改 prefs.js":
+    "Read-only scan · never writes zotero.sqlite or prefs.js",
+  "GROBID 未连接：PDF 会退回内置解析器":
+    "GROBID is not connected — PDFs fall back to the built-in parser",
+  "动效与微交互音效": "Motion & micro-interaction audio",
+  "动效模式": "Motion mode",
+  "滑动、弹入、按压反馈全开": "Slide, spring-in and press feedback all on",
+  "只保留淡入，去掉位移与缩放": "Fade only — no translation or scale",
+  "微交互音效": "Micro-interaction audio",
+  "点击、切换、展开、完成时给一记很轻的合成音":
+    "A very soft synthesised tone on click, toggle, expand and done",
+  "音量": "Volume",
+  "试听": "Preview",
+  "按当前音量试听：轻叩 → 完成音":
+    "Preview at the current volume: tap → success",
+  "纯本地合成 · 无音频文件": "Synthesised locally · no audio files",
+  "音效只在点击、切换、展开与完成时响；悬停与键盘输入永远静音":
+    "Audio only fires on click, toggle, expand and done; hover and typing stay silent",
+  "管理": "Manage",
+  "库维护": "Library upkeep",
+  "浏览方式": "Browse mode",
+  "更多工具": "More tools",
+  "导出": "Export",
+  "DOI / 标题 / 作者": "DOI / title / author",
+  "Chrome 已就绪": "Chrome is ready",
+  "启动 Chrome、导出未完成清单并送入侧栏 Agent，一次做完三步":
+    "Launch Chrome, export the unfinished list and hand it to the sidebar Agent — three steps in one go",
 };
 

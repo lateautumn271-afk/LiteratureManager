@@ -24,3 +24,7 @@
 @import "./discover.css";
 @import "./appearance.css";
 @import "./tasks.css";
+/* V4.0.0 Wave 26: Fluent 2 材质、镜面细线、Reveal 微光、弹层/折叠条与动效令牌。
+ * 放在最后一条 import 是有意的：这一层是对已有规则的**增强**（`.card` 的表面、
+ * `.nav-item` 的指示条），必须排在旧规则之后才能生效。 */
+@import "./fluent.css";

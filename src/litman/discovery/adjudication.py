@@ -73,6 +73,11 @@ ABSTRACT_CHARS = 700
 #: 被认为"没有 DOI"的写法。模型常把 ``null`` 写成字符串。
 _NULL_DOI_TOKENS = {"", "null", "none", "n/a", "na", "无", "-", "—"}
 
+#: 已经是**正式结论**的裁决值。带这三个值之一的记录不得再次进入批次——否则
+#: 上一批被拒的条目会在下一批里原样重发，用户点一次「侧栏 Agent 裁决」就被同一
+#: 批 92 条被拒条目绊住一次，游标永远推不动（V4.0 Wave 26 修的线上故障）。
+ADJUDICATED_VERDICTS = ("confirmed", "rejected", "blocked")
+
 
 class AdjudicationError(RuntimeError):
     """批次文件结构性错误：调用方据此给出稳定错误码，而不是一坨 traceback。"""
@@ -514,10 +519,16 @@ def _prompt_for(batch_id: str, source_name: str, items: list,
         .replace("{recover}", str(recover)).replace("{where}", where)
 
 
+def _is_adjudicated(data: dict) -> bool:
+    """这条记录是否已经拿到过正式裁决结论（confirmed / rejected / blocked）。"""
+    return _text(data.get("adjudication_verdict")).casefold() in ADJUDICATED_VERDICTS
+
+
 def prepare_adjudication_batch(portable_root, records, *, source_name: str = "",
                                anchors=None, enrich_abstracts: bool = True,
                                proxy_url: str | None = None,
-                               abstract_budget: float = DEFAULT_ABSTRACT_BUDGET) -> dict:
+                               abstract_budget: float = DEFAULT_ABSTRACT_BUDGET,
+                               exclude_row_ids=None) -> dict:
     """把待核实条目写成一份裁决请求，并给出要送进侧栏的提示词。
 
     分类规则只有一条：**有可用候选 DOI 的进 Class A（择一），一条都没有的进
@@ -526,15 +537,26 @@ def prepare_adjudication_batch(portable_root, records, *, source_name: str = "",
 
     摘要富化是可选加速项：只对 Class A 的候选做，整批共用一个时间预算，超时就停，
     绝不因为一个慢接口把整批拖住。
+
+    **游标语义（V4.0 Wave 26）**：``exclude_row_ids`` 里的行、以及已经带
+    ``adjudication_verdict`` 的行，都不再进入批次。这是"同一批被拒条目被无限重发"
+    的服务端防线：即使前端算错了待裁决数，也绝不会把结论已经落地的行再送一次。
     """
     root = Path(portable_root).expanduser()
     rows = [_record_dict(record) for record in (records or [])]
+    excluded = {_text(item) for item in (exclude_row_ids or []) if _text(item)}
 
     pending: list[tuple[int, dict]] = []
     for index, data in enumerate(rows, start=1):
         status = _text(data.get("confirmation_status")) or "review"
-        if status in ("review", "not_found"):
-            pending.append((index, data))
+        if status not in ("review", "not_found"):
+            continue
+        if _is_adjudicated(data):
+            continue
+        if excluded and (_text(data.get("row_id")) in excluded
+                          or "r%04d" % index in excluded):
+            continue
+        pending.append((index, data))
     selected = pending[:MAX_BATCH_ITEMS]
 
     anchors_source = anchors
@@ -586,6 +608,9 @@ def prepare_adjudication_batch(portable_root, records, *, source_name: str = "",
         "total": len(items),
         "decide_count": decide_count,
         "recover_count": len(items) - decide_count,
+        # 这一批之后还剩多少条待裁决：前端用它显示「下一批还有 N 条」，
+        # 也用它证明游标真的在前进（378 → 278 → 178 → 78 → 0）。
+        "remaining": max(0, len(pending) - len(items)),
         "prompt": _prompt_for(batch_id, _text(source_name), items, request_path=path),
     }
 

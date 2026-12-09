@@ -191,3 +191,43 @@
 .run-strip.is-warn {
   border-color: color-mix(in srgb, #d9a441 55%, var(--lm-border));
 }
+
+/* ------------------------------------ V4.0 Wave 26: 单行命令条外壳 ---- */
+
+/* 输入卡在解析完成后塌成一条 36px 摘要行：上下内边距从 16px 收到 4px，
+   整卡高度正好 44px，与顶栏同高——视觉上它从"输入区"变成了"页头的一句现状"。 */
+.discover-input.is-collapsed {
+  padding: 4px 8px;
+}
+
+/* 结果卡里的三条命令条只补"与表格之间的呼吸"，**不画分隔线**：
+   `.table-wrap` 自己已经有 1px 描边 + 圆角，再加一条就是双线。卡片本身的 16px
+   内边距已经是这组命令条的外框。 */
+.result-bar,
+.adjudicate-bar,
+.candidate-bar {
+  margin-bottom: 8px;
+}
+
+.result-foot {
+  margin-top: 8px;
+}
+
+/* 「已拒 / 已拦截」行内小标签：状态列说的是"待核实"，这个小标签补一句"但已经有
+   结论了"。红不是装饰，是提醒"别再手点确认"——所以它比普通徽章更小、更淡，
+   只在被 Agent 判过的那一行出现。 */
+.badge.reject-tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  vertical-align: middle;
+  color: color-mix(in srgb, #b3261e 82%, var(--lm-fg));
+  background: color-mix(in srgb, #b3261e 10%, transparent);
+  border: 1px solid color-mix(in srgb, #b3261e 26%, transparent);
+}
+
+:root[data-theme="dark"] .badge.reject-tag {
+  color: #ff9d94;
+  background: color-mix(in srgb, #ff9d94 12%, transparent);
+  border-color: color-mix(in srgb, #ff9d94 26%, transparent);
+}

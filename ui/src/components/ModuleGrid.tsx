@@ -1,6 +1,8 @@
 import {
+  forwardRef,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -134,9 +136,27 @@ interface Props {
   page: string;
   modules: GridModule[];
   presets: GridPreset[];
+  /**
+   * V4.0-W26：藏起自带的「布局 ▾」工具条。
+   *
+   * 它是一整行 chrome，而"发现与导入"页需要把这一行让给结果表。页面改用命令条
+   * 里的一个安静图标切换预设，通过 `ref.choosePreset()` 驱动同一个实现——预设、
+   * 持久化、拖拽编辑全部照旧，只是入口搬家了。
+   */
+  hideBar?: boolean;
+  /** 预设变化时回调（页面用它画勾选态）。 */
+  onPresetChange?: (presetId: string) => void;
 }
 
-export default function ModuleGrid({ page, modules, presets }: Props) {
+/** 页面在藏起工具条后需要的唯一能力：按 id 切预设。 */
+export interface GridHandle {
+  choosePreset: (id: string) => void;
+}
+
+const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
+  { page, modules, presets, hideBar = false, onPresetChange }: Props,
+  ref,
+) {
   const t = useT();
   const [layout, setLayout] = useState<PageLayout>(() => readLayout(page, modules, presets));
   const [draft, setDraft] = useState<PageLayout | null>(null);
@@ -151,6 +171,11 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
     setDraft(null);
     setLayout(readLayout(page, modules, presets));
   }, [page]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 预设一变就通知页面：藏起工具条后，勾选态只能由页面持有。
+  useEffect(() => {
+    onPresetChange?.(layout.preset);
+  }, [layout.preset, onPresetChange]);
 
   const byId = useMemo(() => new Map(modules.map((module) => [module.id, module])), [modules]);
   const activePreset = presets.find((item) => item.id === layout.preset) ?? null;
@@ -179,6 +204,15 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
     if (editing) setDraft(next);
     else apply(next);
   };
+
+  /* 外部入口（命令条里的布局图标）。走的是与工具条完全相同的 `choosePreset`，
+     所以"切预设"只有一条实现路径。 */
+  useImperativeHandle(ref, () => ({
+    choosePreset: (id: string) => {
+      const preset = presets.find((item) => item.id === id);
+      if (preset) choosePreset(preset);
+    },
+  }), [presets, modules, editing, layout]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const move = (id: string, direction: -1 | 1) => {
     if (!draft) return;
@@ -240,6 +274,7 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
 
   return (
     <div className="module-grid">
+      {hideBar ? null : (
       <div className="grid-bar">
         {editing ? (
           <>
@@ -311,6 +346,7 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
           </div>
         )}
       </div>
+      )}
 
       <div className="grid-body" ref={bodyRef} data-editing={editing ? "1" : undefined}>
         {order.map((id, index) => {
@@ -395,7 +431,9 @@ export default function ModuleGrid({ page, modules, presets }: Props) {
       </div>
     </div>
   );
-}
+});
+
+export default ModuleGrid;
 
 function MiniGrid({ modules, preset }: { modules: GridModule[]; preset: GridPreset }) {
   return (

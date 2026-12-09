@@ -16,6 +16,7 @@ import LibraryPage from "./pages/LibraryPage";
 import ReviewReportsPage from "./pages/ReviewReportsPage";
 import SettingsShell from "./pages/SettingsShell";
 import { I18nProvider, makeT, resolveLanguage } from "./i18n";
+import { configureSound, playSound } from "./sound";
 import { applyTheme, SYSTEM_QUERY, systemPrefersDark } from "./theme";
 import type {
   BibRecordDict,
@@ -42,6 +43,18 @@ const NAV_TITLES: Record<NavId, string> = {
   library: "文献库",
   review: "待核实与报告",
 };
+
+/**
+ * V4.0-W26：终端坞展开时，窄窗口自动收起导航栏的阈值。
+ *
+ * 1440px 是"横向还能同时容下 248px 导航 + 右侧终端 + 一张 9 列表格"的下限；
+ * 比它窄就让导航退成 56px 图标条，把 192px 还给工作区。用户手动点 `LM` 标记
+ * 永远优先——那一次点击会把 `autoCollapsed` 清掉，直到终端再次开合才重新判定。
+ */
+const NAV_AUTO_COLLAPSE_WIDTH = 1440;
+
+/** 系统级"减少动效"偏好：与设置里的 `ui_motion` 走同一条 CSS 分支。 */
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 function initialNav(): NavId {
   const raw =
@@ -72,7 +85,11 @@ async function waitForTerminalHandle(
 export default function App() {
   const [nav, setNav] = useState<NavId>(initialNav);
   const [attention, setAttention] = useState<Stage3Attention | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  /** 用户自己按下的折叠（`LM` 标记）：永久有效，除非再点一次。 */
+  const [userCollapsed, setUserCollapsed] = useState(false);
+  /** 窄窗口 + 终端坞展开时的**自动**折叠：终端一关就还原。 */
+  const [autoCollapsed, setAutoCollapsed] = useState(false);
+  const collapsed = userCollapsed || autoCollapsed;
   const [themes, setThemes] = useState<ThemesPayload | null>(null);
   const [settings, setSettings] = useState<UiSettings | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
@@ -88,6 +105,11 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [fatal, setFatal] = useState("");
+  /** 系统「减少动效」偏好：与 `ui_motion` 一起决定是否挂 Reveal 微光。 */
+  const [systemReducedMotion, setSystemReducedMotion] = useState(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia(REDUCED_MOTION_QUERY).matches;
+  });
   /**
    * V3.6-W25：「文献库 → 发现与导入」的一次性交接。
    *
@@ -162,6 +184,78 @@ export default function App() {
     query.addEventListener("change", handler);
     return () => query.removeEventListener("change", handler);
   }, []);
+
+  useEffect(() => {
+    const query = window.matchMedia(REDUCED_MOTION_QUERY);
+    const handler = (event: MediaQueryListEvent) => setSystemReducedMotion(event.matches);
+    query.addEventListener("change", handler);
+    return () => query.removeEventListener("change", handler);
+  }, []);
+
+  /* V4.0-W26：设置加载/保存后立刻同步装饰层。
+   *
+   * 两条线必须**同时**落地：`data-motion` 决定 CSS 走哪条动效分支，`configureSound`
+   * 决定 `sound.ts` 是否合成。少一条就会出现"动效关了但还有声音"这种半成品状态。 */
+  useEffect(() => {
+    const root = document.documentElement;
+    const motion = settings?.ui_motion === "reduced" ? "reduced" : "full";
+    root.dataset.motion = motion;
+    configureSound({
+      enabled: settings?.ui_sound_enabled !== false,
+      volume: Number(settings?.ui_sound_volume ?? 0.35),
+    });
+  }, [settings?.ui_motion, settings?.ui_sound_enabled, settings?.ui_sound_volume]);
+
+  /* V4.0-W26：Reveal 微光。
+   *
+   * **一个** document 级 `pointermove` + rAF 合并，只给命中的那一个元素写 `--rx` /
+   * `--ry`。绝不给表格行逐行挂监听：500 行时那是 500 个处理器，滚一下掉帧。
+   * 减少动效时直接不挂（既不测量，也不写变量）。 */
+  const reducedMotion = systemReducedMotion || settings?.ui_motion === "reduced";
+  useEffect(() => {
+    if (reducedMotion) return undefined;
+    let frame = 0;
+    let pending: { x: number; y: number; target: EventTarget | null } | null = null;
+    const apply = () => {
+      frame = 0;
+      const event = pending;
+      pending = null;
+      if (!event) return;
+      const node = (event.target as Element | null)?.closest?.(
+        ".btn.primary, .nav-item, .cmd-trigger",
+      );
+      if (!(node instanceof HTMLElement)) return;
+      const rect = node.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      node.style.setProperty("--rx", `${event.x - rect.left}px`);
+      node.style.setProperty("--ry", `${event.y - rect.top}px`);
+    };
+    const onMove = (event: PointerEvent) => {
+      pending = { x: event.clientX, y: event.clientY, target: event.target };
+      if (!frame) frame = window.requestAnimationFrame(apply);
+    };
+    document.addEventListener("pointermove", onMove, { passive: true });
+    return () => {
+      document.removeEventListener("pointermove", onMove);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [reducedMotion]);
+
+  /* 终端坞开合 → 窄窗口自动收起导航。
+   *
+   * 只在**状态翻转的那一次**动手（`lastTermOpen` 闸门）：否则用户手动点开导航后，
+   * 这个 effect 会因为 `collapsed` 变化再跑一遍，又把导航收回去。 */
+  const lastTermOpen = useRef(termOpen);
+  useEffect(() => {
+    if (lastTermOpen.current === termOpen) return;
+    lastTermOpen.current = termOpen;
+    playSound("toggle");
+    if (termOpen) {
+      if (!collapsed && window.innerWidth < NAV_AUTO_COLLAPSE_WIDTH) setAutoCollapsed(true);
+    } else {
+      setAutoCollapsed(false);
+    }
+  }, [termOpen, collapsed]);
 
   useEffect(() => {
     if (!themes?.theme) return;
@@ -391,7 +485,12 @@ export default function App() {
               type="button"
               className="nav-mark"
               title={collapsed ? t("展开导航") : t("收起导航")}
-              onClick={() => setCollapsed((current) => !current)}
+              onClick={() => {
+                playSound("tap");
+                // 手动点击永远优先：清掉自动折叠标记，再翻转用户的显式选择。
+                setAutoCollapsed(false);
+                setUserCollapsed((current) => !(current || autoCollapsed));
+              }}
             >
               LM
             </button>
@@ -404,7 +503,10 @@ export default function App() {
                 <button
                   key={item.id}
                   className={`nav-item${nav === item.id ? " is-active" : ""}`}
-                  onClick={() => setNav(item.id)}
+                  onClick={() => {
+                    if (nav !== item.id) playSound("tap");
+                    setNav(item.id);
+                  }}
                   title={t(item.label)}
                 >
                   <Icon size={16} />
@@ -430,11 +532,19 @@ export default function App() {
         </aside>
 
         <div className="shell">
+          {/* V4.0-W26：44px 单行顶栏。
+           *
+           * 顶栏是**唯一**的页面标题来源（Single-Header Law）：页面里不再重复 H1。
+           * 原来那三个粗徽章（当前主题名 + 文献数 + 文件数）是纯装饰——主题名在
+           * 设置里看得见，两个计数与导航无关，只在该页需要时才以一句灰字出现。 */}
           <header className="topbar">
             <span className="topbar-title">{t(NAV_TITLES[nav])}</span>
-            <span className="badge">{themes?.active ?? "—"}</span>
-            <span className="badge">{t("{n} 文献", { n: overview?.works ?? 0 })}</span>
-            <span className="badge">{t("{n} 文件", { n: overview?.files ?? 0 })}</span>
+            {nav === "library" ? (
+              <span className="topbar-count">{t("{n} 文献", { n: overview?.works ?? 0 })}</span>
+            ) : null}
+            {nav === "download" ? (
+              <span className="topbar-count">{t("{n} 文件", { n: overview?.files ?? 0 })}</span>
+            ) : null}
             <span className="topbar-spacer" />
             {attention?.active && nav !== "download" ? (
               <button
@@ -449,7 +559,7 @@ export default function App() {
               </button>
             ) : null}
             <div className="topbar-actions">
-              {status ? <span className="hint-inline">{status}</span> : null}
+              {status ? <span className="hint-inline ellip topbar-status">{status}</span> : null}
               <button
                 className={`icon-btn${termOpen ? " is-on" : ""}`}
                 title={t("终端 (Ctrl+`)")}

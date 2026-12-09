@@ -194,6 +194,21 @@
   font-weight: 600;
 }
 
+/* V4.0-W26：顶栏里唯一允许出现的数字。它是**一句话**，不是徽章：
+   没有边框、没有底色，只在需要它的那一页出现（文献库 / 下载与补齐）。 */
+.topbar-count {
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 操作反馈：顶栏右侧的一行灰字，过长时截断，永不把终端按钮挤出去。 */
+.topbar-status {
+  max-width: 260px;
+  min-width: 0;
+}
+
 .topbar-spacer {
   flex: 1;
 }

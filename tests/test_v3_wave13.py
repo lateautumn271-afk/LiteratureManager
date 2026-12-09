@@ -191,7 +191,9 @@ class LibraryApiRoutingTests(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 EXPECTED_CASCADE = ["shell", "controls", "themes", "help", "terminal", "pipeline",
-                    "library", "workspace", "pages", "discover", "appearance", "tasks"]
+                    "library", "workspace", "pages", "discover", "appearance", "tasks",
+                    # V4.0 Wave 26：Fluent 2 材质/动效/弹层，必须排在最后（增强层）。
+                    "fluent"]
 
 
 def _strip_comments(text: str) -> str:

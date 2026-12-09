@@ -272,6 +272,10 @@ export default function SettingsShell(props: Props) {
   };
 
   const dirty = Object.keys(draft).length > 0;
+  /* V4.0-W26：音量是唯一一个"0 也合法"的数值偏好，所以不能写 `|| 0.35`——
+     那会把用户拖到 0% 的选择悄悄改回 35%。 */
+  const rawVolume = value("ui_sound_volume");
+  const soundVolume = typeof rawVolume === "number" ? rawVolume : 0.35;
   const title = useMemo(
     () => t(SECTIONS.find((item) => item.id === section)?.label ?? "设置"),
     [section, t],
@@ -355,6 +359,11 @@ export default function SettingsShell(props: Props) {
                 ui_font_size: Number(value("ui_font_size") || 14),
                 ui_theme_overrides: (draft.ui_theme_overrides
                   ?? settings?.ui_theme_overrides ?? {}),
+                // V4.0-W26：动效与微交互音效。外观面板负责这三件套，落盘走同一条
+                // `applyAppearance` 防抖通道（拖动滑块时不能整页转圈）。
+                ui_sound_enabled: value("ui_sound_enabled") !== false,
+                ui_sound_volume: soundVolume,
+                ui_motion: (value("ui_motion") || "full") as UiSettings["ui_motion"],
               }}
               onPrefs={applyAppearance}
               onSelect={onSelectTheme}

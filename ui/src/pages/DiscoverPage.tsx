@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import {
   Bot,
   CheckCheck,
+  ChevronDown,
   ClipboardPaste,
   CircleHelp,
   Copy,
@@ -10,11 +11,13 @@ import {
   FileText,
   Filter,
   FolderOpen,
+  LayoutGrid,
   Pause,
   Play,
   RefreshCw,
   Search,
   SearchCheck,
+  Settings2,
   ShieldCheck,
   Square,
   Undo2,
@@ -23,8 +26,11 @@ import {
 } from "lucide-react";
 import { ApiError, api, streamTask } from "../api";
 import ActivityBar from "../components/ActivityBar";
-import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import CollapsibleBar from "../components/CollapsibleBar";
+import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
+import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { formatDuration } from "../components/TaskProgressBar";
+import { playSound } from "../sound";
 import type {
   AdjudicationResultPayload,
   BibRecordDict,
@@ -167,7 +173,24 @@ function defaultSelection(rows: BibRecordDict[]): Set<number> {
   return picked;
 }
 
-/** 路径的显示名：`F:\Papers\ref.pdf` → `ref.pdf`（两种分隔符都认）。 */
+/**
+ * V4.0-W26：这一行**还没有**任何正式裁决结论。
+ *
+ * 修复的线上故障：一批 378 条待核实引文，第一批裁决 100 条（8 确认 / 92 拒绝）
+ * 之后，前端仍然只按 `confirmation_status !== "confirmed"` 数待裁决，于是那 92 条
+ * 被拒条目留在池子里，第二次点击又原样重发同一批，游标永远停在 370。判定必须
+ * 同时看 `adjudication_verdict`——`rejected` / `blocked` 也是结论。
+ */
+function isUnadjudicated(record: BibRecordDict): boolean {
+  return record.confirmation_status !== "confirmed" && !record.adjudication_verdict;
+}
+
+/** 已经有结论、但结论不是"确认"的行（被拒 / 被拦）：可以随时回看理由。 */
+function isAdjudicatedRejected(record: BibRecordDict): boolean {
+  return record.adjudication_verdict === "rejected" || record.adjudication_verdict === "blocked";
+}
+
+/** 路径的显示名：`…\Papers\ref.pdf` → `ref.pdf`（两种分隔符都认）。 */
 function baseName(path: string): string {
   const normalized = cleanPath(path).replace(/[\\/]+$/, "");
   const cut = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
@@ -184,10 +207,14 @@ function fileKey(file: File): string {
  *
  * Stage-2 只认 `BibRecord` 的字段，`row_id` / `sources` / `candidates` 是发现页
  * 自己的账本；留在请求体里虽然会被后端过滤掉，但没有理由让它上路。
+ *
+ * V4.0-W26：`adjudication_verdict` 与 `adjudication_reason` 同样剥掉——它们是
+ * 这一页的**游标与说明**，不是书目字段，更不该跟着条目进下载队列。
  */
 function toQueueRecord(record: BibRecordDict): BibRecordDict {
   const { row_id: _rowId, sources: _sources, source_count: _count,
-    candidates: _candidates, script_note: _note, ...rest } = record;
+    candidates: _candidates, script_note: _note,
+    adjudication_verdict: _verdict, adjudication_reason: _reason, ...rest } = record;
   return rest;
 }
 
@@ -240,6 +267,68 @@ export default function DiscoverPage({
   /** 批量结果的「来源文件」筛选：`all` 或某个文件名。 */
   const [sourceFilter, setSourceFilter] = useState("all");
   const [dropping, setDropping] = useState(false);
+  /**
+   * V4.0-W26：「Agent 已拒 (N)」筛选。
+   *
+   * 被拒/被拦的行不再回到待裁决池，但它们**没有消失**——理由要能随时回看。这个
+   * 开关是唯一的入口，所以它出现在「筛选 ▾」里而不是常驻（低频，且会改变口径）。
+   */
+  const [showRejected, setShowRejected] = useState(false);
+  /**
+   * 解析结果落地后，输入卡自动收成 36px 摘要条。
+   *
+   * 这是"结果表拿 65% 视口"的关键：552 条结果时，输入区再占 300px 就是纯浪费。
+   * 用户点「展开输入」可以随时改文件重跑，`clearAll` 会复位。
+   */
+  const [inputCollapsed, setInputCollapsed] = useState(false);
+  /** 当前布局预设（网格条被藏起来后，由命令条里的图标负责切换）。 */
+  const [gridPreset, setGridPreset] = useState("balanced");
+  const gridRef = useRef<GridHandle>(null);
+
+  /* ---------------------------------------------- V3.5-W24 / V4.0-W26 ----
+   * 侧栏 Agent 裁决的全部状态。声明放在这里（而不是裁决代码块旁边）是因为
+   * `applyTerminal` 需要调用 `resetAdjudicationState()`，而它定义得更早——
+   * `useCallback` 的依赖数组在渲染期求值，后声明的 `const` 会撞上 TDZ。
+   */
+  const [autoAdjudicate, setAutoAdjudicate] = useState(false);
+  const [adjudicateBusy, setAdjudicateBusy] = useState(false);
+  const [adjudicateNotice, setAdjudicateNotice] = useState("");
+  const [adjudicateBatch, setAdjudicateBatch] = useState("");
+  const [adjudication, setAdjudication] = useState<AdjudicationResultPayload | null>(null);
+  const [adjudicateApplied, setAdjudicateApplied] = useState(false);
+  const autoAdjudicatedRef = useRef<DiscoverPayload | null>(null);
+
+  /** 一批新结果落地 / 清空时归零：批次、结果、提示语、自动裁决闸门全部复位。 */
+  const resetAdjudicationState = useCallback(() => {
+    setAdjudicateBatch("");
+    setAdjudication(null);
+    setAdjudicateApplied(false);
+    setAdjudicateNotice("");
+    autoAdjudicatedRef.current = null;
+  }, []);
+
+  /**
+   * V4.0-W26：清掉**非 confirmed** 行上的裁决标记。
+   *
+   * 只给"我想把被拒的再送一遍"这种显式选择用。confirmed 的行不动：它们的
+   * `adjudication_verdict === "confirmed"` 与 `confirmation_status` 是同一件事，
+   * 清掉就等于把已确认的条目重新变成待核实。
+   */
+  const resetAdjudicationMarks = useCallback(() => {
+    let cleared = 0;
+    setRecords((current) => current.map((record) => {
+      if (record.confirmation_status === "confirmed" || !record.adjudication_verdict) {
+        return record;
+      }
+      cleared += 1;
+      const { adjudication_verdict: _verdict, adjudication_reason: _reason, ...rest } = record;
+      return rest;
+    }));
+    setShowRejected(false);
+    resetAdjudicationState();
+    setNote(t("已重置 {n} 条裁决标记", { n: cleared }));
+    playSound("tap");
+  }, [resetAdjudicationState, t]);
 
   /* 核对面板：一次只展开一条，草稿 DOI 与查询结果跟着它走。 */
   const [openIndex, setOpenIndex] = useState<number | null>(null);
@@ -331,6 +420,7 @@ export default function DiscoverPage({
     setStatus("all");
     setQuery("");
     setSourceFilter("all");
+    setShowRejected(false);
     setOpenIndex(null);
     setLookup(null);
     setNote("");
@@ -464,11 +554,16 @@ export default function DiscoverPage({
       setPristine(payload.records);
       setSelected(defaultSelection(payload.records));
       resetDerived();
+      // V4.0-W26：结果一落地就把输入卡收成摘要条——新的一批记录本身不带
+      // `adjudication_verdict`，所以裁决标记在这里**自动**归零，不需要额外清理。
+      setInputCollapsed(payload.records.length > 0);
+      resetAdjudicationState();
     }
     setFailures(payload?.failed_files ?? []);
     if (snapshot.state === "error") {
       setRunTone("warn");
       setRunNotice(snapshot.message || t("解析失败"));
+      playSound("warn");
       return;
     }
     const stopped = snapshot.state === "cancelled" || Boolean(payload?.cancelled);
@@ -477,11 +572,13 @@ export default function DiscoverPage({
       setRunNotice(t("已中止 · 已保留已完成条目（{n} 条）", {
         n: payload?.records?.length ?? 0,
       }));
+      playSound("warn");
       return;
     }
     setRunTone("ok");
     setRunNotice(t("解析完成：{n} 条", { n: payload?.records?.length ?? 0 }));
-  }, [t]);
+    playSound("success");
+  }, [t, resetAdjudicationState]);
 
   /* SSE 断线的兜底：先补一次快照，还没落地就按 1 秒轮询，直到终态或卸载。 */
   const refetchTask = useCallback(async (id: string) => {
@@ -593,11 +690,15 @@ export default function DiscoverPage({
       }
       setTask(payload.task);
       setTaskId(payload.task_id);
+      // 新的一轮解析：输入卡必须是展开的（用户刚点的就是它），裁决状态归零。
+      setInputCollapsed(false);
+      resetAdjudicationState();
     } catch (caught) {
       setBusy(false);
       setError(caught instanceof Error ? caught.message : t("解析失败"));
+      playSound("warn");
     }
-  }, [files, paths, folder, recursive, text, useGrobid, offline, t]);
+  }, [files, paths, folder, recursive, text, useGrobid, offline, t, resetAdjudicationState]);
 
   const togglePause = useCallback(async () => {
     if (!taskId) return;
@@ -666,7 +767,9 @@ export default function DiscoverPage({
     setFailures([]);
     setRunNotice("");
     setError("");
+    setInputCollapsed(false);
     resetDerived();
+    resetAdjudicationState();
   };
 
   /* 统计一律从当前 records 现算：后端给的 counts/tier_counts 是解析那一刻的
@@ -709,6 +812,9 @@ export default function DiscoverPage({
     const needle = query.trim().toLowerCase();
     const out: Array<{ record: BibRecordDict; index: number }> = [];
     records.forEach((record, index) => {
+      // V4.0-W26：「Agent 已拒」是一个**口径**，不是叠加的第三层芯片。开启时只
+      // 看被拒/被拦的行，其余筛选条件照常生效（用户可以再按档位收窄）。
+      if (showRejected && !isAdjudicatedRejected(record)) return;
       if (tier !== "all" && (record.tier ?? "C") !== tier) return;
       if (status !== "all" && record.confirmation_status !== status) return;
       if (sourceFilter !== "all" && !(record.sources ?? []).includes(sourceFilter)) return;
@@ -720,12 +826,13 @@ export default function DiscoverPage({
       out.push({ record, index });
     });
     return out;
-  }, [records, tier, status, query, sourceFilter]);
+  }, [records, tier, status, query, sourceFilter, showRejected]);
 
   const selectable = (record: BibRecordDict) =>
     record.confirmation_status === "confirmed" && Boolean(record.doi);
 
   const toggle = (index: number) => {
+    playSound("toggle");
     setSelected((current) => {
       const next = new Set(current);
       if (next.has(index)) next.delete(index);
@@ -878,17 +985,17 @@ export default function DiscoverPage({
    *
    * 没有这一层时，"模型说这篇是它"就等于"入库"，那是 v7.2–v7.7 那条子进程链路的
    * 老毛病；现在 blocked / rejected 也是正式结论，页面上必须如实显示。
+   *
+   * 状态声明在文件靠上的位置（与 records 同组）：`applyTerminal` 需要在这里
+   * 调用 `resetAdjudicationState()`，而它比本段更早定义。
    */
-  const [autoAdjudicate, setAutoAdjudicate] = useState(false);
-  const [adjudicateBusy, setAdjudicateBusy] = useState(false);
-  const [adjudicateNotice, setAdjudicateNotice] = useState("");
-  const [adjudicateBatch, setAdjudicateBatch] = useState("");
-  const [adjudication, setAdjudication] = useState<AdjudicationResultPayload | null>(null);
-  const [adjudicateApplied, setAdjudicateApplied] = useState(false);
-  const autoAdjudicatedRef = useRef<DiscoverPayload | null>(null);
 
-  const pendingCount = useMemo(
-    () => records.filter((record) => record.confirmation_status !== "confirmed").length,
+  /** V4.0-W26：只数**还没有结论**的行。被拒/被拦的行不再回到池子里。 */
+  const pendingCount = useMemo(() => records.filter(isUnadjudicated).length, [records]);
+
+  /** 被拒 + 被拦的总数：「筛选 ▾」里的入口与徽章都用它。 */
+  const adjudicatedRejectedCount = useMemo(
+    () => records.filter(isAdjudicatedRejected).length,
     [records],
   );
 
@@ -902,9 +1009,21 @@ export default function DiscoverPage({
         : { ...record, row_id: `r${String(index + 1).padStart(4, "0")}` }
     ));
     if (staged.some((record, index) => record !== records[index])) setRecords(staged);
+    // V4.0-W26：**只发还没有结论的行**。这是"同一批被拒条目被无限重发"的正面修复：
+    // 游标必须真的前进（378 → 278 → 178 → 78 → 0），否则第二次点击就是在重放。
+    const pending = staged.filter(isUnadjudicated);
+    // 锚点仍然取**全部**已确认标题：它们提供"同一份参考目录里已确认的著作"上下文，
+    // 与被裁决的行是不是同一批无关。
     const anchors = staged
       .filter((record) => record.confirmation_status === "confirmed" && record.title)
       .map((record) => String(record.title));
+    const excludeRowIds = staged
+      .filter((record) => Boolean(record.adjudication_verdict) && record.row_id)
+      .map((record) => String(record.row_id));
+    if (!pending.length) {
+      setAdjudicateNotice(t("没有待裁决条目：全部都有结论了"));
+      return;
+    }
 
     setAdjudicateBusy(true);
     setAdjudicateNotice("");
@@ -912,9 +1031,10 @@ export default function DiscoverPage({
     setAdjudicateApplied(false);
     try {
       const payload = await api.adjudicatePrepare({
-        records: staged,
+        records: pending,
         source_name: result?.source_name ?? "",
         anchors,
+        exclude_row_ids: excludeRowIds,
       });
       setAdjudicateBatch(payload.batch_id);
       setAdjudicateNotice(
@@ -934,6 +1054,7 @@ export default function DiscoverPage({
       setAdjudicateNotice(caught instanceof ApiError
         ? `${caught.code} ${caught.message}`
         : t("写裁决批次失败"));
+      playSound("warn");
     } finally {
       setAdjudicateBusy(false);
     }
@@ -974,7 +1095,7 @@ export default function DiscoverPage({
     if (!autoAdjudicate || !result) return;
     if (autoAdjudicatedRef.current === result) return;
     autoAdjudicatedRef.current = result;
-    if (records.some((record) => record.confirmation_status !== "confirmed")) {
+    if (records.some(isUnadjudicated)) {
       void startAdjudication();
     }
   }, [autoAdjudicate, result, records, startAdjudication]);
@@ -993,9 +1114,13 @@ export default function DiscoverPage({
     setRecords((current) => current.map((record) => {
       const decision = record.row_id ? byRow.get(record.row_id) : undefined;
       if (!decision) return record;
-      // blocked / rejected 也是结论：留下理由，不假装它已经确认。
-      if (decision.verdict !== "confirmed" || !decision.doi) {
-        return { ...record, adjudication_reason: decision.reason };
+      // V4.0-W26：**三种结论都要落标记**。`rejected` / `blocked` 也是结论——只记
+      // 理由而不记 verdict，下一批就会把它们重新算进"待裁决"，这正是游标卡死的
+      // 原因。`adjudication_verdict` 是游标，`adjudication_reason` 是给人看的说明。
+      const verdict = decision.verdict;
+      const reason = decision.reason;
+      if (verdict !== "confirmed" || !decision.doi) {
+        return { ...record, adjudication_verdict: verdict, adjudication_reason: reason };
       }
       const meta = decision.metadata ?? {};
       const patched: BibRecordDict = {
@@ -1004,7 +1129,8 @@ export default function DiscoverPage({
         confirmation_status: "confirmed",
         decided_by: "llm",
         tier: "B",
-        adjudication_reason: decision.reason,
+        adjudication_verdict: "confirmed",
+        adjudication_reason: reason,
       };
       if (meta.title) patched.title = meta.title;
       if (meta.first_author_family) patched.first_author_family = meta.first_author_family;
@@ -1025,6 +1151,9 @@ export default function DiscoverPage({
     setAdjudicateNotice(t("已应用 Agent 裁决：确认 {n} 条，其余保留原状态", {
       n: acceptedIndexes.size,
     }));
+    playSound("success");
+    // 这一批的结论已经落回列表：批次文件不再需要轮询，避免下一次解析被旧批次干扰。
+    setAdjudicateBatch("");
   }, [adjudication, records, t]);
 
   const dismissAdjudication = useCallback(() => {
@@ -1278,23 +1407,974 @@ export default function DiscoverPage({
   );
   const grobidWarming = Boolean(grobidStarting || grobidStatus?.starting);
 
-  return (
-    <div className="page">
-      <div className="page-head">
-        <h2 className="page-title">{t("发现与导入")}</h2>
-        {result?.source_name ? <span className="badge accent">{result.source_name}</span> : null}
-        {result && (result.file_count ?? 0) > 1 ? (
-          <span className="badge" title={(result.sources ?? []).join("\n")}>
-            {t("{n} 个文件", { n: result.file_count ?? 0 })}
+  /* ------------------------------------------------------------- 菜单项 ---- */
+
+  /* 「筛选 ▾」的全部二级条件。一级只留"状态分段 + 搜索"两件，其余收进弹层：
+     档位、来源文件、被拒口径、重置标记——它们都是低频且会改变结果口径的操作。 */
+  const filterItems: PopoverEntry[] = [
+    {
+      id: "tier-all",
+      label: t("全档"),
+      checked: tier === "all",
+      onSelect: () => setTier("all"),
+    },
+    ...tiers.map((name) => ({
+      id: `tier-${name}`,
+      label: name,
+      hint: String(tierCounts[name] ?? 0),
+      checked: tier === name,
+      onSelect: () => setTier(name),
+    })),
+    ...(sourceNames.length > 1
+      ? [
+          { id: "src-sep", divider: true } as PopoverEntry,
+          {
+            id: "src-all",
+            label: t("全部来源"),
+            checked: sourceFilter === "all",
+            onSelect: () => setSourceFilter("all"),
+          } as PopoverEntry,
+          ...sourceNames.map((name) => ({
+            id: `src-${name}`,
+            label: baseName(name),
+            hint: String(
+              records.filter((record) => (record.sources ?? []).includes(name)).length,
+            ),
+            checked: sourceFilter === name,
+            onSelect: () => setSourceFilter(name),
+          } as PopoverEntry)),
+        ]
+      : []),
+    { id: "reject-sep", divider: true } as PopoverEntry,
+    {
+      id: "rejected",
+      label: t("Agent 已拒 ({n})", { n: adjudicatedRejectedCount }),
+      checked: showRejected,
+      disabled: !adjudicatedRejectedCount,
+      onSelect: () => setShowRejected((current) => !current),
+    },
+    {
+      id: "reset-marks",
+      label: t("重置裁决标记"),
+      icon: <Undo2 size={13} />,
+      disabled: !adjudicatedRejectedCount,
+      onSelect: resetAdjudicationMarks,
+    },
+  ];
+
+  /* 布局预设：网格自带的工具条被藏起来，改由命令条上的一个图标驱动。 */
+  const layoutItems: PopoverEntry[] = presets.map((preset) => ({
+    id: `layout-${preset.id}`,
+    label: preset.label,
+    hint: preset.hint,
+    checked: gridPreset === preset.id,
+    onSelect: () => gridRef.current?.choosePreset(preset.id),
+  }));
+
+  /* 二级筛选是否生效：决定「筛选 ▾」右上角那个小圆点。 */
+  const filterActive = tier !== "all" || sourceFilter !== "all" || showRejected;
+
+  /* 解析选项里是否有非默认值：决定 ⚙ 上的小圆点（离线 / 关 GROBID / 自动裁决）。 */
+  const optionsActive = offline || !useGrobid || autoAdjudicate;
+
+  const statusOptions: Array<{ id: "all" | Status; label: string; n: number }> = [
+    { id: "all", label: t("全部"), n: counts.total },
+    { id: "confirmed", label: t("已确认"), n: counts.confirmed },
+    { id: "review", label: t("待核实"), n: counts.review },
+    { id: "not_found", label: t("未找到"), n: counts.not_found },
+  ];
+
+  /* ---------------------------------------------------------- 输入卡 ------ */
+
+  const stagedChips = (
+    <div className="cmd-bar file-bar">
+      <span className="cmd-meta">{t("{n} 个文件", { n: stagedCount })}</span>
+      {folder ? (
+        <label className="file-check" title={t("连同子文件夹一起解析")}>
+          <input
+            type="checkbox"
+            checked={recursive}
+            disabled={live}
+            onChange={(event) => setRecursive(event.target.checked)}
+          />
+          {t("包含子文件夹")}
+        </label>
+      ) : null}
+      <div className="chips file-chips">
+        {files.map((item, index) => (
+          <span className="chip file-chip" key={fileKey(item)} title={item.name}>
+            <span className="file-chip-name">{item.name}</span>
+            {live ? null : (
+              <button className="chip-x" title={t("移除")} onClick={() => removeFile(index)}>
+                <X size={10} />
+              </button>
+            )}
+          </span>
+        ))}
+        {paths.map((item, index) => (
+          <span className="chip file-chip mono" key={item} title={item}>
+            <span className="file-chip-name">{baseName(item)}</span>
+            {live ? null : (
+              <button className="chip-x" title={t("移除")} onClick={() => removePath(index)}>
+                <X size={10} />
+              </button>
+            )}
+          </span>
+        ))}
+        {folder ? (
+          <span className="chip file-chip" title={folder}>
+            <FolderOpen size={11} />
+            <span className="file-chip-name">{baseName(folder)}</span>
+            {live ? null : (
+              <button
+                className="chip-x"
+                title={t("移除")}
+                onClick={() => {
+                  setFolder("");
+                  setRecursive(false);
+                }}
+              >
+                <X size={10} />
+              </button>
+            )}
           </span>
         ) : null}
-        {result ? <span className="badge">{result.input_kind}</span> : null}
-        {result?.cancelled ? <span className="badge warn">{t("部分结果")}</span> : null}
+      </div>
+      {capNotice ? <span className="cmd-meta is-warn">{capNotice}</span> : null}
+    </div>
+  );
+
+  const inputSummary = (
+    <div className="cmd-bar">
+      <FileText size={13} className="muted" />
+      <span className="cmd-title">{t("已解析")}</span>
+      <span className="cmd-meta" title={result?.source_name || undefined}>
+        {t("{n} 条", { n: counts.total })}
+        {failures.length ? ` · ${t("含 {n} 份失败", { n: failures.length })}` : ""}
+        {result?.source_name ? ` · ${result.source_name}` : ""}
+      </span>
+      {runTone === "warn" && runNotice ? (
+        <span className="cmd-meta is-warn ellip" title={runNotice}>{runNotice}</span>
+      ) : null}
+      <span className="spacer" />
+      <button
+        className="cmd-trigger"
+        onClick={() => {
+          playSound("expand");
+          setInputCollapsed(false);
+        }}
+      >
+        <ChevronDown size={13} /> {t("展开输入")}
+      </button>
+      <button className="cmd-trigger" onClick={clearAll}>
+        <X size={13} /> {t("清空")}
+      </button>
+    </div>
+  );
+
+  const inputExpanded = (
+    <>
+      <div className="cmd-bar">
+        <label className="search is-grow" title={t("本地文件完整路径（可多行）")}>
+          <FileText size={13} />
+          <input
+            className="input bare mono"
+            placeholder={t("粘贴本地路径，多行可批量，如 …\\Papers\\ref.pdf")}
+            value={pathDraft}
+            spellCheck={false}
+            disabled={live}
+            onChange={(event) => setPathDraft(event.target.value)}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData("text");
+              const lines = pasted.split(/[\r\n]+/).map(cleanPath).filter(Boolean);
+              if (!lines.length || !lines.every(looksLikePath)) return;
+              event.preventDefault();
+              stagePaths(lines);
+              setPathDraft("");
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitPathDraft();
+              }
+              if (event.key === "Escape") setPathDraft("");
+            }}
+          />
+          {pathDraft ? (
+            <button className="icon-btn mini" title={t("清空")} onClick={() => setPathDraft("")}>
+              <X size={12} />
+            </button>
+          ) : null}
+        </label>
+        <button
+          className="icon-btn"
+          title={t("选择文件（PDF / TXT / JSON，可多选）")}
+          disabled={live}
+          onClick={() => inputRef.current?.click()}
+        >
+          <Upload size={15} />
+        </button>
+        <input
+          ref={inputRef}
+          className="sr-only"
+          type="file"
+          multiple
+          accept=".pdf,.txt,.json"
+          onChange={(event) => {
+            stageFiles(Array.from(event.target.files ?? []));
+            event.target.value = "";
+          }}
+        />
+        <button
+          className="icon-btn"
+          title={t("选择文件夹（批量解析其中的 PDF / TXT / JSON）")}
+          disabled={live}
+          onClick={() => void pickFolder()}
+        >
+          <FolderOpen size={15} />
+        </button>
+        <button
+          className="icon-btn"
+          title={t("从剪贴板导入（路径 / DOI / 引文 / JSON）")}
+          disabled={live}
+          onClick={() => void pasteClipboard()}
+        >
+          <ClipboardPaste size={15} />
+        </button>
+        <button
+          className="btn primary"
+          onClick={() => void parse()}
+          disabled={live}
+          title={hasLocalInput
+            ? t("批量解析：逐份解析后合并去重，可暂停 / 中止")
+            : t("解析粘贴的 DOI / 引文")}
+        >
+          <FileText size={13} /> {hasLocalInput ? t("开始批量解析") : t("开始解析")}
+        </button>
+
+        {/* ⚙ 解析选项：GROBID / 离线 / 自动裁决 / Agent 清单 / 清空。
+            这些开关一天改不了一次，没有理由各占一行。 */}
+        <PopoverMenu
+          label={t("解析选项")}
+          iconOnly
+          active={optionsActive}
+          trigger={<Settings2 size={15} />}
+          width={300}
+          panelClassName="is-options"
+        >
+          <div className="popover-row">
+            <span className="popover-row-label">GROBID</span>
+            <span
+              className={grobidDot}
+              title={!grobidStatus
+                ? t("尚未检测")
+                : grobidStatus.available
+                  ? t("GROBID 已就绪")
+                  : grobidWarming
+                    ? t("GROBID 正在启动")
+                    : t("GROBID 未连接")}
+            />
+            <button
+              className={`switch${useGrobid ? " is-on" : ""}`}
+              role="switch"
+              aria-checked={useGrobid}
+              title={t(useGrobid ? "PDF 走 GROBID 解析：开启" : "PDF 走 GROBID 解析：关闭")}
+              onClick={() => {
+                playSound("toggle");
+                setUseGrobid((value) => !value);
+              }}
+            >
+              <span className="knob" />
+            </button>
+          </div>
+          <p className="popover-note">
+            {!grobidStatus
+              ? t("尚未检测")
+              : grobidStatus.available
+                ? t("GROBID 已就绪")
+                : grobidWarming
+                  ? t("正在后台启动 GROBID…（首次启动要几十秒）")
+                  : t("GROBID 未连接：PDF 会退回内置解析器")}
+          </p>
+          {grobidOffline ? (
+            <div className="popover-row">
+              {grobidStatus?.launch_configured ? (
+                <button className="btn tiny primary" onClick={() => void startGrobidManually()}>
+                  <Play size={11} /> {t("启动 GROBID")}
+                </button>
+              ) : (
+                <button className="btn tiny" onClick={() => onOpenSettings("general")}>
+                  {t("配置启动途径")}
+                </button>
+              )}
+              <button className="btn tiny subtle" onClick={() => void probeGrobid()}>
+                <RefreshCw size={11} /> {t("重新检测")}
+              </button>
+              <button
+                className="icon-btn mini help-dot"
+                title={t("查看 GROBID 配置教程")}
+                onClick={() => onOpenHelp("grobid-setup")}
+              >
+                <CircleHelp size={12} />
+              </button>
+            </div>
+          ) : null}
+
+          <div className="popover-row">
+            <span className="popover-row-label">{t("离线")}</span>
+            <button
+              className={`switch${offline ? " is-on" : ""}`}
+              role="switch"
+              aria-checked={offline}
+              title={t(offline ? "离线仅本地解析：开启" : "离线仅本地解析：关闭")}
+              onClick={() => {
+                playSound("toggle");
+                setOffline((value) => !value);
+              }}
+            >
+              <span className="knob" />
+            </button>
+          </div>
+
+          <div className="popover-row">
+            <span
+              className="popover-row-label"
+              title={t("解析完成后自动写下裁决批次，并把提示词送进侧栏 Agent")}
+            >
+              {t("解析后自动唤起侧栏裁决")}
+            </span>
+            <button
+              className={`switch${autoAdjudicate ? " is-on" : ""}`}
+              role="switch"
+              aria-checked={autoAdjudicate}
+              disabled={live}
+              title={t("解析完成后自动写下裁决批次，并把提示词送进侧栏 Agent")}
+              onClick={() => {
+                playSound("toggle");
+                setAutoAdjudicate((value) => !value);
+              }}
+            >
+              <span className="knob" />
+            </button>
+          </div>
+
+          <div className="popover-sep" />
+          <button
+            className="popover-item"
+            disabled={candidateBusy}
+            title={t("读取 staging_discovery/candidates.json（Agent 调研清单）")}
+            onClick={() => {
+              playSound("tap");
+              void checkCandidates();
+            }}
+          >
+            <span className="popover-icon"><SearchCheck size={13} /></span>
+            <span className="popover-label">{t("检测 Agent 调研清单")}</span>
+            {candidateBusy ? <RefreshCw size={12} className="popover-hint" /> : null}
+          </button>
+          <button
+            className="popover-item"
+            disabled={live}
+            onClick={() => {
+              playSound("tap");
+              clearAll();
+            }}
+          >
+            <span className="popover-icon"><X size={13} /></span>
+            <span className="popover-label">{t("清空")}</span>
+          </button>
+        </PopoverMenu>
+
+        {/* 布局：把原来独占一行、只有三个选项的「均衡 ▾」压成一个图标。 */}
+        <PopoverMenu
+          label={t("布局")}
+          iconOnly
+          trigger={<LayoutGrid size={15} />}
+          items={layoutItems}
+          width={220}
+        />
       </div>
 
+      {stagedCount ? stagedChips : null}
+
+      <textarea
+        className="input area"
+        rows={3}
+        placeholder={t("DOI、引文或 JSON 批次")}
+        value={text}
+        spellCheck={false}
+        disabled={live}
+        onChange={(event) => setText(event.target.value)}
+      />
+
+      {/* Agent 调研清单只在**真的存在**时占一行：没有时它只是 ⚙ 里的一个动作。 */}
+      {candidates?.found && candidates.summary ? (
+        <div className="cmd-bar candidate-bar">
+          <span className="badge accent" title={candidates.path}>
+            {t("Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）", {
+              n: candidates.summary.total,
+              zh: candidates.summary.zh_count,
+              en: candidates.summary.en_count,
+              doi: candidates.summary.with_doi,
+            })}
+          </span>
+          <span className="spacer" />
+          <button
+            className="btn tiny"
+            disabled={!candidates.records.length}
+            onClick={loadCandidates}
+            title={t("把清单里的条目放进本页并转交下载队列，仅导入元数据，不下载")}
+          >
+            <Download size={12} /> {t("导入到下载队列")}
+          </button>
+        </div>
+      ) : null}
+      {candidateNotice && !candidates?.found ? (
+        <span className="cmd-meta is-warn">{candidateNotice}</span>
+      ) : null}
+
+      {error ? <span className="hint-inline err">{error}</span> : null}
+
+      {/* V3.5-W23：活进度条。两层标签（文件 / 条目）+ 暂停 + 中止。 */}
+      {live ? (
+        <div
+          className={`task-bar${paused ? " is-paused" : ""}${stopping ? " is-cancelled" : ""}`}
+          data-testid="discover-progress"
+          data-state={task?.state ?? "running"}
+        >
+          <div className="task-bar-row">
+            <span className={`badge ${paused ? "warn" : "accent"}`}>
+              {paused ? t("已暂停") : extracting ? t("正在解析文件") : t("正在联网核验")}
+            </span>
+            {fileTotal > 0 ? (
+              <span className="badge mono task-bar-count">
+                {t("文件 {done}/{total}", { done: Math.max(1, fileIndex), total: fileTotal })}
+              </span>
+            ) : null}
+            {fileName ? (
+              <span className="hint-inline ellip task-bar-msg" title={fileName}>
+                {fileName}
+              </span>
+            ) : null}
+            <span className="spacer" />
+            <span className="task-bar-time mono">
+              {t("已用 {elapsed}", { elapsed: formatDuration(task?.elapsed_ms) })}
+            </span>
+            {task?.pausable ? (
+              <button
+                className="btn tiny"
+                onClick={() => void togglePause()}
+                title={paused
+                  ? t("继续：从暂停处接着核验")
+                  : t("暂停：在下一个条目之前停下，已完成的不会丢")}
+              >
+                {paused ? <Play size={11} /> : <Pause size={11} />}
+                {paused ? t("继续") : t("暂停")}
+              </button>
+            ) : null}
+            {stopping ? (
+              <span className="badge warn">{t("正在中止…")}</span>
+            ) : task?.cancellable ? (
+              <button
+                className="btn tiny"
+                onClick={() => void abortTask()}
+                title={t("中止：保留已完成条目，未开始的保持不动")}
+              >
+                <Square size={10} /> {t("中止")}
+              </button>
+            ) : null}
+          </div>
+
+          <div
+            className={`progress task-bar-track${extracting && !paused ? " is-indeterminate" : ""}`}
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={extracting ? undefined : livePercent}
+          >
+            <div
+              className="progress-fill"
+              style={extracting ? { width: "38%" } : { width: `${livePercent}%` }}
+            />
+          </div>
+
+          <div className="task-bar-row">
+            <span className="badge mono">
+              {t("联网核验 {done}/{total}", {
+                done: refDone,
+                total: refTotal || 0,
+              })}
+            </span>
+            <span className="badge ok">{t("已确认 {n}", { n: metaNumber("confirmed") })}</span>
+            <span className="badge warn">{t("待核实 {n}", { n: metaNumber("review") })}</span>
+            <span className="badge">{t("未找到 {n}", { n: metaNumber("not_found") })}</span>
+            <span className="spacer" />
+            {String(task?.current_item ?? "") && !extracting ? (
+              <span className="hint-inline ellip mono" title={String(task?.current_item ?? "")}>
+                {String(task?.current_item ?? "")}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : busy ? (
+        <ActivityBar label={stageText} />
+      ) : null}
+
+      {runNotice ? (
+        <div className={`run-strip${runTone === "warn" ? " is-warn" : " is-ok"}`}>
+          <span className={`badge ${runTone === "warn" ? "warn" : "ok"}`}>{runNotice}</span>
+          {failures.length ? (
+            <span
+              className="hint-inline ellip"
+              title={failures.map((item) => `${item.name}: ${item.error}`).join("\n")}
+            >
+              {t("有 {n} 份文件解析失败", { n: failures.length })}
+            </span>
+          ) : null}
+          <span className="spacer" />
+          <button className="btn tiny subtle" onClick={() => setRunNotice("")}>
+            {t("收起")}
+          </button>
+        </div>
+      ) : null}
+      {grobidOffline ? (
+        <div className="grobid-strip">
+          <span className={`dot ${grobidWarming ? "warn" : "err"}`} />
+          <span className="grobid-text">
+            {grobidWarming
+              ? t("正在后台启动 GROBID…（首次启动要几十秒）")
+              : t("GROBID 未打开：PDF 会退回内置解析器，字段可能不全")}
+          </span>
+          <span className="spacer" />
+          {grobidWarming ? null : (
+            <>
+              {grobidStatus?.launch_configured ? (
+                <button className="btn tiny primary" onClick={() => void startGrobidManually()}>
+                  <Play size={11} /> {t("启动 GROBID")}
+                </button>
+              ) : (
+                <button className="btn tiny" onClick={() => onOpenSettings("general")}>
+                  {t("配置启动途径")}
+                </button>
+              )}
+              <button className="btn tiny subtle" onClick={() => void probeGrobid()}>
+                <RefreshCw size={11} /> {t("重新检测")}
+              </button>
+            </>
+          )}
+        </div>
+      ) : null}
+    </>
+  );
+
+  /* ---------------------------------------------------------- 结果表 ------ */
+
+  const resultBody = result ? (
+    <div className="card grow discover-results">
+      {/* 单行筛选条：状态分段 + 搜索 + 「筛选 ▾」。
+          原来是四行（页头徽章 + 状态芯片 + 档位芯片 + 来源下拉 + 搜索框），
+          光筛选就吃掉 160px 高度。 */}
+      <div className="cmd-bar result-bar">
+        <div className="seg-control" role="tablist" aria-label={t("按状态筛选")}>
+          {statusOptions.map((option) => (
+            <button
+              key={option.id}
+              role="tab"
+              aria-selected={status === option.id}
+              className={status === option.id ? "is-active" : ""}
+              onClick={() => {
+                if (status !== option.id) playSound("tap");
+                setStatus(option.id);
+              }}
+            >
+              {option.label}
+              <span className="seg-n">{option.n}</span>
+            </button>
+          ))}
+        </div>
+        <label className="search">
+          <Search size={13} />
+          <input
+            className="input bare"
+            placeholder={t("过滤 DOI / 标题")}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
+        <span className="spacer" />
+        {showRejected ? (
+          <span className="stat-inline is-warn">{t("只看 Agent 已拒")}</span>
+        ) : null}
+        {result.file_count && result.file_count > 1 ? (
+          <span className="stat-inline" title={(result.sources ?? []).join("\n")}>
+            {t("{n} 个文件", { n: result.file_count })}
+          </span>
+        ) : null}
+        <PopoverMenu
+          label={t("筛选")}
+          trigger={<><Filter size={13} /> {t("筛选")}</>}
+          active={filterActive}
+          items={filterItems}
+          width={260}
+          align="end"
+        />
+      </div>
+
+      {/* V3.5-W24：Agent 交回结论后的摘要条。拦截数必须显示——
+          它才是"模型给了 DOI 但没过门"的可见证据。 */}
+      {adjudication?.summary ? (
+        <div className="cmd-bar adjudicate-bar">
+          <Bot size={13} className="muted" />
+          <span
+            className="badge accent"
+            title={adjudication.path ? String(adjudication.path) : undefined}
+          >
+            {t("Agent 已裁决：确认 {ok} · 恢复 {recovered} · 拒绝 {rejected} · 拦截 {blocked}", {
+              ok: adjudication.summary.confirmed,
+              recovered: adjudication.summary.recovered,
+              rejected: adjudication.summary.rejected,
+              blocked: adjudication.summary.blocked,
+            })}
+          </span>
+          {adjudication.auto_validated ? (
+            <span
+              className="badge warn"
+              title={t("这份结果不是通过工具提交的，服务端已就地重新过了一遍 ADR-0002 硬门")}
+            >
+              {t("已自动复核")}
+            </span>
+          ) : null}
+          <span className="spacer" />
+          {adjudicateNotice ? <span className="hint-inline ellip">{adjudicateNotice}</span> : null}
+          <button
+            className="btn tiny primary"
+            disabled={adjudicateApplied}
+            title={t("把 confirmed 的行写进列表并勾选；拦截与拒绝只留理由，状态不变")}
+            onClick={applyAdjudication}
+          >
+            <CheckCheck size={12} /> {adjudicateApplied ? t("已应用") : t("应用到列表")}
+          </button>
+          <button className="btn tiny subtle" onClick={dismissAdjudication}>
+            {t("忽略")}
+          </button>
+        </div>
+      ) : adjudicateBatch || adjudicateNotice ? (
+        <div className="cmd-bar adjudicate-bar">
+          <Bot size={13} className="muted" />
+          {adjudicateNotice ? (
+            <span className="hint-inline ellip">{adjudicateNotice}</span>
+          ) : null}
+          <span className="spacer" />
+          {adjudicateBatch && !adjudicateNotice ? (
+            <span className="badge">{t("等待侧栏 Agent 提交裁决…")}</span>
+          ) : null}
+          {adjudicateBatch ? (
+            <button className="btn tiny subtle" onClick={dismissAdjudication}>
+              {t("停止等待")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="table-wrap">
+        <table className="table">
+          <thead>
+            <tr>
+              <th className="c-check" />
+              <th className="c-num">#</th>
+              <th className="c-tier">{t("档")}</th>
+              <th className="c-status">{t("状态")}</th>
+              <th>DOI</th>
+              <th>{t("标题")}</th>
+              {showSourceColumn ? <th className="c-source">{t("来源")}</th> : null}
+              <th className="c-year">{t("年")}</th>
+              <th className="c-ops">{t("操作")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ record, index }) => {
+              const canPick = selectable(record);
+              const statusKey = record.confirmation_status as Status;
+              const isOpen = openIndex === index;
+              const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
+              return (
+                <Fragment key={`row-${index}`}>
+                  <tr className={`${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`}>
+                    <td className="c-check">
+                      <input
+                        type="checkbox"
+                        checked={canPick && selected.has(index)}
+                        disabled={!canPick}
+                        title={canPick ? "" : t("未确认或无 DOI，不可入队")}
+                        onChange={() => toggle(index)}
+                      />
+                    </td>
+                    <td className="c-num">{index + 1}</td>
+                    <td className="c-tier">
+                      <span className="badge tier">{record.tier ?? "C"}</span>
+                    </td>
+                    <td className="c-status">
+                      <span className={STATUS_CLASS[statusKey] ?? "badge"}>
+                        {t(STATUS_LABEL[statusKey] ?? statusKey)}
+                      </span>
+                    </td>
+                    <td className="mono ellip" title={record.doi ?? ""}>
+                      {record.doi ?? "—"}
+                    </td>
+                    <td className="ellip" title={record.title ?? ""}>
+                      {record.title || record.raw_citation || "—"}
+                      {isAdjudicatedRejected(record) ? (
+                        <span className="badge reject-tag" title={record.adjudication_reason}>
+                          {record.adjudication_verdict === "blocked" ? t("已拦截") : t("已拒")}
+                        </span>
+                      ) : null}
+                    </td>
+                    {showSourceColumn ? (
+                      <td className="c-source">
+                        {(record.sources?.length ?? 0) > 0 ? (
+                          <span
+                            className="badge source-badge"
+                            title={(record.sources ?? []).join("\n")}
+                          >
+                            {(record.sources?.length ?? 0) >= 2
+                              ? `×${record.sources?.length}`
+                              : baseName(record.sources?.[0] ?? "")}
+                          </span>
+                        ) : null}
+                      </td>
+                    ) : null}
+                    <td className="c-year">{record.year ?? ""}</td>
+                    <td className="c-ops">
+                      <div className="row-ops">
+                        {record.decided_by === "human" ? (
+                          <>
+                            <span className="badge ok" title={t("由人工核实确认")}>
+                              {t("已确认")} · {t("人工")}
+                            </span>
+                            <button
+                              className="icon-btn mini"
+                              title={t("撤销人工确认，回到解析结果")}
+                              onClick={() => undoRow(index)}
+                            >
+                              <Undo2 size={12} />
+                            </button>
+                          </>
+                        ) : record.decided_by === "llm" ? (
+                          <>
+                            <span
+                              className="badge ok"
+                              title={record.adjudication_reason
+                                || t("由侧栏 Agent 裁决确认（已过服务端硬门）")}
+                            >
+                              {t("已确认")} · Agent
+                            </span>
+                            <button
+                              className="icon-btn mini"
+                              title={t("撤销 Agent 确认，回到解析结果")}
+                              onClick={() => undoRow(index)}
+                            >
+                              <Undo2 size={12} />
+                            </button>
+                          </>
+                        ) : record.confirmation_status === "review" ? (
+                          <button
+                            className="btn tiny"
+                            disabled={!canConfirm}
+                            title={canConfirm
+                              ? t("人工确认这条 DOI（档位记为 B）")
+                              : t("先补一个合法 DOI 才能确认")}
+                            onClick={() => confirmRow(index)}
+                          >
+                            <ShieldCheck size={12} /> {t("确认")}
+                          </button>
+                        ) : null}
+                        <button
+                          className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
+                          title={t("展开原始引文、改 DOI、联网核对")}
+                          onClick={() => toggleReview(index)}
+                        >
+                          <SearchCheck size={12} /> {t("核对")}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  {isOpen ? (
+                    <tr className="review-row">
+                      <td colSpan={showSourceColumn ? 9 : 8}>
+                        <div className="review-panel">
+                          <div className="review-block">
+                            <span className="review-label">{t("原始引文")}</span>
+                            <p className="review-raw">
+                              {record.raw_citation || t("（该条目没有留下原始引文）")}
+                            </p>
+                          </div>
+                          {record.adjudication_reason ? (
+                            <div className="review-block">
+                              <span className="review-label">{t("Agent 裁决理由")}</span>
+                              <p className="review-meta">{record.adjudication_reason}</p>
+                            </div>
+                          ) : null}
+                          <div className="review-block">
+                            <span className="review-label">DOI</span>
+                            <div className="toolbar">
+                              <label className="search is-grow">
+                                <Search size={13} />
+                                <input
+                                  className="input bare mono"
+                                  placeholder="10.xxxx/xxxxx"
+                                  value={draftDoi}
+                                  spellCheck={false}
+                                  onChange={(event) => setDraftDoi(event.target.value)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === "Enter") {
+                                      event.preventDefault();
+                                      void lookupRow(index);
+                                    }
+                                  }}
+                                />
+                              </label>
+                              <button
+                                className="btn tiny"
+                                disabled={lookupBusy}
+                                onClick={() => void lookupRow(index)}
+                              >
+                                <RefreshCw size={12} /> {t("联网拉取书目")}
+                              </button>
+                              <button
+                                className="btn tiny subtle"
+                                disabled={!stripDoiPrefix(draftDoi)}
+                                onClick={() => void copyDoi(stripDoiPrefix(draftDoi))}
+                              >
+                                <Copy size={12} /> {t("复制 DOI")}
+                              </button>
+                              <button
+                                className="btn tiny subtle"
+                                disabled={!isDoiLike(draftDoi)}
+                                onClick={() => window.open(
+                                  `https://doi.org/${stripDoiPrefix(draftDoi)}`,
+                                  "_blank",
+                                  "noopener",
+                                )}
+                              >
+                                <ExternalLink size={12} /> doi.org
+                              </button>
+                            </div>
+                          </div>
+                          {lookup?.found ? (
+                            <div className="review-block">
+                              <span className="review-label">{t("注册接口")}</span>
+                              <p className="review-meta">
+                                <strong>{lookup.metadata.title || t("（无标题）")}</strong>
+                                <br />
+                                {[
+                                  lookup.metadata.authors.join(", "),
+                                  lookup.metadata.journal,
+                                  lookup.metadata.year,
+                                  lookup.metadata.volume
+                                    ? `vol. ${lookup.metadata.volume}`
+                                    : "",
+                                  lookup.metadata.pages,
+                                  lookup.metadata.kind,
+                                ].filter(Boolean).join(" · ") || t("（无作者/期刊信息）")}
+                              </p>
+                            </div>
+                          ) : null}
+                          {lookup && !lookup.found ? (
+                            <div className="review-block">
+                              <span className="review-label">{t("注册接口")}</span>
+                              <p className="review-meta">
+                                {lookup.doi} {t("查不到，请核对 DOI 或原始引文后再确认")}
+                              </p>
+                            </div>
+                          ) : null}
+                          <div className="toolbar">
+                            {note ? <span className="hint-inline">{note}</span> : null}
+                            <span className="spacer" />
+                            <button
+                              className="btn tiny subtle"
+                              onClick={() => setOpenIndex(null)}
+                            >
+                              {t("收起")}
+                            </button>
+                            <button
+                              className="btn tiny primary"
+                              onClick={() => markVerified(index)}
+                            >
+                              <ShieldCheck size={12} /> {t("标记为已核实并勾选")}
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : null}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {rows.length === 0 ? <p className="empty-note">{t("无匹配条目")}</p> : null}
+      </div>
+
+      {result.warnings.length ? (
+        <p className="empty-note" title={result.warnings.join("\n")}>
+          {result.warnings[0]}
+        </p>
+      ) : null}
+
+      {/* 紧凑底栏：左边"选了多少"，右边三个动作。 */}
+      <div className="cmd-bar result-foot">
+        <span className="stat-inline">
+          {t("已选")} <b>{selected.size}</b>
+        </span>
+        <button className="cmd-trigger" onClick={selectAllConfirmed}>
+          <CheckCheck size={13} /> {t("全选已确认")}
+        </button>
+        {note ? <span className="hint-inline ellip">{note}</span> : null}
+        <span className="spacer" />
+        <button
+          className="btn tiny subtle"
+          disabled={!pickedDois.length}
+          onClick={() => void copyPickedDois()}
+        >
+          <Copy size={12} /> {t("复制 DOI 列表")}
+        </button>
+        <button
+          className="btn tiny"
+          disabled={adjudicateBusy || !pendingCount}
+          title={pendingCount
+            ? t("把这 {n} 条待核实引文写成裁决批次，并唤起侧栏 Agent（结论仍由服务端复核）", {
+                n: pendingCount,
+              })
+            : t("没有待核实条目：全部已确认或未找到之外无需裁决")}
+          onClick={() => void startAdjudication()}
+        >
+          <Bot size={12} />{" "}
+          {adjudicateBusy
+            ? t("正在写裁决批次…")
+            : t("侧栏 Agent 裁决（{n} 条待核实）", { n: pendingCount })}
+        </button>
+        <button className="btn primary" disabled={!selected.size} onClick={queue}>
+          <Download size={13} /> {t("送入下载队列 ({n})", { n: selected.size })}
+        </button>
+      </div>
+    </div>
+  ) : (
+    <div className="card">
+      <div className="card-head">
+        <span className="card-title">{t("解析结果")}</span>
+      </div>
+      <p className="empty-note">{t("解析结果会显示在这里")}</p>
+    </div>
+  );
+
+  return (
+    <div className="page discover-page">
       <ModuleGrid
+        ref={gridRef}
         page="discover"
+        hideBar
         presets={presets}
+        onPresetChange={setGridPreset}
         modules={[
           {
             id: "input",
@@ -1302,431 +2382,24 @@ export default function DiscoverPage({
             minW: 4,
             minH: 1,
             node: (
-      <div
-        className={`card${dropping ? " is-hot" : ""}`}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDropping(true);
-        }}
-        onDragLeave={() => setDropping(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDropping(false);
-          const dropped = Array.from(event.dataTransfer.files ?? []);
-          if (dropped.length) stageFiles(dropped);
-        }}
-      >
-        <div className="toolbar">
-          <label className="search is-grow" title={t("本地文件完整路径（可多行）")}>
-            <FileText size={13} />
-            <input
-              className="input bare mono"
-              placeholder={t("粘贴本地路径，多行可批量，如 F:\\Papers\\ref.pdf")}
-              value={pathDraft}
-              spellCheck={false}
-              disabled={live}
-              onChange={(event) => setPathDraft(event.target.value)}
-              onPaste={(event) => {
-                const pasted = event.clipboardData.getData("text");
-                const lines = pasted.split(/[\r\n]+/).map(cleanPath).filter(Boolean);
-                if (!lines.length || !lines.every(looksLikePath)) return;
-                event.preventDefault();
-                stagePaths(lines);
-                setPathDraft("");
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitPathDraft();
-                }
-                if (event.key === "Escape") setPathDraft("");
-              }}
-            />
-            {pathDraft ? (
-              <button
-                className="icon-btn mini"
-                title={t("清空")}
-                onClick={() => setPathDraft("")}
-              >
-                <X size={12} />
-              </button>
-            ) : null}
-          </label>
-          <button
-            className="icon-btn"
-            title={t("选择文件（PDF / TXT / JSON，可多选）")}
-            disabled={live}
-            onClick={() => inputRef.current?.click()}
-          >
-            <Upload size={15} />
-          </button>
-          <input
-            ref={inputRef}
-            className="sr-only"
-            type="file"
-            multiple
-            accept=".pdf,.txt,.json"
-            onChange={(event) => {
-              stageFiles(Array.from(event.target.files ?? []));
-              event.target.value = "";
-            }}
-          />
-          <button
-            className="icon-btn"
-            title={t("选择文件夹（批量解析其中的 PDF / TXT / JSON）")}
-            disabled={live}
-            onClick={() => void pickFolder()}
-          >
-            <FolderOpen size={15} />
-          </button>
-          <button
-            className="icon-btn"
-            title={t("从剪贴板导入（路径 / DOI / 引文 / JSON）")}
-            disabled={live}
-            onClick={() => void pasteClipboard()}
-          >
-            <ClipboardPaste size={15} />
-          </button>
-        </div>
-
-        {/* 批量暂存区：一行芯片，数量徽章 + 逐项移除。超过上限时给出明确提示。 */}
-        {stagedCount ? (
-          <div className="toolbar file-bar">
-            <span className="badge accent">
-              {t("{n} 个文件", { n: stagedCount })}
-            </span>
-            {folder ? (
-              <label className="file-check" title={t("连同子文件夹一起解析")}>
-                <input
-                  type="checkbox"
-                  checked={recursive}
-                  disabled={live}
-                  onChange={(event) => setRecursive(event.target.checked)}
-                />
-                {t("包含子文件夹")}
-              </label>
-            ) : null}
-            <div className="chips file-chips">
-              {files.map((item, index) => (
-                <span className="chip file-chip" key={fileKey(item)} title={item.name}>
-                  <span className="file-chip-name">{item.name}</span>
-                  {live ? null : (
-                    <button
-                      className="chip-x"
-                      title={t("移除")}
-                      onClick={() => removeFile(index)}
-                    >
-                      <X size={10} />
-                    </button>
-                  )}
-                </span>
-              ))}
-              {paths.map((item, index) => (
-                <span className="chip file-chip mono" key={item} title={item}>
-                  <span className="file-chip-name">{baseName(item)}</span>
-                  {live ? null : (
-                    <button
-                      className="chip-x"
-                      title={t("移除")}
-                      onClick={() => removePath(index)}
-                    >
-                      <X size={10} />
-                    </button>
-                  )}
-                </span>
-              ))}
-              {folder ? (
-                <span className="chip file-chip" title={folder}>
-                  <FolderOpen size={11} />
-                  <span className="file-chip-name">{baseName(folder)}</span>
-                  {live ? null : (
-                    <button
-                      className="chip-x"
-                      title={t("移除")}
-                      onClick={() => {
-                        setFolder("");
-                        setRecursive(false);
-                      }}
-                    >
-                      <X size={10} />
-                    </button>
-                  )}
-                </span>
-              ) : null}
-            </div>
-            <span className="spacer" />
-            {capNotice ? <span className="badge warn">{capNotice}</span> : null}
-          </div>
-        ) : null}
-
-        <textarea
-          className="input area"
-          rows={4}
-          placeholder={t("DOI、引文或 JSON 批次")}
-          value={text}
-          spellCheck={false}
-          disabled={live}
-          onChange={(event) => setText(event.target.value)}
-        />
-
-        {/* V3.2-W16: the agent's shortlist. Compact when absent, one click when present. */}
-        <div className="toolbar candidate-bar">
-          {candidates?.found && candidates.summary ? (
-            <>
-              <span className="badge accent" title={candidates.path}>
-                {t("Agent 清单：{n} 篇（中文 {zh} / 英文 {en}，含 DOI {doi}）", {
-                  n: candidates.summary.total,
-                  zh: candidates.summary.zh_count,
-                  en: candidates.summary.en_count,
-                  doi: candidates.summary.with_doi,
-                })}
-              </span>
-              <span className="spacer" />
-              <button
-                className="btn"
-                disabled={!candidates.records.length}
-                onClick={loadCandidates}
-                title={t("把清单里的条目放进本页并转交下载队列，仅导入元数据，不下载")}
-              >
-                <Download size={13} /> {t("导入到下载队列")}
-              </button>
-              <button
-                className="icon-btn"
-                title={t("刷新检测")}
-                disabled={candidateBusy}
-                onClick={() => void checkCandidates()}
-              >
-                <RefreshCw size={14} />
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                className="btn subtle"
-                disabled={candidateBusy}
-                onClick={() => void checkCandidates()}
-                title={t("读取 staging_discovery/candidates.json（Agent 调研清单）")}
-              >
-                <SearchCheck size={13} /> {t("检测 Agent 调研清单")}
-              </button>
-              <span className="spacer" />
-            </>
-          )}
-          {candidateNotice && !candidates?.found ? (
-            <span className="badge warn">{candidateNotice}</span>
-          ) : null}
-        </div>
-
-        <div className="toolbar">
-          <div className="seg">
-            <button
-              className={`seg-item${useGrobid ? " is-on" : ""}`}
-              onClick={() => setUseGrobid((value) => !value)}
-              title={t(useGrobid ? "PDF 走 GROBID 解析：开启" : "PDF 走 GROBID 解析：关闭")}
-            >
-              <span
-                className={grobidDot}
-                title={
-                  !grobidStatus
-                    ? t("尚未检测")
-                    : grobidStatus.available
-                      ? t("GROBID 已就绪")
-                      : grobidWarming
-                        ? t("GROBID 正在启动")
-                        : t("GROBID 未连接")
-                }
-              />
-              GROBID
-            </button>
-            <button
-              className="icon-btn mini help-dot"
-              title={t("查看 GROBID 配置教程")}
-              onClick={() => onOpenHelp("grobid-setup")}
-            >
-              <CircleHelp size={12} />
-            </button>
-            <button
-              className={`seg-item${offline ? " is-on" : ""}`}
-              onClick={() => setOffline((value) => !value)}
-              title={t(offline ? "离线仅本地解析：开启" : "离线仅本地解析：关闭")}
-            >
-              {t("离线")}
-            </button>
-          </div>
-          {/* V3.5-W24：默认关闭。裁决要花侧栏一轮时间，不能替用户决定"这一轮要不要"。 */}
-          <label
-            className="file-check"
-            title={t("解析完成后自动写下裁决批次，并把提示词送进侧栏 Agent")}
-          >
-            <input
-              type="checkbox"
-              checked={autoAdjudicate}
-              disabled={live}
-              onChange={(event) => setAutoAdjudicate(event.target.checked)}
-            />
-            {t("解析后自动唤起侧栏裁决")}
-          </label>
-          <span className="spacer" />
-          {error ? <span className="hint-inline err">{error}</span> : null}
-          <button className="btn" onClick={clearAll} disabled={live}>
-            {t("清空")}
-          </button>
-          <button
-            className="btn primary"
-            onClick={() => void parse()}
-            disabled={live}
-            title={hasLocalInput
-              ? t("批量解析：逐份解析后合并去重，可暂停 / 中止")
-              : t("解析粘贴的 DOI / 引文")}
-          >
-            <FileText size={13} /> {hasLocalInput ? t("开始批量解析") : t("开始解析")}
-          </button>
-        </div>
-
-        {/* V3.5-W23：活进度条。两层标签（文件 / 条目）+ 暂停 + 中止。 */}
-        {live ? (
-          <div
-            className={`task-bar${paused ? " is-paused" : ""}${stopping ? " is-cancelled" : ""}`}
-            data-testid="discover-progress"
-            data-state={task?.state ?? "running"}
-          >
-            <div className="task-bar-row">
-              <span className={`badge ${paused ? "warn" : "accent"}`}>
-                {paused ? t("已暂停") : extracting ? t("正在解析文件") : t("正在联网核验")}
-              </span>
-              {fileTotal > 0 ? (
-                <span className="badge mono task-bar-count">
-                  {t("文件 {done}/{total}", { done: Math.max(1, fileIndex), total: fileTotal })}
-                </span>
-              ) : null}
-              {fileName ? (
-                <span className="hint-inline ellip task-bar-msg" title={fileName}>
-                  {fileName}
-                </span>
-              ) : null}
-              <span className="spacer" />
-              <span className="task-bar-time mono">
-                {t("已用 {elapsed}", { elapsed: formatDuration(task?.elapsed_ms) })}
-              </span>
-              {task?.pausable ? (
-                <button
-                  className="btn tiny"
-                  onClick={() => void togglePause()}
-                  title={paused
-                    ? t("继续：从暂停处接着核验")
-                    : t("暂停：在下一个条目之前停下，已完成的不会丢")}
-                >
-                  {paused ? <Play size={11} /> : <Pause size={11} />}
-                  {paused ? t("继续") : t("暂停")}
-                </button>
-              ) : null}
-              {stopping ? (
-                <span className="badge warn">{t("正在中止…")}</span>
-              ) : task?.cancellable ? (
-                <button
-                  className="btn tiny"
-                  onClick={() => void abortTask()}
-                  title={t("中止：保留已完成条目，未开始的保持不动")}
-                >
-                  <Square size={10} /> {t("中止")}
-                </button>
-              ) : null}
-            </div>
-
-            <div
-              className={`progress task-bar-track${extracting && !paused ? " is-indeterminate" : ""}`}
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={extracting ? undefined : livePercent}
-            >
               <div
-                className="progress-fill"
-                style={extracting ? { width: "38%" } : { width: `${livePercent}%` }}
-              />
-            </div>
-
-            <div className="task-bar-row">
-              <span className="badge mono">
-                {t("联网核验 {done}/{total}", {
-                  done: refDone,
-                  total: refTotal || 0,
-                })}
-              </span>
-              <span className="badge ok">
-                {t("已确认 {n}", { n: metaNumber("confirmed") })}
-              </span>
-              <span className="badge warn">
-                {t("待核实 {n}", { n: metaNumber("review") })}
-              </span>
-              <span className="badge">
-                {t("未找到 {n}", { n: metaNumber("not_found") })}
-              </span>
-              <span className="spacer" />
-              {String(task?.current_item ?? "") && !extracting ? (
-                <span
-                  className="hint-inline ellip mono"
-                  title={String(task?.current_item ?? "")}
-                >
-                  {String(task?.current_item ?? "")}
-                </span>
-              ) : null}
-            </div>
-          </div>
-        ) : busy ? (
-          <ActivityBar label={stageText} />
-        ) : null}
-
-        {runNotice ? (
-          <div className={`run-strip${runTone === "warn" ? " is-warn" : " is-ok"}`}>
-            <span className={`badge ${runTone === "warn" ? "warn" : "ok"}`}>
-              {runNotice}
-            </span>
-            {failures.length ? (
-              <span
-                className="hint-inline ellip"
-                title={failures.map((item) => `${item.name}: ${item.error}`).join("\n")}
+                className={`card discover-input${dropping ? " is-hot" : ""}${
+                  inputCollapsed && result ? " is-collapsed" : ""
+                }`}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setDropping(true);
+                }}
+                onDragLeave={() => setDropping(false)}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setDropping(false);
+                  const dropped = Array.from(event.dataTransfer.files ?? []);
+                  if (dropped.length) stageFiles(dropped);
+                }}
               >
-                {t("有 {n} 份文件解析失败", { n: failures.length })}
-              </span>
-            ) : null}
-            <span className="spacer" />
-            <button className="btn tiny subtle" onClick={() => setRunNotice("")}>
-              {t("收起")}
-            </button>
-          </div>
-        ) : null}
-        {grobidOffline ? (
-          <div className="grobid-strip">
-            <span className={`dot ${grobidWarming ? "warn" : "err"}`} />
-            <span className="grobid-text">
-              {grobidWarming
-                ? t("正在后台启动 GROBID…（首次启动要几十秒）")
-                : t("GROBID 未打开：PDF 会退回内置解析器，字段可能不全")}
-            </span>
-            <span className="spacer" />
-            {grobidWarming ? null : (
-              <>
-                {grobidStatus?.launch_configured ? (
-                  <button
-                    className="btn tiny primary"
-                    onClick={() => void startGrobidManually()}
-                  >
-                    <Play size={11} /> {t("启动 GROBID")}
-                  </button>
-                ) : (
-                  <button className="btn tiny" onClick={() => onOpenSettings("general")}>
-                    {t("配置启动途径")}
-                  </button>
-                )}
-                <button className="btn tiny subtle" onClick={() => void probeGrobid()}>
-                  <RefreshCw size={11} /> {t("重新检测")}
-                </button>
-              </>
-            )}
-          </div>
-        ) : null}
-      </div>
+                {inputCollapsed && result ? inputSummary : inputExpanded}
+              </div>
             ),
           },
           {
@@ -1736,175 +2409,180 @@ export default function DiscoverPage({
             minH: 2,
             autoHeight: true,
             node: (
-      <div className="card">
-        <div className="card-head">
-          <span className="card-title">{t("从 Zotero 扫描缺 PDF 条目")}</span>
-          {zoteroMissing ? (
-            <>
-              <span className="badge">{t("缺 PDF {n}", { n: zoteroMissing.total })}</span>
-              <span className="badge warn">
-                {t("无附件 {n}", { n: zoteroMissing.no_pdf_count })}
-              </span>
-              <span className="badge err">
-                {t("断链 {n}", { n: zoteroMissing.broken_link_count })}
-              </span>
-            </>
-          ) : null}
-          <span className="spacer" />
-          <span className="hint-inline">
-            {t("只读：不写 zotero.sqlite、不改 prefs.js")}
-          </span>
-          <button
-            className="icon-btn mini help-dot"
-            title={t("查看 Zotero 联动说明")}
-            onClick={() => onOpenHelp("zotero-setup")}
-          >
-            <CircleHelp size={12} />
-          </button>
-        </div>
+              <CollapsibleBar
+                title={t("从 Zotero 扫描缺 PDF")}
+                summary={
+                  zoteroMissing
+                    ? t("缺 PDF {n} · 无附件 {m} · 断链 {k}", {
+                        n: zoteroMissing.total,
+                        m: zoteroMissing.no_pdf_count,
+                        k: zoteroMissing.broken_link_count,
+                      })
+                    : t("只读扫描 · 不写 zotero.sqlite、不改 prefs.js")
+                }
+                badge={zoteroPicked.size ? t("已选 {n} 条", { n: zoteroPicked.size }) : undefined}
+                actions={(
+                  <button
+                    className="icon-btn mini help-dot"
+                    title={t("查看 Zotero 联动说明")}
+                    onClick={() => onOpenHelp("zotero-setup")}
+                  >
+                    <CircleHelp size={12} />
+                  </button>
+                )}
+              >
+                <div className="card">
+                  <div className="card-head">
+                    <span className="card-title">{t("扫描范围")}</span>
+                    <span className="spacer" />
+                    <span className="hint-inline">
+                      {t("只读：不写 zotero.sqlite、不改 prefs.js")}
+                    </span>
+                  </div>
 
-        <div className="toolbar">
-          <select
-            className="input select"
-            value={zoteroCollection}
-            disabled={zoteroBusy}
-            title={t("只扫描这个分类")}
-            onChange={(event) => setZoteroCollection(event.target.value)}
-          >
-            <option value="">{t("全部分类")}</option>
-            {zoteroCollectionList.map((entry) => (
-              <option key={entry.key} value={entry.key}>
-                {entry.name}（{entry.item_count}）
-              </option>
-            ))}
-          </select>
-          <button
-            className="btn"
-            disabled={zoteroBusy}
-            title={t("只读扫描：Zotero 里有条目、但磁盘上没有可用 PDF 的文献")}
-            onClick={() => void scanZoteroMissing()}
-          >
-            <SearchCheck size={13} /> {t("扫描 Zotero 缺 PDF")}
-          </button>
-          <span className="spacer" />
-          {zoteroBusy ? (
-            <span className="hint-inline">{t("正在只读扫描 Zotero…")}</span>
-          ) : null}
-          {zoteroNotice ? <span className="hint-inline">{zoteroNotice}</span> : null}
-        </div>
+                  <div className="toolbar">
+                    <select
+                      className="input select"
+                      value={zoteroCollection}
+                      disabled={zoteroBusy}
+                      title={t("只扫描这个分类")}
+                      onChange={(event) => setZoteroCollection(event.target.value)}
+                    >
+                      <option value="">{t("全部分类")}</option>
+                      {zoteroCollectionList.map((entry) => (
+                        <option key={entry.key} value={entry.key}>
+                          {entry.name}（{entry.item_count}）
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn"
+                      disabled={zoteroBusy}
+                      title={t("只读扫描：Zotero 里有条目、但磁盘上没有可用 PDF 的文献")}
+                      onClick={() => void scanZoteroMissing()}
+                    >
+                      <SearchCheck size={13} /> {t("扫描 Zotero 缺 PDF")}
+                    </button>
+                    <span className="spacer" />
+                    {zoteroBusy ? (
+                      <span className="hint-inline">{t("正在只读扫描 Zotero…")}</span>
+                    ) : null}
+                    {zoteroNotice ? <span className="hint-inline">{zoteroNotice}</span> : null}
+                  </div>
 
-        {zoteroMissing && zoteroMissing.items.length ? (
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th className="c-check">
-                    <input
-                      type="checkbox"
-                      checked={zoteroAllPicked}
-                      title={t("全选 / 取消全选")}
-                      onChange={pickAllZotero}
-                    />
-                  </th>
-                  <th>{t("标题")}</th>
-                  <th className="c-year">{t("年")}</th>
-                  <th>DOI</th>
-                  <th className="c-status">{t("原因")}</th>
-                  <th className="c-ops">{t("操作")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {zoteroMissing.items.map((item: ZoteroMissingItem) => (
-                  <tr key={item.item_key}>
-                    <td className="c-check">
-                      <input
-                        type="checkbox"
-                        checked={zoteroPicked.has(item.item_key)}
-                        onChange={() => toggleZoteroItem(item.item_key)}
-                      />
-                    </td>
-                    <td className="ellip" title={item.title}>
-                      {item.title || t("（无标题）")}
-                      <br />
-                      <span className="hint-inline">
-                        {[item.authors.slice(0, 2).join(", "), item.year ?? ""]
-                          .filter(Boolean)
-                          .join(" · ") || t("（无作者）")}
-                        {item.venue ? ` · ${item.venue}` : ""}
+                  {zoteroMissing && zoteroMissing.items.length ? (
+                    <div className="table-wrap">
+                      <table className="table">
+                        <thead>
+                          <tr>
+                            <th className="c-check">
+                              <input
+                                type="checkbox"
+                                checked={zoteroAllPicked}
+                                title={t("全选 / 取消全选")}
+                                onChange={pickAllZotero}
+                              />
+                            </th>
+                            <th>{t("标题")}</th>
+                            <th className="c-year">{t("年")}</th>
+                            <th>DOI</th>
+                            <th className="c-status">{t("原因")}</th>
+                            <th className="c-ops">{t("操作")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {zoteroMissing.items.map((item: ZoteroMissingItem) => (
+                            <tr key={item.item_key}>
+                              <td className="c-check">
+                                <input
+                                  type="checkbox"
+                                  checked={zoteroPicked.has(item.item_key)}
+                                  onChange={() => toggleZoteroItem(item.item_key)}
+                                />
+                              </td>
+                              <td className="ellip" title={item.title}>
+                                {item.title || t("（无标题）")}
+                                <br />
+                                <span className="hint-inline">
+                                  {[item.authors.slice(0, 2).join(", "), item.year ?? ""]
+                                    .filter(Boolean)
+                                    .join(" · ") || t("（无作者）")}
+                                  {item.venue ? ` · ${item.venue}` : ""}
+                                </span>
+                              </td>
+                              <td className="c-year">{item.year ?? ""}</td>
+                              <td className="mono ellip" title={item.doi ?? ""}>
+                                {item.doi ?? "—"}
+                              </td>
+                              <td className="c-status">
+                                <span
+                                  className={item.missing_reason === "no_pdf" ? "badge warn"
+                                    : "badge err"}
+                                  title={item.broken_paths.join("\n") || undefined}
+                                >
+                                  {item.missing_reason === "no_pdf" ? t("无 PDF") : t("链接失效")}
+                                </span>
+                              </td>
+                              <td className="c-ops">
+                                <button
+                                  className="btn tiny subtle"
+                                  title={t("用 zotero://select 精确定位到这一条")}
+                                  onClick={() => void openInZotero(item.select_uri)}
+                                >
+                                  <ExternalLink size={12} /> {t("在 Zotero 中打开")}
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="empty-note">
+                      {zoteroMissing
+                        ? t("没有缺 PDF 的条目：这个范围里每条都有本地 PDF。")
+                        : t("还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。")}
+                    </p>
+                  )}
+
+                  <div className="toolbar">
+                    <span className="badge">{t("已选 {n} 条", { n: zoteroPicked.size })}</span>
+                    {zoteroMissing?.truncated ? (
+                      <span className="badge warn">
+                        {t("已截断到 {n} 条", { n: zoteroMissing.limit })}
                       </span>
-                    </td>
-                    <td className="c-year">{item.year ?? ""}</td>
-                    <td className="mono ellip" title={item.doi ?? ""}>
-                      {item.doi ?? "—"}
-                    </td>
-                    <td className="c-status">
-                      <span
-                        className={item.missing_reason === "no_pdf" ? "badge warn"
-                          : "badge err"}
-                        title={item.broken_paths.join("\n") || undefined}
-                      >
-                        {item.missing_reason === "no_pdf" ? t("无 PDF") : t("链接失效")}
-                      </span>
-                    </td>
-                    <td className="c-ops">
-                      <button
-                        className="btn tiny subtle"
-                        title={t("用 zotero://select 精确定位到这一条")}
-                        onClick={() => void openInZotero(item.select_uri)}
-                      >
-                        <ExternalLink size={12} /> {t("在 Zotero 中打开")}
+                    ) : null}
+                    <span className="spacer" />
+                    <select
+                      className="input select"
+                      value={targetLibrary}
+                      disabled={zoteroBusy || !libraries.length}
+                      title={t("目标库：导入到这个库的下载队列")}
+                      onChange={(event) => setTargetLibrary(event.target.value)}
+                    >
+                      {libraries.length === 0 ? <option value="">{t("（无库）")}</option> : null}
+                      {libraries.map((library) => (
+                        <option key={library.id} value={library.id}>
+                          {library.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="btn primary"
+                      disabled={zoteroBusy || !zoteroPicked.size || !targetLibrary}
+                      title={t("只导入元数据并入队：不下载、不写 SUCCESS")}
+                      onClick={() => void importZoteroMissing()}
+                    >
+                      <Download size={13} /> {t("导入已选条目到下载队列")}
+                    </button>
+                    {zoteroImported ? (
+                      <button className="btn" onClick={onOpenQueue}>
+                        <Play size={12} /> {t("去下载队列（Stage 2/3）")}
                       </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="empty-note">
-            {zoteroMissing
-              ? t("没有缺 PDF 的条目：这个范围里每条都有本地 PDF。")
-              : t("还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。")}
-          </p>
-        )}
-
-        <div className="toolbar">
-          <span className="badge">{t("已选 {n} 条", { n: zoteroPicked.size })}</span>
-          {zoteroMissing?.truncated ? (
-            <span className="badge warn">
-              {t("已截断到 {n} 条", { n: zoteroMissing.limit })}
-            </span>
-          ) : null}
-          <span className="spacer" />
-          <select
-            className="input select"
-            value={targetLibrary}
-            disabled={zoteroBusy || !libraries.length}
-            title={t("目标库：导入到这个库的下载队列")}
-            onChange={(event) => setTargetLibrary(event.target.value)}
-          >
-            {libraries.length === 0 ? <option value="">{t("（无库）")}</option> : null}
-            {libraries.map((library) => (
-              <option key={library.id} value={library.id}>
-                {library.name}
-              </option>
-            ))}
-          </select>
-          <button
-            className="btn primary"
-            disabled={zoteroBusy || !zoteroPicked.size || !targetLibrary}
-            title={t("只导入元数据并入队：不下载、不写 SUCCESS")}
-            onClick={() => void importZoteroMissing()}
-          >
-            <Download size={13} /> {t("导入已选条目到下载队列")}
-          </button>
-          {zoteroImported ? (
-            <button className="btn" onClick={onOpenQueue}>
-              <Play size={12} /> {t("去下载队列（Stage 2/3）")}
-            </button>
-          ) : null}
-        </div>
-      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </CollapsibleBar>
             ),
           },
           {
@@ -1912,435 +2590,7 @@ export default function DiscoverPage({
             title: t("解析结果"),
             minW: 4,
             minH: 3,
-            node: result ? (
-      <div className="card grow">
-          <div className="card-head">
-            <span className="card-title">{t("解析结果")}</span>
-            <span className="badge">{counts.total}</span>
-            <span className="badge ok">{counts.confirmed}</span>
-            <span className="badge warn">{counts.review}</span>
-            <span className="badge">{counts.not_found}</span>
-            <span className="spacer" />
-            <button className="btn subtle" onClick={selectAllConfirmed}>
-              <CheckCheck size={13} /> {t("全选已确认")}
-            </button>
-          </div>
-
-          <div className="toolbar">
-            <Filter size={13} className="muted" />
-            <div className="chips">
-              <button
-                className={`chip${status === "all" ? " is-active" : ""}`}
-                onClick={() => setStatus("all")}
-                title={t("不按状态筛选")}
-              >
-                {t("全部")}
-                <span className="chip-n">{counts.total}</span>
-              </button>
-              <button
-                className={`chip${status === "confirmed" ? " is-active" : ""}`}
-                onClick={() => setStatus("confirmed")}
-              >
-                {t("已确认")}
-                <span className="chip-n">{counts.confirmed}</span>
-              </button>
-              <button
-                className={`chip${status === "review" ? " is-active" : ""}`}
-                onClick={() => setStatus("review")}
-              >
-                {t("待核实")}
-                <span className="chip-n">{counts.review}</span>
-              </button>
-              <button
-                className={`chip${status === "not_found" ? " is-active" : ""}`}
-                onClick={() => setStatus("not_found")}
-              >
-                {t("未找到")}
-                <span className="chip-n">{counts.not_found}</span>
-              </button>
-            </div>
-            <span className="chip-sep" />
-            <div className="chips">
-              <button
-                className={`chip${tier === "all" ? " is-active" : ""}`}
-                onClick={() => setTier("all")}
-                title={t("不按档位筛选")}
-              >
-                {t("全档")}
-              </button>
-              {tiers.map((name) => (
-                <button
-                  key={name}
-                  className={`chip${tier === name ? " is-active" : ""}`}
-                  onClick={() => setTier(name)}
-                >
-                  {name}
-                  <span className="chip-n">{tierCounts[name]}</span>
-                </button>
-              ))}
-            </div>
-            <span className="spacer" />
-            {sourceNames.length > 1 ? (
-              <select
-                className="input select"
-                value={sourceFilter}
-                title={t("只看来自某一份文件的条目")}
-                onChange={(event) => setSourceFilter(event.target.value)}
-              >
-                <option value="all">{t("全部来源")}</option>
-                {sourceNames.map((name) => (
-                  <option key={name} value={name}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            ) : null}
-            <label className="search">
-              <Search size={13} />
-              <input
-                className="input bare"
-                placeholder={t("过滤 DOI / 标题")}
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </label>
-          </div>
-
-          {/* V3.5-W24：Agent 交回结论后的摘要条。拦截数必须显示——
-              它才是"模型给了 DOI 但没过门"的可见证据。 */}
-          {adjudication?.summary ? (
-            <div className="toolbar adjudicate-bar">
-              <Bot size={13} className="muted" />
-              <span
-                className="badge accent"
-                title={adjudication.path ? String(adjudication.path) : undefined}
-              >
-                {t("Agent 已裁决：确认 {ok} · 恢复 {recovered} · 拒绝 {rejected} · 拦截 {blocked}", {
-                  ok: adjudication.summary.confirmed,
-                  recovered: adjudication.summary.recovered,
-                  rejected: adjudication.summary.rejected,
-                  blocked: adjudication.summary.blocked,
-                })}
-              </span>
-              {adjudication.auto_validated ? (
-                <span
-                  className="badge warn"
-                  title={t("这份结果不是通过工具提交的，服务端已就地重新过了一遍 ADR-0002 硬门")}
-                >
-                  {t("已自动复核")}
-                </span>
-              ) : null}
-              <span className="spacer" />
-              {adjudicateNotice ? <span className="hint-inline">{adjudicateNotice}</span> : null}
-              <button
-                className="btn tiny primary"
-                disabled={adjudicateApplied}
-                title={t("把 confirmed 的行写进列表并勾选；拦截与拒绝只留理由，状态不变")}
-                onClick={applyAdjudication}
-              >
-                <CheckCheck size={12} /> {adjudicateApplied ? t("已应用") : t("应用到列表")}
-              </button>
-              <button className="btn tiny subtle" onClick={dismissAdjudication}>
-                {t("忽略")}
-              </button>
-            </div>
-          ) : adjudicateBatch || adjudicateNotice ? (
-            <div className="toolbar adjudicate-bar">
-              <Bot size={13} className="muted" />
-              {adjudicateNotice ? (
-                <span className="hint-inline">{adjudicateNotice}</span>
-              ) : null}
-              <span className="spacer" />
-              {adjudicateBatch && !adjudicateNotice ? (
-                <span className="badge">{t("等待侧栏 Agent 提交裁决…")}</span>
-              ) : null}
-              {adjudicateBatch ? (
-                <button className="btn tiny subtle" onClick={dismissAdjudication}>
-                  {t("停止等待")}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-
-          <div className="table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th className="c-check" />
-                  <th className="c-num">#</th>
-                  <th className="c-tier">{t("档")}</th>
-                  <th className="c-status">{t("状态")}</th>
-                  <th>DOI</th>
-                  <th>{t("标题")}</th>
-                  {showSourceColumn ? <th className="c-source">{t("来源")}</th> : null}
-                  <th className="c-year">{t("年")}</th>
-                  <th className="c-ops">{t("操作")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map(({ record, index }) => {
-                  const canPick = selectable(record);
-                  const statusKey = record.confirmation_status as Status;
-                  const isOpen = openIndex === index;
-                  const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
-                  return (
-                    <Fragment key={`row-${index}`}>
-                      <tr
-                        className={
-                          `${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`
-                        }
-                      >
-                        <td className="c-check">
-                          <input
-                            type="checkbox"
-                            checked={canPick && selected.has(index)}
-                            disabled={!canPick}
-                            title={canPick ? "" : t("未确认或无 DOI，不可入队")}
-                            onChange={() => toggle(index)}
-                          />
-                        </td>
-                        <td className="c-num">{index + 1}</td>
-                        <td className="c-tier">
-                          <span className="badge tier">{record.tier ?? "C"}</span>
-                        </td>
-                        <td className="c-status">
-                          <span className={STATUS_CLASS[statusKey] ?? "badge"}>
-                            {t(STATUS_LABEL[statusKey] ?? statusKey)}
-                          </span>
-                        </td>
-                        <td className="mono ellip" title={record.doi ?? ""}>
-                          {record.doi ?? "—"}
-                        </td>
-                        <td className="ellip" title={record.title ?? ""}>
-                          {record.title || record.raw_citation || "—"}
-                        </td>
-                        {showSourceColumn ? (
-                          <td className="c-source">
-                            {(record.sources?.length ?? 0) > 0 ? (
-                              <span
-                                className="badge source-badge"
-                                title={(record.sources ?? []).join("\n")}
-                              >
-                                {(record.sources?.length ?? 0) >= 2
-                                  ? `×${record.sources?.length}`
-                                  : baseName(record.sources?.[0] ?? "")}
-                              </span>
-                            ) : null}
-                          </td>
-                        ) : null}
-                        <td className="c-year">{record.year ?? ""}</td>
-                        <td className="c-ops">
-                          <div className="row-ops">
-                            {record.decided_by === "human" ? (
-                              <>
-                                <span className="badge ok" title={t("由人工核实确认")}>
-                                  {t("已确认")} · {t("人工")}
-                                </span>
-                                <button
-                                  className="icon-btn mini"
-                                  title={t("撤销人工确认，回到解析结果")}
-                                  onClick={() => undoRow(index)}
-                                >
-                                  <Undo2 size={12} />
-                                </button>
-                              </>
-                            ) : record.decided_by === "llm" ? (
-                              <>
-                                <span
-                                  className="badge ok"
-                                  title={record.adjudication_reason
-                                    || t("由侧栏 Agent 裁决确认（已过服务端硬门）")}
-                                >
-                                  {t("已确认")} · Agent
-                                </span>
-                                <button
-                                  className="icon-btn mini"
-                                  title={t("撤销 Agent 确认，回到解析结果")}
-                                  onClick={() => undoRow(index)}
-                                >
-                                  <Undo2 size={12} />
-                                </button>
-                              </>
-                            ) : record.confirmation_status === "review" ? (
-                              <button
-                                className="btn tiny"
-                                disabled={!canConfirm}
-                                title={canConfirm
-                                  ? t("人工确认这条 DOI（档位记为 B）")
-                                  : t("先补一个合法 DOI 才能确认")}
-                                onClick={() => confirmRow(index)}
-                              >
-                                <ShieldCheck size={12} /> {t("确认")}
-                              </button>
-                            ) : null}
-                            <button
-                              className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
-                              title={t("展开原始引文、改 DOI、联网核对")}
-                              onClick={() => toggleReview(index)}
-                            >
-                              <SearchCheck size={12} /> {t("核对")}
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                      {isOpen ? (
-                        <tr className="review-row">
-                          <td colSpan={showSourceColumn ? 9 : 8}>
-                            <div className="review-panel">
-                              <div className="review-block">
-                                <span className="review-label">{t("原始引文")}</span>
-                                <p className="review-raw">
-                                  {record.raw_citation || t("（该条目没有留下原始引文）")}
-                                </p>
-                              </div>
-                              {record.adjudication_reason ? (
-                                <div className="review-block">
-                                  <span className="review-label">{t("Agent 裁决理由")}</span>
-                                  <p className="review-meta">{record.adjudication_reason}</p>
-                                </div>
-                              ) : null}
-                              <div className="review-block">
-                                <span className="review-label">DOI</span>
-                                <div className="toolbar">
-                                  <label className="search is-grow">
-                                    <Search size={13} />
-                                    <input
-                                      className="input bare mono"
-                                      placeholder="10.xxxx/xxxxx"
-                                      value={draftDoi}
-                                      spellCheck={false}
-                                      onChange={(event) => setDraftDoi(event.target.value)}
-                                      onKeyDown={(event) => {
-                                        if (event.key === "Enter") {
-                                          event.preventDefault();
-                                          void lookupRow(index);
-                                        }
-                                      }}
-                                    />
-                                  </label>
-                                  <button
-                                    className="btn tiny"
-                                    disabled={lookupBusy}
-                                    onClick={() => void lookupRow(index)}
-                                  >
-                                    <RefreshCw size={12} /> {t("联网拉取书目")}
-                                  </button>
-                                  <button
-                                    className="btn tiny subtle"
-                                    disabled={!stripDoiPrefix(draftDoi)}
-                                    onClick={() => void copyDoi(stripDoiPrefix(draftDoi))}
-                                  >
-                                    <Copy size={12} /> {t("复制 DOI")}
-                                  </button>
-                                  <button
-                                    className="btn tiny subtle"
-                                    disabled={!isDoiLike(draftDoi)}
-                                    onClick={() => window.open(
-                                      `https://doi.org/${stripDoiPrefix(draftDoi)}`,
-                                      "_blank",
-                                      "noopener",
-                                    )}
-                                  >
-                                    <ExternalLink size={12} /> doi.org
-                                  </button>
-                                </div>
-                              </div>
-                              {lookup?.found ? (
-                                <div className="review-block">
-                                  <span className="review-label">{t("注册接口")}</span>
-                                  <p className="review-meta">
-                                    <strong>{lookup.metadata.title || t("（无标题）")}</strong>
-                                    <br />
-                                    {[
-                                      lookup.metadata.authors.join(", "),
-                                      lookup.metadata.journal,
-                                      lookup.metadata.year,
-                                      lookup.metadata.volume
-                                        ? `vol. ${lookup.metadata.volume}`
-                                        : "",
-                                      lookup.metadata.pages,
-                                      lookup.metadata.kind,
-                                    ].filter(Boolean).join(" · ") || t("（无作者/期刊信息）")}
-                                  </p>
-                                </div>
-                              ) : null}
-                              {lookup && !lookup.found ? (
-                                <div className="review-block">
-                                  <span className="review-label">{t("注册接口")}</span>
-                                  <p className="review-meta">
-                                    {lookup.doi} {t("查不到，请核对 DOI 或原始引文后再确认")}
-                                  </p>
-                                </div>
-                              ) : null}
-                              <div className="toolbar">
-                                {note ? <span className="hint-inline">{note}</span> : null}
-                                <span className="spacer" />
-                                <button
-                                  className="btn tiny subtle"
-                                  onClick={() => setOpenIndex(null)}
-                                >
-                                  {t("收起")}
-                                </button>
-                                <button
-                                  className="btn tiny primary"
-                                  onClick={() => markVerified(index)}
-                                >
-                                  <ShieldCheck size={12} /> {t("标记为已核实并勾选")}
-                                </button>
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
-                      ) : null}
-                    </Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-            {rows.length === 0 ? <p className="empty-note">{t("无匹配条目")}</p> : null}
-          </div>
-
-          {result.warnings.length ? (
-            <p className="empty-note" title={result.warnings.join("\n")}>
-              {result.warnings[0]}
-            </p>
-          ) : null}
-
-          <div className="toolbar">
-            <span className="badge">{selected.size} {t("已选")}</span>
-            {note ? <span className="hint-inline">{note}</span> : null}
-            <span className="spacer" />
-            <button
-              className="btn"
-              disabled={adjudicateBusy || !pendingCount}
-              title={pendingCount
-                ? t("把这 {n} 条待核实引文写成裁决批次，并唤起侧栏 Agent（结论仍由服务端复核）", {
-                    n: pendingCount,
-                  })
-                : t("没有待核实条目：全部已确认或未找到之外无需裁决")}
-              onClick={() => void startAdjudication()}
-            >
-              <Bot size={13} />{" "}
-              {adjudicateBusy
-                ? t("正在写裁决批次…")
-                : t("侧栏 Agent 裁决（{n} 条待核实）", { n: pendingCount })}
-            </button>
-            <button className="btn" disabled={!pickedDois.length} onClick={() => void copyPickedDois()}>
-              <Copy size={13} /> {t("复制 DOI 列表")}
-            </button>
-            <button className="btn primary" disabled={!selected.size} onClick={queue}>
-              <Download size={13} /> {t("送入下载队列 ({n})", { n: selected.size })}
-            </button>
-          </div>
-        </div>
-            ) : (
-              <div className="card">
-                <div className="card-head">
-                  <span className="card-title">{t("解析结果")}</span>
-                </div>
-                <p className="empty-note">{t("解析结果会显示在这里")}</p>
-              </div>
-            ),
+            node: resultBody,
           },
         ]}
       />

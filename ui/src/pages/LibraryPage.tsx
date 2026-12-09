@@ -11,11 +11,13 @@ import {
   FolderSearch,
   FolderTree,
   Hash,
+  LayoutGrid,
   ListChecks,
   Plus,
   RefreshCw,
   ScanLine,
   Search,
+  Settings2,
   Sparkles,
   Trash2,
   Type,
@@ -24,10 +26,13 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
+import CollapsibleBar from "../components/CollapsibleBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
-import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import { PlanInspector } from "../components/PlanInspector";
+import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { TaskProgressBar, formatDuration } from "../components/TaskProgressBar";
+import { playSound } from "../sound";
 import { followTask } from "../tasks";
 import type {
   AdoptProbe,
@@ -338,6 +343,13 @@ export default function LibraryPage({
   const [cancelWaitMs, setCancelWaitMs] = useState(0);
   const cancelRequestedAtRef = useRef(0);
   const { menu, openMenu, closeMenu } = useContextMenu();
+  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进「管理 ▾」，所以预设的当前值
+     必须由页面持有——网格自己那条工具条已经被 hideBar 藏起来了。 */
+  const gridRef = useRef<GridHandle>(null);
+  const [gridPreset, setGridPreset] = useState("balanced");
+  /* 维护卡默认收起：它一年点几次，而列表与详情每天都要看。有计划或有审批面板
+     打开时自动展开，否则"生成完计划却看不见"就是退步。 */
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
 
   // 组件卸载必须真的断开 SSE：否则服务端会为了一个已经消失的页面一直轮询。
   useEffect(() => () => detachRef.current?.(), []);
@@ -490,6 +502,8 @@ export default function LibraryPage({
           if (!payload.running) {
             window.clearInterval(timer);
             setAdoptCancelPending(false);
+            // 一次入库扫描是"完成了"而不是"点了什么"：这里给 success 音。
+            playSound(payload.error ? "warn" : "success");
             void refreshAfterAdopt();
           }
         })
@@ -660,8 +674,10 @@ export default function LibraryPage({
       setRegister(false);
       await loadLibraries(payload.library.id);
       onChanged();
+      playSound("success");
       onNotice(t("已登记 · {name}", { name: payload.library.name }));
     } catch (caught) {
+      playSound("warn");
       setError(caught instanceof Error ? caught.message : t("登记失败"));
     } finally {
       setBusy(false);
@@ -826,6 +842,7 @@ export default function LibraryPage({
         incremental_only: zoteroIncremental,
       });
       setZoteroExported(payload);
+      playSound("success");
       onNotice(
         t("已导出 {n} 篇，跳过 Zotero 已有的 {m} 篇", {
           n: payload.exported,
@@ -833,6 +850,7 @@ export default function LibraryPage({
         }),
       );
     } catch (caught) {
+      playSound("warn");
       setZoteroNote(
         caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("操作失败"),
       );
@@ -853,8 +871,10 @@ export default function LibraryPage({
     setZoteroNote("");
     try {
       const payload = await api.zoteroPush({ library_id: libId, work_ids: ids });
+      playSound("success");
       onNotice(t("已推送 {n} 篇到 Zotero", { n: payload.pushed }));
     } catch (caught) {
+      playSound("warn");
       setZoteroNote(
         caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("操作失败"),
       );
@@ -1084,6 +1104,7 @@ export default function LibraryPage({
   }, []);
 
   const exitMultiSelect = useCallback(() => {
+    playSound("toggle");
     setMultiSelect(false);
     clearSelection();
   }, [clearSelection]);
@@ -1096,6 +1117,7 @@ export default function LibraryPage({
 
   const toggleWork = useCallback(
     (item: LibraryWork) => {
+      playSound("toggle");
       setPickedWorks((current) => {
         const next = new Map(current);
         if (next.has(item.work_id)) next.delete(item.work_id);
@@ -1109,6 +1131,7 @@ export default function LibraryPage({
 
   const toggleFile = useCallback(
     (file: BrowseFile) => {
+      playSound("toggle");
       setPickedFiles((current) => {
         const next = new Map(current);
         if (next.has(file.rel_path)) next.delete(file.rel_path);
@@ -1213,6 +1236,7 @@ export default function LibraryPage({
 
   const togglePageWorks = useCallback(() => {
     const rows = data?.items ?? [];
+    playSound("toggle");
     setPickedWorks((current) => {
       const next = new Map(current);
       const every = rows.length > 0 && rows.every((row) => next.has(row.work_id));
@@ -1229,6 +1253,7 @@ export default function LibraryPage({
     && (browse?.files ?? []).every((file) => pickedFiles.has(file.rel_path));
 
   const togglePageFiles = useCallback(() => {
+    playSound("toggle");
     const rows = browse?.files ?? [];
     setPickedFiles((current) => {
       const next = new Map(current);
@@ -1252,9 +1277,11 @@ export default function LibraryPage({
     }
     const ok = await copyText(paths.join("\n"));
     if (!ok) {
+      playSound("warn");
       onNotice(t("复制失败：剪贴板不可用"));
       return;
     }
+    playSound("tap");
     onNotice(
       skipped
         ? t("已复制 {n} 条路径，{m} 条没有本地 PDF 已跳过", { n: paths.length, m: skipped })
@@ -1275,6 +1302,7 @@ export default function LibraryPage({
       return;
     }
     const ok = await copyText(dois.join("\n"));
+    playSound(ok ? "tap" : "warn");
     onNotice(
       ok ? t("已复制 {n} 条 DOI", { n: dois.length }) : t("复制失败：剪贴板不可用"),
     );
@@ -1302,6 +1330,7 @@ export default function LibraryPage({
     if (paths.length > MAX_BATCH_FILES) {
       const trimmed = paths.slice(0, MAX_BATCH_FILES);
       onSendToDiscover(trimmed);
+      playSound("tap");
       onNotice(
         t("最多一次送入 {n} 个 PDF，已送入前 {n} 个（共 {m} 个）", {
           n: MAX_BATCH_FILES,
@@ -1311,6 +1340,7 @@ export default function LibraryPage({
       return;
     }
     onSendToDiscover(paths);
+    playSound("tap");
     onNotice(t("已送去「发现与导入」{n} 个 PDF", { n: paths.length }));
   }, [mode, onNotice, onSendToDiscover, pickedFileList, pickedWorkList, t]);
 
@@ -1372,6 +1402,72 @@ export default function LibraryPage({
       openZoteroForSelection, sendSelectedToDiscover, t,
     ],
   );
+
+  /**
+   * 「管理 ▾」的全部条目。
+   *
+   * 这一页原来的九个按钮里，只有「刷新」与「多选」是一天点几次的；剩下七个
+   * 一年点几次。按披露预算（Tier-2）它们必须收起来——但**一个都不许删**：
+   * 登记库、扫描入库、打开目录、导入 Zotero、删除库（取消登记）与三个布局
+   * 预设都在这里，顺序按"建设性 → 破坏性 → 视图"排，删除库前后各有分隔线。
+   */
+  const manageItems: PopoverEntry[] = [
+    {
+      id: "register",
+      label: t("登记库"),
+      icon: <Plus size={13} />,
+      checked: register,
+      onSelect: () => setRegister((current) => !current),
+    },
+    {
+      id: "adopt",
+      label: t("扫描入库"),
+      icon: <ScanLine size={13} />,
+      checked: adoptOpen,
+      disabled: !libId,
+      onSelect: () => setAdoptOpen((current) => !current),
+    },
+    {
+      id: "open-dir",
+      label: t("打开目录"),
+      icon: <FolderTree size={13} />,
+      disabled: !libId,
+      onSelect: () => void openDir(mode === "browse" ? browsePath : ""),
+    },
+    {
+      id: "zotero",
+      label: t("导入到 Zotero"),
+      icon: <Zap size={13} />,
+      checked: zoteroPanel,
+      disabled: !libId,
+      // 从命令条打开＝整库。批量入口（右键/批量条）会自己把作用域设好。
+      onSelect: () => {
+        setZoteroScope(null);
+        setZoteroPanel((current) => !current);
+      },
+    },
+    { id: "sep-destructive", divider: true },
+    {
+      id: "remove",
+      label: t("删除库（取消登记）"),
+      icon: <Trash2 size={13} />,
+      danger: true,
+      disabled: !libId,
+      onSelect: () => {
+        setRemoveError("");
+        setRemoveOpen(true);
+      },
+    },
+    { id: "sep-layout", divider: true },
+    ...presets.map((preset): PopoverEntry => ({
+      id: `layout-${preset.id}`,
+      label: preset.label,
+      icon: <LayoutGrid size={13} />,
+      hint: preset.hint,
+      checked: gridPreset === preset.id,
+      onSelect: () => gridRef.current?.choosePreset(preset.id),
+    })),
+  ];
 
   /**
    * 批量操作栏。两个视图共用同一份 DOM，所以「已选 N 项」这个数字在哪一屏都
@@ -1554,21 +1650,15 @@ export default function LibraryPage({
 
   return (
     <div className="page">
-      <div className="page-head">
-        <h2 className="page-title">{t("文献库")}</h2>
-        <span className="badge accent">{libraries.length} {t("库")}</span>
-        <span className="badge">{data?.counts.works ?? 0} {t("文献")}</span>
-        <span className="badge">{data?.counts.files ?? 0} {t("文件")}</span>
-        {data?.counts.missing ? (
-          <span className="badge warn">{data.counts.missing} {t("缺文件")}</span>
-        ) : null}
-        <span className="spacer" />
-        {error ? <span className="hint-inline err">{error}</span> : null}
-      </div>
-
+      {/* Single-Header Law：这一页不再写自己的标题。导航与顶栏已经把「文献库」
+          写了一遍，页面里再写一次只是多占 44px。统计数字也从一摞徽章收成一句
+          `.stat-inline`，放在命令条里与库选择器同一行。 */}
       <ModuleGrid
+        ref={gridRef}
         page={mode === "works" ? "library" : "library-dir"}
+        hideBar
         presets={presets}
+        onPresetChange={setGridPreset}
         modules={[
           {
             id: "toolbar",
@@ -1580,7 +1670,11 @@ export default function LibraryPage({
             autoHeight: true,
             node: (
       <div className="card tight">
-        <div className="toolbar">
+        {/* 单行命令条（Tier-1）：库选择 + 一句统计 + 视图分段 + 搜索 + 多选 + 管理 ▾。
+            原来这里是 9 个平铺按钮 + 3 个徽章，一行装不下就换行，光工具栏吃掉
+            两行半；低频动作（登记 / 扫描 / 打开目录 / Zotero / 删除库 / 布局）
+            全部下沉到「管理 ▾」。 */}
+        <div className="cmd-bar">
           <select
             className="input select"
             value={libId}
@@ -1600,18 +1694,38 @@ export default function LibraryPage({
               </option>
             ))}
           </select>
-          <div className="seg" role="tablist">
+          <span className="stat-inline">
+            <b>{libraries.length}</b> {t("库")} · <b>{data?.counts.works ?? 0}</b>{" "}
+            {t("文献")} · <b>{data?.counts.files ?? 0}</b> {t("文件")}
+          </span>
+          {data?.counts.missing ? (
+            <span className="stat-inline is-dotted is-warn">
+              <span className="dot warn" aria-hidden />
+              <b>{data.counts.missing}</b> {t("缺文件")}
+            </span>
+          ) : null}
+          <div className="seg-control" role="tablist" aria-label={t("浏览方式")}>
             <button
-              className={`seg-item${mode === "works" ? " is-active" : ""}`}
+              role="tab"
+              aria-selected={mode === "works"}
+              className={mode === "works" ? "is-active" : ""}
               title={t("按已入库文献浏览")}
-              onClick={() => setMode("works")}
+              onClick={() => {
+                if (mode !== "works") playSound("tap");
+                setMode("works");
+              }}
             >
               {t("已入库")}
             </button>
             <button
-              className={`seg-item${mode === "browse" ? " is-active" : ""}`}
+              role="tab"
+              aria-selected={mode === "browse"}
+              className={mode === "browse" ? "is-active" : ""}
               title={t("按磁盘目录逐层浏览")}
-              onClick={() => setMode("browse")}
+              onClick={() => {
+                if (mode !== "browse") playSound("tap");
+                setMode("browse");
+              }}
             >
               {t("目录浏览")}
             </button>
@@ -1621,7 +1735,7 @@ export default function LibraryPage({
               <Search size={13} />
               <input
                 className="input bare"
-                placeholder={t("DOI / 标题 / 作者 / 年份 / 文件名")}
+                placeholder={t("DOI / 标题 / 作者")}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
               />
@@ -1629,19 +1743,25 @@ export default function LibraryPage({
           ) : null}
           {/* V3.6-W25：两个视图共用同一组多选开关，语义完全一致。 */}
           <button
-            className={`btn tiny${multiSelect ? " subtle is-on" : ""}`}
+            className={`cmd-trigger${multiSelect ? " is-open" : ""}`}
             title={
               multiSelect
                 ? t("退出多选并清空已选")
                 : t("多选：显示勾选框，可批量复制路径 / 送去解析 / 导入 Zotero")
             }
-            onClick={() => (multiSelect ? exitMultiSelect() : setMultiSelect(true))}
+            onClick={() => {
+              if (multiSelect) exitMultiSelect();
+              else {
+                playSound("toggle");
+                setMultiSelect(true);
+              }
+            }}
           >
             {multiSelect ? t("退出多选") : t("多选")}
           </button>
           {multiSelect ? (
             <button
-              className="btn tiny subtle"
+              className="cmd-trigger"
               disabled={mode === "works" ? !pageWorkIds.length : !(browse?.files ?? []).length}
               title={t("只勾选当前这一页可见的行")}
               onClick={() => (mode === "works" ? togglePageWorks() : togglePageFiles())}
@@ -1655,6 +1775,20 @@ export default function LibraryPage({
                   : t("全选本页")}
             </button>
           ) : null}
+          <span className="spacer" />
+          {error ? (
+            <span className="cmd-meta is-warn ellip" title={error}>{error}</span>
+          ) : null}
+          {/* Tier-2：六个低频动作 + 三个布局预设收进一个弹层。破坏性动作
+              （删除库）单独分隔并标红，它只取消登记，硬盘上的 PDF 一个字节都不动。 */}
+          <PopoverMenu
+            label={t("管理")}
+            trigger={<><Settings2 size={13} /> {t("管理")}</>}
+            active={Boolean(register || adoptOpen || zoteroPanel)}
+            items={manageItems}
+            width={250}
+            align="end"
+          />
           <button
             className="icon-btn"
             title={t("刷新")}
@@ -1662,58 +1796,6 @@ export default function LibraryPage({
             disabled={busy || browseBusy}
           >
             <RefreshCw size={15} />
-          </button>
-          <span className="spacer" />
-          <button
-            className={`btn${zoteroPanel ? " subtle" : ""}`}
-            disabled={!libId}
-            title={t("导入到 Zotero")}
-            onClick={() => {
-              // 从工具条打开＝整库。批量入口（右键/批量条）会自己把作用域设好。
-              setZoteroScope(null);
-              setZoteroPanel((current) => !current);
-            }}
-          >
-            <Zap size={13} /> {t("导入到 Zotero")}
-          </button>
-          <button
-            className="btn"
-            disabled={!libId}
-            title={
-              mode === "browse"
-                ? t("在资源管理器中打开当前目录")
-                : t("在资源管理器中打开库根目录")
-            }
-            onClick={() => void openDir(mode === "browse" ? browsePath : "")}
-          >
-            <FolderTree size={13} /> {t("打开目录")}
-          </button>
-          <button
-            className={`btn${adoptOpen ? " subtle" : ""}`}
-            disabled={!libId}
-            title={t("扫描库目录里尚未入库的 PDF（只读，不移动不改名）")}
-            onClick={() => setAdoptOpen((current) => !current)}
-          >
-            <ScanLine size={13} /> {t("扫描入库")}
-          </button>
-          <button
-            className={`btn${register ? " subtle" : ""}`}
-            onClick={() => setRegister((current) => !current)}
-          >
-            <Plus size={13} /> {t("登记库")}
-          </button>
-          {/* V3.4-W20：破坏性动作放在最右、单独的危险样式，并带一次二次确认。
-              它只取消登记，硬盘上的 PDF 一个字节都不动。 */}
-          <button
-            className="btn danger"
-            disabled={!libId}
-            title={t("从列表移除这个库的登记；绝不删除硬盘上的 PDF")}
-            onClick={() => {
-              setRemoveError("");
-              setRemoveOpen(true);
-            }}
-          >
-            <Trash2 size={13} /> {t("删除库（取消登记）")}
           </button>
         </div>
         {zoteroPanel ? (
@@ -2347,10 +2429,23 @@ export default function LibraryPage({
                   minW: 3,
                   minH: 1,
                   node: (
+      <CollapsibleBar
+        title={t("库维护")}
+        icon={<ListChecks size={13} />}
+        defaultOpen={false}
+        summary={
+          planBusy && planStep
+            ? planStep
+            : plan
+              ? `${t(KIND_LABEL[plan.kind] ?? plan.kind)} · ${plan.summary.total} ${t("动作")}`
+              : t("生成计划只读，不改动文件")
+        }
+        badge={plan?.review_required.length ? `${plan.review_required.length} ${t("需人工")}` : undefined}
+        open={maintenanceOpen || Boolean(plan) || applyOpen}
+        onOpenChange={setMaintenanceOpen}
+      >
       <div className="card">
-        <div className="card-head">
-          <span className="card-title">{t("维护")}</span>
-          <span className="spacer" />
+        <div className="toolbar">
           <label className="toggle" title={t("整理时包含子目录")}>
             <input
               type="checkbox"
@@ -2359,6 +2454,7 @@ export default function LibraryPage({
             />
             {t("递归")}
           </label>
+          <span className="spacer" />
           <button
             className="btn"
             disabled={!libId || planBusy}
@@ -2508,6 +2604,7 @@ export default function LibraryPage({
           <p className="empty-note">{t("生成计划只读，不改动文件")}</p>
         )}
       </div>
+      </CollapsibleBar>
                   ),
                 },
               ]

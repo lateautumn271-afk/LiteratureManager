@@ -62,6 +62,14 @@ UI_FONT_FAMILY_DEFAULT = "system"
 UI_FONT_SIZE_DEFAULT = 14
 UI_FONT_SIZE_MIN = 12
 UI_FONT_SIZE_MAX = 16
+
+# V4.0 Wave 26：动效与微交互音效。两者都是**纯前端装饰**——后端只负责把用户的
+# 选择持久化，从不读取它们去做任何业务判断。默认开音效（音量 0.35）、完整动效；
+# 减弱动效时前端把位移改成纯淡入，并且不再播放任何合成音。
+UI_SOUND_DEFAULT = True
+UI_SOUND_VOLUME_DEFAULT = 0.35
+UI_MOTION_MODES = ("full", "reduced")
+UI_MOTION_DEFAULT = "full"
 #: 只有这三个令牌允许被用户覆盖；其余令牌一律由前端按亮度/对比度**派生**，
 #: 免得一个手滑的 ``--lm-shadow`` 让整个界面失去层次。
 UI_THEME_OVERRIDE_KEYS = ("--lm-bg", "--lm-fg", "--lm-accent")
@@ -336,6 +344,42 @@ def normalize_ui_font_size(value) -> int:
                             "ui_font_size must be in %d..%d"
                             % (UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX))
     return size
+
+
+def normalize_ui_sound_enabled(value) -> bool:
+    """音效开关。手改的 settings.json 里写 ``"off"`` / ``0`` 也照收。"""
+    return _truthy_bool(value, UI_SOUND_DEFAULT)
+
+
+def normalize_ui_sound_volume(value) -> float:
+    """0.00–1.00 的音量，两位小数。
+
+    刻意**钳制**而不是报错：滑块拖到边界外是界面问题，不该让整份配置保存失败。
+    但 ``True`` / ``NaN`` / ``inf`` 仍然报错——它们不是"稍微超了一点"，而是类型错了。
+    """
+    if isinstance(value, bool):
+        raise PortableError("E_CONFIG_UI_SOUND_VOLUME",
+                            "ui_sound_volume must be a number in 0..1")
+    try:
+        volume = float(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_UI_SOUND_VOLUME",
+                            "ui_sound_volume must be a number in 0..1") from None
+    if volume != volume or volume in (float("inf"), float("-inf")):
+        raise PortableError("E_CONFIG_UI_SOUND_VOLUME",
+                            "ui_sound_volume must be a finite number in 0..1")
+    return round(min(1.0, max(0.0, volume)), 2)
+
+
+def normalize_ui_motion(value) -> str:
+    """``full`` 或 ``reduced``；空值取默认，其余一律报错而不是静默改写。"""
+    motion = str(value or "").strip().casefold()
+    if not motion:
+        return UI_MOTION_DEFAULT
+    if motion not in UI_MOTION_MODES:
+        raise PortableError("E_CONFIG_UI_MOTION",
+                            "ui_motion must be one of %s" % (UI_MOTION_MODES,))
+    return motion
 
 
 def _normalize_hex_color(key: str, value) -> str:
@@ -677,6 +721,11 @@ class PortableConfig:
     ui_font_family: str = UI_FONT_FAMILY_DEFAULT
     ui_font_size: int = UI_FONT_SIZE_DEFAULT
     ui_theme_overrides: dict = field(default_factory=dict)
+    # V4.0 Wave 26：动效与微交互音效。旧 settings.json 缺这三个键时取默认值，
+    # 因此升级后界面与升级前完全一致（音效开、动效完整）。
+    ui_sound_enabled: bool = UI_SOUND_DEFAULT
+    ui_sound_volume: float = UI_SOUND_VOLUME_DEFAULT
+    ui_motion: str = UI_MOTION_DEFAULT
     # V3.1 Wave 7：可扩展 Agent 引擎。空 agents = 只用内置预设 + 旧字段。
     default_agent_id: str = "codebuddy"
     agents: list = field(default_factory=list)
@@ -716,6 +765,9 @@ class PortableConfig:
         self.ui_font_family = normalize_ui_font_family(self.ui_font_family)
         self.ui_font_size = normalize_ui_font_size(self.ui_font_size)
         self.ui_theme_overrides = normalize_ui_theme_overrides(self.ui_theme_overrides)
+        self.ui_sound_enabled = normalize_ui_sound_enabled(self.ui_sound_enabled)
+        self.ui_sound_volume = normalize_ui_sound_volume(self.ui_sound_volume)
+        self.ui_motion = normalize_ui_motion(self.ui_motion)
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir",
                      "zotero_exe_path", "zotero_data_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
@@ -784,6 +836,9 @@ class PortableConfig:
             "ui_font_family": self.ui_font_family,
             "ui_font_size": self.ui_font_size,
             "ui_theme_overrides": dict(self.ui_theme_overrides),
+            "ui_sound_enabled": bool(self.ui_sound_enabled),
+            "ui_sound_volume": self.ui_sound_volume,
+            "ui_motion": self.ui_motion,
             "default_agent_id": self.default_agent_id,
             "agents": [dict(entry) for entry in self.agents],
             "grobid_base": self.grobid_base,
@@ -825,6 +880,13 @@ class PortableConfig:
             ui_font_size=_safe_ui_font_size(data.get("ui_font_size", UI_FONT_SIZE_DEFAULT)),
             # 手改坏的三色覆盖直接丢弃整份，绝不因为一个错键就打不开界面。
             ui_theme_overrides=_safe_ui_theme_overrides(data.get("ui_theme_overrides")),
+            # V4.0 Wave 26：三个装饰性偏好。读配置时一律走 safe 版本——手改坏的
+            # 音量或动效名不该让程序起不来。
+            ui_sound_enabled=_safe_ui_sound_enabled(
+                data.get("ui_sound_enabled", UI_SOUND_DEFAULT)),
+            ui_sound_volume=_safe_ui_sound_volume(
+                data.get("ui_sound_volume", UI_SOUND_VOLUME_DEFAULT)),
+            ui_motion=_safe_ui_motion(data.get("ui_motion", UI_MOTION_DEFAULT)),
             default_agent_id=data.get("default_agent_id", "codebuddy"),
             agents=list(data.get("agents") or []),
             # 手改过的 settings.json 里写了个远程地址时回退默认，绝不因此拒绝启动。
@@ -879,6 +941,27 @@ def _safe_ui_theme_overrides(value) -> dict:
         return normalize_ui_theme_overrides(value)
     except PortableError:
         return {}
+
+
+def _safe_ui_sound_enabled(value) -> bool:
+    try:
+        return normalize_ui_sound_enabled(value)
+    except PortableError:  # pragma: no cover - _truthy_bool 本身不会抛
+        return UI_SOUND_DEFAULT
+
+
+def _safe_ui_sound_volume(value) -> float:
+    try:
+        return normalize_ui_sound_volume(value)
+    except PortableError:
+        return UI_SOUND_VOLUME_DEFAULT
+
+
+def _safe_ui_motion(value) -> str:
+    try:
+        return normalize_ui_motion(value)
+    except PortableError:
+        return UI_MOTION_DEFAULT
 
 
 def find_sensitive(data, path="") -> list:

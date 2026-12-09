@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Chrome,
   ClipboardCopy,
@@ -6,6 +6,7 @@ import {
   Download,
   FileDown,
   Hammer,
+  LayoutGrid,
   ListX,
   Pin,
   Play,
@@ -14,11 +15,14 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Wrench,
 } from "lucide-react";
 import { api, wsUrl } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
-import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
+import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
+import PopoverMenu from "../components/PopoverMenu";
+import { playSound } from "../sound";
 import type {
   BibRecordDict,
   LibraryEntry,
@@ -64,6 +68,15 @@ const STATUS_TEXT: Record<string, string> = {
   review: "待核实",
 };
 
+/** 统计点的语义：只有"进去了 / 卡住了 / 没了"三种需要一眼分辨。 */
+const COUNT_TONE: Record<string, string> = {
+  archived_new: "ok",
+  short_circuited_existing: "ok",
+  short_circuited_copied: "ok",
+  need_approval: "warn",
+  failed: "err",
+};
+
 const PRESETS: GridPreset[] = [
   {
     id: "balanced",
@@ -97,6 +110,10 @@ export default function AcquirePage(props: Props) {
     hint: preset.hint ? t(preset.hint) : undefined,
   }));
 
+  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进「更多工具 ▾」。 */
+  const gridRef = useRef<GridHandle>(null);
+  const [gridPreset, setGridPreset] = useState("balanced");
+
   /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。 */
   const queueDois = useMemo(() => {
     const seen = new Set<string>();
@@ -111,8 +128,10 @@ export default function AcquirePage(props: Props) {
     if (!queueDois.length) return;
     try {
       await navigator.clipboard.writeText(queueDois.join("\n"));
+      playSound("tap");
       onNotice(t("已复制 {n} 条 DOI", { n: queueDois.length }));
     } catch {
+      playSound("warn");
       onNotice(t("无法写入剪贴板，请手动选中复制"));
     }
   };
@@ -244,9 +263,11 @@ export default function AcquirePage(props: Props) {
         records: queue,
         allow_network: true,
       });
+      playSound("tap");
       onConsumed();
       await loadStatus();
     } catch (caught) {
+      playSound("warn");
       setError(caught instanceof Error ? caught.message : t("启动失败"));
     } finally {
       setBusy("");
@@ -255,9 +276,11 @@ export default function AcquirePage(props: Props) {
 
   const stop = useCallback(async () => {
     setBusy("stop");
+    playSound("tap");
     try {
       await api.post("/api/pipeline/stop");
     } catch (caught) {
+      playSound("warn");
       setError(caught instanceof Error ? caught.message : t("暂停失败"));
     } finally {
       setBusy("");
@@ -334,9 +357,11 @@ export default function AcquirePage(props: Props) {
       setBusy("oneclick");
       onNotice(t("等待终端就绪…"));
       await onSendPrompt(payload.prompt);
+      playSound("success");
       onNotice(t("提示词已送入终端 · {n} 条", { n: payload.unresolved_count }));
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : t("一键补齐失败");
+      playSound("warn");
       setError(message);
       onNotice(t("一键补齐失败：{msg}", { msg: message }));
     } finally {
@@ -369,6 +394,7 @@ export default function AcquirePage(props: Props) {
       });
       setImported(payload);
       const failures = failureRows(payload);
+      playSound(failures.length ? "warn" : "success");
       onNotice(
         failures.length
           ? t("归档 {imported} 篇，{failed} 篇未通过（{codes}）", {
@@ -380,6 +406,7 @@ export default function AcquirePage(props: Props) {
       onOverviewRefresh();
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : t("批量归档失败");
+      playSound("warn");
       setError(message);
       onNotice(t("批量校验归档失败：{msg}", { msg: message }));
     } finally {
@@ -535,6 +562,7 @@ export default function AcquirePage(props: Props) {
           new Set(Array.from(current).filter((id) => !removed.has(id))),
         );
         setConfirmClear(false);
+        playSound("tap");
         onNotice(
           payload.dismissed
             ? t("已移除 {n} 条未完成 · 剩余 {m} 条", {
@@ -545,6 +573,7 @@ export default function AcquirePage(props: Props) {
         );
       } catch (caught) {
         const message = caught instanceof Error ? caught.message : t("移除失败");
+        playSound("warn");
         setError(message);
         onNotice(t("移除未完成条目失败：{msg}", { msg: message }));
       } finally {
@@ -595,18 +624,15 @@ export default function AcquirePage(props: Props) {
 
   return (
     <div className="page">
-      <div className="page-head">
-        <h2 className="page-title">{t("下载与补齐")}</h2>
-        <span className={`badge${queue.length ? " accent" : ""}`}>
-          {queue.length ? t("{n} 条待下载", { n: queue.length }) : t("队列为空")}
-        </span>
-        {snapshot ? <span className="badge">{snapshot.state}</span> : null}
-        {snapshot?.job_id ? <span className="badge">#{snapshot.job_id}</span> : null}
-      </div>
-
+      {/* Single-Header Law：标题只在顶栏出现一次。这一页原来那句「下载与补齐」
+          ＋ 三个徽章（队列条数 / 状态 / 作业号）全在页面里，等于把顶栏抄了一遍；
+          现在它们各自回到该在的地方：条数进命令条，状态与作业号进进度卡。 */}
       <ModuleGrid
+        ref={gridRef}
         page="download"
+        hideBar
         presets={presets}
+        onPresetChange={setGridPreset}
         modules={[
           {
             id: "control",
@@ -628,7 +654,7 @@ export default function AcquirePage(props: Props) {
             </button>
           </div>
         ) : null}
-        <div className="toolbar">
+        <div className="cmd-bar">
           <select
             className="input select"
             value={libraryId}
@@ -646,7 +672,7 @@ export default function AcquirePage(props: Props) {
             {queue.length ? t("{n} 条待下载", { n: queue.length }) : t("无待下载")}
           </span>
           <span className="spacer" />
-          {error ? <span className="hint-inline err">{error}</span> : null}
+          {error ? <span className="cmd-meta is-warn ellip" title={error}>{error}</span> : null}
           <button
             className="btn primary"
             disabled={running || busy === "start" || !queue.length}
@@ -657,7 +683,12 @@ export default function AcquirePage(props: Props) {
           <button className="btn" disabled={!running} onClick={() => void stop()}>
             <Square size={13} /> {t("暂停")}
           </button>
-          <button className="btn" disabled={busy === "refresh"} onClick={() => void refreshAll()}>
+          <button
+            className="cmd-trigger"
+            disabled={busy === "refresh"}
+            title={t("刷新")}
+            onClick={() => void refreshAll()}
+          >
             <RefreshCw size={13} /> {t("刷新")}
           </button>
         </div>
@@ -673,6 +704,12 @@ export default function AcquirePage(props: Props) {
       <div className="card">
         <div className="card-head">
           <span className="card-title">Stage-2</span>
+          {snapshot ? (
+            <span className="stat-inline">
+              {snapshot.state}
+              {snapshot.job_id ? ` · #${snapshot.job_id}` : ""}
+            </span>
+          ) : null}
           {snapshot?.progress.doi ? (
             <span className="badge mono ellip" title={snapshot.progress.doi}>
               {shortDoi(snapshot.progress.doi)}
@@ -748,11 +785,14 @@ export default function AcquirePage(props: Props) {
         </div>
         {pipelineLabel ? <ActivityBar label={pipelineLabel} /> : null}
 
-        <div className="counts">
+        {/* 一句话统计：七个彩色大方块换成一行安静的数字 + 语义点。
+            原来那七块各占 64px 宽、各有底色，读者的第一眼落在"颜色"而不是
+            "还剩几篇"。数字加粗、标签弱化，失败与待审批才配一个点。 */}
+        <div className="cmd-bar counts-inline">
           {COUNT_LABELS.map(([key, label]) => (
-            <span key={key} className="count">
-              <span className="count-n">{counts[key] ?? 0}</span>
-              <span className="count-l">{t(label)}</span>
+            <span key={key} className="stat-inline is-dotted">
+              <span className={`dot ${COUNT_TONE[key] ?? ""}`} aria-hidden />
+              <b>{counts[key] ?? 0}</b> {t(label)}
             </span>
           ))}
         </div>
@@ -814,18 +854,23 @@ export default function AcquirePage(props: Props) {
       <div className="card">
         <div className="card-head">
           <span className="card-title">{t("Stage-3 校园网补齐")}</span>
-          <span className="badge warn">{stage3?.unresolved_count ?? 0} {t("未完成")}</span>
+          <span className="stat-inline is-dotted is-warn">
+            <span className="dot warn" aria-hidden />
+            <b>{stage3?.unresolved_count ?? 0}</b> {t("未完成")}
+          </span>
           {stage3?.skipped_rows ? (
             <span
-              className="badge"
+              className="stat-inline"
               title={t("这些条目已按你的要求放弃：只标记作业条目，未删除任何文献或硬盘文件")}
             >
-              {stage3.skipped_rows} {t("已放弃")}
+              <b>{stage3.skipped_rows}</b> {t("已放弃")}
             </span>
           ) : null}
-          <span className="badge">{stage3?.staging_pdf_count ?? 0} {t("暂存")}</span>
-          <span className={`badge ${stage3?.chrome_running ? "ok" : ""}`}>
-            <span className={`dot ${stage3?.chrome_running ? "ok" : "warn"}`} />
+          <span className="stat-inline">
+            <b>{stage3?.staging_pdf_count ?? 0}</b> {t("暂存")}
+          </span>
+          <span className="stat-inline is-dotted" title={stage3?.chrome_running ? t("Chrome 已就绪") : t("Chrome 还没启动")}>
+            <span className={`dot ${stage3?.chrome_running ? "ok" : "warn"}`} aria-hidden />
             Chrome :{stage3?.chrome_port ?? 9333}
           </span>
           <span className="spacer" />
@@ -868,44 +913,28 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : null}
 
-        <div className="toolbar">
-          <button className="btn" disabled={busy === "chrome"} onClick={() => void launchChrome()}>
-            <Chrome size={13} /> {t("启动 Chrome")}
-          </button>
+        {/* Stage-3 的主工作区：三个动作留在明面（补一轮 / 批量归档 / 移除已选），
+            其余六个低频开关收进「更多工具 ▾」。原来这一行有 9 个按钮 + 一个
+            复选框，窄屏下换三行——而真正每天点的只有中间那两个。 */}
+        <div className="cmd-bar">
           <button
-            className="btn"
-            disabled={busy === "focus" || !stage3?.chrome_running}
-            title={
-              stage3?.chrome_running
-                ? t("把 Campus Chrome 窗口拉到最前")
-                : t("Chrome 还没启动")
-            }
-            onClick={() => void focusChrome()}
+            className="btn primary"
+            disabled={busy === "oneclick"}
+            title={t("启动 Chrome、导出未完成清单并送入侧栏 Agent，一次做完三步")}
+            onClick={() => void oneClick()}
           >
-            <Pin size={13} /> {t("置顶 Chrome")}
-          </button>
-          <button className="btn" disabled={busy === "export"} onClick={() => void exportManifest()}>
-            <FileDown size={13} /> {t("导出清单")}
-          </button>
-          <button className="btn" disabled={busy === "oneclick"} onClick={() => void oneClick()}>
             <Download size={13} /> {t("一键校园网补齐")}
           </button>
-          {(stage3?.unresolved_count ?? 0) > 0 && stage3?.chrome_running ? (
-            <button
-              className="btn"
-              disabled={busy === "resume"}
-              title={t("按清单再补一轮：已落盘的跳过，只重试仍需人工的出版商")}
-              onClick={() => void resumePass2()}
-            >
-              <RefreshCw size={13} /> {t("继续补齐")}
-            </button>
-          ) : null}
-          {/* V3.6-W25：放弃是"收尾"，不是"删除"——所以按钮用普通样式，
-              唯一的例外是「清空未完成」，它同样只标记作业条目，但影响面是整批，
-              因此要两步确认，且确认态就长在工具条里（不弹 window.confirm）。 */}
+          <button
+            className="btn primary"
+            disabled={busy === "import"}
+            onClick={() => void runImport()}
+          >
+            <Hammer size={13} /> {t("批量校验归档")}
+          </button>
           {selectedVisible.length > 0 ? (
             <button
-              className="btn"
+              className="btn subtle"
               disabled={dismissBusy}
               title={t("把勾选的条目从待补齐清单移除（不删除文献、不删除文件）")}
               onClick={() => void dismissRows({ job_item_ids: selectedVisible })}
@@ -913,46 +942,144 @@ export default function AcquirePage(props: Props) {
               <ListX size={13} /> {t("移除已选 ({n})", { n: selectedVisible.length })}
             </button>
           ) : null}
-          {stage3Items.length ? (
-            confirmClear ? (
-              <>
-                <span className="hint-inline err">
-                  {t("确认放弃全部 {n} 条未完成？", { n: stage3Items.length })}
-                </span>
-                <button
-                  className="btn danger"
-                  disabled={dismissBusy}
-                  onClick={() => void dismissRows({ dismiss_all: true })}
-                >
-                  {dismissBusy ? t("处理中…") : t("确认清空")}
-                </button>
-                <button className="btn subtle" onClick={() => setConfirmClear(false)}>
-                  {t("取消")}
-                </button>
-              </>
-            ) : (
-              <button
-                className="btn subtle"
-                disabled={dismissBusy}
-                title={t("把本作业所有未完成条目一次性标记为放弃（不删除文献与文件）")}
-                onClick={() => setConfirmClear(true)}
-              >
-                <ListX size={13} /> {t("清空未完成")}
-              </button>
-            )
-          ) : null}
           <span className="spacer" />
-          <label className="toggle" title={t("允许单页 PDF 归档")}>
-            <input
-              type="checkbox"
-              checked={allowSinglePage}
-              onChange={(event) => setAllowSinglePage(event.target.checked)}
-            />
-            {t("允许单页")}
-          </label>
-          <button className="btn primary" disabled={busy === "import"} onClick={() => void runImport()}>
-            <Hammer size={13} /> {t("批量校验归档")}
-          </button>
+          {/* V3.6-W25：放弃是"收尾"，不是"删除"。整批放弃影响面大，所以它留在
+              弹层里，并且仍然要两步确认（确认态就长在面板里，不弹 window.confirm）。 */}
+          <PopoverMenu
+            label={t("更多工具")}
+            className="cmd-trigger"
+            trigger={<><Wrench size={13} /> {t("更多工具")}</>}
+            align="end"
+            width={268}
+          >
+            <button
+              className="popover-item"
+              disabled={busy === "chrome"}
+              onClick={() => {
+                playSound("tap");
+                void launchChrome();
+              }}
+            >
+              <span className="popover-icon"><Chrome size={13} /></span>
+              <span className="popover-label">{t("启动 Chrome")}</span>
+            </button>
+            <button
+              className="popover-item"
+              disabled={busy === "focus" || !stage3?.chrome_running}
+              title={
+                stage3?.chrome_running
+                  ? t("把 Campus Chrome 窗口拉到最前")
+                  : t("Chrome 还没启动")
+              }
+              onClick={() => {
+                playSound("tap");
+                void focusChrome();
+              }}
+            >
+              <span className="popover-icon"><Pin size={13} /></span>
+              <span className="popover-label">{t("置顶 Chrome")}</span>
+            </button>
+            <button
+              className="popover-item"
+              disabled={busy === "export"}
+              onClick={() => {
+                playSound("tap");
+                void exportManifest();
+              }}
+            >
+              <span className="popover-icon"><FileDown size={13} /></span>
+              <span className="popover-label">{t("导出清单")}</span>
+            </button>
+            {(stage3?.unresolved_count ?? 0) > 0 && stage3?.chrome_running ? (
+              <button
+                className="popover-item"
+                disabled={busy === "resume"}
+                title={t("按清单再补一轮：已落盘的跳过，只重试仍需人工的出版商")}
+                onClick={() => {
+                  playSound("tap");
+                  void resumePass2();
+                }}
+              >
+                <span className="popover-icon"><RefreshCw size={13} /></span>
+                <span className="popover-label">{t("继续补齐")}</span>
+              </button>
+            ) : null}
+            <div className="popover-sep" />
+            <label className="popover-row" title={t("允许单页 PDF 归档")}>
+              <input
+                type="checkbox"
+                checked={allowSinglePage}
+                onChange={(event) => {
+                  playSound("toggle");
+                  setAllowSinglePage(event.target.checked);
+                }}
+              />
+              <span className="popover-row-label">{t("允许单页")}</span>
+            </label>
+            {stage3Items.length ? (
+              <>
+                <div className="popover-sep" />
+                {confirmClear ? (
+                  <>
+                    <p className="popover-note">
+                      {t("确认放弃全部 {n} 条未完成？", { n: stage3Items.length })}
+                    </p>
+                    <button
+                      className="popover-item is-danger"
+                      disabled={dismissBusy}
+                      onClick={() => {
+                        playSound("warn");
+                        void dismissRows({ dismiss_all: true });
+                      }}
+                    >
+                      <span className="popover-icon"><ListX size={13} /></span>
+                      <span className="popover-label">
+                        {dismissBusy ? t("处理中…") : t("确认清空")}
+                      </span>
+                    </button>
+                    <button
+                      className="popover-item"
+                      onClick={() => {
+                        playSound("tap");
+                        setConfirmClear(false);
+                      }}
+                    >
+                      <span className="popover-label">{t("取消")}</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="popover-item"
+                    disabled={dismissBusy}
+                    title={t("把本作业所有未完成条目一次性标记为放弃（不删除文献与文件）")}
+                    onClick={() => {
+                      playSound("tap");
+                      setConfirmClear(true);
+                    }}
+                  >
+                    <span className="popover-icon"><ListX size={13} /></span>
+                    <span className="popover-label">{t("清空未完成")}</span>
+                  </button>
+                )}
+              </>
+            ) : null}
+            <div className="popover-sep" />
+            <div className="popover-heading">{t("布局")}</div>
+            {presets.map((preset) => (
+              <button
+                key={preset.id}
+                className={`popover-item${gridPreset === preset.id ? " is-checked" : ""}`}
+                title={preset.hint}
+                onClick={() => {
+                  playSound("tap");
+                  gridRef.current?.choosePreset(preset.id);
+                }}
+              >
+                <span className="popover-icon"><LayoutGrid size={13} /></span>
+                <span className="popover-label">{preset.label}</span>
+              </button>
+            ))}
+          </PopoverMenu>
         </div>
         {activityLabel ? <ActivityBar label={activityLabel} stepKey={activityLabel} /> : null}
 

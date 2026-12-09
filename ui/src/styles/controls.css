@@ -242,3 +242,26 @@
     animation: none;
   }
 }
+
+/* ---------------------------------------------------- V4.0-W27 统计行 ------ */
+
+/* 一句话统计里的语义点。`.stat-inline` 是 `align-items: baseline` 的——一个没有
+   文字的 7px 圆点没有基线，会贴在数字脚下。带点的变体改成垂直居中。 */
+.stat-inline.is-dotted {
+  align-items: center;
+  gap: 5px;
+}
+
+/* Stage-2 的七项统计：允许换行。`.cmd-bar` 默认 nowrap + hidden 是为了让命令条
+   永远是 36px 一行；统计行宁可折成两行，也不能把「失败」那一项裁掉。 */
+.counts-inline {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  overflow: visible;
+}
+
+/* 弹层里的复选框行：与 `.popover-row` 同高，但复选框本身不抢宽度。 */
+.popover-row input[type="checkbox"] {
+  flex: 0 0 auto;
+  margin: 0;
+}

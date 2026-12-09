@@ -97,15 +97,15 @@ PROTECTED_DIRS = ("config", "data", "cache", "logs", "reports", "backups", "temp
 
 class ReleaseVersion(unittest.TestCase):
     def test_package_declares_current_version(self):
-        # Wave 25 把版本推到 3.6.0（MCP 工作目录同步 + 待补齐清单可收尾 + 文献库批量
-        # 操作）；这里断言的是"包自己报的号"，不是某个历史值。
-        self.assertEqual(litman.__version__, "3.6.0")
+        # Wave 27 把版本推到 4.0.0（四页极简单行命令条 + 折叠维护卡 + 双 EXE 重建）；
+        # 这里断言的是"包自己报的号"，不是某个历史值。
+        self.assertEqual(litman.__version__, "4.0.0")
 
     def test_pyproject_matches_package(self):
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(data["project"]["version"], litman.__version__)
         description = data["project"]["description"]
-        self.assertIn("v3.6", description)
+        self.assertIn("v4.0", description)
         self.assertIn("GUI", description)
 
     def test_cli_version_flag_prints_same_number(self):

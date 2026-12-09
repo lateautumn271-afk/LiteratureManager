@@ -21,16 +21,16 @@
   程序目录。默认为仓库内的 dist\LiteratureManager，必须包含 LiteratureManager.exe。
 
 .PARAMETER Target
-  便携目录，例如 F:\PapersBack\LiteratureManager。必填。
+  便携目录，例如 X:\Portable\LiteratureManager。必填。
 
 .PARAMETER DryRun
   预演：只统计将要发生的复制与删除，不改动磁盘任何字节。
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\sync_portable_dist.ps1 -Target F:\PapersBack\LiteratureManager -DryRun
+  powershell -ExecutionPolicy Bypass -File tools\sync_portable_dist.ps1 -Target X:\Portable\LiteratureManager -DryRun
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\sync_portable_dist.ps1 -Target F:\PapersBack\LiteratureManager
+  powershell -ExecutionPolicy Bypass -File tools\sync_portable_dist.ps1 -Target X:\Portable\LiteratureManager
 #>
 [CmdletBinding()]
 param(
@@ -129,7 +129,7 @@ function Get-RobocopyRow {
 
 # ---------------------------------------------------------------- 参数校验
 if ([string]::IsNullOrWhiteSpace($Target)) {
-    Stop-WithError $ExitBadArgs '必须提供 -Target 便携目录路径（例如 F:\PapersBack\LiteratureManager）。'
+    Stop-WithError $ExitBadArgs '必须提供 -Target 便携目录路径（例如 X:\Portable\LiteratureManager）。'
 }
 
 if ([string]::IsNullOrWhiteSpace($Source)) {

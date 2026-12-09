@@ -1,7 +1,7 @@
 ---
 name: reference-adjudication
 description: Sidebar-agent adjudication of LiteratureManager discovery batches — read an lm.adjudicate_request.v1 batch, decide each unresolved citation (Class A pick one real candidate DOI, Class B recover a DOI that a registration agency actually returns), and submit the verdicts back; the server re-checks every verdict against ADR-0002 and blocks anything unproven. Never invents a DOI.
-version: 3.5.0
+version: 3.6.0
 license: internal
 targets: [codebuddy, codex, claude]
 ---
@@ -14,6 +14,44 @@ targets: [codebuddy, codex, claude]
 
 本技能只做三件事：**读批次 → 逐条给结论 → 提交**。不下载 PDF，不改文献库，不改
 任何本地文件。
+
+## Runtime contract (read this first)
+
+Everything below comes from environment variables the desktop app injects into the
+embedded terminal. No absolute path belongs in this file: the same instructions must
+work from a repo checkout, from `dist/`, and from a USB root.
+
+| Variable | Meaning | Fallback when unset |
+| --- | --- | --- |
+| `LITMAN_PORTABLE_ROOT` | the portable root that owns `data/`, `config/`, `staging_discovery/` | current working directory |
+| `LITMAN_CLI` | the CLI executable to drive | `<portable_root>/litman-cli.exe` |
+| `LITMAN_DISCOVERY_DIR` | where `adjudicate_request.json` / `adjudicate_result.json` live | `<portable_root>/staging_discovery` |
+
+**Use these three variables and nothing else.** MCP always comes first: when the
+`litman` server is connected, ``litman_get_adjudication_batch`` and
+``litman_submit_adjudication`` take structured arguments and need no shell at all.
+The CLI form below is the *fallback*, and it must always be written like this
+(PowerShell, because that is the shell the side panel gives you):
+
+```powershell
+& $env:LITMAN_CLI adjudicate-show --portable-root $env:LITMAN_PORTABLE_ROOT --batch-id <batch_id> --json
+& $env:LITMAN_CLI adjudicate-submit --portable-root $env:LITMAN_PORTABLE_ROOT --file <path> --batch-id <batch_id> --json
+```
+
+Two rules that exist because both failures actually happened:
+
+1. **Never search other drives for `litman-cli.exe`.** ``Get-ChildItem -Recurse`` over
+   `D:`/`E:`/`F:` finds an old copy from a previous install, and that copy points at a
+   *different* portable root — so it reports "no batch" while the real batch sits in
+   `$env:LITMAN_DISCOVERY_DIR`. If `$env:LITMAN_CLI` is empty, fall back to
+   `<portable_root>/litman-cli.exe`; nothing else.
+2. **Never omit `--portable-root`.** Without it the CLI guesses its own default root
+   (usually the directory it happens to live in), which is the same wrong-root failure
+   with a different symptom.
+
+The batch file itself is `<LITMAN_DISCOVERY_DIR>/adjudicate_request.json`; the prompt
+you were handed carries the exact `request_path`, so read that path rather than
+reconstructing it.
 
 ---
 
@@ -38,17 +76,18 @@ litman_get_adjudication_batch(batch_id="<提示词里的 batch_id>", limit=25, o
 
 **没有 MCP 时走 CLI**（便携 EXE 与源码运行都适用）：
 
-```
-litman-cli adjudicate-show --portable-root <便携根> --batch-id <batch_id> --limit 25 --json
+```powershell
+& $env:LITMAN_CLI adjudicate-show --portable-root $env:LITMAN_PORTABLE_ROOT --batch-id <batch_id> --limit 25 --json
 ```
 
-`--portable-root` 省略时按程序自己的规则取默认根，不要自己编路径。翻页用
-`--offset`，一次最多 50 条。
+`--portable-root` 一律显式传 `$env:LITMAN_PORTABLE_ROOT`，不要自己编路径、也不要
+省略它让 CLI 去猜默认根。翻页用 `--offset`，一次最多 50 条。
 
-**这两条都不可用时**：直接读 `<便携根>/staging_discovery/adjudicate_request.json`，
-它的 schema 就是 `lm.adjudicate_request.v1`，结构和下面的返回值一模一样。但**提交
-时仍然必须走 MCP 或 CLI**——手工写 `adjudicate_result.json` 会被服务端发现
-`validated != true` 并整份重新校验，白写。
+**这两条都不可用时**：直接读 `<LITMAN_DISCOVERY_DIR>/adjudicate_request.json`
+（提示词里带着它的 `request_path`），它的 schema 就是
+`lm.adjudicate_request.v1`，结构和下面的返回值一模一样。但**提交时仍然必须走 MCP
+或 CLI**——手工写 `adjudicate_result.json` 会被服务端发现 `validated != true` 并
+整份重新校验，白写。
 
 每条的字段：
 
@@ -122,8 +161,8 @@ litman_submit_adjudication(batch_id="<batch_id>", decisions=[
 
 **CLI：** 把同样的 `{"decisions": [...]}` 写成文件再提交：
 
-```
-litman-cli adjudicate-submit --portable-root <便携根> --file decisions.json --batch-id <batch_id> --json
+```powershell
+& $env:LITMAN_CLI adjudicate-submit --portable-root $env:LITMAN_PORTABLE_ROOT --file decisions.json --batch-id <batch_id> --json
 ```
 
 `--offline` 会关掉注册机构联网核验，此时所有 Class B 条目必然 `blocked`；只在明确
@@ -166,6 +205,11 @@ Agent 已裁决：确认 X · 恢复 Y · 拒绝 Z · 拦截 W   [应用到列�
 - 不把 `candidates` 里没有的 DOI 写进 `decide` 条目。
 - 不在 `reason` 里粘贴整段摘要或原文；一句话说清依据即可（≤ 300 字）。
 - 不因为"批次太大"就跳过条目、也不虚构 `row_id` 来凑数（会被记进 `ignored`）。
+- **不到别的盘符或备份目录里搜 `litman-cli.exe`**。`$env:LITMAN_CLI` 空着就用
+  `<LITMAN_PORTABLE_ROOT>/litman-cli.exe`；搜出来的旧副本连着另一个便携根，会让
+  "没有批次"这种假故障看起来像真的。
+- **不省略 `--portable-root`**，也不把它写成猜出来的路径：一律
+  `$env:LITMAN_PORTABLE_ROOT`。
 
 ---
 
@@ -197,7 +241,7 @@ Agent 已裁决：确认 X · 恢复 Y · 拒绝 Z · 拦截 W   [应用到列�
 
 零 MCP 环境的等价写法：
 
-```
-litman-cli adjudicate-show --batch-id adj-20261208T151516Z-7dcfe7 --json
-litman-cli adjudicate-submit --file decisions.json --batch-id adj-20261208T151516Z-7dcfe7 --json
+```powershell
+& $env:LITMAN_CLI adjudicate-show --portable-root $env:LITMAN_PORTABLE_ROOT --batch-id adj-20261208T151516Z-7dcfe7 --json
+& $env:LITMAN_CLI adjudicate-submit --portable-root $env:LITMAN_PORTABLE_ROOT --file decisions.json --batch-id adj-20261208T151516Z-7dcfe7 --json
 ```

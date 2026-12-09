@@ -9,6 +9,7 @@ import type {
   ImportCandidatesPayload,
   LibraryRemovePayload,
   McpConfigPayload,
+  Stage3DismissPayload,
   TaskControlPayload,
   ZoteroCollectionsPayload,
   ZoteroExportPayload,
@@ -256,6 +257,21 @@ export const api = {
       "/api/discover/adjudicate/submit",
       body,
     ),
+  /* -------------------------------------------------------- V3.6-W25 ---- */
+  /**
+   * 把 Stage-3 未完成条目标记为“放弃”（`SKIPPED`）。
+   *
+   * 只写 `job_items.state`：不碰 `works`、不碰硬盘上的 PDF。三种形状共用这一条
+   * 路由——逐行/勾选传 `job_item_ids`，按标识符传 `dois`，整批清空传
+   * `dismiss_all`。三者都空时服务端回 400 `E_BAD_INPUT`，所以这里绝不允许发出
+   * 一个“什么都不选”的空请求。
+   */
+  dismissUnresolved: (body: {
+    job_id?: number | string | null;
+    job_item_ids?: number[];
+    dois?: string[];
+    dismiss_all?: boolean;
+  }) => request<Stage3DismissPayload>("POST", "/api/stage3/unresolved/dismiss", body),
 };
 
 export function wsUrl(path: string): string {

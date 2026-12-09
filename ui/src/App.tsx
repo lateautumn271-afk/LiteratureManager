@@ -88,6 +88,16 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [fatal, setFatal] = useState("");
+  /**
+   * V3.6-W25：「文献库 → 发现与导入」的一次性交接。
+   *
+   * `id` 是防重放令牌：发现页消费后立刻回调清空，所以重新切到发现页绝不会用旧
+   * 路径覆盖用户当前已暂存的文件。两个页面都常驻挂载，交接必须走 App 这一层。
+   */
+  const [discoverHandoff, setDiscoverHandoff] = useState<{
+    id: number;
+    paths: string[];
+  } | null>(null);
   // 帮助页的定位锚点：任何页面的 `?` 都通过它跳到具体教程小节。
   const [helpAnchor, setHelpAnchor] = useState("");
   const terminalRef = useRef<TerminalHandle>(null);
@@ -268,6 +278,20 @@ export default function App() {
     void loadOverview();
   }, [loadOverview]);
 
+  /**
+   * 文献库把选中的 PDF 交出来：切到发现页，并把载荷挂上。
+   *
+   * 顺序是有意的——先设载荷再切页，发现页挂载/更新时一定能看到它；如果反过来，
+   * 页面已经渲染完而 effect 只跑一次，就会漏掉这一批。
+   */
+  const sendToDiscover = useCallback((paths: string[]) => {
+    const clean = Array.from(new Set(paths.map((item) => String(item || "").trim())))
+      .filter(Boolean);
+    if (!clean.length) return;
+    setDiscoverHandoff({ id: Date.now(), paths: clean });
+    setNav("discover");
+  }, []);
+
   const openSettings = useCallback((next: SettingsSection) => {
     setSection(next);
     setSettingsOpen(true);
@@ -309,6 +333,8 @@ export default function App() {
           onOpenHelp={openHelp}
           onOpenSettings={openSettings}
           onSendToTerminal={sendPromptToTerminal}
+          handoff={discoverHandoff}
+          onHandoffConsumed={() => setDiscoverHandoff(null)}
           onQueue={(records) => {
             setQueue(records);
             setNav("download");
@@ -338,6 +364,7 @@ export default function App() {
           onChanged={refreshOverview}
           onNotice={setStatus}
           onOpenHelp={openHelp}
+          onSendToDiscover={sendToDiscover}
         />
       </div>
       <div className="pane" hidden={nav !== "review"}>

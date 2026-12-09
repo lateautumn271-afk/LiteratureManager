@@ -491,18 +491,18 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("animation: none;", text)
 
     def test_version_is_the_same_in_all_three_places(self):
-        self.assertEqual(litman.__version__, "3.5.0")
+        self.assertEqual(litman.__version__, "3.6.0")
         project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(project["project"]["version"], "3.5.0")
+        self.assertEqual(project["project"]["version"], litman.__version__)
         package = json.loads(UI_PKG.read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], "3.5.0")
+        self.assertEqual(package["version"], litman.__version__)
         self.assertNotIn('__version__ = "3.4.0"', (SRC / "litman" / "__init__.py")
                          .read_text(encoding="utf-8"))
 
     def test_the_release_note_in_the_packaging_test_follows_the_bump(self):
         text = (REPO / "tests" / "test_v30_m4_packaging_release.py").read_text(
             encoding="utf-8")
-        self.assertIn('"3.5.0"', text, "打包验收必须断言当前版本，不是历史版本")
+        self.assertIn('"3.6.0"', text, "打包验收必须断言当前版本，不是历史版本")
 
 
 class NoPrivatePathLeakTests(unittest.TestCase):

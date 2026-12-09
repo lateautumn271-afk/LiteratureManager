@@ -371,6 +371,9 @@ export interface LibraryEntry {
 export interface LibraryWorkFile {
   file_id: number;
   rel_path: string;
+  /** V3.6-W25: absolute path on disk. Batch actions copy/hand off this, so a
+   *  selection made on page 1 still has a usable path on page 7. */
+  abs_path?: string;
   exists: boolean;
   size_bytes: number;
   sha256: string | null;
@@ -397,6 +400,10 @@ export interface LibraryWork {
   language?: string;
   /** Stable identity for a DOI-less work (`fp:<16 hex>`). */
   fingerprint?: string;
+  /** V3.6-W25: absolute path of the PDF a batch action should use (primary file
+   *  that still exists, else the first present one). ``null`` when the work has
+   *  no files at all. */
+  primary_abs_path?: string | null;
   files: LibraryWorkFile[];
 }
 
@@ -746,6 +753,9 @@ export interface BrowseDir {
 export interface BrowseFile {
   name: string;
   rel_path: string;
+  /** V3.6-W25: absolute path, composed server-side (one authority, no separator
+   *  guessing on the client). */
+  abs_path?: string;
   size_bytes: number;
   indexed: boolean;
   work_id: number | null;
@@ -804,6 +814,8 @@ export interface PipelineSnapshot {
 export interface Stage3Item {
   job_item_id?: number;
   doi?: string | null;
+  /** Namespaced identity (`fp:…`, `cstr:…`) — the only key a Chinese work has. */
+  work_key?: string | null;
   publisher_hint?: string;
   state?: string;
   stage?: string;
@@ -836,6 +848,10 @@ export interface Stage3Payload {
   library_id: string | null;
   unresolved_count: number;
   total_items: number;
+  /** V3.6-W25: rows the user explicitly gave up on (`state = 'SKIPPED'`). They
+   *  are excluded from ``items`` but still counted, so the panel can say "3 条已
+   *  放弃" instead of silently shrinking the total. */
+  skipped_rows?: number;
   items: Stage3Item[];
   publisher_groups?: PublisherGroup[];
   attention?: Stage3Attention;
@@ -851,6 +867,20 @@ export interface Stage3Payload {
   chrome_browser?: string;
   chrome_browser_family?: string;
   chrome_profile_dir?: string;
+}
+
+/** `POST /api/stage3/unresolved/dismiss`：把未完成条目标记为 SKIPPED。 */
+export interface Stage3DismissPayload {
+  ok: boolean;
+  job_id: number | null;
+  /** 本次真正改写的行数（`SUCCESS` / 已 `SKIPPED` 的不计）。 */
+  dismissed: number;
+  dismissed_ids?: number[];
+  unresolved_count: number;
+  skipped_rows: number;
+  total_items?: number;
+  items?: Stage3Item[];
+  publisher_groups?: PublisherGroup[];
 }
 
 export interface Stage3ExportPayload {

@@ -164,3 +164,81 @@
 :root[data-theme="dark"] .btn.danger:hover {
   background: color-mix(in srgb, #ff8a80 14%, var(--lm-bg-card));
 }
+
+/* ---------------------------------------------- V3.6-W25 多选与批量操作 -- */
+
+/* 复选框列：宽度固定，表头与表体共用同一个类，所以永远不会错位。它刻意比
+   ``.c-op`` 窄——一个 32px 的勾选列不该抢走标题的宽度。 */
+.table .c-check {
+  width: 30px;
+  min-width: 30px;
+  padding-right: 0;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.row-check {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--lm-accent);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.row-check:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 「已选 N 项 + 动作」的整条横栏。它出现在列表上方，颜色比卡片略深一档：
+   用户需要一眼看出"这条栏在描述我的选择"，而不是另一排普通按钮。 */
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0 2px;
+  padding: 7px 10px;
+  border-radius: var(--lm-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 34%, var(--lm-border));
+  background: color-mix(in srgb, var(--lm-accent) 8%, var(--lm-bg-card));
+  animation: batch-bar-in 120ms ease-out;
+}
+
+.batch-bar .batch-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lm-fg);
+}
+
+/* `.spacer` 只在 .toolbar / .page-head 下有 flex:1；这里补一条，否则「清空已选」
+   会紧贴动作组，看不出它是右侧的收尾动作。 */
+.batch-bar .spacer {
+  flex: 1;
+}
+
+.batch-bar .batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@keyframes batch-bar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 减少动效偏好下不做位移：条纹式的"滑入"对前庭敏感用户不友好。 */
+@media (prefers-reduced-motion: reduce) {
+  .batch-bar {
+    animation: none;
+  }
+}

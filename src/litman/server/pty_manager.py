@@ -425,6 +425,22 @@ class TerminalManager:
 
     # -- lifecycle ---------------------------------------------------------
 
+    def _workspace_sync_target(self, cwd: Path | None) -> Path | None:
+        """``cwd`` when it is a *different* directory from the portable root.
+
+        Returning ``None`` for the same directory is what keeps the status shape
+        backwards compatible: an agent that already runs in ``portable_root`` has
+        exactly one config to sync, and ``workspace_sync`` never appears.
+        """
+        if cwd is None:
+            return None
+        try:
+            here = Path(self.portable_root).resolve()
+            there = Path(cwd).resolve()
+        except OSError:
+            return None
+        return None if there == here else there
+
     def create_session(self, preset: str = DEFAULT_PRESET, cols: int = 120,
                        rows: int = 30) -> dict:
         preset = str(preset or DEFAULT_PRESET).strip().casefold()
@@ -449,8 +465,21 @@ class TerminalManager:
             # V3.4 Wave 21: the same zero-config promise for the MCP server. A
             # corrupt .mcp.json is never overwritten; the status is kept so the
             # settings page can say exactly what happened.
+            #
+            # V3.6 Wave 25: a client discovers ``.mcp.json`` by looking at its own
+            # working directory, so writing only into ``portable_root`` left every
+            # agent started in a separate ``campus_lit_dir`` without the ``litman``
+            # server — the prompt told it to use MCP tools that were never there.
+            # Both directories are synced; the *entry* still points at
+            # ``portable_root``, so "where the file is" and "what it serves" stay
+            # two independent facts.
             try:
                 self.mcp_sync_status = sync_mcp_config(self.portable_root)
+                workspace = self._workspace_sync_target(cwd)
+                if workspace is not None:
+                    self.mcp_sync_status["workspace_sync"] = dict(
+                        sync_mcp_config(self.portable_root, target_dir=workspace),
+                        directory=str(workspace))
             except Exception as exc:  # noqa: BLE001 - a config write must not block a tab
                 self.mcp_sync_status = {"ok": False, "written": False,
                                         "error": "E_MCP_CONFIG_SYNC",

@@ -1056,7 +1056,8 @@ def _collect(root: Path, selector, library_id: str | None) -> dict:
         job_id = _resolve_job(database, selector, library_id)
         if job_id is None:
             return {"job_id": None, "library_id": library_id, "total_items": 0,
-                    "unresolved_count": 0, "success_rows": 0, "items": []}
+                    "unresolved_count": 0, "success_rows": 0, "skipped_rows": 0,
+                    "items": []}
         return collect_unresolved(database, int(job_id))
 
 
@@ -1369,10 +1370,81 @@ class Stage3Bridge:
                       "library_id": collected["library_id"],
                       "unresolved_count": collected["unresolved_count"],
                       "total_items": collected["total_items"],
+                      # V3.6-W25: the count of rows the user dismissed. Kept
+                      # separate from ``success_rows`` so the panel can say
+                      # "3 条已放弃" instead of quietly shrinking the total.
+                      "skipped_rows": collected.get("skipped_rows", 0),
                       "publisher_groups": collected.get("publisher_groups", []),
                       "items": collected["items"],
                       "attention": self.attention_snapshot(),
                       **_status_safe(self)})
+
+    async def dismiss_unresolved(self, request: web.Request) -> web.Response:
+        """``POST /api/stage3/unresolved/dismiss`` — "这些我不要了"。
+
+        V3.6 Wave 25。Stage-3 的待补齐清单里总会剩下一些**永远拿不到**的条目：撤
+        稿、只有纸本、机构订阅彻底不覆盖。在此之前用户只有一个选择——让它们永远躺
+        在 `N 未完成` 里，把真正的缺口淹掉。
+
+        这条路由把"放弃"写成 ``job_items.state = 'SKIPPED'``：只改作业条目，不动
+        ``works`` / ``work_files``，不动硬盘。三个请求形状共用一条路径：
+
+        * ``job_item_ids``：表格里逐行/勾选移除；
+        * ``dois``：按 DOI 或命名空间键（``fp:…`` / ``cstr:…``）移除，大小写不敏感；
+        * ``dismiss_all``：清空本作业所有未完成条目。
+
+        三者都空 → 400 ``E_BAD_INPUT``。一个空请求绝不能被解释成"全部放弃"。
+        """
+        try:
+            payload = await _read_json(request)
+        except BridgeInputError as exc:
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+        selector = payload.get("job_id")
+        library_id = str(payload.get("library_id") or "").strip() or None
+        raw_ids = payload.get("job_item_ids")
+        raw_dois = payload.get("dois")
+        dismiss_all = _truthy(payload.get("dismiss_all"))
+        job_item_ids = [value for value in raw_ids] if isinstance(raw_ids, list) else []
+        dois = [str(value) for value in raw_dois if str(value or "").strip()] \
+            if isinstance(raw_dois, list) else []
+        if not job_item_ids and not dois and not dismiss_all:
+            return _json({"ok": False, "error": "E_BAD_INPUT",
+                          "detail": "job_item_ids / dois / dismiss_all 至少给一个"}, 400)
+
+        def _run() -> dict:
+            from litman.reporting import collect_unresolved
+
+            with db_access.short_db(self.root) as database:
+                job_id = _resolve_job(database, selector, library_id)
+                if job_id is None:
+                    raise BridgeInputError("E_JOB_MISSING", "还没有任何作业")
+                dismissed = database.dismiss_job_items(
+                    int(job_id), job_item_ids=job_item_ids, dois=dois,
+                    dismiss_all=dismiss_all)
+                # Re-read through the same collector the panel uses: the numbers in
+                # the response are the numbers the next render will show, so the
+                # badge can never disagree with the table.
+                collected = collect_unresolved(database, int(job_id))
+                return {"dismissed": dismissed["dismissed"],
+                        "dismissed_ids": dismissed.get("job_item_ids", []),
+                        "job_id": int(job_id),
+                        "unresolved_count": collected["unresolved_count"],
+                        "skipped_rows": collected.get("skipped_rows", 0),
+                        "total_items": collected["total_items"],
+                        "items": collected["items"],
+                        "publisher_groups": collected.get("publisher_groups", [])}
+
+        try:
+            result = await asyncio.to_thread(_run)
+        except BridgeInputError as exc:
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+        except db_access.DatabaseError as exc:
+            status = 409 if exc.code == "E_DB_LOCKED" else 503
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, status)
+        except KeyError:
+            return _json({"ok": False, "error": "E_JOB_MISSING"}, 400)
+        return _json({"ok": True, **result})
 
     async def export(self, request: web.Request) -> web.Response:
         try:
@@ -1724,6 +1796,7 @@ def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     app[STAGE3] = bridge
     router = app.router
     router.add_get("/api/stage3/unresolved", bridge.unresolved)
+    router.add_post("/api/stage3/unresolved/dismiss", bridge.dismiss_unresolved)
     router.add_post("/api/stage3/export", bridge.export)
     router.add_post("/api/stage3/resume", bridge.resume)
     router.add_post("/api/stage3/launch-chrome", bridge.launch_chrome)

@@ -94,6 +94,7 @@ from .library_browse_api import (
     _open_file,
     _open_file_payload,
     _page_of,
+    _primary_abs_path,
     _probe_payload,
     _resolve_relative_dir,
     _rows_to_entries,

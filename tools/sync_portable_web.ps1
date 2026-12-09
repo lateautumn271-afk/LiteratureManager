@@ -16,7 +16,7 @@
   这样手滑打错路径也不会把别处的文件夹当成镜像目标。
 
 .PARAMETER Target
-  便携目录，例如 F:\PapersBack\LiteratureManager。必填。
+  便携目录，例如 X:\Portable\LiteratureManager。必填。
 
 .PARAMETER Source
   前端构建产物目录，默认为仓库内的 ui\dist。
@@ -28,10 +28,10 @@
   预演：只列出将要复制/删除的内容，不改动磁盘任何字节。
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\sync_portable_web.ps1 -Target F:\PapersBack\LiteratureManager -DryRun
+  powershell -ExecutionPolicy Bypass -File tools\sync_portable_web.ps1 -Target X:\Portable\LiteratureManager -DryRun
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\sync_portable_web.ps1 -Target F:\PapersBack\LiteratureManager -SkipBuild
+  powershell -ExecutionPolicy Bypass -File tools\sync_portable_web.ps1 -Target X:\Portable\LiteratureManager -SkipBuild
 #>
 [CmdletBinding()]
 param(
@@ -84,7 +84,7 @@ function Get-DirSnapshot {
 
 # ---------------------------------------------------------------- 参数校验
 if ([string]::IsNullOrWhiteSpace($Target)) {
-    Stop-WithError $ExitBadArgs '必须提供 -Target 便携目录路径（例如 F:\PapersBack\LiteratureManager）。'
+    Stop-WithError $ExitBadArgs '必须提供 -Target 便携目录路径（例如 X:\Portable\LiteratureManager）。'
 }
 
 if ([string]::IsNullOrWhiteSpace($Source)) {

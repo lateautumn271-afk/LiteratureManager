@@ -152,7 +152,16 @@ def _work_rows(database, library_id: str, root: Path) -> list:
 
 
 def _rows_to_entries(rows, root: Path) -> list:
-    """Group ``work_files ⋈ works ⋈ files`` rows, preserving their row order."""
+    """Group ``work_files ⋈ works ⋈ files`` rows, preserving their row order.
+
+    V3.6 Wave 25 adds ``abs_path`` to every file and ``primary_abs_path`` to the
+    work itself. The reason is a plain one: the batch actions on the library page
+    (copy paths, send to discovery, Zotero scope) need the *absolute* PDF path of
+    works that may be on other pages, and the alternative was an N+1 loop of
+    ``/open-file``-style lookups for every selection change. The server already
+    has ``root`` in hand while it stats each file, so composing the path here
+    costs nothing and removes a whole class of "selected but path unknown" bugs.
+    """
     grouped: dict = {}
     order: list = []
     for row in rows:
@@ -175,6 +184,7 @@ def _rows_to_entries(rows, root: Path) -> list:
                 "abstract": _cell(row, "abstract", "") or "",
                 "language": _cell(row, "language", "") or "",
                 "fingerprint": _cell(row, "fingerprint", "") or "",
+                "primary_abs_path": None,
                 "files": [],
             }
             grouped[row["work_id"]] = entry
@@ -189,13 +199,35 @@ def _rows_to_entries(rows, root: Path) -> list:
         entry["files"].append({
             "file_id": row["file_id"],
             "rel_path": row["rel_path"],
+            "abs_path": str(target),
             "exists": present,
             "size_bytes": size,
             "sha256": row["sha256"],
             "is_primary": bool(row["is_primary"]),
             "validation_status": row["tech_state"],
         })
+    for entry in grouped.values():
+        entry["primary_abs_path"] = _primary_abs_path(entry["files"])
     return [grouped[work_id] for work_id in order]
+
+
+def _primary_abs_path(files: list) -> str | None:
+    """The PDF a batch action should copy/open: primary, present, then anything.
+
+    Order matters. A work can legitimately have a primary file that was deleted
+    from disk plus a present duplicate; sending the *missing* path to Stage-0
+    would fail for a reason the user cannot see. So "exists" outranks "primary",
+    and "primary" only breaks ties among files that are equally usable.
+    """
+    if not files:
+        return None
+    candidates = [item for item in files if str(item.get("abs_path") or "").strip()]
+    if not candidates:
+        return None
+    present = [item for item in candidates if item.get("exists")]
+    pool = present or candidates
+    primary = next((item for item in pool if item.get("is_primary")), pool[0])
+    return str(primary["abs_path"])
 
 
 def _like_pattern(needle: str) -> str:
@@ -703,6 +735,11 @@ def _browse_payload(root_key: Path, library_id: str, raw_path,
                         files.append({
                             "name": entry.name,
                             "rel_path": child_rel,
+                            # V3.6 Wave 25: the batch bar in 「目录浏览」 copies and
+                            # hands off absolute paths; the client already gets
+                            # ``root_path``, but composing the join in two places is
+                            # how separator bugs get born. One authority: here.
+                            "abs_path": os.path.join(str(library_root), *child_rel.split("/")),
                             "size_bytes": size,
                             "indexed": False,
                             "work_id": None,

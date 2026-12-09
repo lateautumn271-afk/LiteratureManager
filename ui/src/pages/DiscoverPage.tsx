@@ -56,6 +56,15 @@ interface Props {
    * 结论再由服务端复核。终端起不来时调用方会抛错，页面据此给出「手动粘贴」的提示。
    */
   onSendToTerminal: (prompt: string) => Promise<void>;
+  /**
+   * V3.6-W25：文献库交过来的一批本地 PDF 路径。
+   *
+   * `id` 是防重放令牌——同一个载荷只会被消费一次，消费完立刻回调清空。这样
+   * 用户再次切回发现页时，看到的是自己上一次的暂存状态，而不是一份被"重放"的旧
+   * 选择。
+   */
+  handoff?: { id: number; paths: string[] } | null;
+  onHandoffConsumed?: () => void;
 }
 
 type Status = "confirmed" | "review" | "not_found";
@@ -188,6 +197,8 @@ export default function DiscoverPage({
   onOpenSettings,
   onOpenQueue,
   onSendToTerminal,
+  handoff = null,
+  onHandoffConsumed,
 }: Props) {
   const t = useT();
   const [text, setText] = useState("");
@@ -398,6 +409,20 @@ export default function DiscoverPage({
     setRecursive(false);
     setCapNotice("");
   }, []);
+
+  /* V3.6-W25：文献库交过来的一批 PDF。
+   *
+   * 只做两件事：把它们放进暂存区（复用 `stagePaths`，所以去重、50 条上限、超限
+   * 提示全都与手工粘贴一致），然后**立刻清掉交接令牌**。清令牌是重点——不清的话
+   * 用户下次切回发现页会看到暂存区被"重放"成旧选择，而他本人什么都没做。
+   */
+  useEffect(() => {
+    if (!handoff || !handoff.paths.length) return;
+    stagePaths(handoff.paths);
+    setRunTone("ok");
+    setRunNotice(t("已接收文献库的 {n} 个 PDF，点「解析」开始", { n: handoff.paths.length }));
+    onHandoffConsumed?.();
+  }, [handoff, stagePaths, onHandoffConsumed, t]);
 
   const removeFile = (index: number) => {
     setFiles((current) => current.filter((_item, position) => position !== index));

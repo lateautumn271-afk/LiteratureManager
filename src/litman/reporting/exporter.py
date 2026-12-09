@@ -266,6 +266,12 @@ def collect_unresolved(db, job_id: int) -> dict:
     的、以及状态写着 SUCCESS 但文件已经不在的条目，全部留在清单里——它们才是
     用户真正还需要去浏览器里捞的那些。
 
+    V3.6 Wave 25：``SKIPPED`` 是**用户主动放弃**的条目（Stage-3 待补齐列表里的
+    「移除」/「清空未完成」）。它与 ``SUCCESS`` 一样被排除，但要单独计数——
+    "10 条里 7 条拿到、3 条我决定不要了"和"10 条里 7 条拿到"是两种不同的收尾，
+    报告必须能说出是哪种。数据库里的行、``error_code``、``stage`` 都原样保留，
+    所以这仍然是可逆的：用户随时可以在数据库层把它们改回未完成。
+
     导出（写 JSON）与 GUI 的 Stage-3 面板共用这一份判定，避免两处各写一遍而慢慢
     走偏。
     """
@@ -275,7 +281,11 @@ def collect_unresolved(db, job_id: int) -> dict:
 
     items = []
     success_rows = 0
+    skipped_rows = 0
     for row in rows:
+        if row.get("state") == "SKIPPED":
+            skipped_rows += 1
+            continue
         key = str(row.get("doi") or "").strip()
         doi = key if key and not _is_work_key(key) else None
         if row.get("state") == "SUCCESS" and _archived_path(db, library_id, key) is not None:
@@ -322,6 +332,7 @@ def collect_unresolved(db, job_id: int) -> dict:
         "total_items": len(rows),
         "unresolved_count": len(items),
         "success_rows": success_rows,
+        "skipped_rows": skipped_rows,
         "items": items,
         "publisher_groups": groups,
     }
@@ -337,6 +348,7 @@ def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
         "library_id": collected["library_id"],
         "total_items": collected["total_items"],
         "unresolved_count": collected["unresolved_count"],
+        "skipped_rows": collected.get("skipped_rows", 0),
         "publisher_groups": collected.get("publisher_groups", []),
         "items": collected["items"],
     }
@@ -347,6 +359,7 @@ def export_unresolved_manifest(db, job_id: int, output_path) -> dict:
             "path": str(path), "total_items": collected["total_items"],
             "unresolved_count": collected["unresolved_count"],
             "success_rows": collected["success_rows"],
+            "skipped_rows": collected.get("skipped_rows", 0),
             "publisher_groups": collected.get("publisher_groups", [])}
 
 

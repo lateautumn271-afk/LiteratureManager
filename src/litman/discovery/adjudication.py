@@ -465,33 +465,53 @@ def verify_registry_doi(doi: str, *, proxy_url: str | None = None,
 # --------------------------------------------------------------------------- #
 
 
-def _prompt_for(batch_id: str, source_name: str, items: list) -> str:
-    """给侧栏 Agent 的提示词：短、可执行、明确指向技能与工具。"""
+def _prompt_for(batch_id: str, source_name: str, items: list,
+                request_path: Path | None = None) -> str:
+    """给侧栏 Agent 的提示词：短、可执行、明确指向技能与工具。
+
+    V3.6 Wave 25：CLI 兜底**必须**带 ``--portable-root $env:LITMAN_PORTABLE_ROOT``。
+    生产上真实发生过的故障是：提示词只写了 ``litman-cli``，Agent 于是在别的盘符里
+    翻出一个旧副本，那个副本连着另一个便携根，读到空的 ``staging_discovery/``，
+    然后报告"没有批次"——批次其实就在 `$env:LITMAN_DISCOVERY_DIR` 里。所以这里
+    用 ``& $env:LITMAN_CLI`` 的完整形式，并显式给出 ``request_path`` 与禁止扫描。
+    """
     decide = sum(1 for item in items if item["mode"] == "decide")
     recover = len(items) - decide
     where = source_name or "未命名输入"
-    return (
-        "用 reference-adjudication 技能裁决这批引文（batch_id: {batch_id}）。\n"
-        "\n"
-        "批次：{total} 条待核实 · Class A 择一 {decide} 条 · Class B 恢复 {recover} 条\n"
-        "来源：{where}\n"
-        "\n"
-        "步骤（ADR-0002 硬门在服务端，绕过会被自动拦截）：\n"
-        "1. litman_get_adjudication_batch(batch_id=\"{batch_id}\") 读取条目；\n"
-        "   没有 MCP 时：litman-cli adjudicate-show --batch-id {batch_id} --json\n"
-        "2. Class A（mode=decide）：只能从该条 candidates 里选一个 DOI，选不出就 doi=null，\n"
-        "   并在 reason 里写清哪些字段匹配、哪些冲突。作者不一致时，只有「题名≥0.98 +\n"
-        "   年份差 0 + 卷号/起始页一致」三项同时成立才允许推翻脚本。\n"
-        "3. Class B（mode=recover）：先按 raw_citation 修好书目字段，再查 Crossref /\n"
-        "   OpenAlex / Europe PMC；只有真实存在的 DOI 才能填，绝不猜测、绝不编造。\n"
-        "4. litman_submit_adjudication(batch_id=\"{batch_id}\", decisions=[{row_id, doi,\n"
-        "   reason, confidence}]) 提交；没有 MCP 时把同样的 JSON 写成文件后\n"
-        "   litman-cli adjudicate-submit --file <path> --batch-id {batch_id} --json\n"
-        "\n"
-        "不要修改本地文件、不要下载 PDF、不要碰文献库。"
-    ).replace("{batch_id}", batch_id).replace("{total}", str(len(items))) \
-     .replace("{decide}", str(decide)).replace("{recover}", str(recover)) \
-     .replace("{where}", where)
+    request_hint = str(request_path) if request_path else None
+    lines = [
+        "用 reference-adjudication 技能裁决这批引文（batch_id: {batch_id}）。",
+        "",
+        "批次：{total} 条待核实 · Class A 择一 {decide} 条 · Class B 恢复 {recover} 条",
+        "来源：{where}",
+    ]
+    if request_hint:
+        lines.append("批次文件：{request}".format(request=request_hint))
+    lines.extend([
+        "目录：$env:LITMAN_DISCOVERY_DIR（裁决请求与结果都在这里）",
+        "",
+        "运行约定：便携根一律用 $env:LITMAN_PORTABLE_ROOT，CLI 一律用 $env:LITMAN_CLI；",
+        "不要到别的盘符或备份目录里搜 litman-cli.exe——搜出来的旧副本连着另一个便携根。",
+        "",
+        "步骤（ADR-0002 硬门在服务端，绕过会被自动拦截）：",
+        "1. litman_get_adjudication_batch(batch_id=\"{batch_id}\") 读取条目；",
+        "   没有 MCP 时：& $env:LITMAN_CLI adjudicate-show "
+        "--portable-root $env:LITMAN_PORTABLE_ROOT --batch-id {batch_id} --json",
+        "2. Class A（mode=decide）：只能从该条 candidates 里选一个 DOI，选不出就 doi=null，",
+        "   并在 reason 里写清哪些字段匹配、哪些冲突。作者不一致时，只有「题名≥0.98 +",
+        "   年份差 0 + 卷号/起始页一致」三项同时成立才允许推翻脚本。",
+        "3. Class B（mode=recover）：先按 raw_citation 修好书目字段，再查 Crossref /",
+        "   OpenAlex / Europe PMC；只有真实存在的 DOI 才能填，绝不猜测、绝不编造。",
+        "4. litman_submit_adjudication(batch_id=\"{batch_id}\", decisions=[{row_id, doi,",
+        "   reason, confidence}]) 提交；没有 MCP 时把同样的 JSON 写成文件后：",
+        "   & $env:LITMAN_CLI adjudicate-submit --portable-root $env:LITMAN_PORTABLE_ROOT "
+        "--file <path> --batch-id {batch_id} --json",
+        "",
+        "不要修改本地文件、不要下载 PDF、不要碰文献库。",
+    ])
+    return "\n".join(lines).replace("{batch_id}", batch_id) \
+        .replace("{total}", str(len(items))).replace("{decide}", str(decide)) \
+        .replace("{recover}", str(recover)).replace("{where}", where)
 
 
 def prepare_adjudication_batch(portable_root, records, *, source_name: str = "",
@@ -566,7 +586,7 @@ def prepare_adjudication_batch(portable_root, records, *, source_name: str = "",
         "total": len(items),
         "decide_count": decide_count,
         "recover_count": len(items) - decide_count,
-        "prompt": _prompt_for(batch_id, _text(source_name), items),
+        "prompt": _prompt_for(batch_id, _text(source_name), items, request_path=path),
     }
 
 

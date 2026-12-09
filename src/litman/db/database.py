@@ -1310,6 +1310,81 @@ class Database:
             " WHERE job_id = ? ORDER BY id", (job_id,)).fetchall()
         return [dict(row) for row in rows]
 
+    def dismiss_job_items(self, job_id: int | None = None, *,
+                          job_item_ids: list | None = None,
+                          dois: list | None = None,
+                          dismiss_all: bool = False) -> dict:
+        """把作业条目标记为 ``SKIPPED``——"这条我不要了"，不是"这条成功了"。
+
+        V3.6 Wave 25。三个刻意的边界：
+
+        * **只写 ``job_items``。** 不碰 ``works``、``work_files``，不碰磁盘上的
+          任何文件。放弃一条下载条目不该让一篇已经入库的文献消失，也不该删掉
+          用户硬盘上的 PDF。
+        * **``SUCCESS`` 与 ``SKIPPED`` 都不可再改。** ``SUCCESS`` 是已经核验归档
+          的事实，改它就等于伪造历史；``SKIPPED`` 幂等，重复调用不会把
+          ``updated_at`` 一次次刷成新的。
+        * **``error_code`` / ``stage`` 原样保留。** 它们是审计线索：为什么当初没
+          拿到（``E_PAYWALL`` / ``E_CAPTCHA``）比"用户后来放弃了"更值得留档。
+          新增的痕迹只有 ``state = 'SKIPPED'`` 与被推后的 ``updated_at``——零 schema
+          迁移，``'SKIPPED'`` 本来就在 CHECK 约束里。
+
+        匹配按 ``doi_key`` 大小写不敏感：调用方可能传 ``10.1038/NATURE14539``，
+        也可能传中文文献的命名空间键（``fp:…`` / ``cstr:…`` / ``cnki:…``），
+        两者都只是 ``job_items.doi_key`` 的一个值，无需分开处理。
+
+        既不传 ``job_item_ids`` / ``dois`` 又没开 ``dismiss_all`` 时，**一条都不
+        改**：一个空请求永远不该被解释成"全部放弃"。
+        """
+        ids = []
+        for value in (job_item_ids or []):
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        keys = []
+        for value in (dois or []):
+            text = str(value or "").strip()
+            if text:
+                keys.append(text.casefold())
+
+        result = {"dismissed": 0, "job_id": job_id, "requested": len(ids) + len(keys),
+                  "dismiss_all": bool(dismiss_all), "job_item_ids": []}
+        if not ids and not keys and not dismiss_all:
+            return result
+
+        # ``LOWER(doi_key)`` on both sides: SQLite's ``LOWER`` only folds ASCII, and
+        # every identifier we match on (DOI suffixes, ASCII namespaced keys) is
+        # ASCII after the prefix, so this is exact for every real case and never
+        # silently matches a different work.
+        clauses, params = [], []
+        if ids:
+            clauses.append("id IN (%s)" % ",".join("?" * len(ids)))
+            params.extend(ids)
+        if keys:
+            clauses.append("LOWER(doi_key) IN (%s)" % ",".join("?" * len(keys)))
+            params.extend(keys)
+        selector = "(%s)" % " OR ".join(clauses) if clauses else "1 = 1"
+        sql = ("UPDATE job_items SET state = 'SKIPPED', updated_at = ?"
+               " WHERE state NOT IN ('SUCCESS', 'SKIPPED') AND " + selector)
+        if job_id is not None:
+            sql += " AND job_id = ?"
+            params.append(int(job_id))
+
+        with self.tx():
+            # Read the ids first: the GUI wants to know *which* rows changed so it
+            # can drop exactly those lines instead of re-fetching everything.
+            picked = [int(row["id"]) for row in self._conn.execute(
+                "SELECT id FROM job_items WHERE state NOT IN ('SUCCESS', 'SKIPPED')"
+                " AND " + selector + ("" if job_id is None else " AND job_id = ?")
+                + " ORDER BY id", params).fetchall()]
+            if not picked:
+                return result
+            cursor = self._conn.execute(sql, [_now()] + params)
+            result["dismissed"] = int(cursor.rowcount or 0)
+            result["job_item_ids"] = picked
+        return result
+
     def get_latest_job_id(self, library_id: str | None = None) -> int | None:
         """最新一个作业的 id（可用 ``library_id`` 限定库）；没有任何作业返回 None。
 

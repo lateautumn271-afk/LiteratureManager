@@ -1108,5 +1108,73 @@ export const EN: Record<string, string> = {
     "Hand-writing the result file gains nothing: a result that did not come through a tool is re-validated against every ADR-0002 gate on the spot before it is trusted.",
   "批次文件": "Batch file",
   "结果文件": "Result file",
+  /* ---------------------------------------------------------- V3.6-W25 ---- */
+  "已放弃": "dismissed",
+  "这些条目已按你的要求放弃：只标记作业条目，未删除任何文献或硬盘文件":
+    "These items were dismissed at your request: only the job item is marked, no work and no file on disk was deleted",
+  "把勾选的条目从待补齐清单移除（不删除文献、不删除文件）":
+    "Remove the checked items from the to-complete list (deletes no work and no file)",
+  "移除已选 ({n})": "Remove selected ({n})",
+  "确认放弃全部 {n} 条未完成？": "Dismiss all {n} unresolved items?",
+  "确认清空": "Yes, clear them",
+  "把本作业所有未完成条目一次性标记为放弃（不删除文献与文件）":
+    "Mark every unresolved item of this job as dismissed in one go (deletes no work and no file)",
+  "清空未完成": "Clear unresolved",
+  "从待补齐列表移除": "Remove from the to-complete list",
+  "从待补齐列表移除这一条（不删除文献与文件）":
+    "Remove this item from the to-complete list (deletes no work and no file)",
+  "全选当前筛选的 {n} 条": "Select all {n} items in the current filter",
+  "选中这一条": "Select this row",
+  "选中 {target}": "Select {target}",
+  "已移除 {n} 条未完成 · 剩余 {m} 条":
+    "Removed {n} unresolved items · {m} left",
+  "没有可移除的条目（已归档或已移除的不受影响）":
+    "Nothing to remove (archived and already-dismissed items are untouched)",
+  "移除失败": "Remove failed",
+  "移除未完成条目失败：{msg}": "Failed to remove unresolved items: {msg}",
+  "多选": "Select",
+  "退出多选": "Exit select",
+  "退出多选并清空已选": "Leave multi-select and clear the selection",
+  "多选：显示勾选框，可批量复制路径 / 送去解析 / 导入 Zotero":
+    "Multi-select: show checkboxes to batch-copy paths, send for parsing or import into Zotero",
+  "全选本页": "Select page",
+  "取消全选本页": "Clear page",
+  "只勾选当前这一页可见的行": "Only select the rows visible on this page",
+  "全选本页（当前 {n} 行）": "Select this page ({n} rows)",
+  "全选本页（当前 {n} 个 PDF）": "Select this page ({n} PDFs)",
+  "批量操作": "Batch actions",
+  "已选 {n} 项": "{n} selected",
+  "清空已选": "Clear selection",
+  "批量复制路径": "Copy paths",
+  "复制所选 PDF 的绝对路径，一行一个":
+    "Copy the absolute path of each selected PDF, one per line",
+  "送去「发现与导入」批量解析": "Send to Discover for batch parsing",
+  "把所选 PDF 交给「发现与导入」批量解析（一次最多 {n} 个）":
+    "Hand the selected PDFs to Discover for batch parsing (at most {n} at a time)",
+  "批量复制 DOI": "Copy DOIs",
+  "复制所选文献的 DOI，去重后一行一个":
+    "Copy the DOIs of the selected works, deduplicated, one per line",
+  "批量导入到 Zotero": "Import to Zotero",
+  "只导出/直推所选的 {n} 篇到 Zotero": "Export/push only the {n} selected works to Zotero",
+  "已复制 {n} 条路径": "Copied {n} paths",
+  "已复制 {n} 条路径，{m} 条没有本地 PDF 已跳过":
+    "Copied {n} paths; {m} had no local PDF and were skipped",
+  "选中的条目都没有本地 PDF 路径，没有可复制的路径":
+    "None of the selected items has a local PDF path, so there is nothing to copy",
+  "选中的文献都没有 DOI（中文文献常用 CSTR / CNKI 标识）":
+    "None of the selected works has a DOI (Chinese works often carry a CSTR / CNKI id instead)",
+  "选中的文献都没有本地 PDF，无法送去解析":
+    "None of the selected works has a local PDF, so nothing can be sent for parsing",
+  "最多一次送入 {n} 个 PDF，已送入前 {n} 个（共 {m} 个）":
+    "At most {n} PDFs per handoff; the first {n} of {m} were sent",
+  "已送去「发现与导入」{n} 个 PDF": "Sent {n} PDFs to Discover",
+  "请先在「已入库」里选择文献": "Select works in Indexed first",
+  "仅已选 {n} 篇": "Selected only ({n})",
+  "改为整库导出/直推": "Switch back to the whole library",
+  "改为整库": "Whole library",
+  "整库": "Whole library",
+  "只推送已选的 {n} 篇": "Push only the {n} selected works",
+  "已接收文献库的 {n} 个 PDF，点「解析」开始":
+    "Received {n} PDFs from the library — click Parse to start",
 };
 

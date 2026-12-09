@@ -6,6 +6,7 @@ import {
   Download,
   FileDown,
   Hammer,
+  ListX,
   Pin,
   Play,
   RefreshCw,
@@ -16,12 +17,13 @@ import {
 } from "lucide-react";
 import { api, wsUrl } from "../api";
 import ActivityBar from "../components/ActivityBar";
+import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import ModuleGrid, { type GridPreset } from "../components/ModuleGrid";
-import { copyText } from "../components/ContextMenu";
 import type {
   BibRecordDict,
   LibraryEntry,
   PipelineSnapshot,
+  Stage3DismissPayload,
   Stage3ExportPayload,
   Stage3ImportPayload,
   Stage3Payload,
@@ -125,6 +127,14 @@ export default function AcquirePage(props: Props) {
   const [error, setError] = useState("");
   const [oneStep, setOneStep] = useState(0);
   const [publisherFilter, setPublisherFilter] = useState("");
+  /* V3.6-W25: 待补齐清单是要能「收尾」的。选中的是 `job_item_id`（稳定行 id），
+     不是数组下标——移除一行之后下标全会错位。 */
+  const [dismissSelected, setDismissSelected] = useState<Set<number>>(new Set());
+  const [dismissBusy, setDismissBusy] = useState(false);
+  /* 「清空未完成」的两步确认状态只活在这个组件里：不用 `window.confirm`，因为
+     它在打包后的 WebView 里会阻塞渲染线程，弹窗背后的页面看起来像死机。 */
+  const [confirmClear, setConfirmClear] = useState(false);
+  const { menu, openMenu, closeMenu } = useContextMenu();
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
 
@@ -436,6 +446,130 @@ export default function AcquirePage(props: Props) {
         : stage3Items,
     [stage3Items, publisherFilter],
   );
+
+  /* ------------------------------------------------ V3.6-W25 放弃未完成 ---- */
+  /* 口径只有一个：勾选/表头全选都作用在**当前筛选**上。表格为性能只渲染前 60
+     行，所以表头复选框的 tooltip 会明确说出"当前筛选共 N 条"，避免"我明明只看到
+     60 行却选了 300 条"这种意外。 */
+  const selectableIds = useMemo(
+    () =>
+      visibleItems
+        .map((item) => item.job_item_id)
+        .filter((id): id is number => typeof id === "number" && Number.isFinite(id)),
+    [visibleItems],
+  );
+  const selectedVisible = useMemo(
+    () => selectableIds.filter((id) => dismissSelected.has(id)),
+    [selectableIds, dismissSelected],
+  );
+  const allVisibleSelected =
+    selectableIds.length > 0 && selectedVisible.length === selectableIds.length;
+
+  // 刷新/归档之后，已经不在这份清单里的 id 必须从选择里消失：留着一个不存在的
+  // id，下一次点「移除已选」会得到一个"选中 3 条、只移除 1 条"的假数字。
+  useEffect(() => {
+    setDismissSelected((current) => {
+      if (!current.size) return current;
+      const live = new Set(selectableIds);
+      const next = new Set(Array.from(current).filter((id) => live.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [selectableIds]);
+
+  const toggleDismissOne = useCallback((id: number) => {
+    setConfirmClear(false);
+    setDismissSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleDismissAll = useCallback(() => {
+    setConfirmClear(false);
+    setDismissSelected((current) => {
+      const next = new Set(current);
+      if (selectableIds.every((id) => current.has(id))) {
+        selectableIds.forEach((id) => next.delete(id));
+      } else {
+        selectableIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  }, [selectableIds]);
+
+  /**
+   * 放弃未完成条目。
+   *
+   * 只写 `job_items.state = 'SKIPPED'`——服务端不碰 `works`、不碰 `work_files`、
+   * 不碰硬盘。列表与 `N 未完成` 徽章直接用响应里的新计数，所以界面上不会出现
+   * "行没了但数字还没变"的中间态。
+   */
+  const dismissRows = useCallback(
+    async (body: { job_item_ids?: number[]; dois?: string[]; dismiss_all?: boolean }) => {
+      if (dismissBusy) return;
+      setDismissBusy(true);
+      setError("");
+      try {
+        const payload: Stage3DismissPayload = await api.dismissUnresolved({
+          job_id: stage3?.job_id ?? "latest",
+          ...body,
+        });
+        setStage3((current) =>
+          current
+            ? {
+                ...current,
+                job_id: payload.job_id ?? current.job_id,
+                items: payload.items ?? current.items,
+                unresolved_count: payload.unresolved_count,
+                skipped_rows: payload.skipped_rows,
+                total_items: payload.total_items ?? current.total_items,
+                publisher_groups: payload.publisher_groups ?? current.publisher_groups,
+              }
+            : current,
+        );
+        // 被移除的行不可能还"选中"：不清空的话下一个动作会对着幽灵 id 发请求。
+        const removed = new Set(payload.dismissed_ids ?? body.job_item_ids ?? []);
+        setDismissSelected((current) =>
+          new Set(Array.from(current).filter((id) => !removed.has(id))),
+        );
+        setConfirmClear(false);
+        onNotice(
+          payload.dismissed
+            ? t("已移除 {n} 条未完成 · 剩余 {m} 条", {
+                n: payload.dismissed,
+                m: payload.unresolved_count,
+              })
+            : t("没有可移除的条目（已归档或已移除的不受影响）"),
+        );
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : t("移除失败");
+        setError(message);
+        onNotice(t("移除未完成条目失败：{msg}", { msg: message }));
+      } finally {
+        setDismissBusy(false);
+      }
+    },
+    [dismissBusy, stage3?.job_id, onNotice, t],
+  );
+
+  /** 行内右键菜单：单行移除与「已选批量」共用同一个动作。 */
+  const unresolvedMenu = useCallback(
+    (id: number | undefined): MenuItem[] => {
+      if (typeof id !== "number") return [];
+      return [
+        {
+          id: "dismiss",
+          label: t("从待补齐列表移除"),
+          icon: <ListX size={13} />,
+          onSelect: () => void dismissRows({ job_item_ids: [id] }),
+        },
+      ];
+    },
+    [dismissRows, t],
+  );
+
   const activityLabel =
     busy === "chrome"
       ? t("{step}启动 Chrome :{port} 并等待就绪…", {
@@ -681,6 +815,14 @@ export default function AcquirePage(props: Props) {
         <div className="card-head">
           <span className="card-title">{t("Stage-3 校园网补齐")}</span>
           <span className="badge warn">{stage3?.unresolved_count ?? 0} {t("未完成")}</span>
+          {stage3?.skipped_rows ? (
+            <span
+              className="badge"
+              title={t("这些条目已按你的要求放弃：只标记作业条目，未删除任何文献或硬盘文件")}
+            >
+              {stage3.skipped_rows} {t("已放弃")}
+            </span>
+          ) : null}
           <span className="badge">{stage3?.staging_pdf_count ?? 0} {t("暂存")}</span>
           <span className={`badge ${stage3?.chrome_running ? "ok" : ""}`}>
             <span className={`dot ${stage3?.chrome_running ? "ok" : "warn"}`} />
@@ -757,6 +899,47 @@ export default function AcquirePage(props: Props) {
             >
               <RefreshCw size={13} /> {t("继续补齐")}
             </button>
+          ) : null}
+          {/* V3.6-W25：放弃是"收尾"，不是"删除"——所以按钮用普通样式，
+              唯一的例外是「清空未完成」，它同样只标记作业条目，但影响面是整批，
+              因此要两步确认，且确认态就长在工具条里（不弹 window.confirm）。 */}
+          {selectedVisible.length > 0 ? (
+            <button
+              className="btn"
+              disabled={dismissBusy}
+              title={t("把勾选的条目从待补齐清单移除（不删除文献、不删除文件）")}
+              onClick={() => void dismissRows({ job_item_ids: selectedVisible })}
+            >
+              <ListX size={13} /> {t("移除已选 ({n})", { n: selectedVisible.length })}
+            </button>
+          ) : null}
+          {stage3Items.length ? (
+            confirmClear ? (
+              <>
+                <span className="hint-inline err">
+                  {t("确认放弃全部 {n} 条未完成？", { n: stage3Items.length })}
+                </span>
+                <button
+                  className="btn danger"
+                  disabled={dismissBusy}
+                  onClick={() => void dismissRows({ dismiss_all: true })}
+                >
+                  {dismissBusy ? t("处理中…") : t("确认清空")}
+                </button>
+                <button className="btn subtle" onClick={() => setConfirmClear(false)}>
+                  {t("取消")}
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn subtle"
+                disabled={dismissBusy}
+                title={t("把本作业所有未完成条目一次性标记为放弃（不删除文献与文件）")}
+                onClick={() => setConfirmClear(true)}
+              >
+                <ListX size={13} /> {t("清空未完成")}
+              </button>
+            )
           ) : null}
           <span className="spacer" />
           <label className="toggle" title={t("允许单页 PDF 归档")}>
@@ -864,29 +1047,81 @@ export default function AcquirePage(props: Props) {
             <table className="table">
               <thead>
                 <tr>
+                  <th className="c-check">
+                    <input
+                      type="checkbox"
+                      className="row-check"
+                      checked={allVisibleSelected}
+                      ref={(node) => {
+                        // 半选不是装饰：它区分"我勾了当前筛选全部"与"我只勾了几行"。
+                        if (node) node.indeterminate = selectedVisible.length > 0 && !allVisibleSelected;
+                      }}
+                      title={t("全选当前筛选的 {n} 条", { n: selectableIds.length })}
+                      aria-label={t("全选当前筛选的 {n} 条", { n: selectableIds.length })}
+                      onChange={toggleDismissAll}
+                    />
+                  </th>
                   <th>DOI</th>
                   <th className="c-status">{t("来源")}</th>
                   <th className="c-status">{t("错误")}</th>
                   <th>{t("标题")}</th>
                   <th>{t("建议文件名")}</th>
+                  <th className="c-act" aria-label={t("移除")} />
                 </tr>
               </thead>
               <tbody>
-                {visibleItems.slice(0, 60).map((item, index) => (
-                  <tr key={`${item.job_item_id}-${index}`}>
-                    <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
-                    <td className="c-status">
-                      <span className="badge">{item.publisher_hint ?? "unknown"}</span>
-                    </td>
-                    <td className="c-status mono ellip" title={item.error_code ?? ""}>
-                      {item.error_code ?? "—"}
-                    </td>
-                    <td className="ellip" title={item.title ?? ""}>{item.title || "—"}</td>
-                    <td className="mono ellip" title={item.suggested_filename ?? ""}>
-                      {item.suggested_filename ?? "—"}
-                    </td>
-                  </tr>
-                ))}
+                {visibleItems.slice(0, 60).map((item, index) => {
+                  const rowId = item.job_item_id;
+                  const checked = typeof rowId === "number" && dismissSelected.has(rowId);
+                  return (
+                    <tr
+                      key={`${item.job_item_id}-${index}`}
+                      className={checked ? "is-selected" : undefined}
+                      onContextMenu={(event) =>
+                        openMenu(event, unresolvedMenu(rowId), item.title ?? item.doi ?? undefined)
+                      }
+                    >
+                      <td className="c-check">
+                        <input
+                          type="checkbox"
+                          className="row-check"
+                          checked={checked}
+                          disabled={typeof rowId !== "number"}
+                          title={t("选中这一条")}
+                          aria-label={t("选中 {target}", {
+                            target: item.doi ?? item.title ?? t("该条"),
+                          })}
+                          onChange={() => {
+                            if (typeof rowId === "number") toggleDismissOne(rowId);
+                          }}
+                        />
+                      </td>
+                      <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
+                      <td className="c-status">
+                        <span className="badge">{item.publisher_hint ?? "unknown"}</span>
+                      </td>
+                      <td className="c-status mono ellip" title={item.error_code ?? ""}>
+                        {item.error_code ?? "—"}
+                      </td>
+                      <td className="ellip" title={item.title ?? ""}>{item.title || "—"}</td>
+                      <td className="mono ellip" title={item.suggested_filename ?? ""}>
+                        {item.suggested_filename ?? "—"}
+                      </td>
+                      <td className="c-act">
+                        <button
+                          className="btn tiny subtle"
+                          disabled={typeof rowId !== "number" || dismissBusy}
+                          title={t("从待补齐列表移除这一条（不删除文献与文件）")}
+                          onClick={() => {
+                            if (typeof rowId === "number") void dismissRows({ job_item_ids: [rowId] });
+                          }}
+                        >
+                          {t("移除")}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -900,6 +1135,8 @@ export default function AcquirePage(props: Props) {
           },
         ]}
       />
+      {/* 右键菜单走 portal，放在页面根节点上：卡片被拖成任意尺寸都不会裁掉它。 */}
+      <ContextMenu menu={menu} onClose={closeMenu} />
     </div>
   );
 }

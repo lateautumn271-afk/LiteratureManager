@@ -17,6 +17,14 @@ Three boundaries:
   to the EXEs; a source checkout runs ``python -m litman.cli`` with
   ``PYTHONPATH`` pointing at ``src``. Both shapes are produced here so a user can
   paste the entry into any client by hand.
+
+V3.6 Wave 25 adds one dimension: **where** the file is written. Every supported
+client discovers ``.mcp.json`` by walking up from its *own* working directory, so
+a sidebar agent launched inside ``campus_lit_dir`` never sees the copy in
+``portable_root``. ``target_dir`` writes the same entry — still pointing
+``command`` and ``--portable-root`` at ``portable_root`` — into the directory the
+agent actually starts in. The file's *location* may move; the server it describes
+never does.
 """
 
 from __future__ import annotations
@@ -76,14 +84,34 @@ def build_mcp_server_entry(portable_root: Path | str,
     return _entry(executable, args, env=env)
 
 
-def read_mcp_config(portable_root: Path | str) -> dict:
+def _config_path(directory: Path | str) -> Path:
+    """``<directory>/.mcp.json`` — the only file this module ever writes."""
+    return Path(directory).expanduser() / MCP_CONFIG_FILENAME
+
+
+def _target(portable_root: Path | str, target_dir: Path | str | None) -> Path:
+    """Where the config lives; ``None`` means "next to the portable root".
+
+    Kept in one place so the read, the merge and the atomic write can never
+    disagree about which file they are looking at.
+    """
+    if target_dir is None:
+        return _config_path(portable_root)
+    return _config_path(target_dir)
+
+
+def read_mcp_config(portable_root: Path | str, *,
+                    target_dir: Path | str | None = None) -> dict:
     """Read the existing ``.mcp.json`` without ever rewriting it.
 
     Returns ``{exists, ok, payload, path, error?, detail?}``. ``ok`` is about the
     *file*: a missing file is ``ok`` (there is nothing corrupt about it), a file
     that is not a JSON object is the only hard failure.
+
+    ``target_dir`` only moves *which* file is read. It never changes the entry
+    that would be written: that always describes ``portable_root``.
     """
-    path = Path(portable_root).expanduser() / MCP_CONFIG_FILENAME
+    path = _target(portable_root, target_dir)
     report = {"exists": path.is_file(), "ok": True, "payload": {}, "path": str(path)}
     if not report["exists"]:
         return report
@@ -117,14 +145,18 @@ def _servers_from(payload: dict) -> dict:
 
 
 def merged_payload(portable_root: Path | str,
-                   cli_path: Path | str | None = None) -> dict:
+                   cli_path: Path | str | None = None, *,
+                   target_dir: Path | str | None = None) -> dict:
     """The full config a user could paste, with their other servers kept.
 
     Raises ``ValueError`` only when an existing file is corrupt or its
     ``mcpServers`` is not an object — the same two cases :func:`sync_mcp_config`
     refuses to write through.
+
+    The merge source is ``target_dir`` (the workspace copy) when given; the
+    resulting ``litman`` entry still points at ``portable_root``.
     """
-    current = read_mcp_config(portable_root)
+    current = read_mcp_config(portable_root, target_dir=target_dir)
     if not current["ok"]:
         raise ValueError(current.get("detail") or current.get("error") or "invalid config")
     payload = dict(current["payload"])
@@ -136,8 +168,14 @@ def merged_payload(portable_root: Path | str,
 
 
 def sync_mcp_config(portable_root: Path | str,
-                    cli_path: Path | str | None = None) -> dict:
-    """Merge ``mcpServers.litman`` into ``<root>/.mcp.json``.
+                    cli_path: Path | str | None = None, *,
+                    target_dir: Path | str | None = None) -> dict:
+    """Merge ``mcpServers.litman`` into ``.mcp.json``.
+
+    ``target_dir`` selects the destination directory; it defaults to
+    ``portable_root``, so every existing caller keeps its behaviour. When the
+    sidebar agent runs in a different working directory (``campus_lit_dir``) the
+    caller passes that directory and the agent finds the server it was promised.
 
     * an unchanged entry is reported as ``written: False`` and nothing is touched;
     * a corrupt file is **left exactly as it was**, with a stable code;
@@ -145,9 +183,9 @@ def sync_mcp_config(portable_root: Path | str,
       half-written config behind.
     """
     root = Path(portable_root).expanduser()
-    path = root / MCP_CONFIG_FILENAME
+    path = _target(root, target_dir)
     entry = build_mcp_server_entry(root, cli_path)
-    current = read_mcp_config(root)
+    current = read_mcp_config(root, target_dir=target_dir)
     if current["exists"] and not current["ok"]:
         return {"ok": False, "written": False, "path": str(path), "server": entry,
                 "error": current.get("error") or "E_MCP_CONFIG_CORRUPT",
@@ -172,7 +210,10 @@ def sync_mcp_config(portable_root: Path | str,
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     tmp = path.with_name(path.name + ".tmp")
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        # The *destination* directory, not the portable root: a workspace copy
+        # may live on another drive, and creating the wrong directory there would
+        # be a pointless side effect.
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8", newline="\n")
         os.replace(str(tmp), str(path))
     except OSError as exc:

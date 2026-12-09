@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronRight,
@@ -32,6 +33,7 @@ import type {
   AdoptProbe,
   AdoptStatus,
   ApplyResultPayload,
+  BrowseFile,
   LibraryBrowsePayload,
   LibraryEntry,
   LibraryRemovePayload,
@@ -51,6 +53,33 @@ interface Props {
   onChanged: () => void;
   onNotice: (text: string) => void;
   onOpenHelp: (anchor: string) => void;
+  /**
+   * V3.6-W25：把选中的本地 PDF 交给「发现与导入」批量解析。
+   *
+   * 交接必须经过 App，因为两个页面是兄弟节点且都常驻挂载——文献库不能自己
+   * `import` 发现页，发现页也不该反过来读文献库的状态。App 只转交一个带 id 的
+   * 载荷，消费权归发现页（用完立刻清 token）。
+   */
+  onSendToDiscover: (paths: string[]) => void;
+}
+
+/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出部分在这里就截断并如实告知。 */
+const MAX_BATCH_FILES = 50;
+
+/** 「已入库」多选快照：跨页、跨搜索都要留得住的东西。 */
+interface SelectedWork {
+  work_id: number;
+  doi: string | null;
+  title: string | null;
+  /** 本地 PDF 的绝对路径；这篇文献没有任何文件时为 null。 */
+  abs_path: string | null;
+}
+
+/** 「目录浏览」多选快照：一个 PDF 文件。 */
+interface SelectedPdf {
+  rel_path: string;
+  name: string;
+  abs_path: string;
 }
 
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
@@ -203,7 +232,9 @@ function humanSize(bytes: number): string {
   return `${(bytes / 1073741824).toFixed(2)} GB`;
 }
 
-export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) {
+export default function LibraryPage({
+  onChanged, onNotice, onOpenHelp, onSendToDiscover,
+}: Props) {
   const t = useT();
   const presets = PRESETS.map((preset) => ({
     ...preset,
@@ -274,6 +305,23 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
   const [browsePath, setBrowsePath] = useState("");
   const [browse, setBrowse] = useState<LibraryBrowsePayload | null>(null);
   const [browseBusy, setBrowseBusy] = useState(false);
+  /* -------------------------------------------------- V3.6-W25 多选状态 ----
+   * 三个独立的事实，刻意不合并成一个 "selection" 对象：
+   *  - `pickedWorks` 以 work_id 为键，所以翻页、改搜索词都不会丢；
+   *  - `pickedFiles` 属于「目录浏览」，键是 rel_path（同一目录内唯一）；
+   *  - `multiSelect` 只表示"复选框模式开着"，不代表选了东西。
+   * 重置只发生在换库与「清空已选」——这两件事都是"你现在看的是一批新东西"。
+   */
+  const [pickedWorks, setPickedWorks] = useState<Map<number, SelectedWork>>(
+    () => new Map(),
+  );
+  const [pickedFiles, setPickedFiles] = useState<Map<string, SelectedPdf>>(() => new Map());
+  const [multiSelect, setMultiSelect] = useState(false);
+  /** Shift 连选的锚点：最后被单击/Ctrl 点过的那一行。 */
+  const anchorWorkRef = useRef<number | null>(null);
+  const anchorFileRef = useRef<string | null>(null);
+  /** Zotero 面板的作用域：非空时只导出/直推这些 work_id，空表示整库。 */
+  const [zoteroScope, setZoteroScope] = useState<number[] | null>(null);
   const [probe, setProbe] = useState<AdoptProbe | null>(null);
   const [adoptOpen, setAdoptOpen] = useState(false);
   const [adoptStatus, setAdoptStatus] = useState<AdoptStatus | null>(null);
@@ -569,6 +617,14 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     // 完成横幅描述的是上一个库的动作，换库即失效。
     setApplyResult(null);
     setApplyError("");
+    // V3.6-W25：选择也必须跟着换库清空。保留上一个库的 work_id 会让「批量复制
+    // 路径」复制出用户根本没在看的文献——那是比"选择被清掉"严重得多的错误。
+    setPickedWorks(new Map());
+    setPickedFiles(new Map());
+    setMultiSelect(false);
+    anchorWorkRef.current = null;
+    anchorFileRef.current = null;
+    setZoteroScope(null);
   }, [libId]);
 
   const selected: LibraryWork | null = useMemo(
@@ -764,6 +820,8 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     try {
       const payload = await api.zoteroExport({
         library_id: libId,
+        // 有作用域就只导这些；没有就是整库（旧行为一字未改）。
+        ...(zoteroScope?.length ? { work_ids: zoteroScope } : {}),
         format: zoteroFormat,
         incremental_only: zoteroIncremental,
       });
@@ -781,11 +839,15 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     } finally {
       setZoteroBusy(false);
     }
-  }, [libId, onNotice, t, zoteroFormat, zoteroIncremental]);
+  }, [libId, onNotice, t, zoteroFormat, zoteroIncremental, zoteroScope]);
 
   const pushToZotero = useCallback(async () => {
     if (!libId) return;
-    const ids = (data?.items ?? []).slice(0, 50).map((item) => item.work_id);
+    // 作用域优先：从「批量导入到 Zotero」进来时只推选中的那几篇；否则沿用
+    // "当前筛选结果的前 50 篇"这条既有规则。
+    const ids = zoteroScope?.length
+      ? zoteroScope.slice(0, 50)
+      : (data?.items ?? []).slice(0, 50).map((item) => item.work_id);
     if (!ids.length) return;
     setZoteroBusy(true);
     setZoteroNote("");
@@ -799,7 +861,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     } finally {
       setZoteroBusy(false);
     }
-  }, [data?.items, libId, onNotice, t]);
+  }, [data?.items, libId, onNotice, t, zoteroScope]);
 
   const makePlan = useCallback(
     async (kind: "dedup" | "organize") => {
@@ -980,6 +1042,389 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
     },
     [rootPath],
   );
+
+  /* ------------------------------------------------ V3.6-W25 多选与批量 ---- */
+
+  /**
+   * 一条「已入库」文献的选择快照。
+   *
+   * 优先用服务端给的 `primary_abs_path`（V3.6 起 `/api/library/works` 直接带
+   * 回来），其次才用本地 join 兜底。这样跨页选择永远不需要为每一行再发一次
+   * 请求去问"它的 PDF 在哪"。
+   */
+  const snapshotOf = useCallback(
+    (item: LibraryWork): SelectedWork => {
+      const absolute = String(item.primary_abs_path ?? "").trim();
+      const fallback = item.files.find((file) => file.exists) ?? item.files[0] ?? null;
+      return {
+        work_id: item.work_id,
+        doi: item.doi ?? null,
+        title: item.title ?? null,
+        abs_path: absolute || (fallback ? fullPath(fallback.rel_path) : null),
+      };
+    },
+    [fullPath],
+  );
+
+  const snapshotOfFile = useCallback(
+    (file: BrowseFile): SelectedPdf => ({
+      rel_path: file.rel_path,
+      name: file.name,
+      abs_path: String(file.abs_path ?? "").trim() || fullPath(file.rel_path),
+    }),
+    [fullPath],
+  );
+
+  const clearSelection = useCallback(() => {
+    setPickedWorks(new Map());
+    setPickedFiles(new Map());
+    anchorWorkRef.current = null;
+    anchorFileRef.current = null;
+    setZoteroScope(null);
+  }, []);
+
+  const exitMultiSelect = useCallback(() => {
+    setMultiSelect(false);
+    clearSelection();
+  }, [clearSelection]);
+
+  const pickedWorkList = useMemo(() => Array.from(pickedWorks.values()), [pickedWorks]);
+  const pickedFileList = useMemo(() => Array.from(pickedFiles.values()), [pickedFiles]);
+  const selectedCount = mode === "works" ? pickedWorkList.length : pickedFileList.length;
+  /** 批量操作栏的门槛：显式勾选模式下 1 条即可，普通模式要 2 条以上才算"批量"。 */
+  const batchOpen = selectedCount >= 2 || (multiSelect && selectedCount >= 1);
+
+  const toggleWork = useCallback(
+    (item: LibraryWork) => {
+      setPickedWorks((current) => {
+        const next = new Map(current);
+        if (next.has(item.work_id)) next.delete(item.work_id);
+        else next.set(item.work_id, snapshotOf(item));
+        return next;
+      });
+      anchorWorkRef.current = item.work_id;
+    },
+    [snapshotOf],
+  );
+
+  const toggleFile = useCallback(
+    (file: BrowseFile) => {
+      setPickedFiles((current) => {
+        const next = new Map(current);
+        if (next.has(file.rel_path)) next.delete(file.rel_path);
+        else next.set(file.rel_path, snapshotOfFile(file));
+        return next;
+      });
+      anchorFileRef.current = file.rel_path;
+    },
+    [snapshotOfFile],
+  );
+
+  /**
+   * 行点击：三种修饰键，一套与资源管理器一致的手感。
+   *
+   * * 普通点击（普通模式）：单选 + 清空多选。原有的明细面板行为一字不改。
+   * * 普通点击（复选框模式）：只更新明细，**不动勾选**——否则用户想看一眼某条
+   *   的详情，勾好的十条就没了。
+   * * `Ctrl/Cmd`：切换单条。从 0 条开始时先把"当前单选行"一起带上，这就是原生
+   *   列表的 1→2 条手感。
+   * * `Shift`：从锚点连选到当前行，范围只限本页可见行。
+   */
+  const handleWorkClick = useCallback(
+    (event: ReactMouseEvent, item: LibraryWork) => {
+      setSelectedId(item.work_id);
+      const additive = event.ctrlKey || event.metaKey;
+      if (event.shiftKey) {
+        const rows = data?.items ?? [];
+        const anchor = anchorWorkRef.current ?? item.work_id;
+        const from = rows.findIndex((row) => row.work_id === anchor);
+        const to = rows.findIndex((row) => row.work_id === item.work_id);
+        if (from >= 0 && to >= 0) {
+          const [low, high] = from <= to ? [from, to] : [to, from];
+          setPickedWorks((current) => {
+            const next = additive ? new Map(current) : new Map();
+            rows.slice(low, high + 1).forEach((row) => next.set(row.work_id, snapshotOf(row)));
+            return next;
+          });
+          return;
+        }
+      }
+      if (additive) {
+        setPickedWorks((current) => {
+          const next = new Map(current);
+          if (next.has(item.work_id)) {
+            next.delete(item.work_id);
+          } else {
+            // 1→2 条：把当前单选行一起纳入，和资源管理器一致。
+            if (next.size === 0 && selectedId !== null && selectedId !== item.work_id) {
+              const active = (data?.items ?? []).find((row) => row.work_id === selectedId);
+              if (active) next.set(active.work_id, snapshotOf(active));
+            }
+            next.set(item.work_id, snapshotOf(item));
+          }
+          return next;
+        });
+        anchorWorkRef.current = item.work_id;
+        return;
+      }
+      if (!multiSelect) {
+        clearSelection();
+        anchorWorkRef.current = item.work_id;
+      }
+    },
+    [data?.items, multiSelect, clearSelection, selectedId, snapshotOf],
+  );
+
+  const handleFileClick = useCallback(
+    (event: ReactMouseEvent, file: BrowseFile) => {
+      const additive = event.ctrlKey || event.metaKey;
+      if (event.shiftKey) {
+        const rows = browse?.files ?? [];
+        const anchor = anchorFileRef.current ?? file.rel_path;
+        const from = rows.findIndex((row) => row.rel_path === anchor);
+        const to = rows.findIndex((row) => row.rel_path === file.rel_path);
+        if (from >= 0 && to >= 0) {
+          const [low, high] = from <= to ? [from, to] : [to, from];
+          setPickedFiles((current) => {
+            const next = additive ? new Map(current) : new Map();
+            rows.slice(low, high + 1).forEach((row) => next.set(row.rel_path, snapshotOfFile(row)));
+            return next;
+          });
+          return;
+        }
+      }
+      if (additive || multiSelect) {
+        toggleFile(file);
+        return;
+      }
+      // 普通模式下的单击沿用既有行为：直接打开这个 PDF。
+      void openFile(file.rel_path);
+    },
+    [browse?.files, multiSelect, openFile, snapshotOfFile, toggleFile],
+  );
+
+  /** 本页（当前可见行）全选/取消全选：复选框模式的表头也走这一条。 */
+  const pageWorkIds = useMemo(
+    () => (data?.items ?? []).map((item) => item.work_id),
+    [data?.items],
+  );
+  const allPageSelected =
+    pageWorkIds.length > 0 && pageWorkIds.every((id) => pickedWorks.has(id));
+
+  const togglePageWorks = useCallback(() => {
+    const rows = data?.items ?? [];
+    setPickedWorks((current) => {
+      const next = new Map(current);
+      const every = rows.length > 0 && rows.every((row) => next.has(row.work_id));
+      rows.forEach((row) => {
+        if (every) next.delete(row.work_id);
+        else next.set(row.work_id, snapshotOf(row));
+      });
+      return next;
+    });
+  }, [data?.items, snapshotOf]);
+
+  const allFilesSelected =
+    (browse?.files ?? []).length > 0
+    && (browse?.files ?? []).every((file) => pickedFiles.has(file.rel_path));
+
+  const togglePageFiles = useCallback(() => {
+    const rows = browse?.files ?? [];
+    setPickedFiles((current) => {
+      const next = new Map(current);
+      const every = rows.length > 0 && rows.every((row) => next.has(row.rel_path));
+      rows.forEach((row) => {
+        if (every) next.delete(row.rel_path);
+        else next.set(row.rel_path, snapshotOfFile(row));
+      });
+      return next;
+    });
+  }, [browse?.files, snapshotOfFile]);
+
+  /** 复制路径：只复制真实存在的绝对路径，并把"跳过了几条"如实说出来。 */
+  const copySelectedPaths = useCallback(async () => {
+    const source = mode === "works" ? pickedWorkList : pickedFileList;
+    const paths = source.map((item) => String(item.abs_path ?? "").trim()).filter(Boolean);
+    const skipped = source.length - paths.length;
+    if (!paths.length) {
+      onNotice(t("选中的条目都没有本地 PDF 路径，没有可复制的路径"));
+      return;
+    }
+    const ok = await copyText(paths.join("\n"));
+    if (!ok) {
+      onNotice(t("复制失败：剪贴板不可用"));
+      return;
+    }
+    onNotice(
+      skipped
+        ? t("已复制 {n} 条路径，{m} 条没有本地 PDF 已跳过", { n: paths.length, m: skipped })
+        : t("已复制 {n} 条路径", { n: paths.length }),
+    );
+  }, [mode, onNotice, pickedFileList, pickedWorkList, t]);
+
+  /** 复制 DOI：去重、丢掉空值，一行一个。 */
+  const copySelectedDois = useCallback(async () => {
+    const seen = new Set<string>();
+    pickedWorkList.forEach((item) => {
+      const doi = String(item.doi ?? "").trim();
+      if (doi) seen.add(doi);
+    });
+    const dois = Array.from(seen);
+    if (!dois.length) {
+      onNotice(t("选中的文献都没有 DOI（中文文献常用 CSTR / CNKI 标识）"));
+      return;
+    }
+    const ok = await copyText(dois.join("\n"));
+    onNotice(
+      ok ? t("已复制 {n} 条 DOI", { n: dois.length }) : t("复制失败：剪贴板不可用"),
+    );
+  }, [onNotice, pickedWorkList, t]);
+
+  /**
+   * 送去「发现与导入」批量解析。
+   *
+   * 三件事必须同时成立才算交接成功：去重后的路径非空、条数不超过
+   * `MAX_BATCH_FILES`、App 真的切到了发现页。所以"0 条"与"超过上限"都在这里
+   * 明确说出来，而不是安静地跳过去让用户以为点了没反应。
+   */
+  const sendSelectedToDiscover = useCallback(() => {
+    const source = mode === "works" ? pickedWorkList : pickedFileList;
+    const seen = new Set<string>();
+    source.forEach((item) => {
+      const path = String(item.abs_path ?? "").trim();
+      if (path) seen.add(path);
+    });
+    const paths = Array.from(seen);
+    if (!paths.length) {
+      onNotice(t("选中的文献都没有本地 PDF，无法送去解析"));
+      return;
+    }
+    if (paths.length > MAX_BATCH_FILES) {
+      const trimmed = paths.slice(0, MAX_BATCH_FILES);
+      onSendToDiscover(trimmed);
+      onNotice(
+        t("最多一次送入 {n} 个 PDF，已送入前 {n} 个（共 {m} 个）", {
+          n: MAX_BATCH_FILES,
+          m: paths.length,
+        }),
+      );
+      return;
+    }
+    onSendToDiscover(paths);
+    onNotice(t("已送去「发现与导入」{n} 个 PDF", { n: paths.length }));
+  }, [mode, onNotice, onSendToDiscover, pickedFileList, pickedWorkList, t]);
+
+  /** 批量导入 Zotero：打开既有面板，并把作用域预置为选中的 work_id。 */
+  const openZoteroForSelection = useCallback(() => {
+    const ids = pickedWorkList.map((item) => item.work_id);
+    if (!ids.length) {
+      onNotice(t("请先在「已入库」里选择文献"));
+      return;
+    }
+    setZoteroScope(ids);
+    setZoteroNote("");
+    setZoteroPanel(true);
+  }, [onNotice, pickedWorkList, t]);
+
+  /** 批量动作清单：工具条与右键菜单共用同一份，避免两处文案/顺序漂移。 */
+  const batchMenu = useCallback(
+    (): MenuItem[] => {
+      const items: MenuItem[] = [
+        {
+          id: "copy-paths",
+          label: t("批量复制路径"),
+          icon: <Copy size={13} />,
+          onSelect: () => void copySelectedPaths(),
+        },
+        {
+          id: "to-discover",
+          label: t("送去「发现与导入」批量解析"),
+          icon: <Search size={13} />,
+          onSelect: () => sendSelectedToDiscover(),
+        },
+      ];
+      if (mode === "works") {
+        items.push({
+          id: "copy-dois",
+          label: t("批量复制 DOI"),
+          icon: <Hash size={13} />,
+          onSelect: () => void copySelectedDois(),
+        });
+        items.push({
+          id: "to-zotero",
+          label: t("批量导入到 Zotero"),
+          icon: <Zap size={13} />,
+          separatorBefore: true,
+          onSelect: () => openZoteroForSelection(),
+        });
+      }
+      items.push({
+        id: "clear",
+        label: t("清空已选"),
+        icon: <X size={13} />,
+        separatorBefore: true,
+        onSelect: () => clearSelection(),
+      });
+      return items;
+    },
+    [
+      clearSelection, copySelectedDois, copySelectedPaths, mode,
+      openZoteroForSelection, sendSelectedToDiscover, t,
+    ],
+  );
+
+  /**
+   * 批量操作栏。两个视图共用同一份 DOM，所以「已选 N 项」这个数字在哪一屏都
+   * 指的是当前视图的选择——不存在"我在目录页却复制的文献库路径"。
+   *
+   * 门槛：`selectedCount >= 2`，或复选框模式下 `>= 1`（用户已经明确进入多选
+   * 意图，一条也该给动作）。
+   */
+  const batchBar = batchOpen ? (
+    <div className="batch-bar" role="region" aria-label={t("批量操作")}>
+      <span className="batch-count">{t("已选 {n} 项", { n: selectedCount })}</span>
+      <div className="batch-actions">
+        <button
+          className="btn tiny"
+          title={t("复制所选 PDF 的绝对路径，一行一个")}
+          onClick={() => void copySelectedPaths()}
+        >
+          <Copy size={12} /> {t("批量复制路径")}
+        </button>
+        <button
+          className="btn tiny"
+          title={t("把所选 PDF 交给「发现与导入」批量解析（一次最多 {n} 个）", {
+            n: MAX_BATCH_FILES,
+          })}
+          onClick={() => sendSelectedToDiscover()}
+        >
+          <Search size={12} /> {t("送去「发现与导入」批量解析")}
+        </button>
+        {mode === "works" ? (
+          <>
+            <button
+              className="btn tiny"
+              title={t("复制所选文献的 DOI，去重后一行一个")}
+              onClick={() => void copySelectedDois()}
+            >
+              <Hash size={12} /> {t("批量复制 DOI")}
+            </button>
+            <button
+              className="btn tiny"
+              title={t("只导出/直推所选的 {n} 篇到 Zotero", { n: selectedCount })}
+              onClick={() => openZoteroForSelection()}
+            >
+              <Zap size={12} /> {t("批量导入到 Zotero")}
+            </button>
+          </>
+        ) : null}
+      </div>
+      <span className="spacer" />
+      <button className="btn tiny subtle" onClick={() => clearSelection()}>
+        <X size={12} /> {t("清空已选")}
+      </button>
+    </div>
+  ) : null;
 
   /** 空状态里的按钮：把登记表单打开并直接聚焦到名称，少点一次。 */
   const focusRegister = () => {
@@ -1182,6 +1627,34 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               />
             </label>
           ) : null}
+          {/* V3.6-W25：两个视图共用同一组多选开关，语义完全一致。 */}
+          <button
+            className={`btn tiny${multiSelect ? " subtle is-on" : ""}`}
+            title={
+              multiSelect
+                ? t("退出多选并清空已选")
+                : t("多选：显示勾选框，可批量复制路径 / 送去解析 / 导入 Zotero")
+            }
+            onClick={() => (multiSelect ? exitMultiSelect() : setMultiSelect(true))}
+          >
+            {multiSelect ? t("退出多选") : t("多选")}
+          </button>
+          {multiSelect ? (
+            <button
+              className="btn tiny subtle"
+              disabled={mode === "works" ? !pageWorkIds.length : !(browse?.files ?? []).length}
+              title={t("只勾选当前这一页可见的行")}
+              onClick={() => (mode === "works" ? togglePageWorks() : togglePageFiles())}
+            >
+              {mode === "works"
+                ? allPageSelected
+                  ? t("取消全选本页")
+                  : t("全选本页")
+                : allFilesSelected
+                  ? t("取消全选本页")
+                  : t("全选本页")}
+            </button>
+          ) : null}
           <button
             className="icon-btn"
             title={t("刷新")}
@@ -1195,7 +1668,11 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             className={`btn${zoteroPanel ? " subtle" : ""}`}
             disabled={!libId}
             title={t("导入到 Zotero")}
-            onClick={() => setZoteroPanel((current) => !current)}
+            onClick={() => {
+              // 从工具条打开＝整库。批量入口（右键/批量条）会自己把作用域设好。
+              setZoteroScope(null);
+              setZoteroPanel((current) => !current);
+            }}
           >
             <Zap size={13} /> {t("导入到 Zotero")}
           </button>
@@ -1324,20 +1801,44 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
               <span className="hint-inline">
                 · {t("实时直推一次最多 50 篇；更多请用上面的导出文件")}
               </span>
+              {/* V3.6-W25：作用域可见、可撤销。不写这一条的话，"为什么只导出了 3
+                  篇"会变成一个无从解释的现象。 */}
+              {zoteroScope?.length ? (
+                <>
+                  <span className="badge accent">
+                    {t("仅已选 {n} 篇", { n: zoteroScope.length })}
+                  </span>
+                  <button
+                    className="btn tiny subtle"
+                    onClick={() => setZoteroScope(null)}
+                    title={t("改为整库导出/直推")}
+                  >
+                    {t("改为整库")}
+                  </button>
+                </>
+              ) : (
+                <span className="badge">{t("整库")}</span>
+              )}
               <span className="spacer" />
               <button
                 className="btn"
-                disabled={!zotero?.running || zoteroBusy || !(data?.items ?? []).length}
+                disabled={
+                  !zotero?.running
+                  || zoteroBusy
+                  || !(zoteroScope?.length || (data?.items ?? []).length)
+                }
                 title={
                   zotero?.running
-                    ? t("推送当前筛选结果的前 50 篇")
+                    ? zoteroScope?.length
+                      ? t("只推送已选的 {n} 篇", { n: zoteroScope.length })
+                      : t("推送当前筛选结果的前 50 篇")
                     : t("Zotero 没有运行，实时直推不可用")
                 }
                 onClick={() => void pushToZotero()}
               >
                 <Zap size={13} />{" "}
                 {t("直推 {n} 篇到 Zotero", {
-                  n: Math.min(50, (data?.items ?? []).length),
+                  n: Math.min(50, zoteroScope?.length || (data?.items ?? []).length),
                 })}
               </button>
             </div>
@@ -1581,10 +2082,28 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             <span className="spacer" />
             {planBusy ? <span className="hint-inline">{t("生成中")}</span> : null}
           </div>
+          {batchBar}
           <div className="table-wrap tall">
             <table className="table">
               <thead>
                 <tr>
+                  {multiSelect ? (
+                    <th className="c-check">
+                      <input
+                        type="checkbox"
+                        className="row-check"
+                        checked={allPageSelected}
+                        ref={(node) => {
+                          if (node) {
+                            node.indeterminate = pickedWorkList.length > 0 && !allPageSelected;
+                          }
+                        }}
+                        title={t("全选本页（当前 {n} 行）", { n: pageWorkIds.length })}
+                        aria-label={t("全选本页（当前 {n} 行）", { n: pageWorkIds.length })}
+                        onChange={togglePageWorks}
+                      />
+                    </th>
+                  ) : null}
                   <th>DOI</th>
                   <th>{t("标题")}</th>
                   <th className="c-author">{t("作者")}</th>
@@ -1598,19 +2117,42 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                   const present = item.files.filter((file) => file.exists).length;
                   const primary =
                     item.files.find((file) => file.exists) ?? item.files[0] ?? null;
+                  const checked = pickedWorks.has(item.work_id);
                   return (
                     <tr
                       key={item.work_id}
                       className={`is-clickable${item.work_id === selectedId ? " is-selected" : ""}`}
-                      onClick={() => setSelectedId(item.work_id)}
+                      onClick={(event) => handleWorkClick(event, item)}
                       onContextMenu={(event) => {
                         setSelectedId(item.work_id);
-                        openMenu(event, workMenu(item), item.title ?? undefined);
+                        // 右键一条已在批量选择里的行 → 先给批量动作，再给单行动作。
+                        // 两组之间必须有分隔线，否则"打开 PDF"看起来像是批量的第
+                        // 五个动作，那是会出事的误读。
+                        const single = workMenu(item);
+                        const items =
+                          batchOpen && checked
+                            ? [...batchMenu(), ...single.map((entry, index) =>
+                                index === 0 ? { ...entry, separatorBefore: true } : entry)]
+                            : single;
+                        openMenu(event, items, item.title ?? undefined);
                       }}
                       onDoubleClick={() => {
                         if (primary?.exists) void openFile(primary.rel_path);
                       }}
                     >
+                      {multiSelect ? (
+                        <td className="c-check">
+                          <input
+                            type="checkbox"
+                            className="row-check"
+                            checked={checked}
+                            aria-label={t("选中 {target}", { target: item.title ?? item.doi ?? item.work_id })}
+                            title={t("选中这一条")}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={() => toggleWork(item)}
+                          />
+                        </td>
+                      ) : null}
                       <td className="mono ellip" title={item.doi ?? ""}>
                         {item.doi ?? "—"}
                       </td>
@@ -2007,10 +2549,32 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
             ))}
           </div>
 
+          {batchBar}
           <div className="table-wrap tall">
             <table className="table">
               <thead>
                 <tr>
+                  {multiSelect ? (
+                    <th className="c-check">
+                      <input
+                        type="checkbox"
+                        className="row-check"
+                        checked={allFilesSelected}
+                        ref={(node) => {
+                          if (node) {
+                            node.indeterminate = pickedFileList.length > 0 && !allFilesSelected;
+                          }
+                        }}
+                        title={t("全选本页（当前 {n} 个 PDF）", {
+                          n: (browse?.files ?? []).length,
+                        })}
+                        aria-label={t("全选本页（当前 {n} 个 PDF）", {
+                          n: (browse?.files ?? []).length,
+                        })}
+                        onChange={togglePageFiles}
+                      />
+                    </th>
+                  ) : null}
                   <th>{t("名称")}</th>
                   <th className="c-year">{t("类型")}</th>
                   <th className="c-files">{t("大小")}</th>
@@ -2026,6 +2590,7 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                     onContextMenu={(event) => openMenu(event, dirMenu(dir.name, dir.rel_path))}
                     onDoubleClick={() => void openDir(dir.rel_path)}
                   >
+                    {multiSelect ? <td className="c-check" /> : null}
                     <td className="ellip" title={dir.rel_path}>
                       <FolderOpen size={13} className="row-icon" /> {dir.name}
                     </td>
@@ -2045,37 +2610,59 @@ export default function LibraryPage({ onChanged, onNotice, onOpenHelp }: Props) 
                     </td>
                   </tr>
                 ))}
-                {(browse?.files ?? []).map((file) => (
-                  <tr
-                    key={file.rel_path}
-                    className="is-clickable"
-                    onClick={() => void openFile(file.rel_path)}
-                    onContextMenu={(event) =>
-                      openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name)
-                    }
-                    onDoubleClick={() => void openDir(dirname(file.rel_path))}
-                  >
-                    <td className="ellip" title={file.rel_path}>
-                      <FileText size={13} className="row-icon" /> {file.name}
-                    </td>
-                    <td className="c-year">
-                      {file.indexed ? <span className="badge ok">{t("已入库")}</span> : "PDF"}
-                    </td>
-                    <td className="c-files mono">{humanSize(file.size_bytes)}</td>
-                    <td className="c-op">
-                      <button
-                        className="icon-btn"
-                        title={t("更多操作")}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
-                        }}
-                      >
-                        <Ellipsis size={14} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {(browse?.files ?? []).map((file) => {
+                  const checked = pickedFiles.has(file.rel_path);
+                  return (
+                    <tr
+                      key={file.rel_path}
+                      className={`is-clickable${checked ? " is-selected" : ""}`}
+                      onClick={(event) => handleFileClick(event, file)}
+                      onContextMenu={(event) => {
+                        const single = browseFileMenu(file.name, file.rel_path);
+                        const items =
+                          batchOpen && checked
+                            ? [...batchMenu(), ...single.map((entry, index) =>
+                                index === 0 ? { ...entry, separatorBefore: true } : entry)]
+                            : single;
+                        openMenu(event, items, file.title ?? file.name);
+                      }}
+                      onDoubleClick={() => void openDir(dirname(file.rel_path))}
+                    >
+                      {multiSelect ? (
+                        <td className="c-check">
+                          <input
+                            type="checkbox"
+                            className="row-check"
+                            checked={checked}
+                            aria-label={t("选中 {target}", { target: file.name })}
+                            title={t("选中这一条")}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={() => toggleFile(file)}
+                          />
+                        </td>
+                      ) : null}
+                      <td className="ellip" title={file.rel_path}>
+                        <FileText size={13} className="row-icon" /> {file.name}
+                      </td>
+                      <td className="c-year">
+                        {file.indexed ? <span className="badge ok">{t("已入库")}</span> : "PDF"}
+                      </td>
+                      <td className="c-files mono">{humanSize(file.size_bytes)}</td>
+                      <td className="c-op">
+                        <button
+                          className="icon-btn"
+                          title={t("更多操作")}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
+                          }}
+                        >
+                          <Ellipsis size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
             {libId && !browseBusy && browse

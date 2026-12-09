@@ -194,6 +194,27 @@
 
 /* ------------------------------------ V4.0 Wave 26: 单行命令条外壳 ---- */
 
+/* V4.0.1（Wave 28）：输入命令条在窄分栏下**允许换行**。
+ *
+ * 宽屏分栏预设里输入卡只占 5/12 列，路径框 + 三个图标按钮 + 「开始解析」+ ⚙ 在一行
+ * 里根本放不下。旧规则让路径框 `flex: 1 1 240px` 死撑、命令条 `nowrap`，结果就是
+ * 「开始解析」被挤成 ~36px 宽、中文逐字竖排。现在路径框先缩到 140px，再不够就整条
+ * 折行——按钮永远是一整行、四个字。 */
+.discover-cmd {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.discover-cmd > .search.is-grow {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.discover-cmd > .search.is-grow .input.bare {
+  width: 100%;
+  min-width: 0;
+}
+
 /* 输入卡在解析完成后塌成一条 36px 摘要行：上下内边距从 16px 收到 4px，
    整卡高度正好 44px，与顶栏同高——视觉上它从"输入区"变成了"页头的一句现状"。 */
 .discover-input.is-collapsed {

@@ -18,16 +18,28 @@ export function systemPrefersDark(): boolean {
   return window.matchMedia(SYSTEM_QUERY).matches;
 }
 
+/**
+ * 只有 `system_auto` 的主题才允许跟着系统走。
+ *
+ * V4.0.1（Wave 28）修的线上故障：在深色 Windows 上显式选「Win11 浅色」
+ * （`base: "light"` + `system_auto: false`）之后，界面**仍然**是深色——因为旧实现
+ * 一看到 `prefersDark` 就翻面，完全无视用户显式选了浅色。跟随系统是一种**选择**，
+ * 不是一条无法关闭的全局规则。
+ */
+function followsSystem(theme: ActiveTheme, prefersDark: boolean): boolean {
+  return Boolean(theme.system_auto) && prefersDark;
+}
+
 /** Token map actually in force: a light base may carry a dark companion. */
 export function resolveTokens(theme: ActiveTheme, prefersDark: boolean): Record<string, string> {
-  if (theme.tokens_dark && (theme.base === "dark" || prefersDark)) {
+  if (theme.tokens_dark && (theme.base === "dark" || followsSystem(theme, prefersDark))) {
     return { ...theme.tokens, ...theme.tokens_dark };
   }
   return theme.tokens;
 }
 
 export function resolveBase(theme: ActiveTheme, prefersDark: boolean): "light" | "dark" {
-  return theme.base === "dark" ? "dark" : prefersDark ? "dark" : "light";
+  return theme.base === "dark" || followsSystem(theme, prefersDark) ? "dark" : "light";
 }
 
 /* ------------------------------------------------------- colour maths ---- */
@@ -107,6 +119,9 @@ function readableOn(rgb: RGB): string {
   return contrastRatio(rgb, WHITE) >= contrastRatio(rgb, dark) ? "#ffffff" : "#0b0d10";
 }
 
+/** WCAG AA 正文线：低于它的前景/背景组合一律重派生，不问用户是否愿意。 */
+export const MIN_READABLE_CONTRAST = 4.5;
+
 /* ------------------------------------------------------- font stacks ---- */
 
 export const FONT_STACKS: Record<string, string> = {
@@ -179,6 +194,28 @@ export function deriveTokens(
     next["--lm-terminal-cursor"] = toHex(accent);
   }
 
+  /* V4.0.1（Wave 28）对比度兜底：只改了背景、没改前景时，前景必须跟着重算。
+   *
+   * 线上故障是"用户在 Dracula 上把背景手动调成白"——前景仍是 `#f8f8f2`，
+   * 于是整页白底白字，谁也读不出来。覆盖是用户给的，但**可读性不是用户该负责
+   * 的事**：只要前景与新背景的对比度跌破 WCAG AA 正文线（4.5:1），就把
+   * `--lm-fg` / `--lm-fg-muted` / `--lm-border` / `--lm-terminal-fg` 整套重派生。
+   *
+   * 用户显式给了 `--lm-fg` 就不动——那是他本人的决定，界面不该覆盖。 */
+  if (bg && !fg) {
+    const currentFg = parseHex(next["--lm-fg"]);
+    if (currentFg && contrastRatio(currentFg, bg) < MIN_READABLE_CONTRAST) {
+      const fixed = parseHex(readableOn(bg));
+      if (fixed) {
+        const onDark = isDark(bg);
+        next["--lm-fg"] = toHex(fixed);
+        next["--lm-fg-muted"] = toHex(mixHex(fixed, bg, 0.36));
+        next["--lm-terminal-fg"] = toHex(fixed);
+        next["--lm-border"] = rgba(fixed, onDark ? 0.14 : 0.16);
+      }
+    }
+  }
+
   return { tokens: next, base };
 }
 
@@ -196,6 +233,21 @@ export function applyTheme(
     overrides,
     resolveBase(theme, prefersDark),
   );
+  /* V4.0.1（Wave 28）：先把上一套主题留下的内联令牌清掉，再写新的。
+   *
+   * 线上故障是"Dracula → Win11 浅色"之后背景仍然停在 `#252732`：上一套主题写过
+   * 内联 `--lm-bg`，新主题的令牌表里如果**没有**这个键（或者值不同但被覆盖逻辑
+   * 漏掉），那条旧值就永远钉在 `<html>` 上，优先级还高于任何样式表。清一遍是
+   * 唯一能保证"换主题＝换整套颜色"的做法。
+   *
+   * `--lm-font` / `--lm-font-size` 是用户偏好而不是主题令牌，保留给下面统一处理。 */
+  const preserved = new Set(["--lm-font", "--lm-font-size"]);
+  for (const name of Array.from(root.style)) {
+    if (!name.startsWith("--lm-")) continue;
+    if (preserved.has(name)) continue;
+    if (name in tokens) continue;
+    root.style.removeProperty(name);
+  }
   for (const [name, value] of Object.entries(tokens)) {
     if (!name.startsWith("--lm-")) continue;
     root.style.setProperty(name, value);

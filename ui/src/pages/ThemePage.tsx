@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ChevronRight,
   FileCode2,
@@ -62,7 +62,14 @@ export default function ThemePage(props: Props) {
   const [typing, setTyping] = useState<Record<string, string>>({});
   const active = payload?.active ?? "win11-system";
   const theme = payload?.theme ?? null;
-  const dark = theme ? (theme.base === "dark" || systemDark) : systemDark;
+  /* V4.0.1（Wave 28）：只有 `system_auto` 的主题才跟系统走。
+   *
+   * 旧写法 `theme.base === "dark" || systemDark` 在深色 Windows 上把「Win11 浅色」
+   * 也判成深色，于是卡片标题写着「深色主题」、色板给的是深色令牌——用户显式选了
+   * 浅色，界面却告诉他这是深色。 */
+  const dark = theme
+    ? theme.base === "dark" || (Boolean(theme.system_auto) && systemDark)
+    : systemDark;
   const mode = CORE_IDS.includes(active) ? active : (dark ? "win11-dark" : "win11-light");
   const tokens = theme ? resolveTokens(theme, systemDark) : {};
   const overrides = prefs.ui_theme_overrides ?? {};
@@ -74,6 +81,14 @@ export default function ThemePage(props: Props) {
     if (!/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(value)) return;
     onPrefs({ ui_theme_overrides: { ...overrides, [key]: value.toLowerCase() } });
   };
+
+  /* V4.0.1（Wave 28）：换主题时把色板上的草稿清掉。
+   *
+   * 草稿只该活在"同一次主题会话"里：换到 Dracula 之后还留着上一个主题的
+   * `#ffffff` 草稿，输入框显示的就是一个与当前主题毫无关系的值。 */
+  useEffect(() => {
+    setTyping({});
+  }, [active]);
 
   return (
     <div className="page appearance-page">

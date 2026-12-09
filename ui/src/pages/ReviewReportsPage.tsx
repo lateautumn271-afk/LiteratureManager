@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, FileJson, FolderOpen, LayoutGrid, RefreshCw } from "lucide-react";
+import { Download, FileJson, Filter, FolderOpen, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import ActivityBar from "../components/ActivityBar";
+import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { playSound } from "../sound";
@@ -19,11 +20,18 @@ interface Props {
   onOpenSettings: (section: SettingsSection) => void;
 }
 
-const FILTERS: Array<{ id: string; label: string }> = [
+/* V4.0.1（Wave 28）：六个状态平铺在一排会把工具条撑爆，统计行被裁成
+   「180 条目 · 108 当前 阶」——从半个汉字中间截断。口径只有两类：
+   - 三个**日常**口径留在分段器里（中文短标签）；
+   - 三个原始状态码是"排查时才用"的口径，按披露预算收进「筛选 ▾」。 */
+const PRIMARY_FILTERS: Array<{ id: string; label: string }> = [
   { id: "attention", label: "需关注" },
   { id: "all", label: "全部" },
+  { id: "FAILED", label: "失败" },
+];
+
+const DETAIL_FILTERS: Array<{ id: string; label: string }> = [
   { id: "NEED_REVIEW", label: "NEED_REVIEW" },
-  { id: "FAILED", label: "FAILED" },
   { id: "NEED_APPROVAL", label: "NEED_APPROVAL" },
   { id: "SUCCESS", label: "SUCCESS" },
 ];
@@ -146,9 +154,19 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
     label: t(preset.label),
     hint: preset.hint ? t(preset.hint) : undefined,
   }));
-  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进命令条右侧的一个图标。 */
+  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进命令条右侧的一个图标。
+     V4.0.1（Wave 28）：再搬一次——四页统一由顶栏的「⊞ 布局」提供。 */
   const gridRef = useRef<GridHandle>(null);
   const [gridPreset, setGridPreset] = useState("balanced");
+  useLayoutSlot({
+    page: "review",
+    presets,
+    presetId: gridPreset,
+    choose: (id) => {
+      const preset = presets.find((item) => item.id === id);
+      if (preset) gridRef.current?.choosePreset(preset.id);
+    },
+  });
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [jobId, setJobId] = useState<string>("latest");
   const [filter, setFilter] = useState("attention");
@@ -256,15 +274,17 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
     onSelect: () => void exportReport(item.format),
   }));
 
-  const layoutItems: PopoverEntry[] = presets.map((preset) => ({
-    id: `layout-${preset.id}`,
-    label: preset.label,
-    icon: <LayoutGrid size={13} />,
-    hint: preset.hint,
-    checked: gridPreset === preset.id,
-    onSelect: () => gridRef.current?.choosePreset(preset.id),
+  /* 「筛选 ▾」：三个原始状态码。与发现页同一个形态——生效时触发按钮右上角点一个
+     `.dot-indicator`，而不是把"已选 3 个筛选条件"写成三个药丸横在标题下面。 */
+  const filterItems: PopoverEntry[] = DETAIL_FILTERS.map((item) => ({
+    id: `state-${item.id}`,
+    label: item.id,
+    hint: t(item.label),
+    checked: filter === item.id,
+    onSelect: () => setFilter(item.id),
   }));
 
+  const detailFilterActive = DETAIL_FILTERS.some((item) => item.id === filter);
   return (
     <div className="page">
       {/* Single-Header Law：标题只在顶栏出现一次；原来那句「待核实与报告」＋
@@ -298,7 +318,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     ))}
                   </select>
                   <div className="seg-control" role="tablist" aria-label={t("筛选")}>
-                    {FILTERS.map((item) => (
+                    {PRIMARY_FILTERS.map((item) => (
                       <button
                         key={item.id}
                         role="tab"
@@ -313,6 +333,13 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                       </button>
                     ))}
                   </div>
+                  <PopoverMenu
+                    label={t("筛选")}
+                    trigger={<><Filter size={13} /> {t("筛选")}</>}
+                    active={detailFilterActive}
+                    items={filterItems}
+                    width={240}
+                  />
                   <span className="stat-inline">
                     <b>{data?.counts.total ?? 0}</b> {t("条目")} ·{" "}
                     <b>{data?.counts.shown ?? 0}</b> {t("当前")}
@@ -348,13 +375,6 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                   >
                     <FolderOpen size={13} />
                   </button>
-                  <PopoverMenu
-                    label={t("布局")}
-                    iconOnly
-                    trigger={<LayoutGrid size={15} />}
-                    items={layoutItems}
-                    width={220}
-                  />
                   <button
                     className="cmd-trigger"
                     title={t("刷新")}

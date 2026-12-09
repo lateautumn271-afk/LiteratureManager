@@ -19,6 +19,12 @@
   background: var(--lm-bg-card);
   font-size: 13px;
   transition: background var(--lm-speed) ease, border-color var(--lm-speed) ease;
+  /* V4.0.1（Wave 28）：按钮标签永远不许被压成竖排。
+     线上故障是宽屏分栏（输入卡只占 5 列）里「开始解析」被 Flexbox 挤到 ~36px 宽，
+     于是中文逐字折行变成「始 / 解」。`nowrap` 禁止折行，`flex-shrink: 0` 禁止被
+     兄弟节点挤压——空间不够时该换行的是整条命令条，不是按钮里的字。 */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn:hover {
@@ -39,6 +45,8 @@
   border-color: transparent;
   color: var(--lm-accent-fg);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .btn.primary:hover {

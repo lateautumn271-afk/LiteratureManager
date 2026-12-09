@@ -318,6 +318,10 @@ FONT_STACKS = {
 FONT_SIZE_MIN = 12
 FONT_SIZE_MAX = 16
 
+#: WCAG AA 正文线。低于它的前景/背景组合一律重派生，不问用户是否愿意。
+#: 与 ``ui/src/theme.ts::MIN_READABLE_CONTRAST`` 同值。
+MIN_READABLE_CONTRAST = 4.5
+
 _HEX6 = re.compile(r"^#?([0-9a-fA-F]{6})$")
 _HEX3 = re.compile(r"^#?([0-9a-fA-F]{3})$")
 #: 一个值要么整段是安全字符，要么整条不写进 CSS。分号/花括号/尖括号是逃逸
@@ -418,15 +422,25 @@ def resolve_effective_theme(theme: dict, config: PortableConfig, *,
     if base not in BASES:
         base = "light"
 
+    # V4.0.1（Wave 28）：只有 ``system_auto`` 的主题才允许跟着系统走。
+    #
+    # 与 ``ui/src/theme.ts::followsSystem`` 是同一行规则的两处实现——服务端首帧与
+    # React 应用必须逐字一致，否则用户先看到 A 配色再跳到 B（那正是"闪烁"）。
+    # 旧实现一看到 ``prefers_dark`` 就翻面，于是深色 Windows 上显式选「Win11 浅色」
+    # （``system_auto: False``）仍然是深色。
+    system_auto = bool(theme.get("system_auto"))
+    follows = system_auto and prefers_dark
+
     tokens = {key: value for key, value in (theme.get("tokens") or {}).items()
               if isinstance(key, str) and isinstance(value, str)}
     tokens_dark = theme.get("tokens_dark")
-    if isinstance(tokens_dark, dict) and (base == "dark" or prefers_dark):
+    if isinstance(tokens_dark, dict) and (base == "dark" or follows):
         tokens.update({key: value for key, value in tokens_dark.items()
                        if isinstance(key, str) and isinstance(value, str)})
 
-    # resolveBase: a dark base stays dark; a light base follows the OS.
-    resolved = "dark" if base == "dark" or prefers_dark else "light"
+    # resolveBase: a dark base stays dark; a light base follows the OS **only** when
+    # the theme opted in.
+    resolved = "dark" if base == "dark" or follows else "light"
 
     overrides = getattr(config, "ui_theme_overrides", None) or {}
     bg = parse_hex(overrides.get("--lm-bg")) if isinstance(overrides, dict) else None
@@ -459,6 +473,21 @@ def resolve_effective_theme(theme: dict, config: PortableConfig, *,
         tokens["--lm-accent"] = to_hex(accent)
         tokens["--lm-accent-fg"] = _readable_on(accent)
         tokens["--lm-terminal-cursor"] = to_hex(accent)
+
+    # V4.0.1（Wave 28）对比度兜底：只改了背景、没改前景时，前景必须跟着重算。
+    # 与 ``ui/src/theme.ts::deriveTokens`` 是同一行规则——服务端首帧与 React 应用
+    # 必须一致，否则用户会先看到白底白字再跳到修好的配色。用户显式给了 ``--lm-fg``
+    # 就不动：那是本人的决定。
+    if bg and not fg:
+        current_fg = parse_hex(tokens.get("--lm-fg"))
+        if current_fg is not None and contrast_ratio(current_fg, bg) < MIN_READABLE_CONTRAST:
+            fixed = parse_hex(_readable_on(bg))
+            if fixed is not None:
+                on_dark = is_dark(bg)
+                tokens["--lm-fg"] = to_hex(fixed)
+                tokens["--lm-fg-muted"] = to_hex(_mix(fixed, bg, 0.36))
+                tokens["--lm-terminal-fg"] = to_hex(fixed)
+                tokens["--lm-border"] = _rgba(fixed, 0.14 if on_dark else 0.16)
 
     family = getattr(config, "ui_font_family", "system") or "system"
     tokens["--lm-font"] = FONT_STACKS.get(family, FONT_STACKS["system"])

@@ -1,7 +1,7 @@
 ---
 name: reference-adjudication
 description: Sidebar-agent adjudication of LiteratureManager discovery batches — read an lm.adjudicate_request.v1 batch, decide each unresolved citation (Class A pick one real candidate DOI, Class B recover a DOI that a registration agency actually returns), and submit the verdicts back; the server re-checks every verdict against ADR-0002 and blocks anything unproven. Never invents a DOI.
-version: 4.0.0
+version: 4.0.1
 license: internal
 targets: [codebuddy, codex, claude]
 ---

@@ -96,10 +96,20 @@ class LibraryPageMinimalismTests(unittest.TestCase):
         self.assertIn("danger: true", self.body)
         self.assertIn("setRemoveOpen(true)", self.body)
 
-    def test_the_three_layout_presets_live_in_the_same_popover(self):
-        self.assertIn("presets.map((preset): PopoverEntry =>", self.body)
-        self.assertIn("layout-${preset.id}", self.body)
-        self.assertIn("checked: gridPreset === preset.id", self.body)
+    def test_the_three_layout_presets_left_the_manage_popover_for_the_topbar(self):
+        """Wave 28 把布局预设从「管理 ▾」搬进顶栏那个四页共用的「⊞ 布局」。
+
+        这条断言的**目标**变了，但守的东西没变：布局入口必须仍然只有一个、仍然走
+        网格自己的 `choosePreset`。原先"预设住在管理弹层里"是实现细节——而正是这个
+        细节让用户以为另外两页的布局按钮被删了（一个入口要在两个不同弹层里找，就
+        等于不存在）。所以这里改成断言"页面把预设登记给顶栏，且不再自己画入口"。
+        """
+        self.assertIn("useLayoutSlot({", self.body)
+        self.assertIn('page: "library"', self.body)
+        self.assertIn("gridRef.current?.choosePreset(preset.id)", self.body)
+        # 布局预设不再混在「管理 ▾」里。
+        self.assertNotIn("layout-${preset.id}", self.body)
+        self.assertNotIn("sep-layout", self.body)
 
     def test_the_maintenance_card_is_a_collapsed_bar(self):
         self.assertIn("import CollapsibleBar", self.raw)
@@ -274,11 +284,33 @@ class ReviewReportsMinimalismTests(unittest.TestCase):
         # 原来四个各占一个按钮的 `<Download size={12} /> {t(item.label)}` 已消失。
         self.assertNotIn("<Download size={12} /> {t(item.label)}", self.body)
 
-    def test_a_quiet_layout_trigger_and_refresh_remain(self):
-        self.assertIn('label={t("布局")}', self.body)
-        self.assertIn("iconOnly", self.body)
+    def test_a_quiet_refresh_remains_and_the_layout_entry_moved_to_the_topbar(self):
+        """Wave 28：布局入口搬进顶栏（与另外三页同一个位置），本页只留刷新与目录。
+
+        原断言守的是"命令条里还有一个安静的布局触发器"。搬到顶栏之后这一条不再成立
+        ——四页共用一个按钮才是这一波真正要的东西，所以断言改成"本页登记预设、且
+        自己不再画布局触发器"。
+        """
+        self.assertIn("useLayoutSlot({", self.body)
+        self.assertIn('page: "review"', self.body)
+        self.assertIn("gridRef.current?.choosePreset(preset.id)", self.body)
+        self.assertNotIn('label={t("布局")}', self.body)
         self.assertIn('className="cmd-trigger"', self.body)
         self.assertIn('title={t("刷新")}', self.body)
+
+    def test_the_raw_status_filters_moved_into_one_popover(self):
+        """六个状态平铺会把工具条撑爆，统计行被裁成「… 当前 阶」。"""
+        self.assertIn("const PRIMARY_FILTERS", self.body)
+        self.assertIn("const DETAIL_FILTERS", self.body)
+        self.assertIn('label={t("筛选")}', self.body)
+        self.assertIn("detailFilterActive", self.body)
+        # 三个日常口径留在分段器里；三个原始状态码收进弹层。
+        for label in ("需关注", "全部", "失败"):
+            with self.subTest(label=label):
+                self.assertIn('label: "%s"' % label, self.body)
+        for state in ("NEED_REVIEW", "NEED_APPROVAL", "SUCCESS"):
+            with self.subTest(state=state):
+                self.assertIn('id: "%s"' % state, self.body)
 
     def test_the_scope_note_stopped_owning_a_row(self):
         # 那句话还在，但已经缩进命令条的 title 里，不再独占一行。
@@ -341,20 +373,20 @@ class ReleaseParityTests(unittest.TestCase):
     def test_the_python_package_reports_four_zero_zero(self):
         import litman  # noqa: PLC0415
 
-        self.assertEqual(litman.__version__, "4.0.0")
+        self.assertEqual(litman.__version__, "4.0.1")
 
     def test_pyproject_agrees_and_says_v4(self):
         data = tomllib.loads(_read(REPO / "pyproject.toml"))
-        self.assertEqual(data["project"]["version"], "4.0.0")
+        self.assertEqual(data["project"]["version"], "4.0.1")
         self.assertIn("v4.0", data["project"]["description"])
 
     def test_the_ui_package_agrees(self):
         data = json.loads(_read(REPO / "ui" / "package.json"))
-        self.assertEqual(data["version"], "4.0.0")
+        self.assertEqual(data["version"], "4.0.1")
 
     def test_the_skill_header_follows_the_release(self):
         header = _read(REPO / "skills" / "reference-adjudication" / "SKILL.md").split("---", 2)[1]
-        self.assertIn("version: 4.0.0", header)
+        self.assertIn("version: 4.0.1", header)
 
     def test_no_source_file_still_claims_three_six(self):
         for name in ("src/litman/__init__.py", "pyproject.toml", "ui/package.json"):

@@ -227,6 +227,8 @@
   place-items: center;
   color: var(--lm-fg);
   transition: background var(--lm-speed) ease;
+  /* V4.0.1（Wave 28）：图标按钮是定宽控件，不许被兄弟节点压扁。 */
+  flex: 0 0 auto;
 }
 
 .icon-btn:hover {

@@ -634,6 +634,7 @@ export const EN: Record<string, string> = {
   "选择一行": "Select a row",
   "递归": "Recurse",
   "重置": "Reset",
+  "重置布局": "Reset layout",
   "锁定": "Locked",
   "错误": "Error",
   "错误码": "Error code",

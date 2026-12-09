@@ -212,14 +212,24 @@ class BootThemeResolution(unittest.TestCase):
         self.assertIn("--lm-bg: #282a36;", css)
         self.assertIn("background: #282a36;", css)
 
-    def test_light_base_theme_follows_the_os(self):
+    def test_a_fixed_light_theme_ignores_the_os(self):
+        """V4.0.1（Wave 28）：固定浅色主题不再跟随系统。
+
+        旧断言 ``test_light_base_theme_follows_the_os`` 断言 ``win11-light`` 在
+        ``prefers_dark=True`` 时解析成 ``dark``——这正是 v4.0.0 浅色模式背景被
+        钉死在 Dracula 深色底的根因。Wave 28 要求只有 ``system_auto`` 为真的
+        主题才允许跟系统走（前端 ``theme.ts`` 与后端 ``themes.py`` 同步），所以
+        这条契约已过时，改为钉住新的不变量。跟随系统的行为由
+        ``test_system_auto_theme_swaps_the_token_map`` 单独守住。
+        """
         light = render_boot_style(BUILTIN["win11-light"], PortableConfig(),
                                   prefers_dark=False)
         dark = render_boot_style(BUILTIN["win11-light"], PortableConfig(),
                                  prefers_dark=True)
+        self.assertFalse(BUILTIN["win11-light"].get("system_auto"))
         self.assertEqual(light[1], "light")
-        self.assertEqual(dark[1], "dark")
-        # tokens do not change: only the resolved base does (same as theme.ts)
+        self.assertEqual(dark[1], "light", "固定浅色主题必须无视系统深色偏好")
+        # tokens 不变，解析出的 base 也不变
         self.assertIn("--lm-bg: #f3f3f3;", dark[0])
 
     def test_system_auto_theme_swaps_the_token_map(self):

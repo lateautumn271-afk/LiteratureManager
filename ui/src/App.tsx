@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import type { TerminalHandle } from "./components/TerminalDock";
+import { LayoutMenu, LayoutRegistryProvider } from "./components/LayoutRegistry";
 import AcquirePage from "./pages/AcquirePage";
 import DiscoverPage from "./pages/DiscoverPage";
 import LibraryPage from "./pages/LibraryPage";
@@ -284,6 +285,19 @@ export default function App() {
     setBusy(true);
     try {
       await api.post("/api/themes/select", { id });
+      /* V4.0.1（Wave 28）：换主题必须同时清掉自定义配色。
+       *
+       * 线上故障是「Dracula → Win11 浅色」之后背景仍停在 `#252732`：上一套主题的
+       * `--lm-bg` 覆盖原样留在 `ui_theme_overrides` 里，叠在新主题上就是深底配深字，
+       * 整页读不出来。反向（浅色覆盖叠在 Dracula 上）同样成立。覆盖是**针对某一套
+       * 主题**的微调，不是跨主题的全局偏好——换主题就该回到新主题自己的配色。 */
+      if (Object.keys(settings?.ui_theme_overrides ?? {}).length) {
+        const payload = await api.patch<{ ok: boolean; settings: UiSettings }>(
+          "/api/settings/ui",
+          { ui_theme_overrides: {} },
+        );
+        setSettings(payload.settings);
+      }
       await loadThemes();
       setStatus(t("已切换 · {id}", { id }));
     } catch (error) {
@@ -291,7 +305,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [loadThemes]);
+  }, [loadThemes, settings?.ui_theme_overrides, t]);
 
   const reloadThemes = useCallback(async () => {
     setBusy(true);
@@ -478,6 +492,7 @@ export default function App() {
 
   return (
     <I18nProvider language={settings?.ui_language ?? "auto"}>
+      <LayoutRegistryProvider>
       <div className="app">
         <aside className={`nav${collapsed ? " is-collapsed" : ""}`}>
           <div className="nav-head">
@@ -560,6 +575,10 @@ export default function App() {
             ) : null}
             <div className="topbar-actions">
               {status ? <span className="hint-inline ellip topbar-status">{status}</span> : null}
+              {/* V4.0.1（Wave 28）：四页共用的「⊞ 布局」。
+                  顶栏是唯一在四个页面上位置与外观都完全相同的地方——它不挤窄分栏、
+                  不与任何页面自己的命令条抢宽度，切页时自动换成那一页的预设。 */}
+              <LayoutMenu page={nav} />
               <button
                 className={`icon-btn${termOpen ? " is-on" : ""}`}
                 title={t("终端 (Ctrl+`)")}
@@ -615,6 +634,7 @@ export default function App() {
           onBusy={setBusy}
         />
       ) : null}
+      </LayoutRegistryProvider>
     </I18nProvider>
   );
 }

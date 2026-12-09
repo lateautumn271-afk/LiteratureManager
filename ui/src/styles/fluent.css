@@ -123,14 +123,18 @@
 
 /* ----------------------------------------------- de-cluttered primitives -- */
 
-/* 单行极简命令条：左边一句现状，右边最多四个控件。 */
+/* 单行极简命令条：左边一句现状，右边最多四个控件。
+ * V4.0.1（Wave 28）：`flex-wrap: wrap` + `overflow: visible` 是硬修正——原来写死
+ * `nowrap` + `overflow: hidden`，窄工具条里超出的内容被直接裁掉（报告页出现过
+ * 「180 条目 · 108 当前 阶」这种从半个汉字中间截断的现场）。宁可折行，不能腰斩。 */
 .cmd-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   min-height: 36px;
-  flex-wrap: nowrap;
-  overflow: hidden;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  overflow: visible;
 }
 
 .cmd-bar .spacer { flex: 1; }
@@ -158,6 +162,7 @@
   color: var(--lm-fg-muted);
   font-size: 12px;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cmd-trigger:hover,
@@ -175,6 +180,7 @@
   padding: 2px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+  flex-shrink: 0;
 }
 
 .seg-control button {
@@ -184,8 +190,8 @@
   font-size: 11.5px;
   color: var(--lm-fg-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
-
 .seg-control button:hover { color: var(--lm-fg); }
 
 .seg-control button.is-active {
@@ -250,6 +256,7 @@
   font-size: 12px;
   color: var(--lm-fg);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .popover-anchor:hover,
@@ -357,6 +364,10 @@
 
 /* -------------------------------------------------------- collapsible ---- */
 
+/* V4.0.1（Wave 28）：悬停高亮必须**从左边框铺到右边框**。旧实现只给左侧的
+   `.collapsible-toggle` 上色，在右侧 `?` 按钮之前就断了，`.collapsible-head` 的内边距
+   还让高亮矩形与外框圆角之间露出一圈缝。现在整行 head 承担悬停底色（`actions` 也被
+   盖住）、head 自身零内边距，`overflow: hidden` 把四角裁成与外框同一个圆角。 */
 .collapsible-bar {
   border: 1px solid var(--lm-border);
   border-radius: var(--lm-radius);
@@ -369,8 +380,12 @@
   align-items: center;
   gap: 8px;
   min-height: 36px;
-  padding: 0 8px 0 4px;
+  padding: 0;
+  background: transparent;
+  transition: background var(--lm-dur-fast) var(--lm-ease-out);
 }
+
+.collapsible-head:hover { background: color-mix(in srgb, var(--lm-fg) 6%, transparent); }
 
 .collapsible-toggle {
   display: flex;
@@ -379,12 +394,15 @@
   flex: 1;
   min-width: 0;
   height: 36px;
-  padding: 0 6px;
-  border-radius: var(--lm-radius-sm);
+  padding: 0 8px 0 12px;
+  /* 圆角归外框的 overflow: hidden 裁；这里再画一圈会在高亮矩形两端留出缺口。 */
+  border-radius: 0;
+  background: transparent;
   text-align: left;
 }
 
-.collapsible-toggle:hover { background: color-mix(in srgb, var(--lm-fg) 5%, transparent); }
+/* 悬停底色已由 `.collapsible-head` 铺满整行；保持透明，免得叠出第二层色。 */
+.collapsible-toggle:hover { background: transparent; }
 
 .collapsible-caret {
   flex: 0 0 auto;
@@ -395,7 +413,6 @@
 .collapsible-bar.is-open .collapsible-caret { transform: rotate(90deg); }
 .collapsible-icon { display: inline-flex; color: var(--lm-fg-muted); }
 .collapsible-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
-
 .collapsible-summary {
   min-width: 0;
   overflow: hidden;
@@ -412,8 +429,14 @@
   font-variant-numeric: tabular-nums;
 }
 
-.collapsible-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-
+/* 右内边距留在动作区自己身上，而不是 head 上——否则高亮底色又会被挤出一圈缝。 */
+.collapsible-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding-right: 8px;
+}
 /* 0fr → 1fr 的网格行高动画：不量高度，内容变化也不会跳。 */
 .collapsible-body {
   display: grid;

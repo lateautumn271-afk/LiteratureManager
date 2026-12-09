@@ -6,7 +6,6 @@ import {
   Download,
   FileDown,
   Hammer,
-  LayoutGrid,
   ListX,
   Pin,
   Play,
@@ -20,6 +19,7 @@ import {
 import { api, wsUrl } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
+import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu from "../components/PopoverMenu";
 import { playSound } from "../sound";
@@ -110,9 +110,19 @@ export default function AcquirePage(props: Props) {
     hint: preset.hint ? t(preset.hint) : undefined,
   }));
 
-  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进「更多工具 ▾」。 */
+  /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进「更多工具 ▾」。
+     V4.0.1（Wave 28）：再搬一次——四页统一由顶栏的「⊞ 布局」提供。 */
   const gridRef = useRef<GridHandle>(null);
   const [gridPreset, setGridPreset] = useState("balanced");
+  useLayoutSlot({
+    page: "download",
+    presets,
+    presetId: gridPreset,
+    choose: (id) => {
+      const preset = presets.find((item) => item.id === id);
+      if (preset) gridRef.current?.choosePreset(preset.id);
+    },
+  });
 
   /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。 */
   const queueDois = useMemo(() => {
@@ -1063,22 +1073,6 @@ export default function AcquirePage(props: Props) {
                 )}
               </>
             ) : null}
-            <div className="popover-sep" />
-            <div className="popover-heading">{t("布局")}</div>
-            {presets.map((preset) => (
-              <button
-                key={preset.id}
-                className={`popover-item${gridPreset === preset.id ? " is-checked" : ""}`}
-                title={preset.hint}
-                onClick={() => {
-                  playSound("tap");
-                  gridRef.current?.choosePreset(preset.id);
-                }}
-              >
-                <span className="popover-icon"><LayoutGrid size={13} /></span>
-                <span className="popover-label">{preset.label}</span>
-              </button>
-            ))}
           </PopoverMenu>
         </div>
         {activityLabel ? <ActivityBar label={activityLabel} stepKey={activityLabel} /> : null}

@@ -11,7 +11,6 @@ import {
   FileText,
   Filter,
   FolderOpen,
-  LayoutGrid,
   Pause,
   Play,
   RefreshCw,
@@ -27,6 +26,7 @@ import {
 import { ApiError, api, streamTask } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import CollapsibleBar from "../components/CollapsibleBar";
+import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { formatDuration } from "../components/TaskProgressBar";
@@ -1462,14 +1462,17 @@ export default function DiscoverPage({
     },
   ];
 
-  /* 布局预设：网格自带的工具条被藏起来，改由命令条上的一个图标驱动。 */
-  const layoutItems: PopoverEntry[] = presets.map((preset) => ({
-    id: `layout-${preset.id}`,
-    label: preset.label,
-    hint: preset.hint,
-    checked: gridPreset === preset.id,
-    onSelect: () => gridRef.current?.choosePreset(preset.id),
-  }));
+  /* 布局预设：网格自带的工具条被藏起来，入口由顶栏的「⊞ 布局」统一提供
+     （V4.0.1 Wave 28：四页同一个位置、同一个按钮，不再各藏各的）。 */
+  useLayoutSlot({
+    page: "discover",
+    presets,
+    presetId: gridPreset,
+    choose: (id) => {
+      const preset = presets.find((item) => item.id === id);
+      if (preset) gridRef.current?.choosePreset(preset.id);
+    },
+  });
 
   /* 二级筛选是否生效：决定「筛选 ▾」右上角那个小圆点。 */
   const filterActive = tier !== "all" || sourceFilter !== "all" || showRejected;
@@ -1574,7 +1577,10 @@ export default function DiscoverPage({
 
   const inputExpanded = (
     <>
-      <div className="cmd-bar">
+      {/* V4.0.1（Wave 28）：宽屏分栏下左卡只有 5 列宽，这条命令条必须**自己换行**，
+          而不是把「开始解析」压成竖排的「始 / 解」。路径框先缩（`flex: 1 1 140px`），
+          按钮 `flex-shrink: 0`，空间不够时整条折成两行。 */}
+      <div className="cmd-bar discover-cmd">
         <label className="search is-grow" title={t("本地文件完整路径（可多行）")}>
           <FileText size={13} />
           <input
@@ -1784,15 +1790,6 @@ export default function DiscoverPage({
             <span className="popover-label">{t("清空")}</span>
           </button>
         </PopoverMenu>
-
-        {/* 布局：把原来独占一行、只有三个选项的「均衡 ▾」压成一个图标。 */}
-        <PopoverMenu
-          label={t("布局")}
-          iconOnly
-          trigger={<LayoutGrid size={15} />}
-          items={layoutItems}
-          width={220}
-        />
       </div>
 
       {stagedCount ? stagedChips : null}

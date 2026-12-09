@@ -553,15 +553,16 @@ class HygieneTests(unittest.TestCase):
         """Phase 1 只做界面与游标；4.0.0 这个号留给 Phase 2 的发布波次。
 
         Wave 26 当时断言"版本还不是 4.0"，Wave 27（Phase 2）真的把它推到了
-        4.0.0——所以这条断言现在反过来守**同一件事的另一半**：Phase 1 的成果
-        必须已经在 4.0.0 里，而不是停在一个从未发布过的中间号上。
+        4.0.0，Wave 28 又把同一套界面修到 4.0.1——所以这条断言现在反过来守
+        **同一件事的另一半**：Phase 1 的成果必须已经在发布号里，而不是停在一个
+        从未发布过的中间号上。
         """
         import litman  # noqa: PLC0415 - 只在需要时导入，避免影响其他用例的路径
 
-        self.assertEqual(str(litman.__version__), "4.0.0",
-                         "Phase 2 的发布波次已经把版本推到 4.0.0")
+        self.assertEqual(str(litman.__version__), "4.0.1",
+                         "Wave 28 的补丁波次已经把版本推到 4.0.1")
         pyproject = _read(REPO / "pyproject.toml")
-        self.assertIn('version = "4.0.0"', pyproject)
+        self.assertIn('version = "4.0.1"', pyproject)
         self.assertNotIn('version = "3.6.0"', pyproject)
 
 

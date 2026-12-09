@@ -11,7 +11,6 @@ import {
   FolderSearch,
   FolderTree,
   Hash,
-  LayoutGrid,
   ListChecks,
   Plus,
   RefreshCw,
@@ -28,6 +27,7 @@ import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import CollapsibleBar from "../components/CollapsibleBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
+import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import { PlanInspector } from "../components/PlanInspector";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
@@ -347,6 +347,16 @@ export default function LibraryPage({
      必须由页面持有——网格自己那条工具条已经被 hideBar 藏起来了。 */
   const gridRef = useRef<GridHandle>(null);
   const [gridPreset, setGridPreset] = useState("balanced");
+  /* V4.0.1（Wave 28）：布局入口搬进顶栏那个四页共用的「⊞ 布局」。 */
+  useLayoutSlot({
+    page: "library",
+    presets,
+    presetId: gridPreset,
+    choose: (id) => {
+      const preset = presets.find((item) => item.id === id);
+      if (preset) gridRef.current?.choosePreset(preset.id);
+    },
+  });
   /* 维护卡默认收起：它一年点几次，而列表与详情每天都要看。有计划或有审批面板
      打开时自动展开，否则"生成完计划却看不见"就是退步。 */
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
@@ -1408,8 +1418,11 @@ export default function LibraryPage({
    *
    * 这一页原来的九个按钮里，只有「刷新」与「多选」是一天点几次的；剩下七个
    * 一年点几次。按披露预算（Tier-2）它们必须收起来——但**一个都不许删**：
-   * 登记库、扫描入库、打开目录、导入 Zotero、删除库（取消登记）与三个布局
-   * 预设都在这里，顺序按"建设性 → 破坏性 → 视图"排，删除库前后各有分隔线。
+   * 登记库、扫描入库、打开目录、导入 Zotero、删除库（取消登记）都在这里，顺序按
+   * "建设性 → 破坏性"排，删除库前后各有分隔线。
+   *
+   * V4.0.1（Wave 28）：三个布局预设**搬走了**——它们搬进顶栏那个四页共用的
+   * 「⊞ 布局」。放在弹层里等于没有：用户的原话是"另外两页的布局按钮被删了"。
    */
   const manageItems: PopoverEntry[] = [
     {
@@ -1458,15 +1471,6 @@ export default function LibraryPage({
         setRemoveOpen(true);
       },
     },
-    { id: "sep-layout", divider: true },
-    ...presets.map((preset): PopoverEntry => ({
-      id: `layout-${preset.id}`,
-      label: preset.label,
-      icon: <LayoutGrid size={13} />,
-      hint: preset.hint,
-      checked: gridPreset === preset.id,
-      onSelect: () => gridRef.current?.choosePreset(preset.id),
-    })),
   ];
 
   /**

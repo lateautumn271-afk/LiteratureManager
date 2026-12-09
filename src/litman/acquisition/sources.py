@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
-from ..portable import PortableConfig, normalize_proxy_url
+from ..portable import LAST_RESORT_SOURCES, PortableConfig, normalize_proxy_url
 from ..keepalive import KeepAliveError, KeepAlivePool
 from . import oa_discovery
 
@@ -244,15 +244,100 @@ class GenericOpenPDFAdapter:
         return SourceResult(self.name, "CANDIDATES" if rows else "NO_CANDIDATE", rows)
 
 
-class SciHubPolicyStubAdapter:
-    """Placeholder in the preference order; never enabled without explicit authorisation."""
+class LastResortShadowAdapter:
+    """L2 最后备选（ADR-0005）：用户确认开启 + L1 已穷尽，两个条件同时成立才解析。
+
+    **三重门控**，缺一不可：
+
+    1. ``enabled`` —— 来自 ``PortableConfig.enable_shadow_library_fallback``（默认关闭，
+       打开必须先过 ``SHADOW_FALLBACK_RISK_NOTICE`` 风险告知闸门）；
+    2. ``l1_exhausted=True`` —— 调用方必须明示"L1 合法渠道全部跑完且留痕"；
+    3. 有 ``transport`` —— 没有传输层时只回 ``NO_CANDIDATE``，绝不自己开 socket。
+
+    它只做*链接解析*：镜像落地页里的 PDF 直链由
+    :mod:`litman.acquisition.shadow_scihub` 提取，真正的下载/校验/归档仍走
+    ``StreamDownloader`` + ``validate_candidate``。命中验证码只回
+    ``CAPTCHA_REQUIRED``，绝不识别或绕过。
+
+    无参构造 ``LastResortShadowAdapter()`` 与 ``LastResortShadowAdapter(enabled=True)``
+    的行为对旧调用方逐字节兼容：前者永远 ``SKIPPED_DISABLED``，后者在没传
+    ``l1_exhausted=True`` 时永远 ``NO_CANDIDATE`` + ``skipped=True``。
+    """
 
     name = "scihub"
-    enabled = False
 
-    def fetch(self, **kwargs) -> SourceResult:
-        return SourceResult(self.name, "BLOCKED_PERMISSION", [],
-                            "disabled by policy: preference order is not authorisation", skipped=True)
+    def __init__(self, *, enabled: bool = False, transport=None, mirrors=None,
+                 pool=None, limiter=None, max_mirrors: int = 5, retries: int = 1,
+                 sleep=time.sleep) -> None:
+        self.enabled = enabled
+        self.transport = transport
+        self.mirrors = list(mirrors) if mirrors else None
+        self.max_mirrors = max(1, int(max_mirrors))
+        self.retries = max(0, int(retries))
+        self.sleep = sleep
+        # 惰性创建：镜像池与限速器按进程共享，未真正用到 L2 时零副作用。
+        self._pool = pool
+        self._limiter = limiter
+
+    def _shared(self) -> tuple:
+        """返回 ``(pool, limiter)``；首次调用时才构造，之后进程内共享。"""
+        from .shadow_scihub import MirrorPool, RateLimiter, mirrors_from_env
+
+        if self._pool is None:
+            self._pool = MirrorPool(self.mirrors or mirrors_from_env())
+        if self._limiter is None:
+            self._limiter = RateLimiter(sleep=self.sleep)
+        return self._pool, self._limiter
+
+    @property
+    def pool(self):
+        """共享镜像池（诊断/测试用；未使用过 L2 时不创建）。"""
+        return self._pool
+
+    def fetch(self, *, doi: str = "", l1_exhausted: bool = False, **kwargs) -> SourceResult:
+        if not self.enabled:
+            return SourceResult(self.name, "SKIPPED_DISABLED", [],
+                                "L2 last resort: 开关未开启（enable_shadow_library_fallback）",
+                                skipped=True)
+        if not l1_exhausted:
+            return SourceResult(
+                self.name, "NO_CANDIDATE", [],
+                "L2 last resort: requires L1 exhaustion before fetching", skipped=True)
+        doi = str(doi or "").strip()
+        if not doi or self.transport is None:
+            return SourceResult(self.name, "NO_CANDIDATE", [],
+                                "L2 last resort: 缺少 DOI 或传输层", skipped=True)
+
+        from .shadow_scihub import resolve_scihub_candidates
+
+        pool, limiter = self._shared()
+        resolved = resolve_scihub_candidates(
+            doi, transport=self.transport, pool=pool, limiter=limiter,
+            mirrors=self.mirrors, max_mirrors=self.max_mirrors, retries=self.retries,
+            sleep=self.sleep)
+        if resolved.ok:
+            rows = [Candidate(self.name, sanitize_url(url), doi=doi, note="l2_mirror")
+                    for url in resolved.candidates if url]
+            deduped, seen = [], set()
+            for row in rows:
+                if row.url in seen:
+                    continue
+                seen.add(row.url)
+                deduped.append(row)
+            return SourceResult(self.name, "CANDIDATES", deduped, "L2 镜像解析命中")
+        if resolved.reason == "not_found":
+            return SourceResult(self.name, "NOT_FOUND", [],
+                                "L2 镜像库未收录该 DOI")
+        if resolved.reason == "captcha":
+            return SourceResult(self.name, "CAPTCHA_REQUIRED", [],
+                                "命中人机验证页：需人工在浏览器中处理，程序不绕过验证码")
+        if resolved.reason == "no_pdf":
+            return SourceResult(self.name, "NO_CANDIDATE", [],
+                                "镜像落地页没有 PDF 直链")
+        if resolved.reason == "cancelled":
+            return SourceResult(self.name, "NO_CANDIDATE", [], "L2 解析已取消", skipped=True)
+        return SourceResult(self.name, "TRANSPORT_ERROR", [],
+                            "镜像不可达（%s）" % (resolved.kind or "other"))
 
 
 # --------------------------------------------------------------------------- #
@@ -946,17 +1031,28 @@ class SourceChain:
     def __init__(self, adapters, config: PortableConfig, *, sleep=time.sleep,
                  min_interval_seconds: float = 1.0, max_attempts: int = 2) -> None:
         by_name = {adapter.name: adapter for adapter in adapters}
-        self.order = [by_name[name] for name in config.source_order if name in by_name]
-        self.order += [a for a in adapters if a.name not in config.source_order]
+        order = [name for name in config.source_order if name in by_name]
+        order += [a.name for a in adapters if a.name not in config.source_order]
+        # ADR-0005 第 2 条：L2 影子库永远排在最后——source_order 只调 L1 内部的先后，
+        # 不能把兜底源挪到合法渠道前面。
+        order = ([n for n in order if n not in LAST_RESORT_SOURCES]
+                 + [n for n in order if n in LAST_RESORT_SOURCES])
+        self.order = [by_name[name] for name in order]
         self.sleep = sleep
         self.min_interval = min_interval_seconds
         self.max_attempts = max_attempts
         self._last_call = 0.0
 
     def run(self, **kwargs) -> tuple:
-        """Return (result, trail). Trail records every source and why it moved on."""
+        """Return (result, trail). Trail records every source and why it moved on.
+
+        L2 最后备选恒排链尾（``__init__`` 已保证），只有在前面所有 L1 都未命中时
+        才会走到它；到它时显式传 ``l1_exhausted=True``——"L1 已穷尽"是它的第二道
+        门控，不能靠调用顺序隐含。
+        """
         trail = []
         for adapter in self.order:
+            is_l2 = adapter.name in LAST_RESORT_SOURCES
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
                 continue
@@ -964,7 +1060,7 @@ class SourceChain:
             attempt = 0
             while True:
                 attempt += 1
-                result = adapter.fetch(**kwargs)
+                result = self._fetch_once(adapter, kwargs, l1_exhausted=is_l2)
                 trail.append({"source": adapter.name, "code": result.code,
                               "attempt": attempt, "skipped": result.skipped,
                               "http_status": result.http_status,
@@ -975,6 +1071,22 @@ class SourceChain:
             if result.ok:
                 return result, trail
         return SourceResult("chain", "NO_SOURCE_AVAILABLE", [], "all sources skipped or failed"), trail
+
+    @staticmethod
+    def _fetch_once(adapter, kwargs: dict, *, l1_exhausted: bool = False) -> SourceResult:
+        """调一次 ``adapter.fetch``；L2 适配器额外带 ``l1_exhausted=True``。
+
+        只认 ``fetch`` 的**旧签名**（不接受 ``l1_exhausted``）时退化成不带该参数的
+        调用——那是外部桩的定义问题，不该让 L2 门控把整条链弄崩。
+        """
+        if not l1_exhausted:
+            return adapter.fetch(**kwargs)
+        try:
+            return adapter.fetch(l1_exhausted=True, **kwargs)
+        except TypeError as exc:
+            if "l1_exhausted" not in str(exc):
+                raise
+        return adapter.fetch(**kwargs)
 
     def lookup(self, doi: str, *, target: str = "A", batch_id: str | None = None,
                item_id: str = "0") -> SourceResult:
@@ -988,10 +1100,10 @@ class SourceChain:
         return result
 
     @staticmethod
-    def _safe_fetch(adapter, kwargs: dict) -> tuple:
+    def _safe_fetch(adapter, kwargs: dict, *, l1_exhausted: bool = False) -> tuple:
         """单个适配器的一次取候选：异常就地转成 ``(None, exc)``，绝不外溢。"""
         try:
-            return adapter.fetch(**kwargs), None
+            return SourceChain._fetch_once(adapter, kwargs, l1_exhausted=l1_exhausted), None
         except Exception as exc:  # noqa: BLE001 - 单源异常不得中断聚合
             return None, exc
 
@@ -1010,12 +1122,23 @@ class SourceChain:
           ``openalex``），避免同一条 DOI 重复往返。
 
         有 ``min_interval > 0`` 时限流语义优先，仍走原串行路径。
+
+        **L2 绝不出现在这里的 active 列表里。** 影子库必须等 L1 全部跑完并留痕之后
+        才允许尝试（见 :meth:`collect_last_resort_candidates`）；把它混进并行扇出
+        等于给 L2 提前开门，也会污染 L1 候选的排序。
         """
         skip = {str(name).casefold() for name in (skip_sources or ())}
         trail = []
         merged = []
         active = []
         for adapter in self.order:
+            if adapter.name in LAST_RESORT_SOURCES:
+                # 停用记 SKIPPED_DISABLED（旧行为），启用记"等 L1 穷尽"——两种都不发请求。
+                trail.append({"source": adapter.name,
+                              "code": "SKIPPED_DISABLED"
+                              if not getattr(adapter, "enabled", True)
+                              else "DEFERRED_UNTIL_L1_EXHAUSTED"})
+                continue
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
                 continue
@@ -1067,6 +1190,72 @@ class SourceChain:
         if wait > 0:
             self.sleep(wait)
         self._last_call = time.monotonic()
+
+    # ── L2 最后备选（ADR-0005）─────────────────────────────────────────────── #
+    @property
+    def last_resort_adapters(self) -> list:
+        return [adapter for adapter in self.order if adapter.name in LAST_RESORT_SOURCES]
+
+    @property
+    def has_enabled_last_resort(self) -> bool:
+        """链上是否有**已开启**的 L2 适配器。调用方据此决定要不要进阶段 C。"""
+        return any(bool(getattr(adapter, "enabled", False))
+                   for adapter in self.last_resort_adapters)
+
+    def collect_last_resort_candidates(self, doi: str, *, target: str = "A",
+                                       batch_id: str | None = None, item_id: str = "0",
+                                       l1_exhausted: bool = False) -> tuple:
+        """L2 兜底候选：返回 ``(candidates, trail)``。
+
+        两道短路都在发请求之前完成，因此"没穷尽 L1"和"开关关着"两种情况下
+        **零网络请求**：
+
+        * ``l1_exhausted=False`` → ``SKIPPED_L1_NOT_EXHAUSTED``；
+        * 适配器未启用 → ``SKIPPED_DISABLED``。
+
+        只有同时满足 ``l1_exhausted=True`` 且适配器启用，才会真的解析镜像。
+        返回的候选**保留 Sci-Hub 链接打分顺序**：这里不做 L1 的
+        ``rank_candidates``（那套规则会给出版商降权、按主机归类），L2 只需要
+        "可信度最高的直链在前面"。
+        """
+        trail: list = []
+        if not l1_exhausted:
+            for adapter in self.last_resort_adapters:
+                trail.append({"source": adapter.name, "code": "SKIPPED_L1_NOT_EXHAUSTED"})
+            return [], trail
+
+        kwargs = {"doi": doi, "target": target,
+                  "batch_id": batch_id or "0" * 64, "item_id": item_id}
+        rows: list = []
+        for adapter in self.last_resort_adapters:
+            if not getattr(adapter, "enabled", True):
+                trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
+                continue
+            self._throttle()
+            result, exc = self._safe_fetch(adapter, kwargs, l1_exhausted=True)
+            if exc is not None or result is None:
+                trail.append({"source": adapter.name, "code": "SOURCE_ERROR",
+                              "detail": type(exc).__name__ if exc is not None else "None"})
+                continue
+            trail.append({"source": adapter.name, "code": result.code,
+                          "skipped": result.skipped, "http_status": result.http_status,
+                          "detail": (result.detail or "")[:160]})
+            for candidate in result.candidates or ():
+                url = sanitize_url(getattr(candidate, "url", "") or "")
+                if not url or not url.lower().startswith(("http://", "https://")):
+                    continue
+                rows.append(Candidate(adapter.name, url,
+                                      doi=getattr(candidate, "doi", None) or doi,
+                                      note=getattr(candidate, "note", "") or "l2_mirror"))
+
+        deduped: list = []
+        seen: set = set()
+        for candidate in rows:
+            if candidate.url in seen:
+                continue
+            seen.add(candidate.url)
+            deduped.append(candidate)
+        return deduped, trail
 
 
 # --------------------------------------------------------------------------- #

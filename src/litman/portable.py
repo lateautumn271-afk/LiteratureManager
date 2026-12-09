@@ -39,8 +39,19 @@ _PROXY_SCHEME = re.compile(r"^https?://", re.I)
 # acquisition.sources 依赖本模块，反向导入会形成环。
 _SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 
-# 永久策略占位：任何启用尝试都必须被拒绝。
-POLICY_LOCKED_SOURCES = ("scihub",)
+# L2 最后备选名单（ADR-0005）：不是禁用，而是"必须由用户打开 enable_shadow_library_fallback
+# 开关"才允许参与。开关默认关闭；开启前必须输出下面的风险告知。开关打开只是"允许尝试"：
+# 真实发起镜像解析还要 L1 全部失败并留痕（l1_exhausted=True），MCP 入口则强制关闭。
+LAST_RESORT_SOURCES = ("scihub",)
+
+#: 开关开启前的强制风险告知。任何要打开开关的入口（CLI / 界面 / 接口）都必须原样输出这段
+#: 文字，不许自己改写成"开启后可用"之类的软话术。末尾必须与实际行为一致：只在 L1 穷尽后
+#: 作为最后备选解析、不绕过验证码、不开放给自动化入口。
+SHADOW_FALLBACK_RISK_NOTICE = (
+    "风险告知：影子库（Sci-Hub、LibGen 一类）资源未经版权许可，取用存在法律风险（侵权、"
+    "机构追责）与安全风险（来源不可控、文件可能被篡改或夹带恶意内容）。开关开启即代表你"
+    "已知情并自愿承担全部后果；本程序不替你判断合法性。开启后，它只会在 L1 合法渠道全部"
+    "失败并留痕之后，作为最后备选尝试镜像解析，且不绕过验证码、不开放给 MCP 自动化入口。")
 
 # V3.0-M1：桌面壳的 UI 偏好（全部带默认值 → 旧 settings.json 原样可用）。
 # 主题 id 同时覆盖内置主题与 ``<便携根>/themes/<id>/`` 外部插件目录，因此
@@ -703,6 +714,9 @@ class PortableConfig:
     # V2.3-T1：内置源的停用名单 + 已启用的自定义来源名单。默认空 → 旧配置平滑兼容。
     disabled_sources: list = field(default_factory=list)
     enabled_custom_sources: list = field(default_factory=list)
+    # ADR-0005 v2：影子库兜底总开关。默认关闭 → 影子库相关逻辑完全禁用、不做任何尝试。
+    # 打开它才允许"L1 全部失败后"走备选链路；打开动作必须先输出 SHADOW_FALLBACK_RISK_NOTICE。
+    enable_shadow_library_fallback: bool = False
     # V2.4-T1：滑窗预取并发度（只影响"查源"这一步，下载与归档仍是单线程）。
     prefetch_concurrency: int = PREFETCH_DEFAULT
     # V3.0-M1：桌面 GUI 偏好。全部带默认值，旧 settings.json 缺这些键也能读。
@@ -743,15 +757,18 @@ class PortableConfig:
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
         self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
-        self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        self._migrate_shadow_fallback()
+        self.disabled_sources = normalize_source_names(self.disabled_sources)
+        self.enable_shadow_library_fallback = bool(self.enable_shadow_library_fallback)
         self._normalize_ui()
-        locked = [name for name in self.enabled_custom_sources
-                  if name in POLICY_LOCKED_SOURCES]
-        if locked:
-            raise PortableError(
-                "E_POLICY_LOCKED",
-                "%s 是永久禁用的策略占位，不能出现在 enabled_custom_sources" % locked[0])
+
+    def _migrate_shadow_fallback(self) -> None:
+        """旧配置把 `scihub` 记在 enabled_custom_sources 里；迁移成显式开关，别再留两份真相。"""
+        if "scihub" in self.enabled_custom_sources:
+            self.enable_shadow_library_fallback = True
+            self.enabled_custom_sources = [
+                name for name in self.enabled_custom_sources if name not in LAST_RESORT_SOURCES]
 
     def _normalize_ui(self) -> None:
         self.ui_theme = normalize_ui_theme(self.ui_theme)
@@ -797,17 +814,13 @@ class PortableConfig:
         self.workflow_mode = normalize_workflow_mode(self.workflow_mode)
         self.proxy_url = normalize_proxy_url(self.proxy_url)
         self.prefetch_concurrency = normalize_prefetch_concurrency(self.prefetch_concurrency)
-        self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enabled_custom_sources = normalize_source_names(self.enabled_custom_sources)
+        self._migrate_shadow_fallback()
+        self.disabled_sources = normalize_source_names(self.disabled_sources)
+        self.enable_shadow_library_fallback = bool(self.enable_shadow_library_fallback)
         self._normalize_ui()
         self.agents = normalize_agents(self.agents)
         self.default_agent_id = self._normalize_default_agent()
-        locked = [name for name in self.enabled_custom_sources
-                  if name in POLICY_LOCKED_SOURCES]
-        if locked:
-            raise PortableError(
-                "E_POLICY_LOCKED",
-                "%s 是永久禁用的策略占位，不能启用" % locked[0])
         return self
 
     def to_dict(self) -> dict:
@@ -823,6 +836,7 @@ class PortableConfig:
             "proxy_url": self.proxy_url,
             "disabled_sources": list(self.disabled_sources),
             "enabled_custom_sources": list(self.enabled_custom_sources),
+            "enable_shadow_library_fallback": bool(self.enable_shadow_library_fallback),
             "prefetch_concurrency": self.prefetch_concurrency,
             "ui_theme": self.ui_theme,
             "ui_terminal_dock": self.ui_terminal_dock,
@@ -864,6 +878,8 @@ class PortableConfig:
             proxy_url=data.get("proxy_url"),
             disabled_sources=list(data.get("disabled_sources") or []),
             enabled_custom_sources=list(data.get("enabled_custom_sources") or []),
+            enable_shadow_library_fallback=bool(
+                data.get("enable_shadow_library_fallback", False)),
             prefetch_concurrency=data.get("prefetch_concurrency", PREFETCH_DEFAULT),
             ui_theme=data.get("ui_theme", UI_THEME_DEFAULT),
             ui_terminal_dock=data.get("ui_terminal_dock", UI_TERMINAL_DOCK_DEFAULT),

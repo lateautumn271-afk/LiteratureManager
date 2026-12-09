@@ -21,7 +21,8 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from ..keepalive import SENSITIVE_REDIRECT_HEADERS, KeepAliveError, KeepAlivePool
-from ..portable import PortableConfig
+from ..portable import LAST_RESORT_SOURCES, PortableConfig
+from .shadow_scihub import BROWSER_UA
 from .sources import USER_AGENT, sanitize_url
 from .temp_workspace import TempBudgetExceeded, TempWorkspace
 
@@ -83,6 +84,23 @@ def _host_of(url: str) -> str:
 def _host_tuple(value, default) -> tuple:
     hosts = default if value is None else value
     return tuple(str(host).strip().casefold() for host in hosts or () if str(host).strip())
+
+
+def _is_shadow_source(source) -> bool:
+    """该请求是否发往 L2 影子库镜像（决定要不要换浏览器 UA / 补 Referer）。"""
+    return str(source or "").strip().casefold() in {
+        str(name).strip().casefold() for name in LAST_RESORT_SOURCES}
+
+
+def _same_origin_referer(url: str) -> str:
+    """同源根地址的 ``Referer``：Sci-Hub 镜像下 ``/downloads/*.pdf`` 常校验它。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme.casefold() not in ("http", "https") or not parts.netloc:
+        return ""
+    return "%s://%s/" % (parts.scheme.casefold(), parts.netloc)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -229,7 +247,7 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi)
+                outcome = self._attempt(slot, url, doi=doi, source=source)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 self._abort(op_id)
@@ -291,7 +309,7 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi)
+                outcome = self._attempt(slot, url, doi=doi, source=source)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 attempts.append({"source": source, "url": sanitize_url(url),
@@ -440,10 +458,19 @@ class StreamDownloader:
                 return None
         return raw.decode("utf-8", "replace")
 
-    def _attempt(self, slot, url: str, *, doi: str, force_full: bool = False) -> DownloadOutcome:
+    def _attempt(self, slot, url: str, *, doi: str, force_full: bool = False,
+                 source: str = "") -> DownloadOutcome:
         existing = slot.size if slot.path.exists() else 0
         meta = slot.meta
         headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
+        # L2 影子库镜像才换浏览器 UA + 同源 Referer：L1 的请求头逐字节不变。
+        # 这里只动这两个头；鉴权头仍由 ``_host_auth_headers`` 按目标域隔离，
+        # 所以 Sci-Hub 永远拿不到任何 L1 的 API Key / Token。
+        if _is_shadow_source(source or (meta or {}).get("source")):
+            headers["User-Agent"] = BROWSER_UA
+            referer = _same_origin_referer(url)
+            if referer:
+                headers["Referer"] = referer
         # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
         headers.update(self._host_auth_headers(url))
         resumable = (not force_full and existing > 0
@@ -483,7 +510,7 @@ class StreamDownloader:
             if status == 206 and resumable:
                 if etag and meta.get("etag") and etag != meta["etag"]:
                     # The entity moved: drop the partial bytes and fetch it whole.
-                    return self._attempt(slot, url, doi=doi, force_full=True)
+                    return self._attempt(slot, url, doi=doi, force_full=True, source=source)
                 resumed = True
                 mode = "ab"
             else:

@@ -10,7 +10,12 @@
 3. **插件拿不到超出契约的能力**。装配时只给 :class:`SourceContext`（传输 + 白名单
    环境变量 + 脱敏工具），并用 :class:`SafePluginAdapter` 兜住协议/脱敏/异常。
 
-`scihub` 永远是 `SciHubPolicyStubAdapter`：任何启用尝试都返回 `E_POLICY_LOCKED`。
+`scihub` 是 L2 最后备选（ADR-0005 v2），不是禁用：唯一的开关是
+``PortableConfig.enable_shadow_library_fallback``（默认关闭），打开它必须先输出风险告知
+（`SHADOW_FALLBACK_RISK_NOTICE`）。开关打开只是"允许尝试"，真正发起镜像解析还要
+调用方明示 ``l1_exhausted=True``（L1 全部跑完且失败留痕）；解析内核在
+:mod:`litman.acquisition.shadow_scihub`，命中验证码只会回 ``CAPTCHA_REQUIRED``，
+绝不识别或绕过，MCP 入口更是强制把开关压回 ``False``。
 """
 
 from __future__ import annotations
@@ -24,7 +29,8 @@ import time
 from pathlib import Path
 
 from ..portable import (
-    POLICY_LOCKED_SOURCES,
+    LAST_RESORT_SOURCES,
+    SHADOW_FALLBACK_RISK_NOTICE,
     PortableConfig,
     PortableError,
     normalize_source_names,
@@ -40,7 +46,7 @@ from .source_sdk import (
     SourceContext,
     parse_manifest,
 )
-from .sources import HttpTransport, SciHubPolicyStubAdapter, SourceChain
+from .sources import HttpTransport, LastResortShadowAdapter, SourceChain
 
 MAX_PLUGIN_BYTES = 512 * 1024
 MANIFEST_NAME = "PLUGIN_MANIFEST"
@@ -335,7 +341,7 @@ def _builtin_entry(spec, config: PortableConfig, order_index: int) -> dict:
         "kind": "builtin",
         "enabled": not disabled,
         "effective_enabled": (not disabled) and not missing,
-        "policy_locked": False,
+        "last_resort": False,
         "required_env": list(manifest.required_env),
         "optional_env": list(manifest.optional_env),
         "missing_env": missing,
@@ -394,7 +400,7 @@ def _custom_entry(path: Path, config: PortableConfig, order_index: int) -> dict:
         "kind": "custom",
         "enabled": bool(enabled),
         "effective_enabled": effective,
-        "policy_locked": False,
+        "last_resort": False,
         "required_env": required,
         "optional_env": optional,
         "missing_env": missing,
@@ -406,18 +412,21 @@ def _custom_entry(path: Path, config: PortableConfig, order_index: int) -> dict:
 
 
 def list_sources(paths, config: PortableConfig) -> list:
-    """列出全部来源：scihub 策略占位 → 7 个内置 → 自定义模块。"""
+    """列出全部来源：scihub（L2 最后备选）→ 7 个内置 → 自定义模块。"""
+    l2_enabled = bool(config.enable_shadow_library_fallback)
     entries = [{
         "name": "scihub",
-        "display_name": "Sci-Hub（策略占位）",
+        "display_name": "Sci-Hub（L2 最后备选）",
         "version": "",
-        "description": "按政策永久禁用：偏好顺序不等于授权，本工具不接入。",
-        "kind": "policy_stub",
-        "enabled": False,
-        "effective_enabled": False,
-        "policy_locked": True,
+        "description": (
+            "影子库：默认关闭；经风险告知确认手动开启、且 L1 合法渠道全部失败并留痕后，"
+            "才作为最后备选尝试镜像解析下载。不绕过验证码，不开放给 MCP。"),
+        "kind": "last_resort",
+        "enabled": l2_enabled,
+        "effective_enabled": l2_enabled,
+        "last_resort": True,
         "required_env": [],
-        "optional_env": [],
+        "optional_env": ["SCIHUB_MIRRORS"],
         "missing_env": [],
         "order_index": 0,
         "file_path": "",
@@ -439,6 +448,12 @@ def list_sources(paths, config: PortableConfig) -> list:
 # --------------------------------------------------------------------------- #
 # 4. 启停
 # --------------------------------------------------------------------------- #
+#: L1 的先后顺序，随每个 L2 拒绝/开启响应一起返回，避免"确认无果"无从判定。
+L1_CHANNEL_ORDER = (
+    "L1 顺序：期刊/出版商 OA 页面 → 预印本库（arXiv / bioRxiv / bioRxiv / ChinaXiv）→ "
+    "开放获取聚合 API（OpenAlex / Europe PMC / Unpaywall / OpenAIRE / Semantic Scholar / "
+    "CORE / BHL）→ 本校图书馆数据库与机构订阅 → 馆际互借（ILL）与 NSTL → 作者主页与机构库。")
+
 # 与 portable.PortableConfig 的默认 source_order 保持一致；清理残留后回退到它。
 DEFAULT_SOURCE_ORDER = ["scihub", "openalex"]
 
@@ -480,20 +495,41 @@ def _effective(config: PortableConfig, name: str, required_env=()) -> bool:
 
 
 def set_source_enabled(paths, config: PortableConfig, name: str,
-                       enabled: bool) -> tuple:
+                       enabled: bool, *, acknowledge_risk: bool = False) -> tuple:
     """启用/停用一个来源；返回 ``(new_config, result)``，失败时 config 原样返回。"""
     key = str(name or "").strip().casefold()
     if not key:
         return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": "",
                         "detail": "缺少来源名"}
 
-    if key in POLICY_LOCKED_SOURCES:
+    if key in LAST_RESORT_SOURCES:
+        # 影子库唯一的开关是 config.enable_shadow_library_fallback（不是第二条名单）。
+        # 打开它必须先经过风险告知：没有 acknowledge_risk 就拒绝，并把告知原样带回。
+        new_config = _clone(config)
         if enabled:
-            return config, {"ok": False, "error": "E_POLICY_LOCKED", "name": key,
-                            "detail": "scihub 是永久禁用的策略占位，不能启用"}
-        return config, {"ok": True, "name": key, "enabled": False,
-                        "effective_enabled": False,
-                        "detail": "scihub 本来就是禁用状态（策略占位）"}
+            if config.enable_shadow_library_fallback:
+                return config, {"ok": True, "name": key, "enabled": True,
+                                "effective_enabled": True, "last_resort": True,
+                                "shadow_fallback": True,
+                                "detail": "开关已经是打开的（ADR-0005）"}
+            if not acknowledge_risk:
+                return config, {"ok": False, "error": "E_SHADOW_RISK_ACK_REQUIRED",
+                                "name": key, "detail": L1_CHANNEL_ORDER,
+                                "risk_notice": SHADOW_FALLBACK_RISK_NOTICE}
+            new_config.enable_shadow_library_fallback = True
+        else:
+            new_config.enable_shadow_library_fallback = False
+        try:
+            new_config.validate()
+            save_config(paths, new_config)
+        except PortableError as exc:
+            return config, {"ok": False, "error": exc.code, "name": key,
+                            "detail": exc.detail}
+        _log(paths, "INFO", "shadow_fallback_toggled", "enabled=%s" % bool(enabled))
+        return new_config, {"ok": True, "name": key, "enabled": bool(enabled),
+                            "effective_enabled": bool(enabled), "last_resort": True,
+                            "shadow_fallback": bool(enabled),
+                            "risk_notice": (SHADOW_FALLBACK_RISK_NOTICE if enabled else "")}
 
     new_config = _clone(config)
     manifest_hint = None
@@ -546,9 +582,9 @@ def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
     if not key:
         return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": "",
                         "detail": "缺少来源名"}
-    if key in POLICY_LOCKED_SOURCES or _is_builtin(key):
+    if _is_builtin(key) or key in LAST_RESORT_SOURCES:
         return config, {"ok": False, "error": "E_BUILTIN_SOURCE", "name": key,
-                        "detail": "内置来源不可删除；请改用 disable"}
+                        "detail": "内置/策略来源不可删除；请改用 disable"}
     if not _is_safe_source_name(key):
         return config, {"ok": False, "error": "E_SOURCE_UNKNOWN", "name": key,
                         "detail": "来源名非法或不存在"}
@@ -585,9 +621,18 @@ def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
 # --------------------------------------------------------------------------- #
 def build_source_chain(paths, config: PortableConfig, *,
                        proxy_url: str | None = None) -> SourceChain:
-    """按配置装配：scihub 占位 + 内置源 + 已启用的自定义源。"""
+    """按配置装配：scihub（L2 最后备选）+ 内置源 + 已启用的自定义源。
+
+    L2 适配器与 L1 共用同一个 ``transport``（默认 TLS 校验级别），但它的
+    ``enabled`` 只由 ``enable_shadow_library_fallback`` 决定，且即使开启也还要
+    调用方传 ``l1_exhausted=True`` 才会真的解析镜像。
+    """
+    from .shadow_scihub import mirrors_from_env
+
     transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
-    adapters = [SciHubPolicyStubAdapter()]
+    adapters = [LastResortShadowAdapter(
+        enabled=bool(config.enable_shadow_library_fallback),
+        transport=transport, mirrors=mirrors_from_env())]
 
     for spec in builtin_sources.BUILTIN_SPECS:
         manifest = parse_manifest(spec["module"].PLUGIN_MANIFEST, builtin=True)

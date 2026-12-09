@@ -15,7 +15,7 @@ type Draft = Partial<Pick<RuntimeConfig, "workflow_mode" | "proxy_url" | "prefet
 const KIND_LABEL: Record<string, string> = {
   builtin: "内置",
   custom: "自定义",
-  policy_stub: "策略",
+  last_resort: "L2",
 };
 
 const MODES: Array<{ id: "two-stage" | "unattended"; label: string }> = [
@@ -76,13 +76,23 @@ export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props)
 
   const toggle = useCallback(
     async (entry: SourceEntry) => {
-      if (entry.policy_locked) return;
+      const needsConfirm = entry.last_resort && !entry.enabled;
+      if (needsConfirm) {
+        // 前置强制输出风险告知（ADR-0005 第 3 条）：先告知，再让用户决定。
+        // Wave 30B：这一句与后端 SHADOW_FALLBACK_RISK_NOTICE 逐字对齐——它是
+        // 闸门的唯一权威文本，前端改一个字都会让「界面看到的」与「实际强制的」分叉。
+        const agreed = window.confirm(
+          `${t("风险告知：影子库（Sci-Hub、LibGen 一类）资源未经版权许可，取用存在法律风险（侵权、机构追责）与安全风险（来源不可控、文件可能被篡改或夹带恶意内容）。开关开启即代表你已知情并自愿承担全部后果；本程序不替你判断合法性。开启后，它只会在 L1 合法渠道全部失败并留痕之后，作为最后备选尝试镜像解析，且不绕过验证码、不开放给 MCP 自动化入口。")}\n\n${t("确认已跑完 L1 合法渠道、且每条失败原因都已记录？")}`,
+        );
+        if (!agreed) return;
+      }
       setPending(entry.name);
       onBusy(true);
       try {
         await api.post("/api/sources/toggle", {
           name: entry.name,
           enabled: !entry.enabled,
+          acknowledge_risk: needsConfirm,
         });
         await load();
         onNotice(`${entry.name} · ${entry.enabled ? t("停用") : t("启用")}`);
@@ -152,11 +162,11 @@ export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props)
               <button
                 className={`switch${entry.enabled ? " is-on" : ""}`}
                 title={
-                  entry.policy_locked
-                    ? t("策略锁定")
+                  entry.last_resort
+                    ? t("L2 影子库兜底开关：默认关闭，开启前必须先确认风险告知")
                     : `${entry.name}：${entry.enabled ? t("已启用") : t("已停用")}`
                 }
-                disabled={entry.policy_locked || pending === entry.name}
+                disabled={pending === entry.name}
                 onClick={() => void toggle(entry)}
               >
                 <span className="knob" />
@@ -169,16 +179,16 @@ export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props)
               </span>
               <span className="badge tier">{entry.order_index}</span>
               <span className="badge">{t(KIND_LABEL[entry.kind] ?? entry.kind)}</span>
-              {entry.policy_locked ? (
+              {entry.last_resort ? (
                 <button
                   className="badge warn as-btn"
-                  title={t("查看策略锁定说明")}
+                  title={t("查看影子库兜底说明")}
                   onClick={() => onOpenHelp("source:scihub")}
                 >
-                  <Lock size={10} /> {t("锁定")}
+                  <Lock size={10} /> {t("L2 最后备选")}
                 </button>
               ) : null}
-              {!entry.policy_locked && entry.enabled && !entry.effective_enabled ? (
+              {!entry.last_resort && entry.enabled && !entry.effective_enabled ? (
                 needsInstitutionToken(entry) ? (
                   <button
                     className="badge warn as-btn"
@@ -227,7 +237,7 @@ export default function SettingsSources({ onNotice, onBusy, onOpenHelp }: Props)
           ))}
         </div>
         <p className="empty-note">
-          {t("启用条件 = 开关打开且所需环境变量齐全；scihub 永久锁定。")}
+          {t("启用条件 = 开关打开且所需环境变量齐全；影子库由独立开关 enable_shadow_library_fallback 控制，默认关闭，开启前强制风险告知。")}
         </p>
       </div>
 

@@ -92,8 +92,12 @@ ERROR_EXPLANATIONS = {
         "清理临时目录或调大临时空间预算后重试。",
     ),
     "BLOCKED_PERMISSION": (
-        "该来源按策略被禁用（例如 scihub 默认关闭）。",
-        "这是安全红线，不是故障；请使用合法开放源。",
+        "该来源没有参与本次检索（未启用，或影子库还没等到你确认）。",
+        "先走 L1 合法渠道：期刊 OA 页面 / 预印本 / 聚合 API / 图书馆订阅 / 馆际互借与 NSTL。",
+    ),
+    "E_SHADOW_RISK_ACK_REQUIRED": (
+        "开关 enable_shadow_library_fallback 默认关闭，打开前必须先确认风险告知（ADR-0005）。",
+        "先跑完 L1 合法渠道并记录每条失败原因，再带 --acknowledge-risk 重新执行；程序不会自动抓取。",
     ),
     "SKIPPED_NO_EMAIL": (
         "该来源需要联系邮箱才能合规调用，当前未配置，已跳过。",

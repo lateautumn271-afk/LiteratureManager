@@ -38,7 +38,7 @@ from litman.acquisition.source_sdk import (  # noqa: E402
 from litman.acquisition.sources import (  # noqa: E402
     Candidate,
     HttpTransport,
-    SciHubPolicyStubAdapter,
+    LastResortShadowAdapter,
     SourceChain,
 )
 from litman.db import Database  # noqa: E402
@@ -290,6 +290,19 @@ class ValidatePluginTests(_Base):
         report = reg.validate_plugin_file(self.write_plugin(text))
         self.assertFalse(report["ok"])
         self.assertIn("E_PLUGIN_NAME_RESERVED", report["errors"])
+
+    def test_nothing_outside_intake_imports_the_vendored_scihub_downloader(self):
+        """ADR-0005 第 4 条：开关关着时不许自动接入 SciHubDownloader。
+
+        `scihub_dl` 在仓里只有一处合法用途——`intake/doi.py` 的 DOI 归一化。
+        任何第二处导入都等于把下载路径接了进来。
+        """
+        importers = sorted(
+            path.relative_to(SOURCE / "src").as_posix()
+            for path in (SOURCE / "src").rglob("*.py")
+            if "import scihub_dl" in path.read_text(encoding="utf-8", errors="replace")
+            and "_vendor" not in str(path))
+        self.assertEqual(importers, ["litman/intake/doi.py"])
 
     def test_scihub_name_is_rejected(self):
         text = plugin_source(name="scihub", body=SHORT_FETCH_BODY % "https://e.org/a.pdf")
@@ -551,8 +564,8 @@ class CliTests(_Base):
         for name in BUILTIN_NAMES:
             self.assertIn(name, names)
         stub = payload["sources"][0]
-        self.assertTrue(stub["policy_locked"])
-        self.assertEqual(stub["kind"], "policy_stub")
+        self.assertTrue(stub["last_resort"])
+        self.assertEqual(stub["kind"], "last_resort")
         self.assertFalse(stub["enabled"])
 
     def test_validate_import_enable_disable_remove_flow(self):
@@ -583,13 +596,34 @@ class CliTests(_Base):
         self.assertEqual(code, 0, out)
         self.assertFalse((self.plugin_dir() / "local_mirror.py").exists())
 
-    def test_enable_scihub_is_policy_locked(self):
+    def test_shadow_fallback_switch_needs_the_risk_notice_acknowledged(self):
+        """ADR-0005 v2：唯一开关是 enable_shadow_library_fallback，开启前强制风险告知。"""
         code, out = self.run_cli("sources", "enable", "--portable-root",
                                  str(self.paths.root), "--name", "scihub", "--json")
         self.assertEqual(code, cli.EXIT_INVALID)
         payload = json.loads(out)
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["error"], "E_POLICY_LOCKED")
+        self.assertEqual(payload["error"], "E_SHADOW_RISK_ACK_REQUIRED")
+        # 拒绝时必须把风险告知与 L1 顺序一起带回来，否则"确认无果"无从判定。
+        for token in ("未经版权许可", "法律风险", "安全风险", "自愿承担全部后果"):
+            self.assertIn(token, payload["risk_notice"])
+        for channel in ("OA", "预印本", "聚合", "馆际互借", "NSTL"):
+            self.assertIn(channel, payload["detail"])
+        self.assertFalse(load_config(self.paths).enable_shadow_library_fallback)
+
+        code, out = self.run_cli("sources", "enable", "--portable-root",
+                                 str(self.paths.root), "--name", "scihub",
+                                 "--acknowledge-risk", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertTrue(load_config(self.paths).enable_shadow_library_fallback)
+        self.assertNotIn("scihub", load_config(self.paths).enabled_custom_sources,
+                         "开关不该借道 enabled_custom_sources，只留一份真相")
+
+        code, out = self.run_cli("sources", "disable", "--portable-root",
+                                 str(self.paths.root), "--name", "scihub", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(load_config(self.paths).enable_shadow_library_fallback)
 
     def test_validate_failure_exit_code(self):
         bad = self.write_plugin("PLUGIN_MANIFEST = {'api_version': 9}\n")
@@ -636,18 +670,36 @@ class LayoutAndConfigTests(_Base):
         self.assertEqual(config.disabled_sources, [])
         self.assertEqual(config.enabled_custom_sources, [])
 
-    def test_scihub_cannot_be_enabled_via_config(self):
-        with self.assertRaises(PortableError) as ctx:
-            PortableConfig(enabled_custom_sources=["scihub"])
-        self.assertEqual(ctx.exception.code, "E_POLICY_LOCKED")
+    def test_the_legacy_scihub_entry_migrates_into_the_switch(self):
+        """旧配置把 scihub 记在 enabled_custom_sources；迁移成唯一开关，不再留两份真相。"""
+        config = PortableConfig(enabled_custom_sources=["scihub", "my_plugin"])
+        self.assertTrue(config.enable_shadow_library_fallback)
+        self.assertEqual(config.enabled_custom_sources, ["my_plugin"])
+        self.assertTrue(config.validate().enable_shadow_library_fallback)
+        self.assertEqual(config.to_dict()["enable_shadow_library_fallback"], True)
 
-    def test_policy_stub_stays_disabled_in_chain(self):
+    def test_the_switch_is_off_by_default_and_roundtrips(self):
+        self.assertFalse(PortableConfig().enable_shadow_library_fallback)
+        self.assertFalse(PortableConfig.from_dict({}).enable_shadow_library_fallback)
+        self.assertTrue(PortableConfig(enable_shadow_library_fallback=True)
+                        .to_dict()["enable_shadow_library_fallback"])
+
+    def test_l2_stays_out_of_the_chain_until_the_switch_is_on(self):
         chain = reg.build_source_chain(self.paths, self.config)
+        self.assertEqual(chain.order[-1].name, "scihub",
+                         "L2 必须恒排链尾，source_order 不能把它提到 L1 前面")
         stub = next(a for a in chain.order if a.name == "scihub")
-        self.assertIsInstance(stub, SciHubPolicyStubAdapter)
+        self.assertIsInstance(stub, LastResortShadowAdapter)
         self.assertFalse(stub.enabled)
-        result = stub.fetch()
-        self.assertEqual(result.code, "BLOCKED_PERMISSION")
+        self.assertTrue(reg.build_source_chain(
+            self.paths, PortableConfig(enable_shadow_library_fallback=True))
+            .order[-1].enabled)
+        # 即便被确认启用，它也永不抓取：只留一条"人工作业"的结果。
+        enabled = LastResortShadowAdapter(enabled=True)
+        result = enabled.fetch()
+        self.assertEqual(result.code, "NO_CANDIDATE")
+        self.assertTrue(result.skipped)
+        self.assertEqual(enabled.fetch().candidates, [])
 
 
 # --------------------------------------------------------------------------- #

@@ -64,8 +64,23 @@ is needed:
 each PDF and only `archive_verified` writes `SUCCESS`. It returns `archived`, `duplicate`
 and `rejected` counts — report those numbers, never a claim you did not read.
 
-The MCP surface never exposes `scihub` (it stays `E_POLICY_LOCKED`) and never exposes
-a destructive tool: no tool moves, renames or overwrites a user's existing PDF.
+**Acquisition rules are mandatory (ADR-0005) and outrank every search or download task.**
+
+Default state: L1 lawful channels only — publisher/journal OA pages, preprint servers
+(arXiv, bioRxiv, medRxiv, ChinaXiv, SSRN), OA aggregators, the campus library's licensed
+databases, interlibrary loan and NSTL, author pages and institutional repositories. No
+shadow-library download logic runs in this state.
+
+The only switch is `enable_shadow_library_fallback`, off by default. While it is off,
+shadow-library logic is fully disabled: no attempt, and never wire in SciHubDownloader.
+When the user turns it on, the order still does not change — run the entire L1 flow,
+record every failure reason, and only after all of it is confirmed unobtainable may the
+last resort (`scihub`, LibGen and the like) be reached. That fallback is never automatic
+and this tool never fetches it. Turning the switch on requires the risk notice to be
+shown first (no copyright clearance, legal and security risk, the user bears every
+consequence). The MCP surface never exposes that fallback — automation is exactly where
+it must not appear — and never exposes a destructive tool: no tool moves, renames or
+overwrites a user's existing PDF.
 
 If the MCP server is not connected, use the CLI commands in the steps below. Never mix
 the two halfway through a batch: pick one channel per run and say which one you used.

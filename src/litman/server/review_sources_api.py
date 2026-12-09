@@ -5,8 +5,9 @@ The whole module is a thin, honest shell over code that already exists:
 * jobs/items/validation come from the same tables the TUI reads;
 * exports call :mod:`litman.reporting.exporter` verbatim;
 * the source list is :func:`litman.acquisition.source_registry.list_sources`, and
-  toggling is :func:`set_source_enabled` — which already returns
-  ``E_POLICY_LOCKED`` for ``scihub`` and refuses to import a disabled plugin.
+  toggling is :func:`set_source_enabled` — which returns ``E_SHADOW_RISK_ACK_REQUIRED``
+  for ``scihub`` unless the caller passes ``acknowledge_risk`` (ADR-0005), and
+  refuses to import a disabled plugin.
 
 Two invariants deserve their own paragraph:
 
@@ -36,7 +37,7 @@ from aiohttp import web
 from ..acquisition import source_registry
 from ..db import DatabaseError
 from ..portable import (
-    POLICY_LOCKED_SOURCES,
+    LAST_RESORT_SOURCES,
     PREFETCH_MAX,
     PREFETCH_MIN,
     SENSITIVE_KEY,
@@ -551,7 +552,7 @@ def _sources_payload(app: web.Application, root_key: Path, refresh: bool) -> tup
     return 200, {
         "ok": True,
         "sources": sources,
-        "policy_locked": list(POLICY_LOCKED_SOURCES),
+        "last_resort": list(LAST_RESORT_SOURCES),
         "runtime": _runtime_view(config),
         "config_path": str(paths.settings),
         "env_refreshed": bool(refreshed_env),
@@ -567,14 +568,15 @@ async def _sources(request: web.Request) -> web.Response:
 
 
 def _source_toggle_payload(app: web.Application, root_key: Path, name: str,
-                           enabled: bool) -> tuple:
+                           enabled: bool, acknowledge_risk: bool = False) -> tuple:
     """Sync body of :func:`_source_toggle` — rewrites ``settings.json``."""
     try:
         paths, config = _paths_and_config(root_key)
     except PortableError as exc:
         return 500, {"ok": False, "error": exc.code, "detail": exc.detail}
 
-    new_config, result = source_registry.set_source_enabled(paths, config, name, enabled)
+    new_config, result = source_registry.set_source_enabled(
+        paths, config, name, enabled, acknowledge_risk=acknowledge_risk)
     if not result.get("ok"):
         return 400, result
     _propagate(app, new_config)
@@ -590,8 +592,11 @@ async def _source_toggle(request: web.Request) -> web.Response:
     if not isinstance(enabled, bool):
         return _json({"ok": False, "error": "E_SOURCE_FLAG", "detail": "enabled must be bool"},
                      400)
+    # 打开影子库开关必须先确认风险告知（ADR-0005）；缺省即 False，与服务端同一道闸门。
+    acknowledge_risk = payload.get("acknowledge_risk") is True
     status, body = await asyncio.to_thread(
-        _source_toggle_payload, request.app, request.app[ROOT], name, enabled)
+        _source_toggle_payload, request.app, request.app[ROOT], name, enabled,
+        acknowledge_risk)
     return _json(body, status)
 
 

@@ -373,20 +373,20 @@ class ReleaseParityTests(unittest.TestCase):
     def test_the_python_package_reports_four_zero_zero(self):
         import litman  # noqa: PLC0415
 
-        self.assertEqual(litman.__version__, "4.1.0")
+        self.assertEqual(litman.__version__, "4.2.0")
 
     def test_pyproject_agrees_and_says_v4(self):
         data = tomllib.loads(_read(REPO / "pyproject.toml"))
-        self.assertEqual(data["project"]["version"], "4.1.0")
+        self.assertEqual(data["project"]["version"], "4.2.0")
         self.assertIn("v4.0", data["project"]["description"])
 
     def test_the_ui_package_agrees(self):
         data = json.loads(_read(REPO / "ui" / "package.json"))
-        self.assertEqual(data["version"], "4.1.0")
+        self.assertEqual(data["version"], "4.2.0")
 
     def test_the_skill_header_follows_the_release(self):
         header = _read(REPO / "skills" / "reference-adjudication" / "SKILL.md").split("---", 2)[1]
-        self.assertIn("version: 4.1.0", header)
+        self.assertIn("version: 4.2.0", header)
 
     def test_no_source_file_still_claims_three_six(self):
         for name in ("src/litman/__init__.py", "pyproject.toml", "ui/package.json"):

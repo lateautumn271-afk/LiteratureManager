@@ -35,7 +35,7 @@ PLUGIN_API_VERSION = 1
 SOURCE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
-# 这些名字是保留的：策略占位、链本身、以及"未知"哨兵。
+# 这些名字是保留的：L2 兜底源、链本身、以及"未知"哨兵。
 RESERVED_SOURCE_NAMES = frozenset({"scihub", "chain", "unknown", "generic_open_pdf"})
 
 _ALLOWED_SCHEMES = ("http", "https")

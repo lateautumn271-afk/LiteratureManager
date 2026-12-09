@@ -11,7 +11,7 @@
 4. **报告导出**：``csv/json/txt/unresolved/doi`` 落盘到 ``reports/``，越界
    ``output_path`` 被拒，导出后锁已释放；
 5. **零密钥泄露**：``GET /api/sources`` 只返回环境变量名 + present 布尔，
-   哨兵值不得出现在响应原文里；``scihub`` 永远 ``E_POLICY_LOCKED``；
+   哨兵值不得出现在响应原文里；``scihub`` 未经确认即 ``E_SHADOW_RISK_ACK_REQUIRED``；
 6. **全部新路由都鉴权**：无 token 一律 401。
 
 全程离线：没有任何下载、没有网络调用、没有真实文件管理器/PDF 阅读器。
@@ -471,10 +471,10 @@ class SourceSettingsTests(_Case):
             payload = json.loads(raw)
         self.assertNotIn(SECRET_SENTINEL, raw, "an environment value escaped the API")
         self.assertTrue(payload["ok"])
-        self.assertIn("scihub", payload["policy_locked"])
+        self.assertIn("scihub", payload["last_resort"])
 
         by_name = {item["name"]: item for item in payload["sources"]}
-        self.assertTrue(by_name["scihub"]["policy_locked"])
+        self.assertTrue(by_name["scihub"]["last_resort"])
         self.assertFalse(by_name["scihub"]["enabled"])
         wiley = by_name["wiley_tdm"]
         env = {entry["name"]: entry["present"] for entry in wiley["env"]}
@@ -509,7 +509,17 @@ class SourceSettingsTests(_Case):
         status, body = await self.call("POST", "/api/sources/toggle",
                                        json_body={"name": "scihub", "enabled": True})
         self.assertEqual(status, 400)
-        self.assertEqual(body["error"], "E_POLICY_LOCKED")
+        self.assertEqual(body["error"], "E_SHADOW_RISK_ACK_REQUIRED")
+        self.assertIn("未经版权许可", body["risk_notice"])
+        self.assertFalse(load_config(self.paths).enable_shadow_library_fallback)
+
+        # 带上确认才允许登记；登记后仍永不抓取。
+        status, body = await self.call("POST", "/api/sources/toggle",
+                                       json_body={"name": "scihub", "enabled": True,
+                                                  "acknowledge_risk": True})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(load_config(self.paths).enable_shadow_library_fallback)
+        self.assertIn("未经版权许可", body["source"]["risk_notice"])
 
         status, body = await self.call("POST", "/api/sources/toggle",
                                        json_body={"name": "not-a-source", "enabled": True})

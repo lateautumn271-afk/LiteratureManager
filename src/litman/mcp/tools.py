@@ -8,7 +8,10 @@ Two rules shape this file more than any feature:
    ``short_db`` and surface a lock as ``E_DB_BUSY`` instead of hanging an agent.
 2. **Nothing destructive is reachable.** There is no ``apply``, no ``delete``, no
    ``scihub`` tool: ADR-0003 keeps plan execution behind a human approval in the
-   desktop app, and ``scihub`` stays ``E_POLICY_LOCKED``. Archiving always runs
+   desktop app, and ADR-0005 keeps the shadow-library fallback out of every
+   automated surface: it sits behind ``enable_shadow_library_fallback`` (off by
+   default), only a human turns it on after the risk notice, and it is never
+   fetched here. Archiving always runs
    through :func:`litman.archive.archive_verified` via the real import entry
    points, which is the *only* writer of ``SUCCESS``.
 
@@ -32,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..db.database import DB_FILENAME, EXTERNAL_ID_NAMESPACES, WORK_KEY_PREFIXES, is_work_key
-from ..portable import PortableConfig, init_portable_root, load_config
+from ..portable import LAST_RESORT_SOURCES, PortableConfig, init_portable_root, load_config
 
 #: A single MCP call is an agent turn, not a bulk job. 50 keeps a 15k-work
 #: library from being pasted into a model's context in one shot.
@@ -801,6 +804,30 @@ def _records_for(ctx: ToolContext, library_id: str, dois: list, work_keys: list)
     return records, skipped
 
 
+def _l1_only_config(config: PortableConfig) -> PortableConfig:
+    """给自动化入口用的 L1-only 配置：L2 影子库开关一律压回 ``False``。
+
+    即便用户在 ``settings.json`` 里为交互式 GUI/CLI 打开了
+    ``enable_shadow_library_fallback``（那是他自己的、看着风险告知做出的决定），
+    MCP 是**无人值守的自动化入口**：它没有人在回路里确认，所以绝不能碰 Sci-Hub。
+    这里克隆一份配置并把开关关掉，磁盘上的用户配置不受影响。
+    """
+    try:
+        clone = PortableConfig.from_dict(config.to_dict())
+    except Exception:  # noqa: BLE001 - 克隆失败就退化成"再读一次默认值"
+        clone = PortableConfig()
+    # ``from_dict`` 会把历史遗留的 enabled_custom_sources 里的 scihub 迁移成开关，
+    # 所以两处都要清：名单里不留名，开关强制关。
+    clone.enabled_custom_sources = [name for name in clone.enabled_custom_sources
+                                    if name not in LAST_RESORT_SOURCES]
+    clone.enable_shadow_library_fallback = False
+    try:
+        clone.validate()
+    except Exception:  # noqa: BLE001 - 校验失败也不能让开关复活
+        clone.enable_shadow_library_fallback = False
+    return clone
+
+
 def run_oa_download(ctx: ToolContext, params: dict) -> dict:
     library_id = _text(params.get("library_id"))
     if not library_id:
@@ -832,7 +859,7 @@ def run_oa_download(ctx: ToolContext, params: dict) -> dict:
                 "job_id": None, "unresolved": None}
 
     paths = init_portable_root(ctx.portable_root)
-    config = ctx.load_config()
+    config = _l1_only_config(ctx.load_config())
     allow_network = not bool(params.get("offline", False))
     with _db(ctx.portable_root, readonly=False) as database:
         result = execute_bib_records(database, paths, config, library_id, records,
@@ -1153,10 +1180,12 @@ _TOOLS: tuple[Tool, ...] = (
     Tool(
         name="litman_run_oa_download",
         title="Run controlled OA download",
-        description=("对指定 DOI / work_key 在目标库运行受控无人值守的免费合法源下载，并走 "
-                     "archive_verified 归档；scihub 永久锁定（E_POLICY_LOCKED），下不动的写入 "
-                     "unresolved.json / Run unattended free/legal OA downloads and archive "
-                     "through archive_verified. scihub stays locked. Max 50 identifiers."),
+        description=("对指定 DOI / work_key 运行受控无人值守下载，只走 L1 合法渠道（期刊 OA 页面 / "
+                     "预印本 / 聚合 API / 图书馆订阅 / 馆际互借与 NSTL）并走 archive_verified 归档；"
+                     "下不动的写入 unresolved.json。影子库（L2）不在 MCP 暴露，必须人工确认后自行处理 / "
+                     "Run unattended L1 lawful-channel downloads and archive through "
+                     "archive_verified; the L2 shadow-library fallback is never exposed over MCP. "
+                     "Max 50 identifiers."),
         input_schema=_schema({
             "library_id": _LIBRARY_ID,
             "dois": {"type": "array", "items": {"type": "string"}},
@@ -1276,7 +1305,9 @@ TOOLS: tuple[Tool, ...] = _TOOLS
 TOOL_MAP: dict[str, Tool] = {tool.name: tool for tool in _TOOLS}
 
 #: Names no client may ever find here. Kept explicit so the safety audit reads as
-#: a contract, not as an absence somebody has to prove.
+#: a contract, not as an absence somebody has to prove. ``scihub`` stays listed on
+#: purpose: ADR-0005 allows it only as a human-confirmed L2 fallback, and MCP is an
+#: automated surface, so it must never grow a tool for it.
 FORBIDDEN_TOOL_HINTS = ("apply", "delete", "remove", "move", "overwrite", "scihub",
                         "shell", "exec")
 

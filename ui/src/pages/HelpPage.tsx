@@ -150,11 +150,14 @@ const SOURCES: SourceGuide[] = [
   },
   {
     name: "scihub",
-    title: "Sci-Hub（策略锁定）",
+    title: "Sci-Hub（L2 最后备选）",
     docs: "",
     required: [],
-    optional: [],
-    note: "本项目的永久禁用占位：无论怎么配置都不会启用，也不会提供任何绕行方式。需要它覆盖的那部分文献请走 Stage-3 校园网补齐。",
+    /* Wave 30B：后端已把 SCIHUB_MIRRORS 声明为 scihub 的 optional_env，
+       这里同构补上——帮助页的「可选变量」与设置页的 env-chips 读的是同一份清单，
+       少写一条用户就会以为没有这个变量。 */
+    optional: ["SCIHUB_MIRRORS"],
+    note: "影子库。开关默认关闭（enable_shadow_library_fallback=false），此时影子库相关逻辑完全禁用、不做任何尝试。确认风险告知并手动开启后，顺序不变——先依次跑完 L1 合法渠道（期刊/出版商 OA 页面 → 预印本库 → 开放获取聚合 API → 本校图书馆订阅 → 馆际互借与 NSTL → 作者主页与机构库）并记录每条失败原因，确认全部无法获取之后，才作为最后备选尝试 Sci-Hub 镜像解析，下载结果仍要过双重 PDF 校验才会归档。遇到人机验证直接停止、绝不绕过，且 MCP 自动化入口始终强制禁用。可选通过环境变量 SCIHUB_MIRRORS（逗号分隔的 https:// 地址）自定义镜像列表。",
     setx: [],
   },
 ];
@@ -628,7 +631,7 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
               {t("命令行等价物：litman-cli mcp --portable-root <便携根目录>（stdout 只输出 JSON-RPC 帧，日志全部走 stderr）。")}
             </li>
             <li>
-              {t("安全边界：MCP 不暴露 apply / delete 等破坏性工具，scihub 永久锁定，归档一律走 archive_verified，Zotero 保持只读。")}
+              {t("安全边界：MCP 不暴露 apply / delete 等破坏性工具，也不暴露影子库兜底（开关默认关闭，且只由人开启、人工作业），归档一律走 archive_verified，Zotero 保持只读。")}
             </li>
           </ul>
           <pre className="help-code mono">{`{

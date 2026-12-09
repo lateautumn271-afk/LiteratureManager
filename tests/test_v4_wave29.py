@@ -35,7 +35,7 @@ STYLES = UI / "styles"
 COMPONENTS = UI / "components"
 PAGES = UI / "pages"
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 
 
 def _read(path: Path) -> str:
@@ -389,7 +389,7 @@ class DesignDocTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 7. 版本一致性（4.1.0）
+# 7. 版本一致性（4.2.0）
 # --------------------------------------------------------------------------- #
 
 

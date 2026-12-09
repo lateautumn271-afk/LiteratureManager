@@ -316,7 +316,6 @@ export const EN: Record<string, string> = {
   "移除": "Remove",
   "等待终端就绪…": "Waiting for the terminal…",
   "策略": "Policy",
-  "策略锁定": "Policy locked",
   "精简输入，超大结果表": "Compact input, oversized result table",
   "终端 (Ctrl+`)": "Terminal (Ctrl+`)",
   "终端不可用": "Terminal unavailable",
@@ -514,7 +513,14 @@ export const EN: Record<string, string> = {
   "启动失败": "Start failed",
   "启动浏览器失败：{msg}": "Could not launch the browser: {msg}",
   "启用": "Enable",
-  "启用条件 = 开关打开且所需环境变量齐全；scihub 永久锁定。": "A source is active when its switch is on and all required variables are set; scihub stays locked.",
+  "启用条件 = 开关打开且所需环境变量齐全；影子库由独立开关 enable_shadow_library_fallback 控制，默认关闭，开启前强制风险告知。":
+    "A source is active when its switch is on and all required variables are set; the shadow-library fallback is governed by its own switch, enable_shadow_library_fallback, which is off by default and demands a risk notice before it can be turned on.",
+  "风险告知：影子库（Sci-Hub、LibGen 一类）资源未经版权许可，取用存在法律风险（侵权、机构追责）与安全风险（来源不可控、文件可能被篡改或夹带恶意内容）。开关开启即代表你已知情并自愿承担全部后果；本程序不替你判断合法性。开启后，它只会在 L1 合法渠道全部失败并留痕之后，作为最后备选尝试镜像解析，且不绕过验证码、不开放给 MCP 自动化入口。":
+    "RISK NOTICE: shadow-library material (Sci-Hub, LibGen and the like) is distributed without copyright clearance. Using it carries legal risk (infringement, institutional liability) and security risk (uncontrolled provenance, tampered or maliciously crafted files). Turning the switch on means you have been informed and accept full responsibility for the consequences; this program does not judge legality for you. Once on, it only attempts mirror resolution as a last resort after every L1 lawful channel has failed and left a trace, and it neither bypasses CAPTCHAs nor is exposed to the MCP automation entry point.",
+  "确认已跑完 L1 合法渠道、且每条失败原因都已记录？":
+    "Confirm that the whole L1 lawful flow has run and every failure reason has been recorded?",
+  "影子库。开关默认关闭（enable_shadow_library_fallback=false），此时影子库相关逻辑完全禁用、不做任何尝试。确认风险告知并手动开启后，顺序不变——先依次跑完 L1 合法渠道（期刊/出版商 OA 页面 → 预印本库 → 开放获取聚合 API → 本校图书馆订阅 → 馆际互借与 NSTL → 作者主页与机构库）并记录每条失败原因，确认全部无法获取之后，才作为最后备选尝试 Sci-Hub 镜像解析，下载结果仍要过双重 PDF 校验才会归档。遇到人机验证直接停止、绝不绕过，且 MCP 自动化入口始终强制禁用。可选通过环境变量 SCIHUB_MIRRORS（逗号分隔的 https:// 地址）自定义镜像列表。":
+    "Shadow library. The switch is off by default (enable_shadow_library_fallback=false), and while it is off the shadow-library logic is disabled outright and never even tries. Once you acknowledge the risk notice and turn it on by hand, the order does not change: the whole L1 lawful chain runs first (journal/publisher OA pages → preprint servers → open-access aggregators → your campus library subscription → interlibrary loan and NSTL → author homepages and institutional repositories) with every failure reason recorded, and only after all of them come up empty is Sci-Hub mirror resolution attempted as a last resort — the downloaded file still has to pass dual PDF validation before it is archived. A CAPTCHA stops the run; it is never bypassed, and the MCP automation entry point stays forcibly disabled at all times. Optionally set the environment variable SCIHUB_MIRRORS (comma-separated https:// addresses) to use your own mirror list.",
   "哈希": "Hash",
   "外观与主题": "Appearance & themes",
   "大小": "Size",
@@ -581,7 +587,10 @@ export const EN: Record<string, string> = {
   "查源并发": "Lookup concurrency",
   "查看 GROBID 配置教程": "Open the GROBID setup tutorial",
   "查看快速上手": "Open the quick start",
-  "查看策略锁定说明": "Why this source is locked",
+  "查看影子库兜底说明": "How the shadow-library fallback works",
+  "L2 最后备选": "L2 fallback",
+  "L2 影子库兜底开关：默认关闭，开启前必须先确认风险告知":
+    "Shadow-library fallback switch: off by default, and a risk notice must be acknowledged first",
   "查看该数据源配置": "How to configure this source",
   "查询失败：{msg}": "Lookup failed: {msg}",
   "标记为已核实并勾选": "Mark verified and check",
@@ -998,8 +1007,8 @@ export const EN: Record<string, string> = {
     ".mcp.json cannot be parsed; the original file was left untouched",
   ".mcp.json 尚未生成：打开任意 Agent 终端即自动创建":
     ".mcp.json is not created yet: open any agent terminal and it is written automatically",
-  "只读工具不会抢写锁；写工具只做元数据导入、受控 OA 下载、走 archive_verified 的归档与 Zotero 导出。不存在 apply / delete / scihub。":
-    "Read-only tools never take the write lock; write tools only import metadata, run controlled OA downloads, archive through archive_verified and export for Zotero. There is no apply / delete / scihub.",
+  "只读工具不会抢写锁；写工具只做元数据导入、受控 L1 合法渠道下载、走 archive_verified 的归档与 Zotero 导出。不存在 apply / delete；影子库兜底不暴露给 MCP。":
+    "Read-only tools never take the write lock; write tools only import metadata, run controlled L1 lawful-channel downloads, archive through archive_verified and export for Zotero. There is no apply / delete, and the shadow-library fallback is never exposed over MCP.",
   "查看标准配置 JSON": "Show the standard config JSON",
   "一键复制 MCP 配置（供 Claude / CodeBuddy / Cursor / Antigravity）":
     "Copy MCP config (for Claude / CodeBuddy / Cursor / Antigravity)",
@@ -1014,8 +1023,8 @@ export const EN: Record<string, string> = {
     "In Settings → General → MCP server, click “Copy MCP config” and paste it into any client's config file.",
   "命令行等价物：litman-cli mcp --portable-root <便携根目录>（stdout 只输出 JSON-RPC 帧，日志全部走 stderr）。":
     "Command-line equivalent: litman-cli mcp --portable-root <portable root> (stdout carries JSON-RPC frames only; all logs go to stderr).",
-  "安全边界：MCP 不暴露 apply / delete 等破坏性工具，scihub 永久锁定，归档一律走 archive_verified，Zotero 保持只读。":
-    "Safety boundary: MCP exposes no destructive tool such as apply / delete, scihub stays locked, archiving always goes through archive_verified, and Zotero stays read-only.",
+  "安全边界：MCP 不暴露 apply / delete 等破坏性工具，也不暴露影子库兜底（开关默认关闭，且只由人开启、人工作业），归档一律走 archive_verified，Zotero 保持只读。":
+    "Safety boundary: MCP exposes no destructive tool such as apply / delete, and never the shadow-library fallback (its switch is off by default and only a human turns it on, then works manually); archiving always goes through archive_verified, and Zotero stays read-only.",
   /* ---------------------------------------------------- V3.5-W23 batch ---- */
   "{n} 个文件": "{n} files",
   "全部来源": "All sources",

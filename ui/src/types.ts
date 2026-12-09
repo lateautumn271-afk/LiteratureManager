@@ -724,10 +724,10 @@ export interface SourceEntry {
   display_name: string;
   version: string;
   description: string;
-  kind: "builtin" | "custom" | "policy_stub";
+  kind: "builtin" | "custom" | "last_resort";
   enabled: boolean;
   effective_enabled: boolean;
-  policy_locked: boolean;
+  last_resort: boolean;
   required_env: string[];
   optional_env: string[];
   missing_env: string[];
@@ -751,7 +751,7 @@ export interface RuntimeConfig {
 export interface SourcesPayload {
   ok: boolean;
   sources: SourceEntry[];
-  policy_locked: string[];
+  last_resort: string[];
   runtime: RuntimeConfig;
   config_path: string;
   env_refreshed?: boolean;

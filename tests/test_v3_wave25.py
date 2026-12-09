@@ -411,7 +411,7 @@ class AdjudicationRuntimeContract(unittest.TestCase):
 
     def test_version_follows_the_release(self) -> None:
         header = self.text.split("---", 2)[1]
-        self.assertIn("version: 4.1.0", header)
+        self.assertIn("version: 4.2.0", header)
 
 
 class GeneratedPromptContract(_Fixtures):
@@ -992,18 +992,18 @@ class CssCeiling(unittest.TestCase):
 
 class Version(unittest.TestCase):
     def test_three_places_agree_on_four_zero_zero(self) -> None:
-        self.assertEqual(litman.__version__, "4.1.0")
+        self.assertEqual(litman.__version__, "4.2.0")
         project = tomllib.loads(_read(REPO / "pyproject.toml"))
-        self.assertEqual(project["project"]["version"], "4.1.0")
+        self.assertEqual(project["project"]["version"], "4.2.0")
         self.assertIn("v4.0", project["project"]["description"])
-        self.assertEqual(json.loads(_read(UI_PKG))["version"], "4.1.0")
+        self.assertEqual(json.loads(_read(UI_PKG))["version"], "4.2.0")
 
     def test_skill_version_follows(self) -> None:
-        self.assertIn("version: 4.1.0", _read(SKILL).split("---", 2)[1])
+        self.assertIn("version: 4.2.0", _read(SKILL).split("---", 2)[1])
 
     def test_old_release_is_gone_from_the_packaging_assertion(self) -> None:
         text = _read(REPO / "tests" / "test_v30_m4_packaging_release.py")
-        self.assertIn('"4.1.0"', text)
+        self.assertIn('"4.2.0"', text)
         self.assertNotIn('"3.6.0"', text)
 
 

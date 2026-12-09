@@ -58,7 +58,7 @@ export interface SourceMeta {
 }
 
 const SOURCE_META_ZH: Record<string, SourceMeta> = {
-  scihub: { name: "Sci-Hub（策略锁定）", description: "永久禁用的策略占位：任何启用尝试都会被拒绝，不提供任何绕行。" },
+  scihub: { name: "Sci-Hub（L2 兜底，默认关闭）", description: "由 enable_shadow_library_fallback 开关控制，默认关闭；开启前强制风险告知，且 L1 全流程跑完、失败原因记录齐全后才轮到它。" },
   openalex_content: { name: "OpenAlex 全文", description: "通过 OpenAlex 的全文索引拿到合法开放获取 PDF 直链。" },
   europepmc: { name: "Europe PMC", description: "生命科学开放获取库，PMC 全文的稳定镜像。" },
   unpaywall: { name: "Unpaywall", description: "跨出版商开放获取定位器；填 UNPAYWALL_EMAIL 后覆盖最广。" },
@@ -74,7 +74,7 @@ const SOURCE_META_ZH: Record<string, SourceMeta> = {
 };
 
 const SOURCE_META_EN: Record<string, SourceMeta> = {
-  scihub: { name: "Sci-Hub (policy-locked)", description: "Permanently disabled policy placeholder: every enable attempt is refused; no workaround exists." },
+  scihub: { name: "Sci-Hub (L2 fallback, off by default)", description: "Gated by the enable_shadow_library_fallback switch (off by default); a risk notice is mandatory before enabling, and it is only reached after the whole L1 flow fails and every failure reason is recorded." },
   openalex_content: { name: "OpenAlex full text", description: "Legal open-access PDF links from the OpenAlex full-text index." },
   europepmc: { name: "Europe PMC", description: "Life-science open-access library; a stable mirror of PMC full text." },
   unpaywall: { name: "Unpaywall", description: "Cross-publisher open-access locator; widest coverage once UNPAYWALL_EMAIL is set." },
@@ -113,7 +113,7 @@ const ERROR_TEXT: Record<string, { zh: string; en: string }> = {
   E_LIBRARY_MISSING: { zh: "目标文献库不存在", en: "The target library does not exist" },
   E_RECORD_UNCONFIRMED: { zh: "有条目还没确认，不能入队", en: "Some items are unconfirmed and cannot be queued" },
   E_DB_LOCKED: { zh: "数据库正被占用，稍后再试", en: "The database is busy; try again shortly" },
-  E_POLICY_LOCKED: { zh: "该来源被永久禁用", en: "This source is permanently disabled" },
+  E_SHADOW_RISK_ACK_REQUIRED: { zh: "开启影子库兜底前必须先确认风险告知", en: "The shadow-library fallback needs the risk notice acknowledged first" },
   E_POLICY: { zh: "该操作被策略拒绝", en: "Policy refused this operation" },
   E_MANIFEST_MISSING: { zh: "还没有导出未完成清单", en: "No unfinished manifest has been exported yet" },
   E_CHROME_NO_BROWSER: { zh: "没找到 Chrome/Edge，也没找到启动脚本", en: "Neither Chrome/Edge nor a launch script was found" },

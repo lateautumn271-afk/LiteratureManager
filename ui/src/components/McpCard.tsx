@@ -146,7 +146,7 @@ export default function McpCard({ onNotice, onOpenHelp }: Props) {
 
           <span className="field-hint">
             {t(
-              "只读工具不会抢写锁；写工具只做元数据导入、受控 OA 下载、走 archive_verified 的归档与 Zotero 导出。不存在 apply / delete / scihub。",
+              "只读工具不会抢写锁；写工具只做元数据导入、受控 L1 合法渠道下载、走 archive_verified 的归档与 Zotero 导出。不存在 apply / delete；影子库兜底不暴露给 MCP。",
             )}
           </span>
 

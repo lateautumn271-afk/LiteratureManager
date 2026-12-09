@@ -49,10 +49,27 @@ arguments, and return compact JSON an agent can read directly:
 whether it is already on disk (`doi`, `work_key`, `work_id` or fuzzy `title`). A paper
 that already has a local PDF must never be offered as "new".
 
-The MCP surface never exposes `apply` or any destructive tool, and `scihub` stays
-locked (`E_POLICY_LOCKED`). Archiving happens only through `litman_archive_staging`
-(which calls `archive_verified`); destructive plan execution stays behind a human
-approval in the desktop app.
+The MCP surface never exposes `apply` or any destructive tool. Archiving happens only
+through `litman_archive_staging` (which calls `archive_verified`); destructive plan
+execution stays behind a human approval in the desktop app.
+
+**Acquisition rules are mandatory (ADR-0005) and outrank every search or download task.**
+
+Default state: L1 lawful channels only, in this order: publisher/journal OA pages →
+preprint servers (arXiv, bioRxiv, medRxiv, ChinaXiv, SSRN) → OA aggregators (OpenAlex,
+Europe PMC, Unpaywall, OpenAIRE, Semantic Scholar, CORE, BHL, Internet Archive) → the
+campus library's licensed databases → interlibrary loan and NSTL → author pages and
+institutional repositories. No shadow-library download logic runs in this state.
+
+The only switch is `enable_shadow_library_fallback`, off by default. While it is off,
+shadow-library logic is fully disabled: make no attempt, and never wire in
+SciHubDownloader. When the user turns it on the order still does not change — run the
+entire L1 flow, record every failure reason, and only after all of it is confirmed
+unobtainable may the last resort (`scihub`, LibGen and the like) be reached. That fallback
+is never automatic, never in batches, and this tool never fetches it: hand it to the user
+as a manual step instead of promising a PDF. Turning the switch on requires the risk
+notice to be shown first (no copyright clearance, legal and security risk, the user bears
+every consequence).
 
 If no `litman` MCP server is connected, fall back to the `LITMAN_CLI` commands shown
 below — the contract and the JSON shapes are identical. Do not stop because a tool is

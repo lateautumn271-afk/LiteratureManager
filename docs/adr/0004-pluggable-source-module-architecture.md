@@ -46,8 +46,12 @@ Semantic Scholar / CORE / BHL）全部挤在 `acquisition/sources.py` 一个文�
 7. **产出强制过滤**。所有候选统一过 `SafePluginAdapter`：只留 `http(s)`、
    强制 `sanitize_url()`、异常转 `SOURCE_ERROR`。之后照旧进入归一化 → 排序 →
    下载 → 双重校验 → 审批闸门。
-8. **`scihub` 永不参与这套机制**：保留 `SciHubPolicyStubAdapter`（`enabled=False`），
-   其名字进保留名集合，启用请求返回 `E_POLICY_LOCKED`，同名模块导入被拒。
+8. **（本条第 8 项已于 2026-12-09 作废，编号保留，详见 ADR-0005）**
+   现行规则以 **ADR-0005 v2** 为准：文献获取默认只跑 L1 合法渠道；影子库由
+   `enable_shadow_library_fallback`（默认 `false`）单独控制，开启前强制风险告知
+   （`E_SHADOW_RISK_ACK_REQUIRED`），且 `SourceChain` 把它恒排链尾、永不自动抓取。
+   本条仍然有效的部分只有一件事：**`scihub` 是保留名**，同名自定义模块导入被拒
+   （`E_PLUGIN_NAME_RESERVED`），避免用同名插件绕过这道闸门。
 
 ## 理由
 

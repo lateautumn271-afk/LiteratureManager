@@ -1007,8 +1007,8 @@ def _writable_dir(path) -> bool:
 def _emit_sources_table(entries: list) -> None:
     print("%-16s %-10s %-8s %-6s %s" % ("名称", "类型", "状态", "版本", "说明"))
     for row in entries:
-        if row.get("policy_locked"):
-            state = "策略禁用"
+        if row.get("last_resort"):
+            state = "L2 已开启" if row.get("enabled") else "L2 关闭"
         elif row.get("effective_enabled"):
             state = "启用"
         elif row.get("enabled"):
@@ -1068,7 +1068,9 @@ def _toggle(args, enable: bool) -> int:
 
     try:
         paths, config = _pipeline_paths(args)
-        new_config, result = set_source_enabled(paths, config, args.name, enable)
+        new_config, result = set_source_enabled(
+            paths, config, args.name, enable,
+            acknowledge_risk=bool(getattr(args, "acknowledge_risk", False)))
         payload = dict(result)
         payload["disabled_sources"] = list(new_config.disabled_sources)
         payload["enabled_custom_sources"] = list(new_config.enabled_custom_sources)
@@ -1076,6 +1078,9 @@ def _toggle(args, enable: bool) -> int:
         _emit({"ok": False, "error": exc.code, "detail": exc.detail}, args.json)
         return EXIT_INVALID
     _emit(payload, args.json)
+    if payload.get("risk_notice"):
+        # 强制输出：风险告知必须出现在任何"开关已打开"的输出之前/之内。
+        print(payload["risk_notice"], file=sys.stderr)
     return EXIT_OK if result.get("ok") else EXIT_INVALID
 
 
@@ -1407,6 +1412,10 @@ def build_parser() -> argparse.ArgumentParser:
         action_parser.add_argument("--portable-root", required=True)
         action_parser.add_argument("--name", required=True)
         action_parser.add_argument("--json", action="store_true")
+        if action_name == "enable":
+            action_parser.add_argument(
+                "--acknowledge-risk", action="store_true",
+                help="已知情并承担风险，打开 enable_shadow_library_fallback（ADR-0005）")
         action_parser.set_defaults(func=action_func)
 
     p_ui = sub.add_parser("ui", help="start the Win11 desktop GUI (local-only server)")

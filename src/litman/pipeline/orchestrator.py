@@ -85,6 +85,10 @@ MAX_ROW_CANDIDATES = 5
 # 拦成 403 的 Europe PMC）不该挤占后面合法机构库的尝试名额。
 MAX_MIRRORS = 10
 
+#: L2 最后备选（Sci-Hub 镜像）的独立子预算：与 L1 的 ``MAX_MIRRORS`` 互不侵占，
+#: 也刻意给得小——L2 只是最后备选，不是第二个主通道。
+L2_MAX_MIRRORS = 3
+
 #: ``files.tech_state`` values that mean "this copy is usable as-is".
 #: ``OK`` comes from the Stage-2 technical gate; ``VERIFIED`` from ``litman adopt``
 #: (Wave 5). Both describe the same fact, so a later pipeline run must not treat
@@ -1798,6 +1802,9 @@ _FAILURE_INFORMATIVENESS = {
     # 只是身份存疑——这个信息量远大于其它镜像的 403 / HTML 页，绝不能被覆盖成 FAILED。
     "NEED_REVIEW": 95, "FORBIDDEN": 90, "BLOCKED_PERMISSION": 88, "HTML_NOT_PDF": 85,
     "INVALID_PDF": 80, "RATE_LIMITED": 70,
+    # L2 命中人机验证是**可执行的人工动作**（"去浏览器里点一下"），比特意去看
+    # HTTP_401 / NO_CANDIDATE 有用得多；但仍低于 NEED_REVIEW（local 候选已落盘）。
+    "CAPTCHA_REQUIRED": 72,
     "TRANSPORT_ERROR": 68, "TIMEOUT": 66, "SERVICE_UNAVAILABLE": 60,
     "HTTP_401": 58, "HTTP_202": 56, "TEMP_BUDGET_EXCEEDED": 55,
     "E_DOWNLOAD": 50, "NO_OA_CANDIDATE": 30, "NO_CANDIDATE": 28, "NOT_FOUND": 20,
@@ -1815,10 +1822,32 @@ def _pick_failure(current, candidate) -> dict:
         else current
 
 
+#: L2 影子库来源名（与 ``portable.LAST_RESORT_SOURCES`` 同源，这里只做本地集合）。
+_L2_SOURCE_NAMES = frozenset({"scihub"})
+
+#: trail 里**不算失败**的码：成功聚合、预处理跳过、L2 自身门控拒绝。
+_TRAIL_NON_FAILURE = frozenset({"CANDIDATES", "SKIPPED_PREFETCHED", "SKIPPED_DISABLED",
+                                "SKIPPED_L1_NOT_EXHAUSTED", "DEFERRED_UNTIL_L1_EXHAUSTED"})
+
+
 def _collect_candidates(chain, doi: str, item_id, skip_sources=None) -> tuple:
     """返回 ``(candidates, error)``；有 ``collect_candidates`` 就聚合，否则回退 lookup。
 
     ``skip_sources`` 会传给链（V2.4）：批量预取已经覆盖的源不必再问一遍。
+
+    签名与返回值保持不变——它是被测试直接调用的旧接口；需要 trail 的调用方走
+    :func:`_collect_candidates_with_trail`。
+    """
+    candidates, error, _trail = _collect_candidates_with_trail(
+        chain, doi, item_id, skip_sources=skip_sources)
+    return candidates, error
+
+
+def _collect_candidates_with_trail(chain, doi: str, item_id, skip_sources=None) -> tuple:
+    """同 :func:`_collect_candidates`，但额外返回 L1 查源的 ``trail``。
+
+    trail 只有进了 L2 阶段才有用：它要证明"L1 每条都跑过、为什么失败"，这是
+    L2 第二道门控（``l1_exhausted``）留下的证据。
     """
     collector = getattr(chain, "collect_candidates", None)
     if callable(collector):
@@ -1830,29 +1859,65 @@ def _collect_candidates(chain, doi: str, item_id, skip_sources=None) -> tuple:
         last_error = None
         for kwargs in attempts:
             try:
-                candidates, _trail = collector(doi, **kwargs)
-                return list(candidates or ()), None
+                candidates, trail = collector(doi, **kwargs)
+                return list(candidates or ()), None, list(trail or ())
             except TypeError:  # 只接受 doi / 不接受 skip_sources 的实现
                 last_error = ("TypeError", None)
                 continue
             except Exception as exc:  # noqa: BLE001
-                return [], _lookup_error(exc)
+                return [], _lookup_error(exc), []
         if last_error is not None:
             try:
-                candidates, _trail = collector(doi)
-                return list(candidates or ()), None
+                candidates, trail = collector(doi)
+                return list(candidates or ()), None, list(trail or ())
             except Exception as exc:  # noqa: BLE001
-                return [], _lookup_error(exc)
+                return [], _lookup_error(exc), []
 
     try:
         result = chain.lookup(doi, item_id=str(item_id))
     except Exception as exc:  # noqa: BLE001
-        return [], _lookup_error(exc)
+        return [], _lookup_error(exc), []
     if not getattr(result, "ok", False):
         return [], {"ok": False, "kind": "failed",
                     "code": getattr(result, "code", "NO_CANDIDATE"),
-                    "detail": getattr(result, "detail", "") or "没有可用下载候选"}
-    return list(getattr(result, "candidates", ()) or ()), None
+                    "detail": getattr(result, "detail", "") or "没有可用下载候选"}, []
+    return list(getattr(result, "candidates", ()) or ()), None, []
+
+
+def _l2_available(chain) -> bool:
+    """链上是否真有**已开启**的 L2 适配器（开关关着＝完全不进阶段 C）。"""
+    return bool(getattr(chain, "has_enabled_last_resort", False))
+
+
+def _collect_last_resort(chain, doi: str, item_id) -> tuple:
+    """取 L2 候选；返回 ``(candidates, trail)``。缺方法/异常一律安静降级。"""
+    collector = getattr(chain, "collect_last_resort_candidates", None)
+    if not callable(collector):
+        return [], []
+    try:
+        rows, trail = collector(doi, item_id=str(item_id), l1_exhausted=True)
+        return list(rows or ()), list(trail or ())
+    except Exception as exc:  # noqa: BLE001 - L2 出问题不能毁掉已经跑完的 L1
+        return [], [{"source": "scihub", "code": "SOURCE_ERROR",
+                     "detail": type(exc).__name__}]
+
+
+def _backfill_l1_trail(trail, record_attempt) -> None:
+    """把 L1 查源 trail 里的失败补写成 ``source_attempts`` 行。
+
+    只在进入 L2 阶段前调用：那时 ``source_attempts`` 必须完整自证"L1 全部跑完并
+    记录每条失败原因"。开关关着时不调用，因此默认路径的遥测逐字节不变。
+    """
+    for row in trail or ():
+        if not isinstance(row, dict):
+            continue
+        source = str(row.get("source") or "")
+        code = str(row.get("code") or "")
+        if not source or not code:
+            continue
+        if source.casefold() in _L2_SOURCE_NAMES or code in _TRAIL_NON_FAILURE:
+            continue
+        record_attempt(source, "", row.get("http_status"), code)
 
 
 def _lookup_error(exc) -> dict:
@@ -1866,6 +1931,9 @@ def _landing_expansion_allowed(candidate, url: str, outcome) -> bool:
         return False
     if (getattr(candidate, "note", "") or "") == "landing_pdf":
         return False      # 展开产物不再展开：杜绝递归
+    # L2 的候选已经是镜像落地页里解析出来的直链：再展开一次只会白打一次镜像。
+    if str(getattr(candidate, "source", "") or "").casefold() in _L2_SOURCE_NAMES:
+        return False
     host = _url_host(url)
     if not host:
         return False
@@ -2010,6 +2078,40 @@ def _preview_only(validation) -> bool:
     return int(getattr(tech, "page_count", 0) or 0) == 1
 
 
+def _attempt_last_resort(*, chain, record, item_id, state, l1_trail, target,
+                         record_attempt, run_queue):
+    """阶段 C：L1 全部失败后，才允许尝试 L2 最后备选（ADR-0005）。
+
+    ``record_attempt(source, url, status, code)`` 与 ``run_queue(candidates)`` 由两条
+    执行路径各自提供：同步路径写 db，并发隔离路径只往 ``attempts`` 里追加（SQLite
+    连接严禁跨线程）。
+
+    顺序不可颠倒：**先**补齐 L1 的失败留痕，**再**取 L2 候选。这样即便 L2 一个
+    字节都没拿到，``source_attempts`` 也完整自证"L1 每条都跑过、为什么失败"。
+    """
+    if not _l2_available(chain):
+        return None
+    _backfill_l1_trail(l1_trail, record_attempt)
+    rows, trail = _collect_last_resort(chain, record.doi, item_id)
+    for row in trail:
+        source = str(row.get("source") or "scihub")
+        code = str(row.get("code") or "")
+        if not code or code in _TRAIL_NON_FAILURE:
+            continue
+        record_attempt(source, "", row.get("http_status"), code)
+        state["worst"] = _pick_failure(
+            state["worst"], {"code": code,
+                             "detail": str(row.get("detail") or code)})
+    if not rows:
+        return None
+    saved_budget = state.get("budget", 0)
+    state["budget"] = L2_MAX_MIRRORS
+    try:
+        return run_queue(rows)
+    finally:
+        state["budget"] = saved_budget
+
+
 def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend,
                         prefetched=None, precollected=None, skip_sources=None) -> dict:
     """按候选顺序取第一个能下载且双重校验通过的 PDF。
@@ -2041,23 +2143,45 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
 
     pending = list(entry.get("fallback_candidates") or ())
     fetch_error = None
+    l1_trail: list = []
     if collected is not None:
         pending.extend(collected)
     elif chain is not None:
-        others, fetch_error = _collect_candidates(chain, record.doi, item_id,
-                                                  skip_sources=skip_sources)
+        # 只有链上真的开启了 L2 时才需要 trail（它是 l1_exhausted 的证据）；
+        # 开关关着就走老的 ``_collect_candidates`` 通道，行为与遥测逐字节不变。
+        if _l2_available(chain):
+            others, fetch_error, l1_trail = _collect_candidates_with_trail(
+                chain, record.doi, item_id, skip_sources=skip_sources)
+        else:
+            others, fetch_error = _collect_candidates(
+                chain, record.doi, item_id, skip_sources=skip_sources)
         pending.extend(others)
-    if fetch_error is not None and not pending:
+    if fetch_error is not None and not pending and not _l2_available(chain):
         return fetch_error
+
+    def _record_attempt(source, url, status, code):
+        _record_failure(db, item_id, source, url, code, http_status=status)
+
+    def _run_l2(rows):
+        return _run_mirrors(rows, state=state, record=record, item_id=item_id,
+                            downloader=downloader, db=db,
+                            validator_backend=validator_backend, target=target)
 
     # 候选的顺序信任来源：链侧已经 ``rank_candidates(normalize_candidate_urls(...))``，
     # 预取的 fallback 也一样。这里**不再二次归一化**——落地页候选（纯 HTML）正是
     # 归一化会丢弃的形态，而落地页轻提取还需要它。
     if not pending:
+        l2_hit = _attempt_last_resort(chain=chain, record=record, item_id=item_id,
+                                      state=state, l1_trail=l1_trail, target=target,
+                                      record_attempt=_record_attempt, run_queue=_run_l2)
+        if l2_hit is not None:
+            return l2_hit
         if state["worst"]:
             last = state["worst"]
             kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
             return {"ok": False, "kind": kind, **last}
+        if fetch_error is not None:
+            return fetch_error
         return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
                 "detail": "所有检索源都没有给出可下载的开放获取候选"}
 
@@ -2066,6 +2190,12 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
                        validator_backend=validator_backend, target=target)
     if hit is not None:
         return hit
+    # 阶段 C：L1 全量候选都试完仍未通过双重校验，才轮到 L2（开关关着则完全跳过）。
+    l2_hit = _attempt_last_resort(chain=chain, record=record, item_id=item_id,
+                                  state=state, l1_trail=l1_trail, target=target,
+                                  record_attempt=_record_attempt, run_queue=_run_l2)
+    if l2_hit is not None:
+        return l2_hit
     last = state["worst"] or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     kind = "review" if last["code"] in ("NEED_REVIEW",) else "failed"
     return {"ok": False, "kind": kind, **last}
@@ -2109,22 +2239,40 @@ def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
 
     pending = list(entry.get("fallback_candidates") or ())
     fetch_error = None
+    l1_trail: list = []
     if collected is not None:
         pending.extend(collected)
     elif chain is not None:
         # V2.8.1：必须把 ``skip_sources`` 透传下去。V2.8.0 这里写死 None，导致
         # 批量预取已经覆盖过的 ``openalex_content`` / ``openalex`` 在每条非快车道
         # DOI 上又被问了一遍，匀速浪费往返（也把"命中即短路"的遥测语义冲淡）。
-        others, fetch_error = _collect_candidates(
-            chain, record.doi, slot_id, skip_sources=skip_sources)
+        if _l2_available(chain):
+            others, fetch_error, l1_trail = _collect_candidates_with_trail(
+                chain, record.doi, slot_id, skip_sources=skip_sources)
+        else:
+            others, fetch_error = _collect_candidates(
+                chain, record.doi, slot_id, skip_sources=skip_sources)
         pending.extend(others)
-    if fetch_error is not None and not pending:
+    if fetch_error is not None and not pending and not _l2_available(chain):
         return {**fetch_error, "attempts": attempts}
+
+    def _record_attempt(source, url, status, code):
+        # 只往本地列表追加：SQLite 连接严禁跨线程，由主线程统一落库。
+        attempts.append({"source": source, "url": sanitize_url(url),
+                         "http_status": status, "code": code})
+
     if not pending:
+        l2_hit = _attempt_last_resort(chain=chain, record=record, item_id=slot_id,
+                                      state=state, l1_trail=l1_trail, target=target,
+                                      record_attempt=_record_attempt, run_queue=_mirrors)
+        if l2_hit is not None:
+            return {**l2_hit, "attempts": attempts}
         if state["worst"]:
             last = state["worst"]
             return {"ok": False, "kind": "review" if last["code"] == "NEED_REVIEW" else "failed",
                     **last, "attempts": attempts}
+        if fetch_error is not None:
+            return {**fetch_error, "attempts": attempts}
         return {"ok": False, "kind": "failed", "code": "NO_OA_CANDIDATE",
                 "detail": "所有检索源都没有给出可下载的开放获取候选",
                 "attempts": attempts}
@@ -2132,6 +2280,12 @@ def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
     hit = _mirrors(pending)
     if hit is not None:
         return {**hit, "attempts": attempts}
+    # 阶段 C：工作线程同样只解析 + 下载 + 只读校验；遥测回到主线程才落库。
+    l2_hit = _attempt_last_resort(chain=chain, record=record, item_id=slot_id,
+                                  state=state, l1_trail=l1_trail, target=target,
+                                  record_attempt=_record_attempt, run_queue=_mirrors)
+    if l2_hit is not None:
+        return {**l2_hit, "attempts": attempts}
     last = state["worst"] or {"code": "NO_CANDIDATE", "detail": "没有可用下载候选"}
     return {"ok": False, "kind": "review" if last["code"] == "NEED_REVIEW" else "failed",
             **last, "attempts": attempts}
@@ -2172,10 +2326,10 @@ def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) 
             "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
 
 
-def _record_failure(db, item_id, source, url, code) -> None:
+def _record_failure(db, item_id, source, url, code, http_status=None) -> None:
     """把下载器之外的失败也写进 source_attempts（URL 先脱敏）。"""
     try:
-        db.record_source_attempt(item_id, source, sanitize_url(url), None, code)
+        db.record_source_attempt(item_id, source, sanitize_url(url), http_status, code)
     except Exception:  # noqa: BLE001 - 遥测不得中断作业
         pass
 
@@ -2229,7 +2383,8 @@ def _default_source_chain(config: PortableConfig, proxy_url: str | None,
                           paths=None) -> SourceChain:
     """默认装配：委托给来源注册中心（V2.3-T1）。
 
-    ``scihub`` 仍然只是占位且默认禁用——偏好顺序不等于授权。各内置源是否参与由
+    ``scihub`` 是 L2 最后备选（ADR-0005）：默认不参与，只有用户显式确认后才会登记，
+    且它永远不抓取——偏好顺序与本机能力都不等于授权。各内置源是否参与由
     ``config.disabled_sources`` 决定；``unpaywall`` / ``core`` / ``bhl`` 没有配邮箱
     或 Key 时自身就是 ``enabled=False``，不会产生请求。自定义源仅在被显式启用后
     才会加载（见 :mod:`litman.acquisition.source_registry`）。

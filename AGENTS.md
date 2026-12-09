@@ -15,6 +15,16 @@
 | 前端 | `ui/`（Vite + React + TypeScript） |
 | 测试 | 仅标准库 `unittest`，无 pytest 依赖 |
 
+### 0.1 模型路由（操作者规定，两类任务不共用同一个模型）
+
+| 任务类型 | 模型 | 思考强度 | 窗口 |
+| --- | --- | --- | --- |
+| 涉及前端（UI / 样式 / 组件 / 交互，含前后端联调） | `minimax-m4` | 高（high） | 600K |
+| 纯后端（Python / CLI / MCP / 解析 / 管道 / 适配器 / 测试） | `deepseek-v4.1-flash` | 极致（max） | 600K |
+
+判断口径：只要改动落到 `ui/` 或需要同时改前后端，就按前端档；只改 `src/`、`tests/`、
+`tools/` 的，走后端档。不要在同一个波次里两个模型混跑同一条改动链。
+
 常用命令（都在仓库根执行，`python` 指上面那个解释器）：
 
 ```bash
@@ -38,7 +48,31 @@ wc -l ui/src/styles/*.css
 1. **不写用户的 Zotero 数据。** 永不写 `zotero.sqlite`、永不写 `prefs.js`、
    永不 `ATTACH` 到正在运行的 Zotero 库去改数据。只读快照必须复制到临时目录、
    以 `query_only` 打开、读完立刻删。
-2. **不碰 `scihub`。** 这是永久策略锁，写在代码里的，不要"临时放开测试一下"。
+2. **文献获取规则（最高优先级）**：这条压过任何检索、下载任务。
+   - **默认状态**：仅执行 L1 合法渠道——OA 页面、预印本库、机构库、校园数据库、
+     Unpaywall、OpenAlex、NSTL、馆际互借等；**不调用任何影子库下载逻辑**。
+   - **唯一开关**：`enable_shadow_library_fallback`（`settings.json` 布尔值，默认 `false`）。
+     关闭时：影子库相关逻辑完全禁用，不做任何尝试。手动开启后：流程顺序不变——必须先依次
+     跑完全部 L1 合法获取流程、记录每一条失败原因，确认全部无法获取之后，才走影子库下载
+     备选链路。
+   - **开启前强制输出风险告知**（`SHADOW_FALLBACK_RISK_NOTICE`，逐字输出，不许改写成
+     "开启后可用"之类的软话术）：影子库资源未经版权许可，存在法律、安全风险，开启即代表
+     使用者自行承担全部后果。
+   - **禁止行为**：开关未打开时，不得自动接入 SciHubDownloader 逻辑。`_vendor/scihub_dl`
+     目前只在 `intake/doi.py` 里做 DOI 归一化，与获取链路无关，不得把它接进下载。
+   - **落地位置**：`set_source_enabled(..., acknowledge_risk=)` 是唯一闸门，缺确认返回
+     `E_SHADOW_RISK_ACK_REQUIRED` 并原样带回风险告知；CLI 走 `--acknowledge-risk`，界面先弹
+     告知再问一句。`SourceChain` 把 L2 恒排链尾，且 `collect_candidates()` 只查 L1
+     （L2 记 `DEFERRED_UNTIL_L1_EXHAUSTED`）——L2 的唯一入口是
+     `collect_last_resort_candidates(..., l1_exhausted=True)`，未穷尽 L1 时零请求。
+     `LastResortShadowAdapter` + `acquisition/shadow_scihub.py`（纯标准库解析内核）受
+     **`enable_shadow_library_fallback=True` + `l1_exhausted=True` 双重门控**才解析镜像；
+     `pipeline/orchestrator.py` 只在阶段 A（快车道）+ 阶段 B（全量 L1）都没产出
+     `VERIFIED` PDF 时才进阶段 C，且进之前先把 L1 失败补写进 `source_attempts`；
+     `source == "scihub"` 的下载才换浏览器 UA + 同源 Referer，TLS 校验级别不变
+     （证书失败按 `tls_cert` 硬故障熔断该镜像），验证码只回 `CAPTCHA_REQUIRED` 供人工处理；
+     MCP 的 `run_oa_download` 先克隆配置并强制 `enable_shadow_library_fallback=False`，
+     不暴露任何 L2 工具。
 3. **不提供批量磁盘删除。** 界面上不允许出现"清空/批量删除文件"的入口。
    归档与移动一律走审批门（ADR-0003）。
 4. **不硬编码个人路径与密钥。** 源码、测试、文档里都不得出现用户名、桌面/文稿

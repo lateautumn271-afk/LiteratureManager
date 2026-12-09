@@ -31,7 +31,9 @@
 3. **密钥只从环境变量读，且必须事先声明**。`context.env("X")` 只有在你把 `X`
    写进 `required_env` / `optional_env` 后才返回值，其它变量名一律拿到空串。
 4. **绝不硬编码密钥**。配置文件、候选 URL、日志、报告里都不允许出现凭证。
-5. **`scihub` 是永久策略占位**：既不能启用，也不能用同名自定义模块覆盖。
+5. **`scihub` 是保留名**：同名自定义模块会被拒（`E_PLUGIN_NAME_RESERVED`）。它本身
+   由 `enable_shadow_library_fallback` 开关控制（默认关闭，开启前强制风险告知），且只
+   登记不抓取、不进默认自动下载链。
 
 ### 1.2 目录与加载模型
 
@@ -222,11 +224,11 @@ litman sources validate --file D:\my_repo_source.py --json
 # 导入到 <便携根>/config/source_plugins/（默认停用）
 litman sources import --portable-root D:\LM-Portable --file D:\my_repo_source.py --json
 
-# 启用 / 停用（scihub 启用会被 E_POLICY_LOCKED 拒绝）
+# 启用 / 停用（scihub 需带 --acknowledge-risk，否则 E_SHADOW_RISK_ACK_REQUIRED）
 litman sources enable  --portable-root D:\LM-Portable --name my_repo --json
 litman sources disable --portable-root D:\LM-Portable --name my_repo --json
 
-# 查看全部来源（内置 + 策略占位 + 自定义）与"实际是否生效"
+# 查看全部来源（内置 + L2 兜底 + 自定义）与"实际是否生效"
 litman sources list --portable-root D:\LM-Portable --json
 
 # 删除自定义模块（文件与配置引用一起清理）

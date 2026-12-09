@@ -22,7 +22,7 @@ from litman.acquisition.downloader import StreamDownloader  # noqa: E402
 from litman.acquisition.legacy_part_cleanup import cleanup_registered_parts  # noqa: E402
 from litman.acquisition.sources import (  # noqa: E402
     GenericOpenPDFAdapter,
-    SciHubPolicyStubAdapter,
+    LastResortShadowAdapter,
     SourceChain,
     SourceResult,
     sanitize_url,
@@ -140,7 +140,7 @@ class SourceChainOrdering(unittest.TestCase):
             return SourceResult(self.name, self.code, [], self.code)
 
     def test_disabled_source_skipped_and_next_wins(self):
-        chain = SourceChain([SciHubPolicyStubAdapter(),
+        chain = SourceChain([LastResortShadowAdapter(),
                              self._Failing("broken", "FORBIDDEN"),
                              GenericOpenPDFAdapter(["https://example.org/a.pdf"])],
                             PortableConfig(), sleep=lambda _s: None, min_interval_seconds=0)
@@ -148,8 +148,19 @@ class SourceChainOrdering(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.source, "generic_open_pdf")
         codes = [(row["source"], row["code"]) for row in trail]
-        self.assertIn(("scihub", "SKIPPED_DISABLED"), codes)
         self.assertIn(("broken", "FORBIDDEN"), codes)
+        # ADR-0005：L2 恒排链尾，而且 L1 一旦成功就不该再走到它。
+        self.assertEqual([row["source"] for row in trail][-1], "generic_open_pdf")
+        self.assertNotIn("scihub", [row["source"] for row in trail])
+
+    def test_the_shadow_fallback_is_only_reached_after_every_l1_source_fails(self):
+        chain = SourceChain([LastResortShadowAdapter(),
+                             self._Failing("broken", "FORBIDDEN")],
+                            PortableConfig(), sleep=lambda _s: None, min_interval_seconds=0)
+        result, trail = chain.run(doi="10.1234/beta", target="A", batch_id="b" * 64, item_id="i2")
+        self.assertFalse(result.ok)
+        self.assertEqual(trail[-1]["source"], "scihub")
+        self.assertEqual(trail[-1]["code"], "SKIPPED_DISABLED")
 
     def test_url_sanitised(self):
         self.assertEqual(sanitize_url("https://x.org/a?api_key=SECRET&b=1"), "https://x.org/a?b=1")

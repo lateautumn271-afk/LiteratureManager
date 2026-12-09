@@ -18,7 +18,7 @@ No installer, no account, no `%APPDATA%` writes — the app and all of its data 
 - **Two shells, one dataset**: a Windows 11–style WebView2 desktop window plus a complete non-interactive CLI, sharing the same portable root and the same database (`litman-cli.exe` with no arguments opens that same window). The Textual workbench was removed in v3.1; the terminal path is the `litman-cli.exe` subcommands.
 - **Bilingual out of the box**: interface language can follow the system, or be pinned to Simplified Chinese or English; switching takes effect immediately and saves itself.
 - **Windows 11 themes and theme plugins**: light / dark / follow-system built in, plus hot-reloadable custom theme plugins dropped into `themes/`.
-- **Compliance first**: talks only to lawful open-access and licensed APIs. `scihub` is permanently policy-locked. No CAPTCHA bypass, no automated verification, no fabricated authors.
+- **L1 lawful channels are the default**: OA pages, preprint servers (arXiv, bioRxiv and friends), institutional repositories, campus databases, Unpaywall, OpenAlex, NSTL, interlibrary loan — these are the only things it touches by default, and **no shadow-library download logic is invoked**. With the switch off it never wires in SciHubDownloader. No CAPTCHA bypass, no automated verification, no fabricated authors.
 
 ---
 
@@ -133,7 +133,8 @@ docker run --rm -p 127.0.0.1:8070:8070 lfoppiano/grobid:0.8.1
 
 - **Loopback only**: the HTTP service binds `127.0.0.1:0` (random port), generates a fresh 256-bit session token on every launch, validates `Origin`, and sends CSP and other security headers. No external host can reach it.
 - **Keys never leave the machine**: environment variables are read in memory only — never into HTTP responses, logs, settings or notifications. The settings page shows “configured / key missing”, never a value.
-- **Lawful sources only**: open-access and institutionally licensed APIs. `scihub` is a **permanently policy-locked** placeholder (`E_POLICY_LOCKED`): every enable attempt is refused and no workaround exists.
+- **One switch for the shadow-library fallback**: `enable_shadow_library_fallback`, off by default. While it is off, shadow-library logic is fully disabled and nothing is attempted. Once you turn it on, the order does not change either — the whole L1 flow must run first with every failure reason recorded, and only when all of it is confirmed unobtainable does the fallback chain get its turn.
+- **A risk notice is mandatory before turning it on**: shadow-library material is distributed without copyright clearance and carries legal and security risk; turning the switch on means you accept full responsibility for the consequences. From the CLI use `litman-cli sources enable --name scihub --acknowledge-risk`; the UI shows the same notice first. The program itself never fetches automatically.
 - **No verification bypass**: no automatic CAPTCHA clicking, no automated waiting, no anti-bot circumvention. A wall makes the app skip that publisher and ask you to handle it — that step is always yours.
 - **No invented bibliography** (ADR-0002): if a lookup finds nothing, fields stay empty and the row stays “needs review”. No LLM hallucination of authors, years or journals.
 - **Destructive work needs explicit approval** (ADR-0003): dedup, tidying and moves always produce a read-only plan first, executed only after a human ticks and confirms.

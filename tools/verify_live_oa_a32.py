@@ -26,8 +26,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from litman.acquisition.downloader import StreamDownloader  # noqa: E402
 from litman.acquisition.sources import (  # noqa: E402
-    GenericOpenPDFAdapter, HttpTransport, OpenAlexSourceAdapter, SciHubPolicyStubAdapter,
-    SourceChain, sanitize_url,
+    GenericOpenPDFAdapter, HttpTransport, LastResortShadowAdapter,
+    OpenAlexSourceAdapter, SourceChain, sanitize_url,
 )
 from litman.acquisition.temp_workspace import TempWorkspace  # noqa: E402
 from litman.archive import archive_verified  # noqa: E402
@@ -123,7 +123,7 @@ def run_trial(*, execute: bool) -> dict:
             db.register_library("live-trial", "LiveTrialLib", str(library))
             job = db.create_job("live-trial", "ACQUIRE")
             transport = HttpTransport(timeout=METADATA_TIMEOUT)
-            adapters = [SciHubPolicyStubAdapter(),
+            adapters = [LastResortShadowAdapter(),
                         OpenAlexSourceAdapter(transport),
                         GenericOpenPDFAdapter([])]
             chain = SourceChain(adapters, config, sleep=time.sleep,

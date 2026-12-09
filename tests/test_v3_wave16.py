@@ -225,21 +225,29 @@ class DiscoverySkillDocs(unittest.TestCase):
             self.assertNotIn("--remote-debugging-port=9222", _read(doc))
         self.assertIn("不碰 CDP 端口", cn, "必须显式写出 9222 为什么不能用")
 
-    def test_no_bypass_or_scihub_is_promised(self):
+    def test_no_bypass_and_scihub_is_only_the_gated_l2_fallback(self):
+        """ADR-0005：影子库从"禁令"改成"带前置条件的最后备选"。
+
+        旧断言要求任何一处提及都必须带否定词；新策略下它允许作为 L2 兜底出现，
+        但必须与"最后备选 / L1 已穷尽 / 人工确认 / 从不自动抓取"绑定。禁令式的
+        防绕过条款（验证码、UA、滑块）一个字都不能松。
+        """
         joined = (self.text + _read(REF_EN) + _read(REF_CN)).casefold()
         for forbidden in ("绕过验证码", "solve the captcha", "自动拖动滑块",
                           "伪造 user-agent", "伪造user-agent"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, joined)
-        # Sci-Hub 只能作为"明确不做"的禁令出现，任何一行提及它都必须带否定词。
         mentions = [line for line in joined.splitlines() if "sci-hub" in line
                     or "scihub" in line]
-        self.assertTrue(mentions, "必须显式写明不碰影子图书馆")
+        self.assertTrue(mentions, "必须显式写明影子库属于 L2 最后备选")
         for line in mentions:
             with self.subTest(line=line[:40]):
-                self.assertTrue(any(word in line for word in
-                                    ("不碰", "不使用", "不要", "never", "not ")),
-                                "Sci-Hub 出现在了非禁令语境里")
+                self.assertTrue(
+                    any(word in line for word in
+                        ("last resort", "最后备选", "l2", "never", "not ",
+                         "不碰", "不使用", "不要")),
+                    "影子库出现在了既非 L2 兜底也非禁令的语境里")
+        self.assertIn("l1", joined, "必须写明 L1 合法渠道优先")
         for required in ("no doi from memory", "live response"):
             with self.subTest(required=required):
                 self.assertIn(required, joined)

@@ -1,11 +1,26 @@
-# UI 设计系统（v4.0 / Wave 26 起生效，Wave 27 推广到全部四页）
+# UI 设计系统（v4.1 / Wave 26 起生效，Wave 27 推广到全部四页，Wave 29 补齐排版与工艺）
 
 > 这份文档是**约束**，不是介绍。它写的是"界面必须长成什么样、代码必须怎么写、
-> 哪些写法会被测试拦下来"。改界面前先读 §1、§2、§6；改样式前先读 §3、§7。
+> 哪些写法会被测试拦下来"。改界面前先读 §1、§2、§6；改样式前先读 §3、§7、§10。
 >
-> 相关文件：`ui/src/styles/fluent.css`（Fluent 2 层）、`ui/src/sound.ts`（合成音）、
-> `ui/src/components/PopoverMenu.tsx` / `CollapsibleBar.tsx`（两个新原语）、
+> 相关文件：`ui/src/styles/fluent.css`（Fluent 2 层）、`ui/src/styles/base.css`（排版 /
+> 墨色 / 语义 / 间距令牌）、`ui/src/styles/controls.css`（表格工艺 / 空状态 / 骨架屏）、
+> `ui/src/sound.ts`（合成音）、`ui/src/components/PopoverMenu.tsx` /
+> `CollapsibleBar.tsx` / `EmptyState.tsx`（三个原语）、
 > `tests/test_v4_ui_governance.py`（本文件的机器可执行版本）、根目录 `AGENTS.md`。
+
+---
+
+## 0. V4.1（Wave 29）新增的四条硬法则
+
+Wave 26/27 立的是"披露预算"，Wave 29 立的是**排版与工艺**——同样会被测试拦下：
+
+| 法则 | 一句话 | 守卫 |
+| --- | --- | --- |
+| **Single-Primary-CTA** | 一个区块同时只能有一个 `.btn.primary` | `tests/test_v4_wave29.py` |
+| **自然高度** | `autoHeight` 的单元不许跨行（`grid-row: auto`），不许留死空白 | `tests/test_v4_wave29.py` |
+| **类型阶梯** | 六级字号全部走 `--lm-text-*`，标题必须压过等宽的 DOI | `tests/test_v4_ui_governance.py` |
+| **空状态统一** | 空状态一律 `<EmptyState>`，不许再写裸 `<p className="empty-note">` 新文案 | `tests/test_v4_wave29.py` |
 
 ---
 
@@ -302,3 +317,160 @@ Wave 27 的额外一条：**卫生断言本身不许包含个人路径的字面�
 用户名，等于为了让断言通过而先把不该提交的东西提交了一遍——所以
 `test_v4_ui_governance.py` 与 `test_v4_wave26.py` 都改用三条通用正则
 （用户目录 / 盘符根路径 / 凭据前缀），并且这两份文件**自己也在被扫的名单里**。
+
+---
+
+## 10. 排版、墨色与工艺（v4.1 / Wave 29）
+
+这一节是 §3 的补集：§3 讲**材质**（表面、阴影、动效），这里讲**字、色、距、形**。
+四者都从 `base.css` 的令牌出发，任何一处写死像素都会让下一波把它改回去。
+
+### 10.1 类型阶梯（Type Ramp）
+
+六级，全部在 `base.css` 里定义；**每一级同时钉住字重与行高**——只改字号不改字重，
+"标题更醒目"这件事就只做了一半。
+
+| 令牌 | 值 | 字重 | 用途 |
+| --- | --- | --- | --- |
+| `--lm-text-page` | 15px | 600 | 顶栏标题、设置页主标题（`letter-spacing: -0.01em`） |
+| `--lm-text-section` | 13px | 600 | 卡片标题 / 分组标题 |
+| `--lm-text-title` | 13.5px | 500 | **文献标题**——表格里的主信息（`line-height: 1.42`） |
+| `--lm-text-body` | 13px | 400 | 正文（`line-height: 1.45`） |
+| `--lm-text-meta` | 12px | 400 | 辅助说明 / 统计标签（`line-height: 1.4`） |
+| `--lm-text-mono` | 12px | 400 | DOI / 文件名 / 哈希 |
+
+**为什么标题必须压过 DOI**：一张文献表里，用户的任务是"认出这篇论文"，不是
+"核对这串 `10.1016/j.xxx`"。原来的表格所有单元格同一个字号，于是等宽的 DOI
+与中文标题一样重，眼睛每次都要先解析一遍哪些是 ID 才能找到标题。
+
+落地形态（`controls.css`）：
+
+```css
+.table td.mono, .table td.c-year, .table td.c-num { font-size: var(--lm-text-mono); color: var(--lm-ink-2); }
+.table td.c-title, .table td.ellip.is-title { font-size: var(--lm-text-title); font-weight: 500; color: var(--lm-ink-1); }
+```
+
+**数字一律 `tabular-nums`**：`td` / `th` / `.stat-inline` / `.c-year` / `.c-num` /
+`.dist-count` / `.chip-n` / `.progress-pct`。数字列一歪，整列就难读。
+
+### 10.2 四级墨色（4-Tier Ink）
+
+全部用 `color-mix()` 从 `--lm-fg` 派生，所以 Dracula / Win11 Dark / Win11 Light /
+高对比四套主题共用同一套规则，**不为任何一个主题写死颜色**。
+
+| 令牌 | 派生 | 用途 |
+| --- | --- | --- |
+| `--lm-ink-1` | `var(--lm-fg)` | 主信息：标题、当前值 |
+| `--lm-ink-2` | 80% | 次要信息：等宽 DOI、正文 |
+| `--lm-ink-3` | 56% | 表头、辅助说明、页签 |
+| `--lm-ink-4` | 38% | 计数角标、最弱一档 |
+
+`:root[data-contrast="high"]` 把 2/3/4 级抬到 **92 / 78 / 62%**：高对比的诉求
+恰恰是"弱化文字也要能看清"，而不是"把字调淡"。
+
+### 10.3 双模语义色板（WCAG AA ≥ 4.5:1）
+
+前景与底色**成对**定义，浅色与深色各一档，两档都要过 AA。深色档必须挂在
+`:root[data-theme="dark"]` 上（主题引擎写的是属性，不是媒体查询），**同时**写
+`prefers-color-scheme` 兜底——缺一条就是半个功能。
+
+| 语义 | 浅色前景 | 深色前景 | 底色 |
+| --- | --- | --- | --- |
+| ok | `--lm-ok-fg` `#1f7a3d` | `#6fd98d` | `--lm-ok-bg` = `color-mix(#35c46a 16%)` |
+| warn | `--lm-warn-fg` `#8a5a00` | `#f0c05a` | `--lm-warn-bg` = `color-mix(#f5b64b 18%)` |
+| danger | `--lm-danger-fg` `#b3261e` | `#ff9d94` | `--lm-danger-bg` = `color-mix(#c62828 14%)` |
+| info | `--lm-info-fg` `var(--lm-accent)` | 同左 | `--lm-info-bg` = `color-mix(--lm-accent 14%)` |
+
+**字面色是允许的例外**：语义色必须跨主题保持同一个含义，跟着主题变反而错。
+
+### 10.4 4/8px 间距标尺
+
+`--lm-space-1: 4px` / `2: 8px` / `3: 12px` / `4: 14px` / `5: 16px`。
+
+| 位置 | 值 |
+| --- | --- |
+| 卡片内边距 | 14px（`--lm-space-4`） |
+| 区块之间（动作行 → 过滤条） | 12px（`--lm-space-3`） |
+| 工具条到表格 | 10px |
+| 按钮组内部 | 6px |
+
+**禁止让两个不同职责的控件贴在一起**：Stage-3 的动作行与出版商过滤条之间必须
+有 12px 的缝，否则用户会以为那是同一个控件的一部分。
+
+### 10.5 Single-Primary-CTA Law（单一主按钮法则）
+
+**一个区块在任意时刻只能有一个 `.btn.primary`。**
+
+反例（Wave 28 的真实现场）：Stage-3 里「一键校园网补齐」和「批量校验归档」都是
+实心主按钮。并排两个填充色块等于告诉用户"这两个一样重要"，于是两个都不重要。
+
+正确做法是让主 CTA **跟着状态走**：Stage-3 里，`stagingPdfCount > 0` 时主按钮是
+「批量校验归档」（下一步显然是归档），`=== 0` 时主按钮是「一键校园网补齐」
+（下一步是去补齐），另一个渲染成干净的 `.btn`。
+
+### 10.6 自然高度（`autoHeight` 不许跨行）
+
+`ModuleGrid` 的 `.grid-cell` 默认用 `height: calc(--row-span * 112px + …)` 精确
+等于它跨的行高。`autoHeight` 的单元是例外——**它必须 `grid-row: auto`**。
+
+反例（Wave 28 的真实现场）：收起态的 `CollapsibleBar`（约 40px）被
+`grid-row: span 2` 钉在 240px 的轨道里，下面留着约 200px 死空白；Acquisition 页
+空闲态的 Stage-2 卡同理，在 Stage-3 上方顶出一个大空盒。
+
+三处一起改才是修复：
+
+1. `ModuleGrid.tsx`：`autoHeight` 时内联 `gridRow` 写成 `"auto"`（不跨行）；
+2. `.grid-cell.is-auto-height { min-height: 0; align-self: start; grid-row: auto; }`；
+3. `.grid-body:has(> .grid-cell.is-auto-height) { grid-auto-rows: auto; }`
+   —— 轨道下限 112px 会让 36px 的收起条仍然占 112px。
+
+### 10.7 Fluent 表格工艺（`controls.css`）
+
+- **毛玻璃吸顶表头**：`position: sticky; top: 0; z-index: 2; backdrop-filter: blur(12px);
+  background: color-mix(--lm-bg-card 88%, transparent); color: var(--lm-ink-3); 11.5px/600`。
+  滚动的行从表头下面**透过去**而不是被一块实色切掉。
+- **36px 舒适行高**：`12.5px` 的中文配 `6px` 内边距只有 28px，横向扫读时找不到下一行起点。
+- **悬停染色 ≤ 3%**：4% 在深色主题下已经是一条明显的横条。
+- **Win11 式选中指示**：`box-shadow: inset 2px 0 0 var(--lm-accent)` 的左侧 2px 强调条，
+  **不是**整行换底色——整行底色会盖住单元格自己的语义色（状态徽章、错误码）。
+- **横向滚动条不压最后一行**：`.table-wrap` 留 8px 底部内边距。
+
+### 10.8 空状态标准（`<EmptyState>`）
+
+四页共有十处空状态，各自长得不一样：有的贴左上角、有的居中、有的 12px、有的 13px，
+读起来像是"程序没写完"而不是"这里暂时没有东西"。现在只有一种形态：
+
+```tsx
+<EmptyState icon={<Search size={18} />} title={t("无匹配文献")}
+            hint={t("换一个搜索词，或放宽筛选条件再试")} action={<button …/>} compact? />
+```
+
+- 一枚 40px（`compact` 时 28px）的淡圆光晕图标 + 500 字重的标题（`--lm-ink-2`）
+  + 12px 的安静提示（`--lm-ink-3`，`max-width: 42ch`）+ 可选动作。
+- **文案仍由调用方过 `t()` 传入**：本组件只负责形态，不负责造句，
+  `tests/test_v3_wave9.py` 的 i18n 契约一字不变。
+- **骨架屏** `.skeleton-list` / `.skeleton-row`：与真实行同高的灰条 + 1400ms 横向微光。
+  不用 spinner——spinner 只说"在转"，骨架屏说的是"马上会有一张表"。
+  `@media (prefers-reduced-motion: reduce)` 与 `:root[data-motion="reduced"]`
+  两条入口下**静止**（大面积闪烁对前庭敏感用户不友好）。
+
+### 10.9 图标描边、滚动条与双层焦点环
+
+- `.app svg.lucide { stroke-width: 1.6; }`：默认的 2 在 13px 字号旁边偏重，会抢标题的注意力。
+- **滚动条 7px**：静止 16% 前景色（几乎看不见），悬停 40%，按压 54%；
+  `::-webkit-scrollbar-corner` 透明，不留实色方块。
+- **Fluent 2 双层焦点环**：`outline: 2px solid var(--lm-accent); outline-offset: 2px;`
+  加一圈 `box-shadow: 0 0 0 2px color-mix(--lm-bg 88%)`。偏移那一圈让环与控件之间
+  留一条底色缝，否则深色主题里强调色环会直接融进按钮边框。
+
+### 10.10 新样式往哪放（Wave 29 的分配）
+
+| 内容 | 去处 | 余量 |
+| --- | --- | --- |
+| 类型阶梯 / 四级墨色 / 语义色板 / 间距标尺 / 图标描边 / 滚动条 / 焦点环 | `base.css` | 378 行 |
+| 表格工艺 / 空状态 / 骨架屏 | `controls.css` | 250 行 |
+| `ModuleGrid` 自然高度 | `workspace.css` | 58 行 |
+| Stage-3 间距与出版商过滤条 | `pipeline.css` | 158 行 |
+
+**`fluent.css`（自帽 < 500）与 `library.css`（695 行）不许再增长**——它们离天花板
+只剩 2 行与 5 行。

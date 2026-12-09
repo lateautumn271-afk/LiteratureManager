@@ -471,3 +471,72 @@
 .pane[hidden] {
   display: none !important;
 }
+
+/* ------------------------------------------- V4.1-W29：Stage-3 纵向节奏 ------
+   动作行与出版商过滤条之间必须有一道看得见的缝。原来的现场是按钮的下边框几乎
+   贴着过滤条的上边框，两块不同职责的东西粘成一坨，用户会以为那是同一个控件的
+   一部分。12px 归动作行与过滤条，10px 归过滤条与表格。 */
+.stage3-actions {
+  margin-bottom: var(--lm-space-3);
+  gap: 6px;
+}
+
+.publisher-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 10px;
+}
+
+/* 紧凑过滤页签：比 `.chip` 矮 4px、无描边、无圆角药丸感——它是一排"页签"，
+   不是一排按钮。选中态用一条 2px 底边而不是整块底色，视觉重量最小。 */
+.pub-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--lm-radius-sm);
+  font-size: var(--lm-text-meta);
+  color: var(--lm-ink-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+  border-bottom: 2px solid transparent;
+  transition: color var(--lm-speed) ease, background var(--lm-speed) ease,
+    border-color var(--lm-speed) ease;
+}
+
+.pub-tab:hover {
+  color: var(--lm-ink-1);
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+}
+
+.pub-tab.is-active {
+  color: var(--lm-ink-1);
+  font-weight: 600;
+  border-bottom-color: var(--lm-accent);
+}
+
+/* 低摩擦出版商（一般无需人工验证）用一个安静的小点标出，不占额外宽度。 */
+.pub-tab.is-low .pub-n {
+  color: var(--lm-ok-fg);
+}
+
+.pub-n {
+  font-family: var(--lm-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--lm-ink-4);
+}
+
+/* 溢出触发器：与页签同高同字重，否则它会像"另一个按钮"而不是"还有更多页签"。 */
+.pub-more {
+  height: 26px;
+  font-size: var(--lm-text-meta);
+  color: var(--lm-ink-3);
+}
+
+.pub-more .pub-n {
+  color: var(--lm-ink-4);
+}

@@ -26,6 +26,7 @@ import {
 import { ApiError, api, streamTask } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import CollapsibleBar from "../components/CollapsibleBar";
+import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
@@ -2118,7 +2119,7 @@ export default function DiscoverPage({
                     <td className="mono ellip" title={record.doi ?? ""}>
                       {record.doi ?? "—"}
                     </td>
-                    <td className="ellip" title={record.title ?? ""}>
+                    <td className="ellip c-title" title={record.title ?? ""}>
                       {record.title || record.raw_citation || "—"}
                       {isAdjudicatedRejected(record) ? (
                         <span className="badge reject-tag" title={record.adjudication_reason}>
@@ -2309,7 +2310,14 @@ export default function DiscoverPage({
             })}
           </tbody>
         </table>
-        {rows.length === 0 ? <p className="empty-note">{t("无匹配条目")}</p> : null}
+        {rows.length === 0 ? (
+          <EmptyState
+            compact
+            icon={<Filter size={15} />}
+            title={t("无匹配条目")}
+            hint={t("放宽筛选条件，或点「重置」回到全部条目")}
+          />
+        ) : null}
       </div>
 
       {result.warnings.length ? (
@@ -2360,7 +2368,13 @@ export default function DiscoverPage({
       <div className="card-head">
         <span className="card-title">{t("解析结果")}</span>
       </div>
-      <p className="empty-note">{t("解析结果会显示在这里")}</p>
+      {/* V4.1-W29：角落里那句孤零零的灰字换成居中的空状态。文案一字未改——
+          i18n 契约与既有断言要求它原样存在——变的只是形态。 */}
+      <EmptyState
+        icon={<Search size={18} />}
+        title={t("解析结果会显示在这里")}
+        hint={t("粘贴 DOI、引文或拖入文件后，这里会列出解析出的每一条书目")}
+      />
     </div>
   );
 
@@ -2378,6 +2392,9 @@ export default function DiscoverPage({
             title: t("导入与解析"),
             minW: 4,
             minH: 1,
+            /* V4.1-W29：解析完成后输入条折叠成 36px 摘要行。折叠态必须**自然高度**，
+               否则 `grid-row: span 2` 会给它留 240px，摘要行下面挂着一大块死空白。 */
+            autoHeight: true,
             node: (
               <div
                 className={`card discover-input${dropping ? " is-hot" : ""}${
@@ -2497,7 +2514,7 @@ export default function DiscoverPage({
                                   onChange={() => toggleZoteroItem(item.item_key)}
                                 />
                               </td>
-                              <td className="ellip" title={item.title}>
+                              <td className="ellip c-title" title={item.title}>
                                 {item.title || t("（无标题）")}
                                 <br />
                                 <span className="hint-inline">
@@ -2535,11 +2552,15 @@ export default function DiscoverPage({
                       </table>
                     </div>
                   ) : (
-                    <p className="empty-note">
-                      {zoteroMissing
-                        ? t("没有缺 PDF 的条目：这个范围里每条都有本地 PDF。")
-                        : t("还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。")}
-                    </p>
+                    <EmptyState
+                      compact
+                      icon={<FolderOpen size={15} />}
+                      title={
+                        zoteroMissing
+                          ? t("没有缺 PDF 的条目：这个范围里每条都有本地 PDF。")
+                          : t("还没扫描。先选分类，再点「扫描 Zotero 缺 PDF」。")
+                      }
+                    />
                   )}
 
                   <div className="toolbar">

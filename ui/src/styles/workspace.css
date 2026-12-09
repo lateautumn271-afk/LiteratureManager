@@ -436,12 +436,18 @@
   justify-content: safe center;
 }
 
-/* 自适应高度卡片（目前是库选择/搜索工具栏）：展开「扫描入库」「登记库」或
-   未入库横幅时整块长高，把下面的文献表往下推，而不是在自己内部挤出一条
-   几像素高的滚动条。 */
+/* 自适应高度卡片（库选择/搜索工具栏、Zotero 折叠条、Stage-2 空闲态）：整块长高
+   把下面的内容往下推，而不是在自己内部挤出一条几像素高的滚动条。
+
+   V4.1-W29：这一条曾经只写 `height: auto`，于是 `grid-row: span 2` 依然把单元
+   钉在 240px 的轨道里，收起态的折叠条（~40px）下面留着约 200px 死空白。三处
+   一起改才是修复：`grid-row: auto`（不再跨行）+ `align-self: start`（不被
+   stretch 拉满轨道）+ `min-height: 0`（空闲态可以真的只有 36px）。 */
 .grid-cell.is-auto-height {
   height: auto;
-  min-height: 112px;
+  min-height: 0;
+  align-self: start;
+  grid-row: auto;
 }
 
 .grid-cell.is-auto-height > .grid-cell-body {
@@ -451,6 +457,15 @@
 .grid-cell.is-auto-height > .grid-cell-body > .card {
   overflow: visible;
   justify-content: safe center;
+}
+
+/* 自动高度的单元可能只占一行（收起的折叠条），也可能要长高（展开的扫描面板）。
+   轨道本身必须是 min-content 起步：`minmax(112px, auto)` 的 112px 下限会让
+   36px 的收起条仍然占 112px。按行混排时用 `:has()` 只在**这一行**放行——但
+   CSS 无法按行选轨道，所以改用 grid 自己的办法：让自动单元把它的行需求声明为
+   0，再由内容把它顶开。`grid-auto-rows: auto` 是最直接的答案。 */
+.grid-body:has(> .grid-cell.is-auto-height) {
+  grid-auto-rows: auto;
 }
 
 /* 分栏预设里输入卡被拉高时，多出来的高度应该给文本框，而不是留一块空白。 */

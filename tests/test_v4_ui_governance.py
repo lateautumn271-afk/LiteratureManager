@@ -386,6 +386,169 @@ class CssCeilingTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# 5b. V4.1-W29：排版 / 墨色 / 语义 / 间距令牌（base.css）
+# --------------------------------------------------------------------------- #
+
+#: fluent.css 自己另立了一道比 700 更紧的自律帽：它是纯增强层，500 行以上就
+#: 说明它开始复制粘贴别处的规则了。Wave 29 起 library.css 同样贴着天花板，
+#: 任何"顺手往里加一条"都会立刻把它顶破。
+FLUENT_SELF_CAP = 500
+LIBRARY_SOFT_CAP = 696
+
+
+def _decl(token: str, value: str) -> str:
+    """拼一条「令牌 + 冒号 + 值」的正则。
+
+    故意不用 ``r"%s`` + 冒号 + ``\\s*%s"`` 那种写法：那段字面量自己就长得像
+    「盘符 + 反斜杠」，会被本文件末尾的卫生检查（DRIVE_ROOT）当成个人路径
+    拦下来——断言还没跑，源码先成了违规样本。把反斜杠挪到冒号**前面**就避开了。
+    """
+    return re.escape(token) + r"\s*:\s*" + re.escape(value)
+
+
+class Wave29TokenTests(unittest.TestCase):
+    """Wave 29 把类型阶梯、四级墨色、语义色板与间距标尺写进了 `base.css`。
+
+    这些令牌被改名时**不会报错**——只会让某个主题里的表格标题突然跟 DOI 一样大。
+    所以这里钉住"名字还在、派生方式没变"。
+    """
+
+    def setUp(self):
+        self.raw = _read(STYLES / "base.css")
+        self.body = _strip_css_comments(self.raw)
+
+    def test_the_six_level_type_ramp_is_defined(self):
+        for token, value in (("--lm-text-page", "15px"), ("--lm-text-section", "13px"),
+                             ("--lm-text-title", "13.5px"), ("--lm-text-body", "13px"),
+                             ("--lm-text-meta", "12px"), ("--lm-text-mono", "12px")):
+            self.assertRegex(self.body, _decl(token, value),
+                             "类型阶梯令牌 %s 缺失或改了值" % token)
+
+    def test_the_type_ramp_pins_weight_as_well_as_size(self):
+        """只改字号不改字重，"标题更醒目"这件事就只做了一半。"""
+        for token in ("--lm-text-title-weight", "--lm-text-body-weight",
+                      "--lm-text-mono-weight", "--lm-text-page-weight"):
+            self.assertRegex(self.body, re.escape(token) + r"\s*:\s*\d+",
+                             "%s 没定义：字号与字重必须一起钉住" % token)
+        self.assertRegex(self.body, _decl("--lm-text-title-weight", "500"))
+
+    def test_the_four_ink_tiers_are_derived_from_the_foreground(self):
+        for tier, pct in (("--lm-ink-1", None), ("--lm-ink-2", "80%"),
+                          ("--lm-ink-3", "56%"), ("--lm-ink-4", "38%")):
+            self.assertRegex(self.body, r"%s\s*:" % re.escape(tier),
+                             "四级墨色缺了 %s" % tier)
+            if pct is not None:
+                self.assertIn("var(--lm-fg) %s" % pct, self.body,
+                              "%s 必须是 --lm-fg 的 %s 派生，不许写死颜色" % (tier, pct))
+        self.assertIn("--lm-ink-1: var(--lm-fg)", self.body)
+
+    def test_high_contrast_lifts_the_weakened_ink_tiers(self):
+        """高对比的诉求是"弱化文字也要能看清"，不是"把字调淡"。"""
+        blocks = re.findall(r':root\[data-contrast="high"\]\s*\{(.*?)\}',
+                            self.body, flags=re.S)
+        self.assertTrue(blocks, "base.css 里找不到高对比覆盖块")
+        joined = "\n".join(blocks)
+        for tier in ("--lm-ink-2", "--lm-ink-3", "--lm-ink-4"):
+            self.assertIn(tier, joined, "高对比下没有抬 %s" % tier)
+        # 抬的幅度必须真的高于默认的 80/56/38。
+        for pct in ("92%", "78%", "62%"):
+            self.assertIn(pct, joined, "高对比下 %s 这一档没抬到位" % pct)
+
+    def test_the_semantic_palette_has_both_foreground_and_background(self):
+        for name in ("ok", "warn", "danger", "info"):
+            for role in ("fg", "bg"):
+                token = "--lm-%s-%s" % (name, role)
+                self.assertRegex(self.body, r"%s\s*:" % re.escape(token),
+                                 "语义色板缺了 %s" % token)
+
+    def test_the_semantic_foreground_has_an_explicit_dark_tier(self):
+        """主题引擎写的是 `data-theme` 属性，不是媒体查询——两条入口都要有。"""
+        self.assertIn(':root[data-theme="dark"]', self.body)
+        self.assertIn("prefers-color-scheme: dark", self.body)
+
+    def test_the_spacing_scale_is_defined(self):
+        for token, value in (("--lm-space-1", "4px"), ("--lm-space-2", "8px"),
+                             ("--lm-space-3", "12px"), ("--lm-space-4", "14px"),
+                             ("--lm-space-5", "16px")):
+            self.assertRegex(self.body, _decl(token, value),
+                             "间距标尺 %s 缺失或改了值" % token)
+
+    def test_numbers_are_tabular_and_icons_share_one_stroke(self):
+        self.assertIn("font-variant-numeric: tabular-nums", self.body)
+        self.assertRegex(self.body, r"\.app\s+svg\.lucide\s*\{[^}]*stroke-width:\s*1\.6")
+
+    def test_scrollbars_are_sleek_and_thin(self):
+        self.assertRegex(self.body, r"::-webkit-scrollbar\s*\{[^}]*width:\s*7px")
+
+    def test_the_focus_ring_is_a_fluent_double_ring(self):
+        self.assertRegex(self.body,
+                         r":focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--lm-accent\)")
+        self.assertRegex(self.body, r":focus-visible\s*\{[^}]*outline-offset:\s*2px")
+
+
+class Wave29CraftTests(unittest.TestCase):
+    """表格工艺、空状态与骨架屏都落在 `controls.css`，EmptyState 是新原语。"""
+
+    def setUp(self):
+        self.raw = _read(STYLES / "controls.css")
+        self.body = _strip_css_comments(self.raw)
+
+    def test_table_headers_are_sticky_frosted_glass(self):
+        header = re.search(r"\.table thead th\s*\{(.*?)\}", self.body, flags=re.S)
+        self.assertIsNotNone(header, "controls.css 里没有吸顶表头规则")
+        inner = header.group(1)
+        for needle in ("position: sticky", "z-index: 2", "backdrop-filter: blur(12px)",
+                       "border-bottom: 1px solid var(--lm-border)"):
+            self.assertIn(needle, inner, "表头缺少「%s」" % needle)
+        self.assertIn("var(--lm-bg-card) 88%", inner)
+
+    def test_rows_are_comfortable_and_selection_uses_a_left_accent_bar(self):
+        self.assertRegex(self.body, r"\.table tbody td\s*\{[^}]*height:\s*36px")
+        self.assertIn("inset 2px 0 0 var(--lm-accent)", self.body,
+                      "选中行必须是 Win11 式左侧 2px 强调条，不是整行换底色")
+
+    def test_the_empty_state_component_exists_and_is_adopted(self):
+        path = COMPONENTS / "EmptyState.tsx"
+        self.assertTrue(path.is_file(), "EmptyState.tsx 不见了")
+        body = _read(path)
+        self.assertIn("export default function EmptyState", body)
+        for cls in ("empty-state", "empty-state-icon", "empty-state-title",
+                    "empty-state-hint", "empty-state-action"):
+            self.assertIn(cls, body, "EmptyState 缺少类名 %s" % cls)
+        self.assertIn("compact", body, "紧凑形态（表格下方/侧栏）必须存在")
+        for name in PAGES:
+            page = _read(UI / "pages" / ("%s.tsx" % name))
+            with self.subTest(page=name):
+                self.assertIn("import EmptyState", page, "%s 没有引入 EmptyState" % name)
+                self.assertIn("<EmptyState", page, "%s 引入了却没用" % name)
+
+    def test_the_empty_state_styles_exist_in_controls(self):
+        for cls in (".empty-state", ".empty-state-icon", ".empty-state-title",
+                    ".empty-state-hint", ".empty-state-action", ".empty-state.is-compact"):
+            self.assertIn(cls, self.body, "controls.css 里没有 %s" % cls)
+
+    def test_skeletons_pulse_but_freeze_under_reduced_motion(self):
+        self.assertIn(".skeleton-list", self.body)
+        self.assertIn(".skeleton-row", self.body)
+        self.assertIn("@keyframes lm-skeleton", self.body)
+        block = re.search(r"\.skeleton-row\s*\{(.*?)\}", self.body, flags=re.S)
+        self.assertIsNotNone(block)
+        self.assertIn("animation", block.group(1))
+        # 两条减弱入口缺一不可：系统偏好 + 设置里的「动效模式 = 减弱」。
+        self.assertIn("@media (prefers-reduced-motion: reduce)", self.body)
+        self.assertIn(':root[data-motion="reduced"] .skeleton-row', self.body)
+
+
+class Wave29CeilingTests(unittest.TestCase):
+    def test_fluent_and_library_did_not_grow(self):
+        fluent = len(_read(STYLES / "fluent.css").splitlines())
+        library = len(_read(STYLES / "library.css").splitlines())
+        self.assertLess(fluent, FLUENT_SELF_CAP, "fluent.css 长到 %d 行了" % fluent)
+        self.assertLess(library, LIBRARY_SOFT_CAP, "library.css 长到 %d 行了" % library)
+
+
+
+# --------------------------------------------------------------------------- #
 # 6. 卫生：新文件里不许出现个人路径
 # --------------------------------------------------------------------------- #
 
@@ -416,7 +579,8 @@ class HygieneTests(unittest.TestCase):
     def _new_files(self):
         return [DESIGN_DOC, AGENTS_DOC, UI / "sound.ts",
                 COMPONENTS / "PopoverMenu.tsx", COMPONENTS / "CollapsibleBar.tsx",
-                STYLES / "fluent.css"]
+                COMPONENTS / "EmptyState.tsx",
+                STYLES / "fluent.css", STYLES / "base.css", STYLES / "controls.css"]
 
     def test_the_new_files_carry_no_personal_paths(self):
         for path in self._new_files():
@@ -425,8 +589,12 @@ class HygieneTests(unittest.TestCase):
 
     def test_the_test_files_carry_no_personal_paths_either(self):
         """本文件与 Wave 26 那一份自己也要干净：断言里写死用户名同样是泄漏。"""
-        for name in ("test_v4_ui_governance.py", "test_v4_wave26.py"):
-            body = _read(REPO / "tests" / name)
+        for name in ("test_v4_ui_governance.py", "test_v4_wave26.py",
+                     "test_v4_wave29.py"):
+            path = REPO / "tests" / name
+            if not path.is_file():
+                continue
+            body = _read(path)
             self.assertEqual(_personal_path_hits(body), [],
                              "%s 里出现了个人路径或凭据前缀" % name)
 

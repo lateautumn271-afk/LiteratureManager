@@ -308,7 +308,30 @@ class GridContractTests(unittest.TestCase):
             self.assertIn(needle, self.css)
         block = re.search(r"\.grid-cell\.is-auto-height \{[^}]*\}", self.css).group(0)
         self.assertIn("height: auto", block)
-        self.assertIn("min-height: 112px", block)
+
+    def test_auto_height_cells_hug_their_content(self):
+        """V4.1-W29：这条断言**取代**了旧的 ``min-height: 112px`` 要求。
+
+        旧断言要求自适应单元至少 112px 高，在 Wave 28 之前是正确的：那时自动
+        高度只用于"会展开的工具栏"，最小高度是给它的兜底。Wave 29 把它推广到
+        收起态的 `CollapsibleBar`（约 40px）与空闲态的 Stage-2 卡之后，112px 的
+        下限就变成了**故障本身**：36px 的收起条仍然占 112px，展开成 span 2 时
+        更是留下约 200px 的死空白（用户截图里的真实现场）。
+
+        所以这里改钉新的不变量：自适应单元不跨行、不被 stretch 拉满、没有最小
+        高度地板——它的高度完全由内容决定。展开态照旧长高把下面的内容往下推，
+        那是 `height: auto` 负责的部分，上一条断言仍然守着。
+        """
+        block = re.search(r"\.grid-cell\.is-auto-height \{[^}]*\}", self.css).group(0)
+        self.assertIn("min-height: 0", block)
+        self.assertIn("align-self: start", block)
+        self.assertIn("grid-row: auto", block)
+        # 轨道本身也必须能缩到内容高度，否则 36px 的条仍然占 112px。
+        self.assertRegex(
+            self.css,
+            r"\.grid-body:has\(> \.grid-cell\.is-auto-height\)\s*\{[^}]*grid-auto-rows:\s*auto")
+        # 自动高度单元**不跨行**：ModuleGrid 不能再给它写 span。
+        self.assertIn('gridRow: autoHeight ? "auto" : `span ${span.h}`', self.grid)
 
     def test_narrow_container_resets_the_height(self):
         blocks = re.findall(r"@container \(max-width: 860px\) \{[\s\S]*?\n\}", self.css)

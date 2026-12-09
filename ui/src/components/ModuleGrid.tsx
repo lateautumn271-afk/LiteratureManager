@@ -355,14 +355,20 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
           const size = current.sizes[id] ?? { w: COLS, h: 1 };
           // A lone module always fills the row, whatever the preset said.
           const span = modules.length === 1 ? { w: COLS, h: size.h } : size;
+          const autoHeight = Boolean(module.autoHeight) && !editing;
           // ``--row-span`` feeds the CSS height calc: a normal cell keeps the
           // exact height of the rows it spans, an auto-height cell ignores it.
+          //
+          // V4.1-W29：自适应高度的单元**不占行跨度**。线上故障是收起态的
+          // CollapsibleBar（约 40px）被 `grid-row: span 2` 钉在 240px 的轨道里，
+          // 下面留出约 200px 的死空白。`grid-row: auto` 让它只占一行、轨道高度
+          // 由内容决定——收起的卡片于是紧贴到 36–44px，下一块内容紧跟着上来。
+          // 编辑态照旧按 span 渲染，否则拖拽时看不到"我占了几行"。
           const style = {
             gridColumn: `span ${span.w}`,
-            gridRow: `span ${span.h}`,
+            gridRow: autoHeight ? "auto" : `span ${span.h}`,
             "--row-span": span.h,
           } as CSSProperties;
-          const autoHeight = Boolean(module.autoHeight) && !editing;
           return (
             <section
               key={id}

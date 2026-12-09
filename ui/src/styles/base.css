@@ -31,6 +31,55 @@
   /* 外观工作台（V3.1 Wave 10）：theme.ts 直接写这两个变量；这里的值只是兜底。 */
   --lm-font-size: 14px;
 
+  /* ------------------------------------------- V4.1-W29：类型阶梯（Type Ramp） --
+     六级字号，纸面标题要压过等宽的 DOI / 文件名 / 哈希。表里的每一级都写死了
+     字重与行高——只改字号不改字重，"标题更醒目"这件事就只做了一半。 */
+  --lm-text-page: 15px;      /* 页面级标题（顶栏、设置页主标题） */
+  --lm-text-page-weight: 600;
+  --lm-text-page-track: -0.01em;
+  --lm-text-section: 13px;   /* 卡片标题 / 分组标题 */
+  --lm-text-section-weight: 600;
+  --lm-text-title: 13.5px;   /* 文献标题：表格里的主信息，必须最容易被扫到 */
+  --lm-text-title-weight: 500;
+  --lm-text-title-lh: 1.42;
+  --lm-text-body: 13px;
+  --lm-text-body-weight: 400;
+  --lm-text-body-lh: 1.45;
+  --lm-text-meta: 12px;      /* 辅助说明 / 统计标签 / 时间 */
+  --lm-text-meta-weight: 400;
+  --lm-text-meta-lh: 1.4;
+  --lm-text-mono: 12px;      /* DOI / 文件名 / 哈希：安静，不与标题争 */
+  --lm-text-mono-weight: 400;
+
+  /* ------------------------------------------- V4.1-W29：四级墨色（4-Tier Ink） --
+     全部从 --lm-fg 派生，所以 Dracula / Win11 Dark / Win11 Light / 高对比四套
+     主题共用同一套规则。高对比下 2/3/4 级会被抬起来（见文件末尾覆盖）。 */
+  --lm-ink-1: var(--lm-fg);
+  --lm-ink-2: color-mix(in srgb, var(--lm-fg) 80%, transparent);
+  --lm-ink-3: color-mix(in srgb, var(--lm-fg) 56%, transparent);
+  --lm-ink-4: color-mix(in srgb, var(--lm-fg) 38%, transparent);
+
+  /* ------------------------------------------- V4.1-W29：双模语义色板 ----------
+     前景与底色成对定义，浅色与深色各一档，两档都要过 WCAG AA（≥4.5:1）。
+     字面色是允许的例外：语义色必须跨主题保持同一个含义，跟着主题变反而错。 */
+  --lm-ok-fg: #1f7a3d;
+  --lm-ok-bg: color-mix(in srgb, #35c46a 16%, transparent);
+  --lm-warn-fg: #8a5a00;
+  --lm-warn-bg: color-mix(in srgb, #f5b64b 18%, transparent);
+  --lm-danger-fg: #b3261e;
+  --lm-danger-bg: color-mix(in srgb, #c62828 14%, transparent);
+  --lm-info-fg: var(--lm-accent);
+  --lm-info-bg: color-mix(in srgb, var(--lm-accent) 14%, transparent);
+
+  /* ------------------------------------------- V4.1-W29：4/8px 间距标尺 -------
+     卡片内边距 14px、工具条到表格 10px、按钮组 6px、区块之间 12px。写死数字
+     的年代已经结束：只要标尺在，跨页面的一致性就是免费的。 */
+  --lm-space-1: 4px;
+  --lm-space-2: 8px;
+  --lm-space-3: 12px;
+  --lm-space-4: 14px;
+  --lm-space-5: 16px;
+
   color-scheme: light;
 }
 
@@ -53,6 +102,11 @@
     --lm-terminal-bg: #171717;
     --lm-terminal-fg: #e6e6e6;
     --lm-terminal-cursor: #4cc2ff;
+
+    /* 深色底上"压暗"的语义前景读不出来，换成提亮的一档。 */
+    --lm-ok-fg: #6fd98d;
+    --lm-warn-fg: #f0c05a;
+    --lm-danger-fg: #ff9d94;
 
     color-scheme: dark;
   }
@@ -136,10 +190,32 @@ a {
   background: color-mix(in srgb, var(--lm-accent) 30%, transparent);
 }
 
+/* ------------------------------------------ V4.1-W29：Fluent 2 双层焦点环 ----
+   内圈 2px 强调色 + 外圈 2px 偏移。偏移那一圈让环与控件之间留一条底色缝，
+   否则深色主题里强调色环会直接融进按钮边框，焦点"看得见但认不出"。 */
 :focus-visible {
-  outline: 2px solid var(--lm-fg);
+  outline: 2px solid var(--lm-accent);
   outline-offset: 2px;
   border-radius: var(--lm-radius-sm);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lm-bg) 88%, transparent);
+}
+
+/* ------------------------------------------ V4.1-W29：数字等宽 + 图标描边 ----
+   tabular-nums 让表格里的年份、计数、百分比上下对齐——数字列一歪，整列就难读。
+   Lucide 图标统一 1.6 描边：默认的 2 在 13px 字号旁边偏重，会抢走标题的注意力。 */
+.table td,
+.table th,
+.stat-inline,
+.c-year,
+.c-num,
+.dist-count,
+.chip-n,
+.progress-pct {
+  font-variant-numeric: tabular-nums;
+}
+
+.app svg.lucide {
+  stroke-width: 1.6;
 }
 
 /* ------------------------------------------------- high contrast (W10) --
@@ -164,24 +240,38 @@ a {
   opacity: 0.72;
 }
 
+/* ------------------------------------------ V4.1-W29：细滚动条（7px） ---------
+   静止时几乎看不见（thumb 只有 16% 前景色），悬停才变实。10px 的滚动条在密集
+   表格旁边像一条铁轨，7px 是"够用但不抢戏"的宽度。 */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--lm-fg) 22%, transparent);
+  background: color-mix(in srgb, var(--lm-fg) 16%, transparent);
   border-radius: 999px;
-  border: 3px solid transparent;
+  border: 1px solid transparent;
   background-clip: content-box;
+  transition: background 140ms ease;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--lm-fg) 38%, transparent);
+  background: color-mix(in srgb, var(--lm-fg) 40%, transparent);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--lm-fg) 54%, transparent);
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 滚动条角落（横向与纵向条交汇处）不要留一块实色方块。 */
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
@@ -202,3 +292,31 @@ body {
   outline: 2px solid var(--lm-accent);
   outline-offset: 2px;
 }
+
+/* ------------------------------- V4.1-W29：语义前景的显式深色档 --------------
+   主题引擎把 `data-theme` 写在根上（不是靠 prefers-color-scheme），所以深色档
+   必须挂在属性选择器上——只写媒体查询的话，用户手动选深色主题时成功绿会糊在
+   深底上。两条入口都写，缺一条就是半个功能。 */
+:root[data-theme="dark"] {
+  --lm-ok-fg: #6fd98d;
+  --lm-warn-fg: #f0c05a;
+  --lm-danger-fg: #ff9d94;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --lm-ok-fg: #6fd98d;
+    --lm-warn-fg: #f0c05a;
+    --lm-danger-fg: #ff9d94;
+  }
+}
+
+/* ------------------------------- V4.1-W29：高对比下抬高墨色层级 --------------
+   默认的 80/56/38% 透明度分层在高对比里等于"把字调淡"。高对比的诉求恰恰相反：
+   弱化文字也要能看清。2/3/4 级全部抬到 92/78/62%。 */
+:root[data-contrast="high"] {
+  --lm-ink-2: color-mix(in srgb, var(--lm-fg) 92%, transparent);
+  --lm-ink-3: color-mix(in srgb, var(--lm-fg) 78%, transparent);
+  --lm-ink-4: color-mix(in srgb, var(--lm-fg) 62%, transparent);
+}
+

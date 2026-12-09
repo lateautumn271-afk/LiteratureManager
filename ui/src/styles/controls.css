@@ -273,3 +273,178 @@
   flex: 0 0 auto;
   margin: 0;
 }
+
+/* --------------------------------------------- V4.1-W29：Fluent 表格工艺 ---- */
+
+/* 毛玻璃吸顶表头。原来的表头用 `--lm-bg-subtle` 实色贴在滚动内容上面，
+   滚动时能清楚看到"一行灰色盖在数据上"。改成卡片底色的 88% + 12px 模糊，
+   滚动的行从表头下面**透过去**而不是被切掉——这是 Win11 列表的标志性观感。
+   `z-index: 2` 高于 `.table-wrap` 内的任何单元格内容（含粘性首列）。 */
+.table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--lm-ink-3);
+  background: color-mix(in srgb, var(--lm-bg-card) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--lm-border);
+}
+
+/* 36px 舒适行高：12.5px 的中文配 6px 上下内边距只有 28px，行与行挤在一起，
+   横向扫读时找不到下一行的起点。 */
+.table tbody td {
+  height: 36px;
+  padding: 0 10px;
+}
+
+/* 悬停染色要"几乎看不见"：4% 前景色在深色主题下已经是一条明显的横条。 */
+.table tbody tr:hover td {
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+/* Win11 式选中指示：左侧 2px 强调色内描边，而不是整行换底色。
+   整行底色在深色主题里会盖住单元格自己的语义色（状态徽章、错误码）。 */
+.table tbody tr.is-selected td {
+  background: color-mix(in srgb, var(--lm-accent) 9%, transparent);
+}
+
+.table tbody tr.is-selected td:first-child {
+  box-shadow: inset 2px 0 0 var(--lm-accent);
+}
+
+/* 横向滚动时，底部滚动条会压住最后一行。加 8px 底部留白，滚动条落在留白里。 */
+.table-wrap:has(> .table) {
+  padding-bottom: 8px;
+}
+
+/* 表格里的主信息是**标题**，不是 DOI。标题 13.5px/500/一级墨色，等宽的 DOI 与
+   文件名退到 12px/400/二级墨色——于是眼睛先落在标题上，DOI 变成"需要才看"。 */
+.table td.c-title,
+.table td.ellip.is-title {
+  font-size: var(--lm-text-title);
+  font-weight: var(--lm-text-title-weight);
+  line-height: var(--lm-text-title-lh);
+  color: var(--lm-ink-1);
+}
+
+.table td.mono,
+.table td.c-year,
+.table td.c-num {
+  font-size: var(--lm-text-mono);
+  font-weight: var(--lm-text-mono-weight);
+  color: var(--lm-ink-2);
+}
+
+/* ------------------------------------------------- V4.1-W29：空状态 -------- */
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 28px 16px;
+  text-align: center;
+  min-height: 120px;
+}
+
+.empty-state.is-compact {
+  padding: 14px 12px;
+  min-height: 64px;
+  gap: 4px;
+}
+
+/* 图标光晕：一枚 40px 的淡圆。空状态不该是"一个孤零零的图标"，它需要一块
+   自己的底，才显得是"被设计过的空"，而不是"图标没加载出来"。 */
+.empty-state-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+  color: var(--lm-ink-3);
+  margin-bottom: 2px;
+}
+
+.empty-state.is-compact .empty-state-icon {
+  width: 28px;
+  height: 28px;
+}
+
+.empty-state-title {
+  font-size: var(--lm-text-body);
+  font-weight: 500;
+  line-height: var(--lm-text-body-lh);
+  color: var(--lm-ink-2);
+}
+
+.empty-state-hint {
+  font-size: var(--lm-text-meta);
+  line-height: var(--lm-text-meta-lh);
+  color: var(--lm-ink-3);
+  max-width: 42ch;
+}
+
+.empty-state-action {
+  margin-top: 6px;
+}
+
+/* ---------------------------------------------------- V4.1-W29：骨架屏 ------ */
+
+/* 加载中的文献表：N 条与真实行同高的灰条 + 一道缓慢的横向微光。
+   不用 spinner：spinner 只说"在转"，骨架屏说的是"马上会有一张表"。 */
+.skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 0;
+}
+
+.skeleton-row {
+  height: 36px;
+  border-radius: var(--lm-radius-sm);
+  background:
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--lm-fg) 5%, transparent) 0%,
+      color-mix(in srgb, var(--lm-fg) 10%, transparent) 50%,
+      color-mix(in srgb, var(--lm-fg) 5%, transparent) 100%
+    );
+  background-size: 200% 100%;
+  animation: lm-skeleton 1400ms ease-in-out infinite;
+}
+
+.skeleton-row.is-short {
+  width: 62%;
+}
+
+@keyframes lm-skeleton {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* 减弱动效时骨架屏必须**静止**：大面积闪烁对前庭敏感用户不友好，
+   而"灰条不动"读起来依然是"正在加载"。两条入口缺一不可。 */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-row {
+    animation: none;
+    background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
+  }
+}
+
+:root[data-motion="reduced"] .skeleton-row {
+  animation: none;
+  background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
+}
+

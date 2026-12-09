@@ -1219,6 +1219,27 @@ export const EN: Record<string, string> = {
   "库维护": "Library upkeep",
   "浏览方式": "Browse mode",
   "更多工具": "More tools",
+  "更多来源": "More sources",
+  "粘贴 DOI、引文或拖入文件后，这里会列出解析出的每一条书目":
+    "Paste DOIs or citations, or drop files — every parsed record lands here",
+  "放宽筛选条件，或点「重置」回到全部条目":
+    "Loosen the filters, or hit Reset to see everything",
+  "这一条还没有跑过双重校验":
+    "This record has not been through dual validation yet",
+  "在上方表格里点一条记录，这里会显示它的双重校验结果":
+    "Pick a row above and its dual-validation result shows up here",
+  "换一个搜索词，或放宽筛选条件再试":
+    "Try another search term, or loosen the filters",
+  "在「管理 ▾」里登记一个文献库，文献表会出现在这里":
+    "Register a library under Manage ▾ and the works table appears here",
+  "在「管理 ▾」里登记一个文献库，文件夹树会出现在这里":
+    "Register a library under Manage ▾ and the folder tree appears here",
+  "点面包屑回到上一层，或换一个子文件夹":
+    "Use the breadcrumb to go up, or pick another subfolder",
+  "换一个出版商，或点「全部」看整个作业":
+    "Pick another publisher, or hit All to see the whole job",
+  "Stage-2 跑完后，需要人工处理的条目会出现在这里":
+    "Once Stage-2 finishes, records that need a human show up here",
   "导出": "Export",
   "DOI / 标题 / 作者": "DOI / title / author",
   "Chrome 已就绪": "Chrome is ready",

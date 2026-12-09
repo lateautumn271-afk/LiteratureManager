@@ -19,6 +19,7 @@ import {
 import { api, wsUrl } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
+import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu from "../components/PopoverMenu";
@@ -82,19 +83,21 @@ const PRESETS: GridPreset[] = [
     id: "balanced",
     label: "均衡",
     hint: "上控 · 中 Stage-2 · 下 Stage-3",
-    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 3 }, stage3: { w: 12, h: 4 } },
+    /* V4.1-W29：Stage-2 是自适应高度单元，默认 h 只影响编辑态的跨度预览，
+       真正的高度由内容决定。h: 1 让编辑态也不至于把它画成三层楼。 */
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 1 }, stage3: { w: 12, h: 4 } },
   },
   {
     id: "split",
     label: "宽屏分栏",
     hint: "顶控 + 左 Stage-2 5 · 右 Stage-3 7",
-    sizes: { control: { w: 12, h: 1 }, stage2: { w: 5, h: 6 }, stage3: { w: 7, h: 6 } },
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 5, h: 1 }, stage3: { w: 7, h: 6 } },
   },
   {
     id: "stage3",
     label: "补齐优先",
     hint: "顶栏精简，Stage-3 占主视野",
-    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 2 }, stage3: { w: 12, h: 6 } },
+    sizes: { control: { w: 12, h: 1 }, stage2: { w: 12, h: 1 }, stage3: { w: 12, h: 6 } },
   },
 ];
 
@@ -476,6 +479,18 @@ export default function AcquirePage(props: Props) {
   const stage3Items = stage3?.items ?? [];
   const publisherGroups = stage3?.publisher_groups ?? [];
   const attention = stage3?.attention ?? null;
+  /* V4.1-W29：主 CTA 的归属只看一个数——staging 里有没有已经落盘的 PDF。
+     有就该归档，没有就该去补齐。放在这里而不是 JSX 里，是为了让它和上面几个
+     派生值同处一屏，读者一眼看得见"这个按钮为什么是实心的"。 */
+  const stagingPdfCount = stage3?.staging_pdf_count ?? 0;
+  /* 出版商过滤条：超过 5 个就把尾部的收进「更多来源 ▾」。平铺 12 个药丸会把
+     Stage-3 的动作行挤成两行，而其中 8 个出版商用户一个季度也点不到一次。 */
+  const PUBLISHER_INLINE = 4;
+  const inlinePublishers = publisherGroups.slice(0, PUBLISHER_INLINE);
+  const overflowPublishers = publisherGroups.slice(PUBLISHER_INLINE);
+  const overflowActive = overflowPublishers.some(
+    (group) => group.publisher_hint === publisherFilter,
+  );
   const visibleItems = useMemo(
     () =>
       publisherFilter
@@ -709,7 +724,11 @@ export default function AcquirePage(props: Props) {
             id: "stage2",
             title: t("自动下载进度"),
             minW: 4,
-            minH: 2,
+            minH: 1,
+            /* V4.1-W29：空闲态的 Stage-2 只有一行进度条 + 一行统计，展开成
+               240px 的空盒子纯属浪费。自适应高度让它按内容长：有队列表就长高，
+               空闲就贴着 36px，Stage-3 直接跟上来。 */
+            autoHeight: true,
             node: (
       <div className="card">
         <div className="card-head">
@@ -768,7 +787,7 @@ export default function AcquirePage(props: Props) {
                       <td className="mono ellip" title={record.doi ?? ""}>
                         {record.doi || "—"}
                       </td>
-                      <td className="ellip" title={record.title ?? record.raw_citation ?? ""}>
+                      <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
                         {record.title || record.raw_citation || "—"}
                       </td>
                       <td className="c-year mono">{record.year ?? "—"}</td>
@@ -839,7 +858,7 @@ export default function AcquirePage(props: Props) {
                       </span>
                     </td>
                     <td className="c-status mono">{item.stage ?? "—"}</td>
-                    <td className="ellip" title={item.detail ?? item.title ?? ""}>
+                    <td className="ellip c-title" title={item.detail ?? item.title ?? ""}>
                       {item.title || item.detail || "—"}
                     </td>
                   </tr>
@@ -925,10 +944,15 @@ export default function AcquirePage(props: Props) {
 
         {/* Stage-3 的主工作区：三个动作留在明面（补一轮 / 批量归档 / 移除已选），
             其余六个低频开关收进「更多工具 ▾」。原来这一行有 9 个按钮 + 一个
-            复选框，窄屏下换三行——而真正每天点的只有中间那两个。 */}
-        <div className="cmd-bar">
+            复选框，窄屏下换三行——而真正每天点的只有中间那两个。
+
+            V4.1-W29：**一个区块只能有一个主按钮**。原来「一键校园网补齐」和
+            「批量校验归档」都是 `.btn.primary`，并排两个填充色块等于告诉用户
+            "这两个一样重要"，于是两个都不重要。谁是主 CTA 由暂存区决定：已经
+            有 PDF 落进 staging 时，下一步显然是归档；还没有时，下一步是去补齐。 */}
+        <div className="cmd-bar stage3-actions">
           <button
-            className="btn primary"
+            className={`btn${stagingPdfCount === 0 ? " primary" : ""}`}
             disabled={busy === "oneclick"}
             title={t("启动 Chrome、导出未完成清单并送入侧栏 Agent，一次做完三步")}
             onClick={() => void oneClick()}
@@ -936,7 +960,7 @@ export default function AcquirePage(props: Props) {
             <Download size={13} /> {t("一键校园网补齐")}
           </button>
           <button
-            className="btn primary"
+            className={`btn${stagingPdfCount > 0 ? " primary" : ""}`}
             disabled={busy === "import"}
             onClick={() => void runImport()}
           >
@@ -1139,27 +1163,55 @@ export default function AcquirePage(props: Props) {
         ) : null}
 
         {publisherGroups.length ? (
-          <div className="chips publisher-chips">
+          <div className="publisher-bar">
             <button
-              className={`chip${publisherFilter ? "" : " is-active"}`}
+              className={`pub-tab${publisherFilter ? "" : " is-active"}`}
               onClick={() => setPublisherFilter("")}
             >
               {t("全部")}
-              <span className="chip-n">{stage3Items.length}</span>
+              <span className="pub-n">{stage3Items.length}</span>
             </button>
-            {publisherGroups.map((group) => (
+            {inlinePublishers.map((group) => (
               <button
                 key={group.publisher_hint}
-                className={`chip${publisherFilter === group.publisher_hint ? " is-active" : ""}${
+                className={`pub-tab${publisherFilter === group.publisher_hint ? " is-active" : ""}${
                   group.tier === "low_friction" ? " is-low" : ""
                 }`}
                 title={group.tier === "low_friction" ? t("一般无需人工验证") : t("常需要登录或验证")}
                 onClick={() => setPublisherFilter(group.publisher_hint)}
               >
                 {group.publisher_hint}
-                <span className="chip-n">{group.count}</span>
+                <span className="pub-n">{group.count}</span>
               </button>
             ))}
+            {overflowPublishers.length ? (
+              <PopoverMenu
+                label={t("更多来源")}
+                className="cmd-trigger pub-more"
+                active={overflowActive}
+                trigger={
+                  <>
+                    {t("更多来源")}
+                    <span className="pub-n">{overflowPublishers.length}</span>
+                  </>
+                }
+                align="start"
+                width={232}
+                items={overflowPublishers.map((group) => ({
+                  id: group.publisher_hint,
+                  label: group.publisher_hint,
+                  icon: (
+                    <span
+                      className={`dot ${group.tier === "low_friction" ? "ok" : "warn"}`}
+                      aria-hidden
+                    />
+                  ),
+                  hint: String(group.count),
+                  checked: publisherFilter === group.publisher_hint,
+                  onSelect: () => setPublisherFilter(group.publisher_hint),
+                }))}
+              />
+            ) : null}
           </div>
         ) : null}
 
@@ -1224,7 +1276,7 @@ export default function AcquirePage(props: Props) {
                       <td className="c-status mono ellip" title={item.error_code ?? ""}>
                         {item.error_code ?? "—"}
                       </td>
-                      <td className="ellip" title={item.title ?? ""}>{item.title || "—"}</td>
+                      <td className="ellip c-title" title={item.title ?? ""}>{item.title || "—"}</td>
                       <td className="mono ellip" title={item.suggested_filename ?? ""}>
                         {item.suggested_filename ?? "—"}
                       </td>
@@ -1247,9 +1299,22 @@ export default function AcquirePage(props: Props) {
             </table>
           </div>
         ) : (
-          <p className="empty-note">
-            {publisherFilter ? t("该出版商下没有未完成条目") : t("暂无未完成条目")}
-          </p>
+          <EmptyState
+            icon={<ShieldCheck size={18} />}
+            title={publisherFilter ? t("该出版商下没有未完成条目") : t("暂无未完成条目")}
+            hint={
+              publisherFilter
+                ? t("换一个出版商，或点「全部」看整个作业")
+                : t("Stage-2 跑完后，需要人工处理的条目会出现在这里")
+            }
+            action={
+              publisherFilter ? (
+                <button className="btn" onClick={() => setPublisherFilter("")}>
+                  {t("全部")}
+                </button>
+              ) : undefined
+            }
+          />
         )}
       </div>
             ),

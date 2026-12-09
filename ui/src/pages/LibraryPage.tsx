@@ -27,6 +27,7 @@ import { ApiError, api } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import CollapsibleBar from "../components/CollapsibleBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
+import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import { PlanInspector } from "../components/PlanInspector";
@@ -2242,7 +2243,7 @@ export default function LibraryPage({
                       <td className="mono ellip" title={item.doi ?? ""}>
                         {item.doi ?? "—"}
                       </td>
-                      <td className="ellip" title={item.title ?? ""}>
+                      <td className="ellip c-title" title={item.title ?? ""}>
                         {zoteroMatches[String(item.work_id)] ? (
                           <span
                             className="badge accent"
@@ -2278,9 +2279,31 @@ export default function LibraryPage({
               </tbody>
             </table>
             {libId && (data?.items.length ?? 0) === 0 ? (
-              <p className="empty-note">{busy ? t("读取中") : t("无匹配文献")}</p>
+              busy ? (
+                /* V4.1-W29：读取中不再是三个字，而是一叠与真实行同高的骨架条——
+                   它说的是"马上会有一张表"，而不是"这里没有东西"。 */
+                <div className="skeleton-list" aria-busy="true" aria-live="polite">
+                  <span className="skeleton-row" />
+                  <span className="skeleton-row" />
+                  <span className="skeleton-row is-short" />
+                  <span className="skeleton-row" />
+                  <span className="skeleton-row is-short" />
+                </div>
+              ) : (
+                <EmptyState
+                  icon={<Search size={18} />}
+                  title={t("无匹配文献")}
+                  hint={t("换一个搜索词，或放宽筛选条件再试")}
+                />
+              )
             ) : null}
-            {!libId ? <p className="empty-note">{t("先登记一个库")}</p> : null}
+            {!libId ? (
+              <EmptyState
+                icon={<FolderOpen size={18} />}
+                title={t("先登记一个库")}
+                hint={t("在「管理 ▾」里登记一个文献库，文献表会出现在这里")}
+              />
+            ) : null}
           </div>
           {libId && totalWorks > 0 ? (
             <div className="pager">
@@ -2768,9 +2791,19 @@ export default function LibraryPage({
             </table>
             {libId && !browseBusy && browse
               && browse.dirs.length === 0 && browse.files.length === 0 ? (
-              <p className="empty-note">{t("这一层没有子文件夹或 PDF")}</p>
+              <EmptyState
+                icon={<FolderOpen size={18} />}
+                title={t("这一层没有子文件夹或 PDF")}
+                hint={t("点面包屑回到上一层，或换一个子文件夹")}
+              />
             ) : null}
-            {!libId ? <p className="empty-note">{t("先登记一个库")}</p> : null}
+            {!libId ? (
+              <EmptyState
+                icon={<FolderOpen size={18} />}
+                title={t("先登记一个库")}
+                hint={t("在「管理 ▾」里登记一个文献库，文件夹树会出现在这里")}
+              />
+            ) : null}
           </div>
         </div>
                   ),

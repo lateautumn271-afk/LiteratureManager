@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, FileJson, Filter, FolderOpen, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import ActivityBar from "../components/ActivityBar";
+import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
@@ -101,7 +102,14 @@ function ValidationPanel({ item }: { item: ReviewItem }) {
   const t = useT();
   const validation: ReviewValidation | null = item.validation;
   if (!validation) {
-    return <p className="empty-note">{t("无校验报告")}</p>;
+    return (
+      <EmptyState
+        compact
+        icon={<FolderOpen size={15} />}
+        title={t("无校验报告")}
+        hint={t("这一条还没有跑过双重校验")}
+      />
+    );
   }
   const tech = validation.tech;
   const identity = validation.identity;
@@ -441,7 +449,11 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     </tbody>
                   </table>
                   {(data?.items.length ?? 0) === 0 ? (
-                    <p className="empty-note">{busy ? t("读取中") : t("此筛选下没有条目")}</p>
+                    <EmptyState
+                      compact
+                      icon={<Filter size={15} />}
+                      title={busy ? t("读取中") : t("此筛选下没有条目")}
+                    />
                   ) : null}
                 </div>
               </div>
@@ -475,7 +487,9 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                       <span className="dist-count mono">{row.count}</span>
                     </button>
                   ))}
-                  {stateRows.length === 0 ? <p className="empty-note">{t("暂无条目")}</p> : null}
+                  {stateRows.length === 0 ? (
+                    <EmptyState compact title={t("暂无条目")} />
+                  ) : null}
                 </div>
                 {data && Object.keys(data.counts.by_stage ?? {}).length ? (
                   <div className="dist-stages">
@@ -509,7 +523,11 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     <ValidationPanel item={selected} />
                   </>
                 ) : (
-                  <p className="empty-note">{t("选择一行")}</p>
+                  <EmptyState
+                    icon={<FolderOpen size={18} />}
+                    title={t("选择一行")}
+                    hint={t("在上方表格里点一条记录，这里会显示它的双重校验结果")}
+                  />
                 )}
               </div>
             ),

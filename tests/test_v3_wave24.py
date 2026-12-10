@@ -589,7 +589,7 @@ class SkillContract(unittest.TestCase):
     def test_frontmatter_is_complete(self):
         self.assertTrue(self.text.startswith("---\n"))
         header = self.text.split("---", 2)[1]
-        for line in ("name: reference-adjudication", "version: 4.2.0",
+        for line in ("name: reference-adjudication", "version: 4.2.1",
                      "license: internal",
                      "targets: [codebuddy, codex, claude]"):
             self.assertIn(line, header)
@@ -694,17 +694,17 @@ class FrontendContract(unittest.TestCase):
 class Version(unittest.TestCase):
     def test_three_places_agree_on_the_current_release(self):
         # Wave 27 推到 4.0.0；断言的是"三处一致"，版本号本身由打包验收守。
-        self.assertEqual(litman.__version__, "4.2.0")
+        self.assertEqual(litman.__version__, "4.2.1")
         project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(project["project"]["version"], "4.2.0")
+        self.assertEqual(project["project"]["version"], "4.2.1")
         self.assertIn("v4.0", project["project"]["description"])
         package = json.loads(UI_PKG.read_text(encoding="utf-8"))
-        self.assertEqual(package["version"], "4.2.0")
+        self.assertEqual(package["version"], "4.2.1")
 
     def test_packaging_test_asserts_the_current_number(self):
         text = (REPO / "tests" / "test_v30_m4_packaging_release.py").read_text(
             encoding="utf-8")
-        self.assertIn('"4.2.0"', text)
+        self.assertIn('"4.2.1"', text)
 
 
 class NoPrivatePathLeaks(unittest.TestCase):

@@ -608,6 +608,11 @@ def extract_pdf_candidates(html: str, base: str) -> list:
         if not url or url.startswith(("#", "data:", "javascript:", "mailto:",
                                       "about:", "tel:")):
             return
+        # JS/JSON 转义斜杠必须先还原成普通斜杠。实测 ``sci-hub.vg`` 的下载按钮是
+        # ``onclick="location.href='https:\/\/sci.bban.top\/pdf\/...'"``：不还原的话
+        # :func:`_absolutize` 认不出它是绝对 URL（串里没有 ``://``，只有 ``:\/\/``），
+        # 会把它整段拼到镜像根后面，产出一个既打不开也不可下载的坏地址。
+        url = url.replace("\\/", "/")
         url = _absolutize(url, base)
         if not url.lower().startswith(("http://", "https://")):
             return
@@ -664,6 +669,14 @@ _CAPTCHA_MARKERS = (
     "cf-challenge",
     "are you a robot",
     "ddos protection",
+    # 实测两份镜像的验证页标题：``sci-hub.vg`` 用英文全称，``sci-hub.ru`` 用俄语。
+    # 少了这两条，验证页会被归成 ``no_pdf``（NO_CANDIDATE），"被拦下"就伪装成了
+    # "这篇没有 PDF"——用户既看不到真实原因，镜像也会被当成健康的继续用。
+    "verification - sci-hub",
+    "проверка на робота",
+    "ddos-guard",
+    "verify you are human",
+    "human verification",
 )
 
 

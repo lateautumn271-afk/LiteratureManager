@@ -6,6 +6,7 @@ import os
 import urllib.parse
 
 from ..sources import (
+    EMPTY_RESPONSE,
     Candidate,
     SourceResult,
     _JsonSourceAdapter,
@@ -57,6 +58,12 @@ class BhlOAAdapter(_JsonSourceAdapter):
             "op": "GetPartByIdentifier", "type": "doi", "value": doi,
             "format": "json", "apikey": self.api_key}))
         payload, error, status = self._get_json(url)
+        if error == EMPTY_RESPONSE:
+            # BHL 对"查无此 DOI"的官方答复就是 200 + 空正文（Content-Type 仍是
+            # application/json）。这既不是传输故障也不是坏响应，只是一条**没有
+            # 记录**；报成 INVALID_RESPONSE 会让整批条目看起来像接口挂了。
+            return SourceResult(self.name, "NO_OA_CANDIDATE", [], "BHL 无匹配记录",
+                                http_status=status)
         if error:
             return SourceResult(self.name, error, [], "BHL 请求失败", http_status=status)
 

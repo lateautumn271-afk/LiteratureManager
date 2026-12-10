@@ -468,6 +468,49 @@
   grid-auto-rows: auto;
 }
 
+/* V4.2-W31B：折叠条（`.collapsible-bar`）在网格单元里的滚动链。
+
+   现场是「库维护」面板展开后被裁断：`.grid-cell-body` 是 `overflow: hidden`，
+   `.collapsible-bar` 自己也是 `overflow: hidden`，而现有的 flex/滚动链
+   （`.grid-cell-body > .card`）只认直接子元素 `.card`——折叠条不是 `.card`，
+   于是展开后的内容被两层裁切，既没有垂直滚动条也没有横向滚动条。
+
+   固定高度单元：把折叠条接进 flex 列，让 `.collapsible-inner` 自己成为滚动容器。
+   `min-height: 0` 三处都不能少——flex/grid 项默认 `min-height: auto`，
+   会拒绝缩到内容以下，于是滚动条永远不出现。 */
+.grid-cell:not(.is-auto-height) > .grid-cell-body > .collapsible-bar.is-open {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.grid-cell:not(.is-auto-height) > .grid-cell-body > .collapsible-bar.is-open
+  > .collapsible-body {
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.grid-cell:not(.is-auto-height) > .grid-cell-body > .collapsible-bar.is-open
+  > .collapsible-body > .collapsible-inner {
+  overflow: auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+/* 自适应高度单元：整块长高，但里面的表格不能把页面撑爆——500 条计划动作会把
+   「库维护」拉到几千像素。给 `.table-wrap` 一个随视口伸缩的上限，横向照样滚。 */
+.grid-cell.is-auto-height > .grid-cell-body > .collapsible-bar .table-wrap {
+  max-height: clamp(200px, 34vh, 380px);
+  overflow: auto;
+}
+
+/* 固定高度单元里的表格跟着折叠条走，不需要再套一层上限。 */
+.grid-cell:not(.is-auto-height) > .grid-cell-body > .collapsible-bar .table-wrap {
+  max-height: none;
+}
+
 /* 分栏预设里输入卡被拉高时，多出来的高度应该给文本框，而不是留一块空白。 */
 .grid-cell-body > .card > textarea.area {
   flex: 1;

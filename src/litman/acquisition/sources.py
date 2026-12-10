@@ -31,6 +31,9 @@ SENSITIVE_PARAMS = ("api_key", "apikey", "token", "key", "auth", "signature", "m
                     "wiley-tdm-client-token")
 REDACTED = "REDACTED"
 RETRYABLE_CODES = {"RATE_LIMITED", "SERVICE_UNAVAILABLE", "TIMEOUT", "TRANSPORT_ERROR"}
+#: ``HTTP 200`` + 空响应体：不是"坏 JSON"，而是"这次确实没有内容"。BHL API v3
+#: 查无此 DOI 时回的就是这个形态，必须与真的坏响应（``INVALID_RESPONSE``）分开。
+EMPTY_RESPONSE = "EMPTY_RESPONSE"
 USER_AGENT = "LiteratureManager/1.0 (+offline-first; no credential storage)"
 
 
@@ -59,6 +62,39 @@ def sanitize_url(url: str) -> str:
     return re.sub(r"//[^/@]+@", "//", safe)
 
 
+def referer_origin(url: str) -> str:
+    """``scheme://host[:port]/``——只给 L2 镜像当 ``Referer`` 用的源站根地址。
+
+    三条拒绝，任一命中就返回空串（由调用方回退到同源 Referer）：
+
+    * 非 ``http(s)``：``Referer`` 只对网页来源域有意义；
+    * 没有主机名：拼不出合法的源；
+    * 带用户名/口令：明文凭证既不该进请求头，也不该进任何日志。
+
+    只保留 scheme + host + port，路径/查询/片段一律丢掉：``Referer`` 只需要
+    证明"请求来自哪个站"，带上落地页的查询串只会把 DOI 之外的参数外发出去。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return ""
+    scheme = parts.scheme.casefold()
+    if scheme not in ("http", "https"):
+        return ""
+    host = parts.hostname or ""
+    if not host:
+        return ""
+    if parts.username or parts.password:
+        return ""
+    if ":" in host and not host.startswith("["):    # IPv6 字面量必须带回方括号
+        host = "[%s]" % host
+    return "%s://%s%s/" % (scheme, host, ":%d" % port if port else "")
+
+
 def sanitize_mapping(data: dict) -> dict:
     """Recursively redact sensitive keys before persisting candidate JSON."""
     def walk(value):
@@ -82,13 +118,25 @@ class Candidate:
     last_modified: str | None = None
     size_bytes: int | None = None
     note: str = ""
+    #: L2 镜像候选的**来源站**根地址，用作下载时的 ``Referer``。
+    #:
+    #: 实测 ``sci-hub.vg`` 把 PDF 放在另一个主机（``sci.bban.top``）上，那个主机
+    #: 由 Cloudflare 守着：Referer 同源或缺失一律 403，只有 Referer 指向镜像
+    #: 落地页那个域才放行。所以"来源站"必须跟着候选一起传下去——下载器只看
+    #: 目标 URL 是算不出这个域的。默认 ``None``：所有既有位置/关键字构造与
+    #: ``as_safe_dict()`` 的输出都逐字节不变。
+    referer: str | None = None
 
     def as_safe_dict(self) -> dict:
-        return sanitize_mapping({
+        payload = {
             "source": self.source, "url": self.url, "doi": self.doi,
             "etag": self.etag, "last_modified": self.last_modified,
             "size_bytes": self.size_bytes, "note": self.note,
-        })
+        }
+        # 纯增量：只有真的带了来源站才多一个键，旧候选的字典形状一字不改。
+        if self.referer:
+            payload["referer"] = self.referer
+        return sanitize_mapping(payload)
 
 
 @dataclass
@@ -316,7 +364,11 @@ class LastResortShadowAdapter:
             mirrors=self.mirrors, max_mirrors=self.max_mirrors, retries=self.retries,
             sleep=self.sleep)
         if resolved.ok:
-            rows = [Candidate(self.name, sanitize_url(url), doi=doi, note="l2_mirror")
+            # 落地页所在的镜像域就是 PDF 直链唯一认的 Referer（实测：跨主机的
+            # PDF 主机只放行"来自镜像"的请求）。只取源站根地址，不带路径/查询。
+            referer = referer_origin(resolved.mirror) or None
+            rows = [Candidate(self.name, sanitize_url(url), doi=doi, note="l2_mirror",
+                              referer=referer)
                     for url in resolved.candidates if url]
             deduped, seen = [], set()
             for row in rows:
@@ -846,9 +898,10 @@ class _JsonSourceAdapter:
     def _get_json(self, url: str, *, headers: dict | None = None) -> tuple:
         """返回 ``(payload, error_code, http_status)``；成功时 ``error_code`` 为 None。
 
-        V2.7：7 个内置 JSON OA 源全部改走 ``transport.fetch_bytes``，从而共用同一条
-        Keep-Alive 连接（此前每个源、每次请求都要重付一次冷 TLS 握手）。极简测试
-        替身没有 ``fetch_bytes`` 时仍走 ``open_stream``，行为与旧版逐字节一致。
+        200 + 空响应体单独归类为 :data:`EMPTY_RESPONSE`，**不再**当成
+        ``INVALID_RESPONSE``：BHL API v3 查无此 DOI 时回的正是 `HTTP 200` +
+        `b""`，把它报成"响应非法"会让一次正常的"没收录"看起来像接口坏了。
+        非空但解析不了的正文仍然是 ``INVALID_RESPONSE``（那是真的坏响应）。
         """
         request_headers = {"Accept": "application/json", **(headers or {})}
         fetch = getattr(self.transport, "fetch_bytes", None)
@@ -864,6 +917,8 @@ class _JsonSourceAdapter:
                 return None, "TRANSPORT_ERROR", None
             if status != 200:
                 return None, _status_code(status), status
+            if not bytes(body or b"").strip():
+                return None, EMPTY_RESPONSE, status
             try:
                 return json.loads(body.decode("utf-8", "replace")), None, status
             except ValueError:
@@ -882,16 +937,12 @@ class _JsonSourceAdapter:
                 return None, "TRANSPORT_ERROR", status
         if status != 200:
             return None, _status_code(status), status
+        if not bytes(body or b"").strip():
+            return None, EMPTY_RESPONSE, status
         try:
             return json.loads(body.decode("utf-8", "replace")), None, status
         except ValueError:
             return None, "INVALID_RESPONSE", status
-
-
-
-
-
-
 
 
 # --------------------------------------------------------------------------- #
@@ -1246,7 +1297,8 @@ class SourceChain:
                     continue
                 rows.append(Candidate(adapter.name, url,
                                       doi=getattr(candidate, "doi", None) or doi,
-                                      note=getattr(candidate, "note", "") or "l2_mirror"))
+                                      note=getattr(candidate, "note", "") or "l2_mirror",
+                                      referer=getattr(candidate, "referer", None)))
 
         deduped: list = []
         seen: set = set()

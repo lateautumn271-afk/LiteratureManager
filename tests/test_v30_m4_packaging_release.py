@@ -99,7 +99,7 @@ class ReleaseVersion(unittest.TestCase):
     def test_package_declares_current_version(self):
         # Wave 27 把版本推到 4.0.0（四页极简单行命令条 + 折叠维护卡 + 双 EXE 重建）；
         # 这里断言的是"包自己报的号"，不是某个历史值。
-        self.assertEqual(litman.__version__, "4.2.0")
+        self.assertEqual(litman.__version__, "4.2.1")
 
     def test_pyproject_matches_package(self):
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))

@@ -149,6 +149,87 @@ def _unresolved_count(database, job_id: int | None) -> int | None:
         return None
 
 
+#: 单条 DOI 最多回传多少条尝试记录。够定位"谁都失败在哪一步"，又不至于把整个
+#: 快照撑爆（一次镜像遍历最多也就十来条）。
+MAX_ITEM_ATTEMPTS = 20
+
+
+def _attempt_url(candidate_json) -> str:
+    """从 ``source_attempts.candidate_json`` 里取脱敏 URL；坏 JSON 一律给空串。
+
+    ``candidate_json`` 由 ``Database.record_source_attempt`` 在写入前脱敏过，但
+    这里再脱一遍——旧库里的历史行不能假定干净。
+    """
+    try:
+        payload = json.loads(candidate_json or "{}")
+    except (TypeError, ValueError):
+        return ""
+    url = payload.get("url") if isinstance(payload, dict) else ""
+    if not url:
+        return ""
+    from litman.acquisition.sources import sanitize_url
+
+    return sanitize_url(str(url))
+
+
+def _item_attempts(database, job_id: int | None) -> dict:
+    """按 ``doi_key``（小写归一）聚合本作业每条 DOI 的脱敏尝试记录。
+
+    返回 ``{doi_key: [{"source", "http_status", "error_type", "url"}, ...]}``，
+    每条 DOI 最多 :data:`MAX_ITEM_ATTEMPTS` 条、按 ``id ASC``（跑的顺序）。
+    只读、尽力而为：老库缺表或缺列时返回空字典，绝不让诊断信息把作业搞崩。
+    """
+    if job_id is None:
+        return {}
+    try:
+        rows = database._conn.execute(
+            "SELECT i.doi_key AS doi_key, a.source AS source,"
+            " a.http_status AS http_status, a.error_type AS error_type,"
+            " a.candidate_json AS candidate_json"
+            " FROM source_attempts a JOIN job_items i ON i.id = a.job_item_id"
+            " WHERE i.job_id = ? ORDER BY a.id ASC", (int(job_id),)).fetchall()
+    except Exception:  # noqa: BLE001 - an older DB may lack the table
+        return {}
+    grouped: dict = {}
+    for row in rows:
+        key = str(row["doi_key"] or "").strip().casefold()
+        if not key:
+            continue
+        bucket = grouped.setdefault(key, [])
+        if len(bucket) >= MAX_ITEM_ATTEMPTS:
+            continue
+        bucket.append({
+            "source": str(row["source"] or ""),
+            "http_status": row["http_status"],
+            "error_type": row["error_type"],
+            "url": _attempt_url(row["candidate_json"]),
+        })
+    return grouped
+
+
+def _attach_attempts(items, attempts_by_key) -> list:
+    """把每条 DOI 的尝试记录挂到它对应的条目上（没有记录时给空列表）。"""
+    grouped = attempts_by_key or {}
+    rows = []
+    for item in items or ():
+        copy = dict(item)
+        key = str(copy.get("doi") or copy.get("doi_key") or "").strip().casefold()
+        copy["attempts"] = list(grouped.get(key) or ())
+        rows.append(copy)
+    return rows
+
+
+def _failure_breakdown(items) -> dict:
+    """按 ``error_code`` 聚合失败条目，如 ``{"FORBIDDEN": 4, "CAPTCHA_REQUIRED": 2}``。"""
+    counts: dict = {}
+    for item in items or ():
+        code = str((item or {}).get("error_code") or "").strip()
+        if not code:
+            continue
+        counts[code] = counts.get(code, 0) + 1
+    return dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
+
+
 def _clean(value) -> Any:
     """Best-effort JSON-safe copy: the snapshot crosses threads and processes."""
     if isinstance(value, dict):
@@ -308,6 +389,7 @@ class PipelineManager:
         result = None
         failure = None
         source_hits: dict = {}
+        item_attempts: dict = {}
         unresolved = None
         database = None
         try:
@@ -320,6 +402,7 @@ class PipelineManager:
                     should_stop=self._stop.is_set, on_progress=self._on_progress)
                 job_id = getattr(result, "job_id", None)
                 source_hits = _source_hits(database, job_id)
+                item_attempts = _item_attempts(database, job_id)
                 unresolved = _unresolved_count(database, job_id)
             finally:
                 database.close()
@@ -335,7 +418,7 @@ class PipelineManager:
                 except Exception:  # noqa: BLE001
                     pass
                 db_access.set_stage2_busy(False)
-            self._settle(result, failure, source_hits, unresolved)
+            self._settle(result, failure, source_hits, unresolved, item_attempts)
 
     def _open_database(self):
         """Open the DB, tolerating a *brief* UI request that got there first.
@@ -355,7 +438,8 @@ class PipelineManager:
                     raise
                 time.sleep(0.05)
 
-    def _settle(self, result, failure, source_hits: dict, unresolved: int | None) -> None:
+    def _settle(self, result, failure, source_hits: dict, unresolved: int | None,
+                item_attempts: dict | None = None) -> None:
         with self._state_lock:
             if failure is not None:
                 self._state = ERROR
@@ -365,7 +449,11 @@ class PipelineManager:
                 self._state = PAUSED if stage == "PAUSED" else DONE
                 counts = dict(getattr(result, "counts", {}) or {})
                 self._counts = counts
-                self._items = [dict(item) for item in getattr(result, "items", []) or []]
+                # 每条条目都带一份自己的脱敏尝试记录：前端据此回答"为什么这条失败"，
+                # 而不是只看到一个 FORBIDDEN。没有记录时是空列表，形状恒定。
+                self._items = _attach_attempts(
+                    [dict(item) for item in getattr(result, "items", []) or []],
+                    item_attempts)
                 self._warnings = list(getattr(result, "warnings", []) or [])
                 self._pending_plans = list(
                     getattr(result, "pending_approval_plans", []) or [])
@@ -418,6 +506,8 @@ class PipelineManager:
             "counts": dict(self._counts),
             "source_hits": dict(self._source_hits),
             "items": [dict(item) for item in self._items],
+            # 纯增量字段：失败按 error_code 聚合，前端一眼看到"4 条 403、2 条验证码"。
+            "failure_breakdown": _failure_breakdown(self._items),
             "unresolved_count": self._unresolved,
             "pending_approval_plans": [dict(plan) for plan in self._pending_plans],
             "warnings": list(self._warnings),

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronRight,
   Chrome,
   ClipboardCopy,
   Copy,
@@ -77,6 +78,33 @@ const COUNT_TONE: Record<string, string> = {
   need_approval: "warn",
   failed: "err",
 };
+
+/* V4.2-W31B：错误码 → 一句人话。
+
+   原来 Stage-2 表格只有 DOI / 状态 / 阶段 / 标题四列，标题格写的是
+   `{item.title || item.detail}`——只要有标题，失败原因就完全看不见。用户看到
+   一整屏「失败」却无从判断"是对方不让下，还是我这边网络坏了"。
+
+   这里只做**翻译**，不做判断：码不在表里就原样显示，后端新增错误码时界面不会
+   变成空白，而是退回裸码（仍然比什么都不显示强）。 */
+const ERROR_LABEL: Record<string, string> = {
+  FORBIDDEN: "拒绝访问 (403)",
+  CAPTCHA_REQUIRED: "需人工验证码",
+  HTML_NOT_PDF: "返回网页非 PDF",
+  NO_OA_CANDIDATE: "无开放获取源",
+  NO_CANDIDATE: "无可用下载源",
+  NOT_FOUND: "未收录 (404)",
+  RATE_LIMITED: "接口限流 (429)",
+  TRANSPORT_ERROR: "网络传输错误",
+  TIMEOUT: "请求超时",
+  INVALID_PDF: "PDF 校验失败",
+  NEED_REVIEW: "已下载待核实",
+};
+
+/** 一次尝试算成功还是失败：`error_type` 为空即视为成功。 */
+function attemptTone(errorType: string | null | undefined): string {
+  return errorType ? "warn" : "ok";
+}
 
 const PRESETS: GridPreset[] = [
   {
@@ -166,6 +194,9 @@ export default function AcquirePage(props: Props) {
   /* 「清空未完成」的两步确认状态只活在这个组件里：不用 `window.confirm`，因为
      它在打包后的 WebView 里会阻塞渲染线程，弹窗背后的页面看起来像死机。 */
   const [confirmClear, setConfirmClear] = useState(false);
+  /* V4.2-W31B：Stage-2 逐源诊断的展开态。键是 `doi#index` 而不是 doi 本身——
+     同一个 DOI 可能在一次作业里出现两次（下标不同），只按 doi 记会一起展开。 */
+  const [openDiag, setOpenDiag] = useState<Set<string>>(new Set());
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
@@ -483,6 +514,22 @@ export default function AcquirePage(props: Props) {
      有就该归档，没有就该去补齐。放在这里而不是 JSX 里，是为了让它和上面几个
      派生值同处一屏，读者一眼看得见"这个按钮为什么是实心的"。 */
   const stagingPdfCount = stage3?.staging_pdf_count ?? 0;
+  /* V4.2-W31B：整批败因分布。按数量降序——用户要的是"这批主要栽在哪"，不是
+     字典序。空对象（后端恒定给 `{}`）时不渲染这一行。 */
+  const failureBreakdown = useMemo(
+    () =>
+      Object.entries(snapshot?.failure_breakdown ?? {}).sort((a, b) => b[1] - a[1]),
+    [snapshot],
+  );
+  const toggleDiag = useCallback((key: string) => {
+    playSound("expand");
+    setOpenDiag((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   /* 出版商过滤条：超过 5 个就把尾部的收进「更多来源 ▾」。平铺 12 个药丸会把
      Stage-3 的动作行挤成两行，而其中 8 个出版商用户一个季度也点不到一次。 */
   const PUBLISHER_INLINE = 4;
@@ -837,32 +884,102 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : null}
 
+        {/* V4.2-W31B：整批败因分布。source_hits 说的是"哪个源成了"，这一行说的是
+            "整批主要栽在哪种失败上"——两者互补，缺一个用户就得逐行点开看。 */}
+        {failureBreakdown.length ? (
+          <div className="chips failure-chips">
+            {failureBreakdown.map(([code, count]) => (
+              <span
+                key={code}
+                className="chip static is-failure"
+                title={code}
+              >
+                {t(ERROR_LABEL[code] ?? code)}
+                <span className="chip-n">{count}</span>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
         {items.length ? (
-          <div className="table-wrap">
+          <div className="table-wrap stage2-results">
             <table className="table">
               <thead>
                 <tr>
                   <th>DOI</th>
                   <th className="c-status">{t("状态")}</th>
                   <th className="c-status">{t("阶段")}</th>
+                  <th className="c-reason">{t("原因")}</th>
                   <th>{t("标题")}</th>
                 </tr>
               </thead>
               <tbody>
-                {items.map((item, index) => (
-                  <tr key={`${item.doi}-${index}`}>
-                    <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
-                    <td className="c-status">
-                      <span className={item.status === "failed" ? "badge warn" : "badge"}>
-                        {t(STATUS_TEXT[item.status ?? ""] ?? "") || item.status || "—"}
-                      </span>
-                    </td>
-                    <td className="c-status mono">{item.stage ?? "—"}</td>
-                    <td className="ellip c-title" title={item.detail ?? item.title ?? ""}>
-                      {item.title || item.detail || "—"}
-                    </td>
-                  </tr>
-                ))}
+                {items.map((item, index) => {
+                  const key = `${item.doi ?? "row"}#${index}`;
+                  const attempts = item.attempts ?? [];
+                  const expandable = attempts.length > 0 || Boolean(item.detail);
+                  const open = openDiag.has(key);
+                  const reason = item.error_code
+                    ? t(ERROR_LABEL[item.error_code] ?? item.error_code)
+                    : "";
+                  return (
+                    <Fragment key={key}>
+                      <tr
+                        className={expandable ? `is-expandable${open ? " is-open" : ""}` : undefined}
+                        onClick={expandable ? () => toggleDiag(key) : undefined}
+                      >
+                        <td className="mono ellip" title={item.doi ?? ""}>
+                          {expandable ? (
+                            <ChevronRight size={12} className="diag-caret" aria-hidden />
+                          ) : null}
+                          {item.doi ?? "—"}
+                        </td>
+                        <td className="c-status">
+                          <span className={item.status === "failed" ? "badge warn" : "badge"}>
+                            {t(STATUS_TEXT[item.status ?? ""] ?? "") || item.status || "—"}
+                          </span>
+                        </td>
+                        <td className="c-status mono">{item.stage ?? "—"}</td>
+                        <td className="c-reason ellip" title={item.error_code ?? ""}>
+                          {reason ? <span className="badge warn">{reason}</span> : "—"}
+                        </td>
+                        <td
+                          className="ellip c-title"
+                          title={[item.detail, item.error_code].filter(Boolean).join(" · ")}
+                        >
+                          {item.title || item.detail || "—"}
+                        </td>
+                      </tr>
+                      {open ? (
+                        <tr className="diag-row">
+                          <td colSpan={5}>
+                            {item.detail ? <p className="diag-detail">{item.detail}</p> : null}
+                            {attempts.length ? (
+                              <ul className="diag-attempts">
+                                {attempts.map((attempt, position) => (
+                                  <li key={`${attempt.source}-${position}`}>
+                                    <span className="diag-source mono">{attempt.source}</span>
+                                    <span className={`badge ${attemptTone(attempt.error_type)}`}>
+                                      {attempt.error_type
+                                        ? t(ERROR_LABEL[attempt.error_type] ?? attempt.error_type)
+                                        : t("成功")}
+                                      {attempt.http_status ? ` · ${attempt.http_status}` : ""}
+                                    </span>
+                                    {attempt.url ? (
+                                      <span className="diag-url mono ellip" title={attempt.url}>
+                                        {attempt.url}
+                                      </span>
+                                    ) : null}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : null}
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>

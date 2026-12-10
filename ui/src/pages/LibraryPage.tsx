@@ -2455,6 +2455,14 @@ export default function LibraryPage({
                   title: t("去重与整理"),
                   minW: 3,
                   minH: 1,
+                  /* V4.2-W31B：这一格原先是固定高度，`balanced` 预设只有 112px、
+                     `list` 预设 240px，而展开后的计划预览表（动作/源/目标三列，
+                     路径很长）远不止这个高度——`.grid-cell-body` 与
+                     `.collapsible-bar` 两层 `overflow: hidden` 一起把它裁断，
+                     既没有垂直滚动条也没有横向滚动条，「目标」列只剩半个字。
+                     自适应高度让整块按内容长高，里面的 `.table-wrap` 再按
+                     `clamp(200px, 34vh, 380px)` 封顶（见 workspace.css）。 */
+                  autoHeight: true,
                   node: (
       <CollapsibleBar
         title={t("库维护")}

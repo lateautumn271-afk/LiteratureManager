@@ -725,6 +725,21 @@ export const EN: Record<string, string> = {
   "这些文件不在本次动作列表内：先处理掉，再重新生成计划。":
     "These files are not part of this action list: deal with them first, then rebuild the plan.",
   "原因": "Reason",
+  /* V4.2-W31B：Stage-2 失败诊断。键是 `AcquirePage.tsx` 的 `ERROR_LABEL` 表里的
+     中文原句——那张表按变量传给 `t()`，`I18nAuditTests` 的字面量正则扫不到，
+     所以这里手工补齐，英文界面才不会漏出中文。 */
+  "成功": "OK",
+  "拒绝访问 (403)": "Access denied (403)",
+  "需人工验证码": "Human verification required",
+  "返回网页非 PDF": "Got a web page, not a PDF",
+  "无开放获取源": "No open-access source",
+  "无可用下载源": "No usable download source",
+  "未收录 (404)": "Not indexed (404)",
+  "接口限流 (429)": "Rate limited (429)",
+  "网络传输错误": "Network transport error",
+  "请求超时": "Request timed out",
+  "PDF 校验失败": "PDF validation failed",
+  "已下载待核实": "Downloaded, pending review",
   "移动": "Move",
   "删除副本": "Delete copy",
   "替换": "Replace",

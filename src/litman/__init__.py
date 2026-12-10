@@ -1,3 +1,3 @@
 """LiteratureManager core package (v4.0 portable suite: GUI + CLI)."""
 
-__version__ = "4.2.0"
+__version__ = "4.2.1"

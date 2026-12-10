@@ -100,7 +100,34 @@ def _same_origin_referer(url: str) -> str:
         return ""
     if parts.scheme.casefold() not in ("http", "https") or not parts.netloc:
         return ""
+    if parts.username or parts.password:
+        return ""
     return "%s://%s/" % (parts.scheme.casefold(), parts.netloc)
+
+
+def _clean_referer(value) -> str:
+    """校验并脱敏一个**外部传入**的 ``Referer``；不合规一律返回空串。
+
+    只接受"能当 Referer 用"的 http(s) 地址：有 scheme、有主机、不含用户名/口令。
+    查询串先过 :func:`sanitize_url`（敏感参数整条剥掉）——镜像落地页的查询串
+    没有任何理由跟着请求头外发。
+
+    返回空串时调用方必须回退到 :func:`_same_origin_referer`：宁可少一个头，
+    也不能把一个来路不明的 ``Referer`` 塞进请求。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        safe = sanitize_url(text)
+        parts = urlsplit(safe)
+    except ValueError:
+        return ""
+    if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
+        return ""
+    if parts.username or parts.password:
+        return ""
+    return safe
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -230,7 +257,8 @@ class StreamDownloader:
     # -- main --------------------------------------------------------------
 
     def download(self, *, job_id: int, item_id: int, library_id: str, doi: str,
-                 url: str, source: str = "generic_open_pdf", max_attempts: int = 2) -> DownloadOutcome:
+                 url: str, source: str = "generic_open_pdf", max_attempts: int = 2,
+                 referer: str | None = None) -> DownloadOutcome:
         if self._stopped:
             raise DownloadError("E_STOPPED", "downloader is stopped")
         if self._paused:
@@ -247,7 +275,7 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi, source=source)
+                outcome = self._attempt(slot, url, doi=doi, source=source, referer=referer)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 self._abort(op_id)
@@ -283,7 +311,8 @@ class StreamDownloader:
     # -- internals ---------------------------------------------------------
 
     def download_isolated(self, *, job_id: int, item_id: int, doi: str, url: str,
-                          source: str = "generic_open_pdf", max_attempts: int = 2):
+                          source: str = "generic_open_pdf", max_attempts: int = 2,
+                          referer: str | None = None):
         """**零 DB 依赖**的单条下载，供 Stage-2 工作线程调用。
 
         复用 ``allocate`` / ``_attempt`` / ``sleep`` / ``release`` / ``discard``，
@@ -309,7 +338,7 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi, source=source)
+                outcome = self._attempt(slot, url, doi=doi, source=source, referer=referer)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 attempts.append({"source": source, "url": sanitize_url(url),
@@ -459,18 +488,20 @@ class StreamDownloader:
         return raw.decode("utf-8", "replace")
 
     def _attempt(self, slot, url: str, *, doi: str, force_full: bool = False,
-                 source: str = "") -> DownloadOutcome:
+                 source: str = "", referer: str | None = None) -> DownloadOutcome:
         existing = slot.size if slot.path.exists() else 0
         meta = slot.meta
         headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
-        # L2 影子库镜像才换浏览器 UA + 同源 Referer：L1 的请求头逐字节不变。
+        # L2 影子库镜像才换浏览器 UA + Referer：L1 的请求头逐字节不变。
         # 这里只动这两个头；鉴权头仍由 ``_host_auth_headers`` 按目标域隔离，
         # 所以 Sci-Hub 永远拿不到任何 L1 的 API Key / Token。
         if _is_shadow_source(source or (meta or {}).get("source")):
             headers["User-Agent"] = BROWSER_UA
-            referer = _same_origin_referer(url)
-            if referer:
-                headers["Referer"] = referer
+            # 来源站优先：镜像常把 PDF 托管在另一个域（sci-hub.vg → sci.bban.top），
+            # 那个域只放行"来自镜像"的 Referer。没有可信来源站才退回同源。
+            referer_header = _clean_referer(referer) or _same_origin_referer(url)
+            if referer_header:
+                headers["Referer"] = referer_header
         # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
         headers.update(self._host_auth_headers(url))
         resumable = (not force_full and existing > 0
@@ -510,7 +541,8 @@ class StreamDownloader:
             if status == 206 and resumable:
                 if etag and meta.get("etag") and etag != meta["etag"]:
                     # The entity moved: drop the partial bytes and fetch it whole.
-                    return self._attempt(slot, url, doi=doi, force_full=True, source=source)
+                    return self._attempt(slot, url, doi=doi, force_full=True,
+                                         source=source, referer=referer)
                 resumed = True
                 mode = "ab"
             else:

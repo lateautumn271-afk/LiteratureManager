@@ -795,14 +795,24 @@ export interface LibraryBrowsePayload {
 }
 
 
+/** V4.2-W31A：一条 DOI 在某个源上的一次真实尝试（后端已脱敏 url）。 */
+export interface PipelineAttempt {
+  source: string;
+  http_status?: number | null;
+  error_type?: string | null;
+  url?: string;
+}
+
 export interface PipelineItem {
   doi?: string;
   title?: string;
   status?: string;
   stage?: string;
-  error_code?: string;
+  error_code?: string | null;
   detail?: string;
   rel_path?: string | null;
+  /** 逐源诊断：没有记录时后端给空列表，形状恒定。 */
+  attempts?: PipelineAttempt[];
 }
 
 export interface PipelineProgress {
@@ -822,6 +832,8 @@ export interface PipelineSnapshot {
   progress: PipelineProgress;
   counts: Record<string, number>;
   source_hits: Record<string, number>;
+  /** V4.2-W31A：整批失败原因分布，例如 `{ FORBIDDEN: 4, CAPTCHA_REQUIRED: 2 }`。 */
+  failure_breakdown?: Record<string, number>;
   items: PipelineItem[];
   unresolved_count: number | null;
   pending_approval_plans: unknown[];

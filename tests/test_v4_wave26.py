@@ -559,10 +559,10 @@ class HygieneTests(unittest.TestCase):
         """
         import litman  # noqa: PLC0415 - 只在需要时导入，避免影响其他用例的路径
 
-        self.assertEqual(str(litman.__version__), "4.2.0",
-                         "Wave 29 的排版与工艺波次已经把版本推到 4.2.0")
+        self.assertEqual(str(litman.__version__), "4.2.1",
+                         "Wave 29 的排版与工艺波次已经把版本推到 4.2.1")
         pyproject = _read(REPO / "pyproject.toml")
-        self.assertIn('version = "4.2.0"', pyproject)
+        self.assertIn('version = "4.2.1"', pyproject)
         self.assertNotIn('version = "3.6.0"', pyproject)
 
 

@@ -540,3 +540,107 @@
 .pub-more .pub-n {
   color: var(--lm-ink-4);
 }
+
+/* ------------------------------ V4.2-W31B：Stage-2 失败诊断 ------------------
+   原来的 Stage-2 表格只有 DOI / 状态 / 阶段 / 标题四列，标题格写的是
+   `{item.title || item.detail}`——只要有标题，失败原因就完全看不见。用户看到一
+   整屏「失败」却无从判断"是对方不让下，还是我这边网络坏了"。
+
+   这里三件事：整批败因分布（一眼看清主要栽在哪）、逐行的原因列（哪一条为什么
+   失败）、可展开的逐源诊断（到底试过哪些源、各自回了什么）。 */
+
+.failure-chips {
+  margin-top: 6px;
+}
+
+/* 失败分布芯片：与 source_hits 的中性芯片区分开——它带一个警示色的点，
+   但不整块染色。整块染成红底会变成一排"报错"，反而让人想关掉页面。 */
+.chip.is-failure {
+  border-style: dashed;
+  color: var(--lm-ink-2);
+}
+
+.chip.is-failure::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--lm-warn-fg);
+}
+
+.table .c-reason {
+  width: 132px;
+}
+
+/* Stage-2 结果表在自适应高度单元里，`.grid-cell-body > .card > .table-wrap`
+   会把 max-height 抹成 none——不封顶的话，展开诊断或大批量条目会把整页撑爆。
+   选择器多带两个类压过它（0,4,0 > 0,3,0），不靠层叠顺序赌。 */
+.grid-cell.is-auto-height .table-wrap.stage2-results {
+  max-height: clamp(240px, 46vh, 620px);
+  overflow: auto;
+}
+
+.table tr.is-expandable {
+  cursor: pointer;
+}
+
+.table tr.is-expandable:hover {
+  background: color-mix(in srgb, var(--lm-fg) 4%, transparent);
+}
+
+.diag-caret {
+  margin-right: 4px;
+  vertical-align: -1px;
+  color: var(--lm-ink-4);
+}
+
+.table tr.is-open .diag-caret {
+  transform: rotate(90deg);
+}
+
+/* 诊断子行：紧贴它所属的那一行，左侧一条细线把它和上面的行绑在一起。 */
+.diag-row > td {
+  padding: 0 12px 10px 26px;
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+  box-shadow: inset 2px 0 0 var(--lm-border);
+}
+
+.diag-detail {
+  margin: 6px 0 0;
+  font-size: var(--lm-text-meta);
+  color: var(--lm-ink-2);
+}
+
+.diag-attempts {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-attempts > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diag-source {
+  flex: 0 0 auto;
+  min-width: 118px;
+  font-size: var(--lm-text-mono);
+  color: var(--lm-ink-2);
+}
+
+/* 脱敏后的 URL：单行省略，hover 看全。路径很长，不省略会把整行挤成两行。 */
+.diag-url {
+  min-width: 0;
+  flex: 1;
+  font-size: var(--lm-text-mono);
+  color: var(--lm-ink-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -437,9 +437,10 @@
   flex: 0 0 auto;
   padding-right: 8px;
 }
-/* 0fr → 1fr 的网格行高动画：不量高度，内容变化也不会跳。 */
+/* 0fr → 1fr 的网格行高动画：不量高度，内容变化也不会跳。V4.2-W31B：`minmax(0, 1fr)` 与下面 `.collapsible-inner` 的 `min-width: 0` 是滚动链的第一环——缺了它们，宽路径表格会把整条折叠条撑宽，再被 `.collapsible-bar` 的 overflow 截掉右侧。 */
 .collapsible-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 0fr;
   transition: grid-template-rows var(--lm-dur-mid) var(--lm-ease-out);
 }
@@ -447,7 +448,7 @@
 .collapsible-bar.is-open .collapsible-body { grid-template-rows: 1fr; }
 
 .collapsible-inner {
-  min-height: 0;
+  min-height: 0; min-width: 0;
   overflow: hidden;
   /* 收起时彻底移出 Tab 顺序：0fr 只是视觉上没了，焦点还进得去。 */
   visibility: hidden;

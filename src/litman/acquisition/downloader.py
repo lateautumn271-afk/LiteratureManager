@@ -265,7 +265,7 @@ class StreamDownloader:
             raise DownloadError("E_PAUSED", "downloader is paused")
 
         slot = self._resume_slot(job_id, item_id, source) or self.workspace.allocate(
-            job_id=job_id, item_id=item_id, source=source)
+            job_id=job_id, item_id=item_id, source=source, url=url)
 
         op_id = self._anchor(job_id, item_id, library_id, slot.path)
         attempt = 0
@@ -329,7 +329,8 @@ class StreamDownloader:
         if self._paused:
             raise DownloadError("E_PAUSED", "downloader is paused")
 
-        slot = self.workspace.allocate(job_id=job_id, item_id=item_id, source=source)
+        slot = self.workspace.allocate(job_id=job_id, item_id=item_id, source=source,
+                                       url=url)
         attempts: list[dict] = []
         attempt = 0
         last_code = "TRANSPORT_ERROR"
@@ -504,7 +505,12 @@ class StreamDownloader:
                 headers["Referer"] = referer_header
         # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
         headers.update(self._host_auth_headers(url))
-        resumable = (not force_full and existing > 0
+        # 已 ``release()`` 的槽位（``active == False``）是校验失败的现场：文件已经是
+        # 完整 PDF，路径还写在 ``state["worst"]["detail"]`` 里等人工复核。对它发
+        # ``Range: bytes=<完整长度>-`` 只会换来 ``HTTP 416``（Range 起点越过文件末尾），
+        # 所以续传必须同时满足"这槽还活着 + 有校验标记"。
+        released = meta.get("active") is False
+        resumable = (not force_full and not released and existing > 0
                      and bool(meta.get("etag") or meta.get("last_modified")))
         if resumable:
             headers["Range"] = "bytes=%d-" % existing

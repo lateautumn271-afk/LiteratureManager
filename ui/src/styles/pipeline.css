@@ -598,17 +598,49 @@
   transform: rotate(90deg);
 }
 
-/* 诊断子行：紧贴它所属的那一行，左侧一条细线把它和上面的行绑在一起。 */
-.diag-row > td {
-  padding: 0 12px 10px 26px;
+/* V4.2-W32B：诊断子行**必须**是标准表格行。类名从 `diag-row` 改名而来——
+   `pages.css`（app.css 里排在 pipeline.css 之后）早已为设置页环境自检定义了
+   `.diag-row { display: flex }`。`<tr>` 变 flex 容器后 `<td colSpan={5}>` 被 block
+   化并塞进第 1 列，于是 ① `controls.css` 的 `.table tbody td { height: 36px }`
+   从"最小高度"变成硬高度，逐源尝试列表溢出并重绘盖在下面几行上；② DOI 列被整条
+   路径撑宽，标题列被挤到只剩一个字。`display: table-row` 兜底，`height: auto`
+   压过 36px，`vertical-align: top` 让内容贴着上沿而不是被垂直居中。 */
+.table tbody tr.stage2-diag-row {
+  display: table-row;
+}
+
+.table tbody tr.stage2-diag-row > td {
+  height: auto;
+  padding: 8px 12px 10px 26px;
   background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
   box-shadow: inset 2px 0 0 var(--lm-border);
+  vertical-align: top;
+}
+
+/* 悬停诊断子行不闪烁：`controls.css` 的 `.table tbody tr:hover td` 会再刷一层
+   悬停色，而它本来就已经有 3% 的底色了。 */
+.table tbody tr.stage2-diag-row:hover > td {
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+/* Stage-2 列宽：DOI 省略、标题保底。展开子行现在是 `colSpan` 的标准单元格，不再
+   抢第 1 列的宽度；真正超宽时由 `.table-wrap.stage2-results` 的横向滚动条兜底。 */
+.stage2-results .table td.c-doi {
+  max-width: 210px;
+}
+
+.stage2-results .table td.c-title {
+  min-width: 240px;
 }
 
 .diag-detail {
   margin: 6px 0 0;
   font-size: var(--lm-text-meta);
   color: var(--lm-ink-2);
+  /* 长临时文件路径/错误详情必须能换行，否则会把整张表横向撑爆。 */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 
 .diag-attempts {

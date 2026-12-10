@@ -280,7 +280,14 @@ class EscapedSlashExtractionTests(unittest.TestCase):
         self.assertTrue(rows, "实测落地页里必须能抽出候选")
         self.assertEqual(rows[0], "https://sci.bban.top/pdf/10.2307/2112679.pdf",
                          "iframe 是最高权重来源，且片段 #view=FitH 必须被剥掉")
-        self.assertIn("https://sci.bban.top/pdf/10.2307/2112679.pdf?download=true", rows)
+        # Wave 32A 修正了一条过时断言：这里原先要求 ``?download=true`` 与干净地址
+        # **同时**出现在候选里（assertIn）。那条断言把缺陷当成了契约——两个入口
+        # 指向同一份 PDF，第一条校验失败后第二条又被下载一遍，白白多烧一次镜像
+        # 请求。现在它们按 ``_dedupe_key`` 合并成一条，且留下干净的那条。
+        self.assertEqual(rows, ["https://sci.bban.top/pdf/10.2307/2112679.pdf"])
+        for url in rows:
+            self.assertNotIn("download=true", url,
+                             "冗余下载参数必须被合并掉，只留干净地址")
 
     def test_no_malformed_url_is_ever_produced(self):
         for url in shadow.extract_pdf_candidates(ESCAPED_LANDING, self.BASE):

@@ -318,6 +318,16 @@ def _metadata_from_crossref(doi: str, proxy_url: str | None = None) -> dict:
     title = str(titles[0]).strip() if titles and titles[0] else ""
     authors = [dict(author) for author in (message.get("author") or [])
                if isinstance(author, dict)]
+    # 编著书（edited volume）在 Crossref 里 often **没有** ``author``，编者落在
+    # ``editor``。只读 ``author`` 会让整本书的 ``first_author_family`` 变成 None，
+    # 下游 identity 的 author_hit 直接为假 → 508 页的完整书籍被误判成
+    # INSUFFICIENT_EVIDENCE 拦在 NEED_REVIEW（Job #4 的真实误杀）。
+    # 这仍然只取权威注册表里的字段，不编造任何东西（ADR-0002）。
+    author_source = "author"
+    if not authors:
+        authors = [dict(editor) for editor in (message.get("editor") or [])
+                   if isinstance(editor, dict)]
+        author_source = "editor" if authors else ""
     years = []
     for field_name in ("published", "published-print", "published-online", "issued"):
         parts = (message.get(field_name) or {}).get("date-parts") or []
@@ -328,6 +338,7 @@ def _metadata_from_crossref(doi: str, proxy_url: str | None = None) -> dict:
         "title": title,
         "authors": _author_names(authors),
         "first_author_family": extract_first_author_family(authors),
+        "author_source": author_source,
         "year": years[0] if years else None,
         "journal": str(venues[0]).strip() if venues and venues[0] else "",
         "volume": str(message.get("volume") or "").strip(),

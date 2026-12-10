@@ -5,11 +5,14 @@ Rules (R5-32A / R6-34B / R7-45C / R7-46B, A-17/A-20/A-21):
     * idle slots age out first, then the oldest idle slots are dropped;
     * a slot still in use is never deleted — the caller is asked to pause instead;
     * a single file that cannot fit the budget fails immediately with
-      TEMP_BUDGET_EXCEEDED rather than looping between pause and cleanup.
+      TEMP_BUDGET_EXCEEDED rather than looping between pause and cleanup;
+    * one slot per *candidate URL*:同一 job/item/source 下的第二个候选绝不复用
+      第一个候选的 ``.part``（见 :func:`TempWorkspace.allocate`）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -22,6 +25,17 @@ from ..portable import PortableConfig, PortablePaths
 
 META_SUFFIX = ".meta.json"
 DATA_SUFFIX = ".part"
+#: 同一 ``(job, item, source)`` 最多为多少个不同候选各留一个槽位，超过就退化成
+#: 时间戳命名的兜底名（避免病态页面抽出上百条候选时把 temp/ 撑满）。
+SLOT_NAME_ATTEMPTS = 24
+
+
+def slot_key(url) -> str:
+    """把候选 URL 压成 10 位十六进制指纹（不落原文，避免 URL 里的凭证进 meta）。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:10]
 
 
 class TempBudgetExceeded(RuntimeError):
@@ -74,33 +88,101 @@ class TempWorkspace:
     # -- slot lifecycle ----------------------------------------------------
 
     def allocate(self, *, job_id: int, item_id: int, source: str,
-                 declared_size: int | None = None) -> TempSlot:
+                 declared_size: int | None = None, url: str | None = None) -> TempSlot:
+        """为一次下载要一个槽位。
+
+        ``url`` 只参与命名与续传判定（存的是指纹，不是原文）：同一个候选重试时
+        拿回同一个槽位继续续传，**换一个候选就换一个槽位**。旧行为按
+        ``(job_id, item_id, source)`` 命名，导致同一篇文献的第二个候选直接复用
+        第一个候选的 ``.part``——第一个候选的 etag 被当成第二个候选的 etag，
+        ``Range: bytes=<已有字节数>-`` 撞上已经完整的文件，服务器回 ``HTTP 416``，
+        现场还留下一份 ``active=True`` 的假"可续传槽"。
+
+        已 ``release()`` 的槽位（``active=False``）是校验失败的现场，它的路径写在
+        ``state["worst"]["detail"]`` 里等着人工复核：**既不续传，也不覆盖、不删除**，
+        只能另开新槽。
+        """
         with self._lock:
             self._guard_single(declared_size)
             self.enforce_budget()
-            name = "j%d-i%d-%s" % (job_id, item_id, abs(hash(source)) % 100000)
+            base = "j%d-i%d-%s" % (job_id, item_id, abs(hash(source)) % 100000)
+            url_key = slot_key(url)
+            for name in self._slot_names(base, url_key):
+                path = self.root / (name + DATA_SUFFIX)
+                meta_path = self.root / (name + DATA_SUFFIX + META_SUFFIX)
+                meta = {
+                    "job_id": job_id, "item_id": item_id, "source": source,
+                    "etag": None, "last_modified": None, "created_at": _now_iso(),
+                    "active": True, "declared_size": declared_size, "bytes_written": 0,
+                }
+                if url_key:
+                    meta["url_key"] = url_key
+                if not path.exists() and not meta_path.exists():
+                    path.touch()
+                    slot = TempSlot(path, meta_path, meta)
+                    slot.save_meta()
+                    return slot
+                existing = self._read_meta(meta_path)
+                if not self._resumable(path, existing, url_key):
+                    continue
+                # 同一个候选的现场：接着用它的 etag / last_modified 续传。
+                meta.update({k: v for k, v in existing.items()
+                             if k in ("etag", "last_modified", "url_key")})
+                meta["bytes_written"] = path.stat().st_size
+                slot = TempSlot(path, meta_path, meta)
+                slot.save_meta()
+                return slot
+            # 兜底：名字全被占且都不属于这个候选。给一个不会与任何既有文件重名的槽。
+            name = "%s-%d" % (base, int(self._clock() * 1000))
             path = self.root / (name + DATA_SUFFIX)
+            while path.exists():
+                name = "%s-%d" % (name, int(self._clock() * 1000) % 1000)
+                path = self.root / (name + DATA_SUFFIX)
             meta_path = self.root / (name + DATA_SUFFIX + META_SUFFIX)
             meta = {
                 "job_id": job_id, "item_id": item_id, "source": source,
                 "etag": None, "last_modified": None, "created_at": _now_iso(),
                 "active": True, "declared_size": declared_size, "bytes_written": 0,
             }
-            if path.exists():
-                # Same job/item/source slot already on disk: adopt it instead of
-                # truncating, so a crash can be resumed by name.
-                try:
-                    existing = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    existing = {}
-                meta.update({k: v for k, v in existing.items()
-                             if k in ("etag", "last_modified")})
-                meta["bytes_written"] = path.stat().st_size
-            else:
-                path.touch()
+            if url_key:
+                meta["url_key"] = url_key
+            path.touch()
             slot = TempSlot(path, meta_path, meta)
             slot.save_meta()
             return slot
+
+    @staticmethod
+    def _slot_names(base: str, url_key: str):
+        """候选槽位名，按"先继承认领、再新开"的顺序产出。"""
+        yield base
+        if url_key:
+            yield "%s-%s" % (base, url_key)
+        for index in range(2, SLOT_NAME_ATTEMPTS + 1):
+            yield "%s-%s-%d" % (base, url_key or "alt", index)
+
+    @staticmethod
+    def _read_meta(meta_path: Path) -> dict:
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _resumable(path: Path, existing: dict, url_key: str) -> bool:
+        """既有槽位能不能被这次分配接着用。"""
+        try:
+            if not path.is_file():
+                return False
+        except OSError:
+            return False
+        if existing.get("active") is False:
+            # 已 release：成品或待人工复核的现场，绝不续传、绝不覆盖。
+            return False
+        recorded = existing.get("url_key")
+        if url_key and recorded and recorded != url_key:
+            # 同一条文献的另一个候选：换槽，别把两条候选的字节混在一个文件里。
+            return False
+        return True
 
     def adopt(self, path: Path, meta: dict) -> TempSlot:
         meta_path = Path(str(path) + META_SUFFIX)

@@ -12,12 +12,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-VALIDATOR_VERSION = "lm-pdf-val/1.0"
+VALIDATOR_VERSION = "lm-pdf-val/1.1"
 VALID_PDF_MAGIC = b"%PDF-"
 RENDER_SCALE = 0.1
 MIN_TEXT_CHARS = 20
 BLANK_NONWHITE_RATIO = 0.001
 SUSPICIOUS_TEXT_LIMIT = 4000
+#: ``text_sample`` 的总预算（字符）。旧行为就是 [:5000]，这里只是给它一个名字。
+TEXT_SAMPLE_LIMIT = 5000
+#: 前导页（扉页/版权页）扩展的下限与范围：少于 10 页的文档前两页就是全文，
+#: 没有"第 3–6 页才是标题页"这回事。索引严格限制在 2..5，绝不碰正文后半段。
+FRONT_MATTER_MIN_PAGES = 10
+FRONT_MATTER_PAGE_SPAN = (2, 5)
+FRONT_MATTER_MAX_BUDGET = 1400
+FRONT_MATTER_PER_PAGE = 350
 
 ANOMALY_PATTERNS = (
     ("HTTP_403", re.compile(r"\b403\s+forbidden\b", re.I)),
@@ -28,6 +36,27 @@ ANOMALY_PATTERNS = (
     ("INSTITUTIONAL_ACCESS", re.compile(r"institutional\s+access", re.I)),
     ("CAPTCHA", re.compile(r"\bcaptcha\b", re.I)),
     ("PAYWALL", re.compile(r"\bsubscribe\s+to\s+(read|access)\b", re.I)),
+)
+
+#: 出版商"书籍预览"水印。MIT Press 的预览 PDF 每页页脚都是
+#: ``Downloaded from http://direct.mit.edu/books/monograph/5138/bookpreview-pdf/2249878``
+#: ——78 页预览冒充全书，正文远超 4000 字符，所以它**不受**
+#: :data:`SUSPICIOUS_TEXT_LIMIT` 约束：预览就是预览，一个字都不能归档。
+#: 只匹配明确的 URL 路径特征，绝不去匹配正文里讨论 "book preview" 的普通论文。
+BOOK_PREVIEW_PATTERNS = (
+    re.compile(r"bookpreview-pdf", re.I),
+    re.compile(r"/bookpreview/", re.I),
+    re.compile(r"bookpreview\.(?:pdf|aspx)", re.I),
+)
+#: 三个特征合并成一条，正文只扫一遍；单测可以单独断言每一条。
+BOOK_PREVIEW_MARKERS = re.compile(
+    "|".join(pattern.pattern for pattern in BOOK_PREVIEW_PATTERNS), re.I)
+#: 判断"前两页里有没有版权/标识信号"的特征：有就不用再去翻扉页。
+_FRONT_MATTER_SIGNS = (
+    re.compile(r"\bisbn[\s:-]", re.I),
+    re.compile(r"©|\(c\)\s*\d{4}|copyright\s*(©|\(c\))?\s*\d{4}", re.I),
+    re.compile(r"all\s+rights\s+reserved", re.I),
+    re.compile(r"library\s+of\s+congress", re.I),
 )
 
 
@@ -176,6 +205,39 @@ def _sample_indices(page_count: int) -> list:
     return [0, 1, 2, page_count - 2, page_count - 1]
 
 
+def _front_matter_sample(texts: dict, pages: int, first: str, second: str) -> str:
+    """补采前导扉页（第 3–6 页）里的版权/年份信息。
+
+    只对多页文档生效（:data:`FRONT_MATTER_MIN_PAGES`）：少页文档的前两页就是全文，
+    不存在"版权页在第 4 页"这回事。且一旦前两页已有 ISBN / © / All rights reserved
+    等信号就不再翻页——牛津手册这类书的前两页常是半标题页与丛书页，版权年与
+    ISBN 落在第 4–6 页，只采前两页会把 `2014` 彻底丢掉，进而把正确 PDF 判成
+    ``INSUFFICIENT_EVIDENCE``。
+
+    索引严格限制在 :data:`FRONT_MATTER_PAGE_SPAN`（2..5），**绝不**碰正文后半段，
+    更不会碰末页参考文献区（那里的被引 DOI 会被下游误判成本文 DOI）。
+    """
+    if pages < FRONT_MATTER_MIN_PAGES:
+        return ""
+    head = (first or "") + "\n" + (second or "")
+    if any(pattern.search(head) for pattern in _FRONT_MATTER_SIGNS):
+        return ""
+    start, stop = FRONT_MATTER_PAGE_SPAN
+    budget = FRONT_MATTER_MAX_BUDGET
+    last = min(stop, pages - 2)          # 永远给末页留一位，绝不采末页
+    parts = []
+    for index in range(start, last + 1):
+        if budget <= 0:
+            break
+        text = (texts.get(index) or "").strip()
+        if not text:
+            continue
+        chunk = text[:min(FRONT_MATTER_PER_PAGE, budget)]
+        parts.append(chunk)
+        budget -= len(chunk)
+    return "\n".join(parts)
+
+
 def validate_pdf_technical(pdf_path, *, backend=None, scale: float = RENDER_SCALE) -> TechResult:
     backend = backend or PyMuPdfBackend()
     path = Path(pdf_path)
@@ -248,6 +310,13 @@ def validate_pdf_technical(pdf_path, *, backend=None, scale: float = RENDER_SCAL
         if anomalies:
             if not has_text or len(combined) <= SUSPICIOUS_TEXT_LIMIT:
                 suspicious = True
+        # 书籍预览水印单独判定，**不受**上面那条 `len(combined) <= SUSPICIOUS_TEXT_LIMIT`
+        # 守卫约束：MIT Press 的 78 页预览每页页脚都带 bookpreview 路径，正文远超
+        # 4000 字符，但它不是全文——预览就是预览，一个字都不能归档。判定只依赖
+        # 明确的 URL 路径特征，因此正文里讨论 "book preview" 的普通论文不会误伤。
+        if BOOK_PREVIEW_MARKERS.search(combined):
+            suspicious = True
+            anomalies.append("BOOK_PREVIEW")
 
         status = "SUSPICIOUS_CONTENT" if suspicious else "OK"
         # 采样只取"可读正文区"：第 0 页（必要时含其底栏）+ 第 1 页前部。
@@ -267,11 +336,19 @@ def validate_pdf_technical(pdf_path, *, backend=None, scale: float = RENDER_SCAL
             sample_parts = [first[:3500], first[-500:], second[:990]]
         else:
             sample_parts = [first[:2900], first[-590:]]
+        # 前导扉页补采：仍是"只往前、不碰末页"的同一条原则。补采文本优先保全，
+        # 总预算不够时截的是前两页那段（扉页里的版权年才是这次补采要救的东西）。
+        front_matter = _front_matter_sample(texts, pages, first, second)
+        base = "\n".join(sample_parts).strip()
+        if front_matter:
+            room = TEXT_SAMPLE_LIMIT - len(front_matter) - 1
+            base = base[:max(room, 0)]
+        text_sample = "\n".join(part for part in (base, front_matter) if part)
         return TechResult(
             status=status, page_count=pages, has_text_layer=has_text,
             is_image_scan=is_image_scan, anomalies=sorted(set(anomalies)),
             metadata={k: v for k, v in meta.items() if v},
-            text_sample="\n".join(sample_parts).strip()[:5000],
+            text_sample=text_sample.strip()[:TEXT_SAMPLE_LIMIT],
             sha256=digest, backend=backend.name, detail="rendered %d pages" % rendered,
         )
     finally:

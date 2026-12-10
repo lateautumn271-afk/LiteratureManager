@@ -46,6 +46,11 @@ class WorkTarget:
     kind: str = "ARTICLE"
     isbn: str | None = None
     edition: str | None = None
+    #: 期刊名 / 卷号 / 页码范围：老扫描件 OCR 漏掉年份时，这三项是**独立**的
+    #: 书目证据（不是从标题里推出来的）。全部可选，缺省 None 表示"没有这项证据"。
+    journal: str | None = None
+    volume: str | None = None
+    pages: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -241,6 +246,64 @@ def _corpus(metadata: dict, text_sample: str) -> str:
     return "\n".join(parts)
 
 
+# --------------------------------------------------------------------------- #
+# 期刊 / 卷 / 页码命中（OCR 缺年份时的独立书目证据）
+# --------------------------------------------------------------------------- #
+#: 太泛的期刊名不能当证据："Journal of …"、"Review"、"Science" 这类词任何一篇
+#: 文献的参考文献里都可能出现；只保留它们做"精确整串包含"的资格，不参与覆盖率。
+_GENERIC_JOURNAL_WORDS = frozenset({
+    "journal", "review", "letters", "science", "nature", "proceedings",
+    "transactions", "bulletin", "annals", "research", "studies", "report",
+    "international", "american", "european", "british", "society", "quarterly",
+})
+
+
+def journal_hit_in(target_journal: str | None, corpus: str) -> bool:
+    """期刊名命中：折叠后整串精确包含，或实词覆盖率 >= 0.85（且至少两个实词）。
+
+    这里刻意保守：既然要靠它救人，就不能让它靠"journal of"这种泛词放水。
+    """
+    folded = " ".join(_words(target_journal or ""))
+    if len(folded) < 6:
+        return False
+    compact = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", _fold(corpus or ""))
+    if folded in compact:
+        return True
+    words = [word for word in _words(target_journal or "")
+             if len(word) >= 3 and word not in _GENERIC_JOURNAL_WORDS]
+    if len(words) < 2:
+        return False
+    found = sum(1 for word in words if word in compact)
+    return found / len(words) >= 0.85
+
+
+def volume_hit_in(target_volume: str | None, corpus: str) -> bool:
+    """卷号命中：``Vol. 31`` / ``Volume 31`` / ``No. 31``，或独立数字边界。"""
+    digits = re.sub(r"[^0-9]", "", str(target_volume or ""))
+    if not digits:
+        return False
+    body = r"0*%s(?![0-9])" % digits
+    folded = _fold(corpus or "")
+    if re.search(r"(?:vol(?:ume)?\.?\s*|no\.?\s*|number\s*)" + body, folded, re.I):
+        return True
+    return bool(re.search(r"(?<![0-9])" + body, folded))
+
+
+def pages_hit_in(target_pages: str | None, corpus: str) -> bool:
+    """页码范围命中：``453-479`` / ``453–479``，或 ``pp. 453`` / ``pages 453``。"""
+    numbers = re.findall(r"[0-9]{1,5}", str(target_pages or ""))
+    if not numbers:
+        return False
+    folded = _fold(corpus or "")
+    if len(numbers) >= 2:
+        span = r"(?<![0-9])%s\s*[-–—−]\s*%s(?![0-9])" % (
+            re.escape(numbers[0]), re.escape(numbers[1]))
+        if re.search(span, folded):
+            return True
+    return bool(re.search(r"(?:pp?\.?\s*|pages?\s*)%s(?![0-9])" % re.escape(numbers[0]),
+                          folded, re.I))
+
+
 def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                       *, page_count: int = 0, has_text_layer: bool = True) -> IdentityResult:
     corpus = _corpus(metadata, text_sample)
@@ -321,11 +384,17 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                 year_tolerance_used = True
                 break
     isbn_hit = bool(target_isbn) and target_isbn in isbns
+    # 期刊/卷/页：只在目标真的带了这项书目信息时才可能命中（默认 None → False）。
+    journal_hit = journal_hit_in(target.journal, corpus)
+    volume_hit = volume_hit_in(target.volume, corpus)
+    pages_hit = pages_hit_in(target.pages, corpus)
 
     evidence = {
         "target": {"doi": target_doi, "title": target.title, "kind": target.kind,
                    "isbn": target_isbn, "edition": target_edition,
-                   "year": target.year, "first_author_family": target.first_author_family},
+                   "year": target.year, "first_author_family": target.first_author_family,
+                   "journal": target.journal, "volume": target.volume,
+                   "pages": target.pages},
         "extracted": {"dois": dois, "isbns": isbns, "editions": editions,
                       "chapter_marker": chapter, "page_count": page_count,
                       "has_text_layer": has_text_layer,
@@ -336,6 +405,9 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                    "year_exact": bool(year_exact),
                    "year_tolerance_used": bool(year_tolerance_used),
                    "isbn_matched": isbn_hit,
+                   "journal_found": bool(journal_hit),
+                   "volume_found": bool(volume_hit),
+                   "pages_found": bool(pages_hit),
                    "title_similarity_cjk": cjk_score},
     }
 
@@ -392,8 +464,19 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
         return IdentityResult("MATCHED_BY_DOI", evidence)
 
     title_ok = title_score >= TITLE_MATCH_THRESHOLD
-    if (title_ok and author_hit and year_hit) or (isbn_hit and (title_ok or author_hit)):
+    composite = (title_ok and author_hit and year_hit) or (isbn_hit and (title_ok or author_hit))
+    if composite:
         evidence["reason"] = "composite_evidence"
+        return IdentityResult("MATCHED_BY_COMPOSITE_EVIDENCE", evidence)
+
+    # 老扫描件的 OCR 常漏掉年份（覆盖页脚的 `Fall, Vol. 31 No. 3, pp. 453-479`
+    # 里就是没有 1994），只认 title+author+year 会把整篇真论文掐死。这里给一条
+    # **严格等价**分支：≥4 词的高精度标题 + 第一作者 + 期刊名 + 卷号或页码，
+    # 四项相互独立、且都不是从标题推出来的。绝不接受"只有标题+作者"放行。
+    fields_match = (title_ok and len(_words(target.title or "")) >= 4 and author_hit
+                    and journal_hit and (volume_hit or pages_hit))
+    if fields_match:
+        evidence["reason"] = "composite_fields_evidence"
         return IdentityResult("MATCHED_BY_COMPOSITE_EVIDENCE", evidence)
 
     evidence["reason"] = "insufficient_fields"

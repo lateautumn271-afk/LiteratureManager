@@ -655,20 +655,96 @@ export default function AcquirePage(props: Props) {
     [dismissBusy, stage3?.job_id, onNotice, t],
   );
 
-  /** 行内右键菜单：单行移除与「已选批量」共用同一个动作。 */
+  /** V4.2-W32B：复制单行 DOI。空 DOI 直接 disabled，这里只做兜底。 */
+  const copyRowDoi = useCallback(
+    async (doi: string | null | undefined) => {
+      const value = String(doi ?? "").trim();
+      if (!value) return;
+      const ok = await copyText(value);
+      playSound(ok ? "tap" : "warn");
+      onNotice(ok ? t("已复制 {n} 条 DOI", { n: 1 }) : t("复制失败：剪贴板不可用"));
+    },
+    [onNotice, t],
+  );
+
+  /**
+   * V4.2-W32B：复制已勾选条目的 DOI。
+   *
+   * 口径与「移除已选」一致：作用在**当前筛选**里被勾选的行，按 `visibleItems` 的
+   * 顺序收集（不按勾选先后——用户要的是一份稳定的清单，不是一份点击顺序记录），
+   * 去重、丢空值、一行一个。
+   */
+  const copySelectedDois = useCallback(async () => {
+    const seen = new Set<string>();
+    visibleItems.forEach((item) => {
+      if (typeof item.job_item_id !== "number" || !dismissSelected.has(item.job_item_id)) {
+        return;
+      }
+      const doi = String(item.doi ?? "").trim();
+      if (doi) seen.add(doi);
+    });
+    const dois = Array.from(seen);
+    if (!dois.length) {
+      playSound("warn");
+      onNotice(t("选中的文献都没有 DOI（中文文献常用 CSTR / CNKI 标识）"));
+      return;
+    }
+    const ok = await copyText(dois.join("\n"));
+    playSound(ok ? "tap" : "warn");
+    onNotice(
+      ok ? t("已复制 {n} 条 DOI", { n: dois.length }) : t("复制失败：剪贴板不可用"),
+    );
+  }, [dismissSelected, onNotice, t, visibleItems]);
+
+  /**
+   * 行内右键菜单。
+   *
+   * V4.2-W32B：结构与 `LibraryPage.tsx` 的多选右键完全统一——**批量动作 → 分隔线 →
+   * 单行动作**。作用域不能含糊：勾了 ≥2 条时批量动作出现在顶部，单行动作一律跟在
+   * `separatorBefore` 之后，于是"我点的是这一条还是那一批"永远看得出。
+   * 右键未勾选行时不给「移除已选」——那会替用户把一个没点过的行算进批次。
+   */
   const unresolvedMenu = useCallback(
-    (id: number | undefined): MenuItem[] => {
-      if (typeof id !== "number") return [];
-      return [
+    (id: number | undefined, doi?: string | null): MenuItem[] => {
+      const batch: MenuItem[] = [];
+      const rowChecked = typeof id === "number" && dismissSelected.has(id);
+      if (selectedVisible.length >= 2) {
+        batch.push({
+          id: "copy-selected-dois",
+          label: t("复制已选 DOI ({n})", { n: selectedVisible.length }),
+          icon: <Copy size={13} />,
+          onSelect: () => void copySelectedDois(),
+        });
+        if (rowChecked) {
+          batch.push({
+            id: "dismiss-selected",
+            label: t("移除已选 ({n})", { n: selectedVisible.length }),
+            icon: <ListX size={13} />,
+            onSelect: () => void dismissRows({ job_item_ids: selectedVisible }),
+          });
+        }
+      }
+      const single: MenuItem[] = [
         {
+          id: "copy-doi",
+          label: t("复制 DOI"),
+          icon: <Copy size={13} />,
+          disabled: !String(doi ?? "").trim(),
+          separatorBefore: batch.length > 0,
+          onSelect: () => void copyRowDoi(doi),
+        },
+      ];
+      if (typeof id === "number") {
+        single.push({
           id: "dismiss",
           label: t("从待补齐列表移除"),
           icon: <ListX size={13} />,
           onSelect: () => void dismissRows({ job_item_ids: [id] }),
-        },
-      ];
+        });
+      }
+      return [...batch, ...single];
     },
-    [dismissRows, t],
+    [copyRowDoi, copySelectedDois, dismissRows, dismissSelected, selectedVisible, t],
   );
 
   const activityLabel =
@@ -928,7 +1004,7 @@ export default function AcquirePage(props: Props) {
                         className={expandable ? `is-expandable${open ? " is-open" : ""}` : undefined}
                         onClick={expandable ? () => toggleDiag(key) : undefined}
                       >
-                        <td className="mono ellip" title={item.doi ?? ""}>
+                        <td className="mono ellip c-doi" title={item.doi ?? ""}>
                           {expandable ? (
                             <ChevronRight size={12} className="diag-caret" aria-hidden />
                           ) : null}
@@ -951,7 +1027,14 @@ export default function AcquirePage(props: Props) {
                         </td>
                       </tr>
                       {open ? (
-                        <tr className="diag-row">
+                        /* V4.2-W32B：这个类名**不能**叫 `diag-row`。`pages.css`（在
+                           app.css 里排在 pipeline.css 之后）早已为设置页的环境自检
+                           定义了 `.diag-row { display: flex }`——`<tr>` 一旦变成 flex
+                           容器，里面的 `<td colSpan={5}>` 就被 block 化并塞进第 1 列：
+                           ① `controls.css` 的 `.table tbody td { height: 36px }` 从
+                           "最小高度"变成硬高度，11 条逐源尝试直接溢出并重绘盖在下面
+                           几行上；② DOI 列被整条路径撑宽，标题列被挤到只剩一个字。 */
+                        <tr className="stage2-diag-row">
                           <td colSpan={5}>
                             {item.detail ? <p className="diag-detail">{item.detail}</p> : null}
                             {attempts.length ? (
@@ -1368,7 +1451,11 @@ export default function AcquirePage(props: Props) {
                       key={`${item.job_item_id}-${index}`}
                       className={checked ? "is-selected" : undefined}
                       onContextMenu={(event) =>
-                        openMenu(event, unresolvedMenu(rowId), item.title ?? item.doi ?? undefined)
+                        openMenu(
+                          event,
+                          unresolvedMenu(rowId, item.doi),
+                          item.title ?? item.doi ?? undefined,
+                        )
                       }
                     >
                       <td className="c-check">

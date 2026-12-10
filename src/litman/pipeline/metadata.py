@@ -83,6 +83,11 @@ def resolve_work_target(record, *, pdf_metadata: dict | None = None):
         kind=kind,
         isbn=_tidy(record.isbn) or None,
         edition=_tidy(record.edition) or None,
+        # 期刊/卷/页码：OCR 漏了年份时，这三项是"不是同名文章"的独立证据。
+        # 只透传记录里真实存在的值，缺省 None（identity 侧据此判定"没这项证据"）。
+        journal=_tidy(record.journal) or None,
+        volume=_tidy(record.volume) or None,
+        pages=_tidy(record.pages) or None,
     )
     bib_payload = {
         "authors": list(record.authors),

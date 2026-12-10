@@ -1140,6 +1140,9 @@ export const EN: Record<string, string> = {
   "把勾选的条目从待补齐清单移除（不删除文献、不删除文件）":
     "Remove the checked items from the to-complete list (deletes no work and no file)",
   "移除已选 ({n})": "Remove selected ({n})",
+  /* V4.2-W32B：Stage-3 右键菜单的批量复制。`复制 DOI` / `已复制 {n} 条 DOI` /
+     `复制失败：剪贴板不可用` / `选中的文献都没有 DOI（…）` 已在表里，不重复添加。 */
+  "复制已选 DOI ({n})": "Copy selected DOIs ({n})",
   "确认放弃全部 {n} 条未完成？": "Dismiss all {n} unresolved items?",
   "确认清空": "Yes, clear them",
   "把本作业所有未完成条目一次性标记为放弃（不删除文献与文件）":

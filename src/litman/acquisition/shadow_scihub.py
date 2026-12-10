@@ -590,6 +590,52 @@ def _score_link(url: str) -> int:
     return 0
 
 
+#: "点一下就下载"的冗余查询参数。同一个 PDF 常同时以两种形态出现在页面上：
+#: ``<iframe src=".../x.pdf">`` 与 ``onclick="location.href='.../x.pdf?download=true'"``。
+#: 它们指向**同一份字节**，却会被当成两条候选——第一条校验失败后，第二条再下一次
+#: （Wave 32A 实测：镜像被判定为 ``?download=true`` 那一版重下，重复消耗配额）。
+_REDUNDANT_DOWNLOAD_PARAMS = frozenset({"download", "dl", "download_file", "downloadfile"})
+_REDUNDANT_TRUE_VALUES = frozenset({"", "1", "true", "yes", "on"})
+
+
+def _download_query_pairs(url: str) -> list:
+    """返回 URL 查询串里的 ``(key, value)`` 列表；解析失败返回空表。"""
+    try:
+        query = urllib.parse.urlsplit(url).query
+        return urllib.parse.parse_qsl(query, keep_blank_values=True)
+    except ValueError:
+        return []
+
+
+def _is_redundant_download(url: str) -> bool:
+    """该 URL 是否只是靠一个"下载一下"的冗余参数与干净地址区分。"""
+    for key, value in _download_query_pairs(url):
+        if (str(key).casefold() in _REDUNDANT_DOWNLOAD_PARAMS
+                and str(value).casefold() in _REDUNDANT_TRUE_VALUES):
+            return True
+    return False
+
+
+def _dedupe_key(url: str) -> str:
+    """候选去重键：剥掉片段与冗余下载参数，其余查询参数原样保留。
+
+    只剥 :data:`_REDUNDANT_DOWNLOAD_PARAMS`，不笼统丢弃整段查询串——像
+    ``?page=2`` / ``?id=`` 这类参数确实可能指向不同的字节。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url.split("#")[0]
+    kept = [(key, value) for key, value in urllib.parse.parse_qsl(
+        parts.query, keep_blank_values=True)
+        if not (str(key).casefold() in _REDUNDANT_DOWNLOAD_PARAMS
+                and str(value).casefold() in _REDUNDANT_TRUE_VALUES)]
+    return urllib.parse.urlunsplit((
+        parts.scheme.casefold(), parts.netloc.casefold(), parts.path,
+        urllib.parse.urlencode(kept), "",
+    ))
+
+
 def extract_pdf_candidates(html: str, base: str) -> list:
     """从页面中按可信度排序返回 PDF 候选链接。
 
@@ -597,8 +643,11 @@ def extract_pdf_candidates(html: str, base: str) -> list:
     ``a[href]`` > 引号里的 ``/downloads/`` > 引号里的 ``.pdf`` > 裸 ``.pdf``。
     广告域、静态资源后缀、captcha/challenge/login 与非 http(s) 一律丢弃；
     产出的每个 URL 都过 :func:`sanitize_url` 并去重。
+
+    去重口径见 :func:`_dedupe_key`：同一个 PDF 的 ``?download=true`` 变体与干净地址
+    是**一条**候选，且保留干净的那条（冗余参数对字节没有影响，却会让下游把同一份
+    PDF 下载两遍）。
     """
-    seen: set = set()
     scored: list = []
 
     def add(raw: str, weight: int) -> None:
@@ -618,12 +667,13 @@ def extract_pdf_candidates(html: str, base: str) -> list:
             return
         if _score_link(url) <= 0:
             return
-        clean = _sanitize(url)
-        key = clean.split("#")[0]
-        if not key or key in seen:
+        # 片段（``#view=FitH`` 之类）对字节没有任何影响，落地页上却遍地都是，
+        # 必须和冗余下载参数一起在去重键里剥掉。
+        clean = _sanitize(url).split("#")[0]
+        key = _dedupe_key(clean)
+        if not key:
             return
-        seen.add(key)
-        scored.append((_score_link(url) + weight, -len(scored), key))
+        scored.append((_score_link(url) + weight, -len(scored), key, clean))
 
     for match in _IFRAME.finditer(html or ""):
         add(match.group(1), 1)
@@ -638,8 +688,21 @@ def extract_pdf_candidates(html: str, base: str) -> list:
     for match in _BARE_PDF.finditer(html or ""):
         add(match.group(0), -2)
 
-    scored.sort(key=lambda row: (-row[0], row[1]))
-    return [url for _score, _index, url in scored]
+    # 同一份 PDF 的多个入口只留一条，且优先留没有冗余下载参数的那条。重排在
+    # ``add`` 之后做，因为干净地址可能比 ``?download=true`` 变体更晚出现
+    # （iframe 规则在 JS 规则之前，但真实页面顺序并不保证）。
+    picked: dict = {}
+    for score, index, key, url in scored:
+        current = picked.get(key)
+        if current is None:
+            picked[key] = (score, index, url)
+            continue
+        # 只在"现在留下的是带冗余参数的那条、新来的是干净地址"时替换——
+        # 反过来（干净地址先到、带参数的后来）必须拒绝后来者。
+        if _is_redundant_download(current[2]) and not _is_redundant_download(url):
+            picked[key] = (score, index, url)
+    survivors = sorted(picked.values(), key=lambda row: (-row[0], row[1]))
+    return [url for _score, _index, url in survivors]
 
 
 def extract_pdf_url(html: str, base: str):

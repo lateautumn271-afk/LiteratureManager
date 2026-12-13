@@ -18,20 +18,23 @@ from . import (
     elsevier_tdm,
     europepmc,
     internet_archive,
+    ncpssd,
     openaire,
     openalex,
     openalex_content,
+    pubscholar,
     semantic_scholar,
     unpaywall,
     wiley_tdm,
 )
 
 # 顺序即默认优先级：OpenAlex 官方托管 → PMC/机构库 → 免 Key 聚合 → 元数据源 →
-# 需 Key 的补充源 → 公开档案 → 机构 TDM（V2.9，配额最贵，排最后）→ 校园网直连
-# （V3.0，零网络、只在 OA 与机构 TDM 都没结果时才轮到它）。
+# 需 Key 的补充源 → 公开档案 → 机构 TDM（V2.9，配额最贵，排最后）→ 中文公益平台
+# （V4.0 Wave 36A，只在中文目标上工作，非中文零请求）→ 校园网直连（V3.0，零网络、
+# 只在 OA 与机构 TDM 都没结果时才轮到它，因此恒排最末）。
 BUILTIN_NAMES = ("openalex_content", "europepmc", "unpaywall", "openaire", "openalex",
                  "semantic_scholar", "core", "bhl", "internet_archive",
-                 "wiley_tdm", "elsevier_tdm", "campus_direct")
+                 "wiley_tdm", "elsevier_tdm", "ncpssd", "pubscholar", "campus_direct")
 
 BUILTIN_SPECS = (
     {"name": "openalex_content", "module": openalex_content,
@@ -56,6 +59,9 @@ BUILTIN_SPECS = (
      "adapter": wiley_tdm.WileyTDMAdapter},
     {"name": "elsevier_tdm", "module": elsevier_tdm,
      "adapter": elsevier_tdm.ElsevierTDMAdapter},
+    {"name": "ncpssd", "module": ncpssd, "adapter": ncpssd.NcpssdAdapter},
+    {"name": "pubscholar", "module": pubscholar,
+     "adapter": pubscholar.PubScholarAdapter},
     {"name": "campus_direct", "module": campus_direct,
      "adapter": campus_direct.CampusDirectAdapter},
 )

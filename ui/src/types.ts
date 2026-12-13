@@ -283,6 +283,26 @@ export interface BibRecordDict {
    * 只在发现页内使用：`toQueueRecord()` 会剥掉它，`pristine` 不记录它。
    */
   adjudication_verdict?: "confirmed" | "rejected" | "blocked";
+  /* -------------------------------------------------------- V4.4-W35B ----
+   * 中文文献的书目扩展。Wave 35A 的后端已经把它们放进 `BibRecordDict`，
+   * 前端此前一个都不认识，于是「无 DOI 的中文文献」在界面上只剩一个 `—`。 */
+  /** 平台标识（`{ cnki: "CJFD2024:JYYJ202401002" }`）；有它就不再要求 DOI。 */
+  external_ids?: Record<string, string>;
+  /** 来源落地页（CNKI / 万方 / 学位论文库等）。 */
+  source_url?: string;
+  /** `THESIS` / `CONFERENCE` / `JOURNAL` / `""`。 */
+  doc_type?: string;
+  /** 学位（`硕士` / `博士`）。 */
+  degree?: string;
+  /** 学位授予单位。 */
+  institution?: string;
+  /** `zh` / `en` / `""`。 */
+  language?: string;
+  /** 稳定身份键：`doi:…` / `cnki:…` / `wanfang:…` / `cqvip:…` / `ncpssd:…` /
+   *  `pubscholar:…` / `fp:<16hex>`。 */
+  work_key?: string;
+  /** 中文期刊期号。 */
+  issue?: string;
 }
 
 export interface DiscoverPayload {
@@ -828,6 +848,11 @@ export interface PipelineAttempt {
 
 export interface PipelineItem {
   doi?: string;
+  /** V4.4-W35B：`doi` 位上可能是 `cnki:…` / `fp:…` 这类平台键，完整键放这里。 */
+  work_key?: string | null;
+  doc_type?: string | null;
+  external_ids?: Record<string, string>;
+  source_url?: string | null;
   title?: string;
   status?: string;
   stage?: string;
@@ -871,6 +896,10 @@ export interface Stage3Item {
   doi?: string | null;
   /** Namespaced identity (`fp:…`, `cstr:…`) — the only key a Chinese work has. */
   work_key?: string | null;
+  /** V4.4-W35B：学位论文 / 会议论文等类型与平台标识，用于标识列的紧凑展示。 */
+  doc_type?: string | null;
+  external_ids?: Record<string, string>;
+  source_url?: string | null;
   publisher_hint?: string;
   state?: string;
   stage?: string;
@@ -1409,6 +1438,8 @@ export interface DiscoverSessionRowsQuery {
   q?: string;
   adjudication?: string;
   only_with_doi?: boolean;
+  /** V4.4-W35B：只回「能进队列」的行——无 DOI 但已确认的中文文献也算出数。 */
+  only_queueable?: boolean;
   offset?: number;
   limit?: number;
 }

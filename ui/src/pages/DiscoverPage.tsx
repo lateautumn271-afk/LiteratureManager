@@ -53,6 +53,12 @@ import type {
   ZoteroMissingPayload,
 } from "../types";
 import { useT } from "../i18n";
+import {
+  hasBibliographicCore,
+  isQueueableRecord,
+  recordDegreeLabel,
+  recordIdentifierBadge,
+} from "../lib/workKey";
 
 interface Props {
   onQueue: (records: BibRecordDict[]) => void;
@@ -107,6 +113,20 @@ const TIER_ORDER: ReadonlyArray<string> = ["DIRECT", "A", "B", "C"];
  *  V4.3-W34：后端 Wave 33A 已把上限提到 2000，前端跟着提——旧的前端 50 篇墙
  *  比后端更早把用户挡住，用户看到的是"最多 50 个文件"而不是后端真正的能力。 */
 const MAX_STAGE_FILES = 2000;
+
+/**
+ * V4.4-W35B：前端认的文件后缀，**与后端 `DISCOVER_SUFFIXES` 逐项一致**。
+ *
+ * `.ris` / `.enw` 是中文题录（CNKI / 万方 / 维普导出）的常见格式，Wave 35A 后端
+ * 已经能解析；前端此前只放行 `.pdf/.txt/.json`，用户选不到、拖进来也被静默忽略。
+ */
+const DISCOVER_SUFFIXES = [".pdf", ".txt", ".json", ".ris", ".enw"] as const;
+const DISCOVER_ACCEPT = DISCOVER_SUFFIXES.join(",");
+
+function hasDiscoverSuffix(name: string): boolean {
+  const lower = String(name ?? "").trim().toLowerCase();
+  return DISCOVER_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
 
 /** 任务落地状态：SSE 收到其中之一就立刻收尾并断开流。 */
 const TERMINAL_STATES = new Set(["done", "cancelled", "error"]);
@@ -189,11 +209,13 @@ function isDoiLike(raw: string): boolean {
   return DOI_SHAPE.test(stripDoiPrefix(raw));
 }
 
-/** 默认勾选＝后端已经确认过且带 DOI 的条目；待核实的必须人工过手。 */
+/** 默认勾选＝后端已经确认过**且能进队列**的条目；待核实的必须人工过手。
+ *  V4.4-W35B：口径从「已确认且带 DOI」放宽到 `isQueueableRecord`——无 DOI 的
+ *  中文文献只要题名 + 作者 + 年份齐全（或带平台标识），默认就勾上。 */
 function defaultSelection(rows: BibRecordDict[]): Set<number> {
   const picked = new Set<number>();
   rows.forEach((record, index) => {
-    if (record.confirmation_status === "confirmed" && record.doi) picked.add(index);
+    if (isQueueableRecord(record)) picked.add(index);
   });
   return picked;
 }
@@ -306,7 +328,12 @@ const ResultRow = memo(function ResultRow({
   t,
 }: ResultRowProps) {
   const statusKey = record.confirmation_status as Status;
-  const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
+  const hasDoi = Boolean(record.doi) && isDoiLike(record.doi ?? "");
+  /** V4.4-W35B：无 DOI 的中文文献不必硬凑一个不存在的 DOI——题名 + 作者 + 年份
+   *  齐全就可以人工确认；有 DOI 的仍然走原来的 DOI 形状校验。 */
+  const canConfirm = hasDoi || (!record.doi && hasBibliographicCore(record));
+  const identifier = recordIdentifierBadge(record, t);
+  const degreeLabel = recordDegreeLabel(record, t);
   const draftDoi = review?.draftDoi ?? "";
   const lookup = review?.lookup ?? null;
   return (
@@ -317,7 +344,7 @@ const ResultRow = memo(function ResultRow({
             type="checkbox"
             checked={canPick && checked}
             disabled={!canPick}
-            title={canPick ? "" : t("未确认或无 DOI，不可入队")}
+            title={canPick ? "" : t("未确认或缺少可识别书目信息，不可入队")}
             onChange={() => actions.toggle(index)}
           />
         </td>
@@ -330,8 +357,15 @@ const ResultRow = memo(function ResultRow({
             {t(STATUS_LABEL[statusKey] ?? statusKey)}
           </span>
         </td>
-        <td className="mono ellip" title={record.doi ?? ""}>
-          {record.doi ?? "—"}
+        <td className="mono ellip" title={identifier?.title ?? record.doi ?? ""}>
+          {record.doi ? record.doi : identifier ? (
+            <span className="badge id-badge" title={identifier.title}>{identifier.label}</span>
+          ) : "—"}
+          {degreeLabel ? (
+            <span className="badge degree-badge" title={record.institution ?? ""}>
+              {degreeLabel}
+            </span>
+          ) : null}
         </td>
         <td className="ellip c-title" title={record.title ?? ""}>
           {record.title || record.raw_citation || "—"}
@@ -393,8 +427,10 @@ const ResultRow = memo(function ResultRow({
                 className="btn tiny"
                 disabled={!canConfirm}
                 title={canConfirm
-                  ? t("人工确认这条 DOI（档位记为 B）")
-                  : t("先补一个合法 DOI 才能确认")}
+                  ? (hasDoi
+                    ? t("人工确认这条 DOI（档位记为 B）")
+                    : t("人工确认这条无 DOI 的中文文献（凭题名 + 作者 + 年份）"))
+                  : t("先补一个合法 DOI，或补齐题名 + 作者 + 年份才能确认")}
                 onClick={() => actions.confirmRow(index)}
               >
                 <ShieldCheck size={12} /> {t("确认")}
@@ -424,6 +460,28 @@ const ResultRow = memo(function ResultRow({
                 <div className="review-block">
                   <span className="review-label">{t("Agent 裁决理由")}</span>
                   <p className="review-meta">{record.adjudication_reason}</p>
+                </div>
+              ) : null}
+              {/* V4.4-W35B：中文题录的扩展字段——来源链接、学位单位、期号、平台键。
+                  只在这一行展开时出现，平时一行都不占。 */}
+              {record.source_url || record.institution || record.issue || record.work_key ? (
+                <div className="review-block">
+                  <span className="review-label">{t("中文题录扩展")}</span>
+                  <p className="review-meta">
+                    {[
+                      record.institution,
+                      record.issue ? `${t("期号")} ${record.issue}` : "",
+                      record.work_key,
+                    ].filter(Boolean).join(" · ")}
+                    {record.source_url ? (
+                      <>
+                        <br />
+                        <a href={record.source_url} target="_blank" rel="noreferrer noopener">
+                          {record.source_url}
+                        </a>
+                      </>
+                    ) : null}
+                  </p>
                 </div>
               ) : null}
               <div className="review-block">
@@ -866,7 +924,7 @@ export default function DiscoverPage({
       // 只有「换筛选」才需要重新数一遍导出条数；加载更多不改变它。
       if (!append && !showRejected) {
         const exportable = await api.discoverSessionRows(sessionId, {
-          status: "confirmed", only_with_doi: true, limit: 1,
+          status: "confirmed", only_queueable: true, limit: 1,
         });
         setExportableTotal(exportable.total);
       }
@@ -1004,6 +1062,9 @@ export default function DiscoverPage({
       for (const item of incoming) {
         const key = fileKey(item);
         if (known.has(key)) continue;
+        /* V4.4-W35B：后缀不在 `DISCOVER_SUFFIXES` 里的直接不进暂存区——拖进来
+           一堆图片/压缩包时，让用户看到"什么都没发生"比看到后端报错更糟。 */
+        if (!hasDiscoverSuffix(item.name)) continue;
         if (current.length + accepted.length >= MAX_STAGE_FILES) {
           dropped += 1;
           continue;
@@ -1452,8 +1513,9 @@ export default function DiscoverPage({
     return out;
   }, [sessionId, records, tier, status, query, sourceFilter, showRejected]);
 
-  const selectable = (record: BibRecordDict) =>
-    record.confirmation_status === "confirmed" && Boolean(record.doi);
+  /** V4.4-W35B：口径与后端 `is_queueable` 一致——带 DOI 的老文献一条不丢，
+   *  无 DOI 但已确认的中文文献也能勾选、全选、送入下载队列。 */
+  const selectable = (record: BibRecordDict) => isQueueableRecord(record);
 
   /**
    * V4.3-W34：一行到底勾没勾。
@@ -2506,7 +2568,7 @@ export default function DiscoverPage({
         </label>
         <button
           className="icon-btn"
-          title={t("选择文件（PDF / TXT / JSON，可多选）")}
+          title={t("选择文件（PDF / TXT / JSON / RIS / ENW，可多选）")}
           disabled={live}
           onClick={() => inputRef.current?.click()}
         >
@@ -2517,7 +2579,7 @@ export default function DiscoverPage({
           className="sr-only"
           type="file"
           multiple
-          accept=".pdf,.txt,.json"
+          accept={DISCOVER_ACCEPT}
           onChange={(event) => {
             stageFiles(Array.from(event.target.files ?? []));
             event.target.value = "";
@@ -2525,7 +2587,7 @@ export default function DiscoverPage({
         />
         <button
           className="icon-btn"
-          title={t("选择文件夹（批量解析其中的 PDF / TXT / JSON）")}
+          title={t("选择文件夹（批量解析其中的 PDF / TXT / JSON / RIS / ENW）")}
           disabled={live}
           onClick={() => void pickFolder()}
         >
@@ -2689,7 +2751,7 @@ export default function DiscoverPage({
       <textarea
         className="input area"
         rows={3}
-        placeholder={t("DOI、引文或 JSON 批次")}
+        placeholder={t("DOI、引文、GB/T 7714 题录或 JSON 批次")}
         value={text}
         spellCheck={false}
         disabled={live}
@@ -2986,7 +3048,7 @@ export default function DiscoverPage({
               <th className="c-num">#</th>
               <th className="c-tier">{t("档")}</th>
               <th className="c-status">{t("状态")}</th>
-              <th>DOI</th>
+              <th>{t("DOI / 标识")}</th>
               <th>{t("标题")}</th>
               {showSourceColumn ? <th className="c-source">{t("来源")}</th> : null}
               <th className="c-year">{t("年")}</th>

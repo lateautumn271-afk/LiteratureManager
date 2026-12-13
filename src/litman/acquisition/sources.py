@@ -1345,17 +1345,36 @@ _BUILTIN_EXPORTS = {
 }
 
 
+#: 中文 L1 公开源的惰性再导出（Wave 36A）。适配器本体在
+#: :mod:`litman.acquisition.cn_oa`，这里只在被显式取用时才导入——``sources`` 是
+#: CLI 启动路径上的模块，不该为了两个中文源把检索解析链一并拉起。
+_CN_EXPORTS = {
+    "NcpssdAdapter": "NcpssdAdapter",
+    "PubScholarAdapter": "PubScholarAdapter",
+    "CN_SOURCE_NAMES": "CN_SOURCE_NAMES",
+    "is_chinese_target": "is_chinese_target",
+    "collect_cn_candidates": "collect_cn_candidates",
+    "cn_sources_available": "cn_sources_available",
+}
+
+
 def __getattr__(name: str):
     target = _BUILTIN_EXPORTS.get(name)
-    if target is None:
-        raise AttributeError("module %r has no attribute %r" % (__name__, name))
-    import importlib
+    if target is not None:
+        import importlib
 
-    # 相对导入要相对**包**（litman.acquisition），不是本模块自身。
-    package = __name__.rpartition(".")[0]
-    module = importlib.import_module(".builtin_sources." + target[0], package)
-    return getattr(module, target[1])
+        # 相对导入要相对**包**（litman.acquisition），不是本模块自身。
+        package = __name__.rpartition(".")[0]
+        module = importlib.import_module(".builtin_sources." + target[0], package)
+        return getattr(module, target[1])
+    cn_target = _CN_EXPORTS.get(name)
+    if cn_target is not None:
+        import importlib
+
+        package = __name__.rpartition(".")[0]
+        return getattr(importlib.import_module(".cn_oa", package), cn_target)
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
 def __dir__() -> list:
-    return sorted(set(list(globals()) + list(_BUILTIN_EXPORTS)))
+    return sorted(set(list(globals()) + list(_BUILTIN_EXPORTS) + list(_CN_EXPORTS)))

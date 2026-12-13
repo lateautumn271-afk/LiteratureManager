@@ -17,7 +17,8 @@
 
 from __future__ import annotations
 
-from ..discovery.bib_record import extract_first_author_family, map_dofe_kind
+from ..discovery.bib_record import (external_ids_for_db, extract_first_author_family,
+                                    map_dofe_kind)
 from ..validation import WorkTarget
 
 KINDS = ("ARTICLE", "BOOK", "CHAPTER")
@@ -29,6 +30,27 @@ _PDF_FIELDS = ("title", "author")
 
 def _tidy(value) -> str:
     return str(value or "").strip()
+
+
+def _opt(record, name: str) -> str:
+    """按属性名取一个"可能不存在"的字段。
+
+    ``resolve_work_target`` 也接受鸭子类型的记录（老的 ``SimpleNamespace`` 测试
+    替身就是如此），所以 Wave 35A 的新字段一律走 ``getattr`` 兜底，绝不让一个
+    缺字段的替身把整条归档链掀翻。
+    """
+    return _tidy(getattr(record, name, ""))
+
+
+def _db_external_ids(record) -> dict:
+    """``works.external_ids_json`` 的形状；记录没带这个能力时按平台名换算。"""
+    method = getattr(record, "db_external_ids", None)
+    if callable(method):
+        try:
+            return dict(method() or {})
+        except (TypeError, ValueError):  # pragma: no cover - 只会发生在坏替身上
+            return {}
+    return external_ids_for_db(getattr(record, "external_ids", ()) or ())
 
 
 def _pdf_year(pdf_metadata: dict) -> int | None:
@@ -88,11 +110,14 @@ def resolve_work_target(record, *, pdf_metadata: dict | None = None):
         journal=_tidy(record.journal) or None,
         volume=_tidy(record.volume) or None,
         pages=_tidy(record.pages) or None,
+        # 学位授予单位：中文硕博论文没有刊名，校名是等价的 venue 证据（Wave 35A）。
+        institution=_opt(record, "institution") or None,
     )
     bib_payload = {
         "authors": list(record.authors),
         "journal": _tidy(record.journal),
         "volume": _tidy(record.volume),
+        "issue": _opt(record, "issue"),
         "pages": _tidy(record.pages),
         "decided_by": _tidy(record.decided_by),
         "discovery_source": _tidy(record.source),
@@ -100,5 +125,16 @@ def resolve_work_target(record, *, pdf_metadata: dict | None = None):
         "confirmation_status": _tidy(record.confirmation_status),
         "raw_citation": _tidy(record.raw_citation),
         "metadata_source": "pdf_fallback" if used_pdf else "bib_record",
+        # ---- Wave 35A：无 DOI 中文文献的溯源字段 ------------------------
+        # ``external_ids`` 换成库里的列键（``cnki_id`` / ``vip_id`` …）：
+        # ``works.external_ids_json`` 与 Stage-3 清单都按这一套读。
+        "external_ids": _db_external_ids(record),
+        "work_key": _opt(record, "work_key"),
+        "source_url": _opt(record, "source_url"),
+        "doc_type": _opt(record, "doc_type"),
+        "degree": _opt(record, "degree"),
+        "institution": _opt(record, "institution"),
+        "language": _opt(record, "language"),
+        "year": year,
     }
     return target, bib_payload

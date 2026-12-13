@@ -54,9 +54,12 @@ from litman.portable import (  # noqa: E402
 
 DOI_ALPHA = "10.1234/alpha"
 TITLE_ALPHA = "Chromatin assembly pathways in dividing cells"
+#: 内置源名单（与 ``builtin_sources.BUILTIN_NAMES`` 逐字对齐）。V4.0 Wave 36A 在
+#: ``campus_direct`` 之前插入两个中文 L1 公益源（NCPSSD / PubScholar）——它们是
+#: 内置来源，必须显式收录；``campus_direct`` 仍然恒排最末（零网络直连只该是末选）。
 BUILTIN_NAMES = ("openalex_content", "europepmc", "unpaywall", "openaire", "openalex",
                  "semantic_scholar", "core", "bhl", "internet_archive",
-                 "wiley_tdm", "elsevier_tdm", "campus_direct")
+                 "wiley_tdm", "elsevier_tdm", "ncpssd", "pubscholar", "campus_direct")
 
 
 # --------------------------------------------------------------------------- #

@@ -1288,5 +1288,25 @@ export const EN: Record<string, string> = {
   "已预览 {shown} / 共 {total} 条": "Previewing {shown} of {total}",
   "加载更多预览": "Load more previews",
   "读取预览失败": "Failed to read the preview",
+  /* V4.4-W35B：中文文献支持——题录文件、标识列与无 DOI 入队。 */
+  "选择文件（PDF / TXT / JSON / RIS / ENW，可多选）":
+    "Choose files (PDF / TXT / JSON / RIS / ENW, multiple allowed)",
+  "选择文件夹（批量解析其中的 PDF / TXT / JSON / RIS / ENW）":
+    "Choose a folder (batch-parse the PDF / TXT / JSON / RIS / ENW files in it)",
+  "DOI、引文、GB/T 7714 题录或 JSON 批次":
+    "DOIs, citations, GB/T 7714 references or a JSON batch",
+  "DOI / 标识": "DOI / ID",
+  "未确认或缺少可识别书目信息，不可入队":
+    "Unconfirmed or lacking identifiable bibliographic data — cannot be queued",
+  "人工确认这条无 DOI 的中文文献（凭题名 + 作者 + 年份）":
+    "Confirm this DOI-less Chinese work by hand (title + author + year)",
+  "先补一个合法 DOI，或补齐题名 + 作者 + 年份才能确认":
+    "Add a valid DOI, or fill in title + author + year before confirming",
+  "中文题录扩展": "Chinese record details",
+  "期号": "Issue",
+  "学位论文": "Thesis",
+  "指纹": "Fingerprint",
+  "这一条没有 DOI（中文文献常用 CNKI / 万方标识）":
+    "This one has no DOI (Chinese works usually carry a CNKI / Wanfang ID)",
 };
 

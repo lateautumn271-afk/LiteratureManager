@@ -38,6 +38,7 @@ import type {
   Stage3ResumePayload,
 } from "../types";
 import { useT } from "../i18n";
+import { identifierBadge, isRealDoi, recordDegreeLabel, recordIdentifierBadge } from "../lib/workKey";
 
 interface Props {
   queue: BibRecordDict[];
@@ -147,6 +148,37 @@ const PRESETS: GridPreset[] = [
  *     `memo` 之后队列只在 `queue` 引用真的变了才重渲染。
  *  2. 即使重渲染，也不该真的画 1,500 行。`VirtualRows` 让真实 DOM 恒定在
  *     二三十行，滚动与列宽对齐全部沿用原生 `<table>`。 */
+/**
+ * V4.4-W35B：标识列。
+ *
+ * 三个来源都是同一个问题——`doi` 位上可能是真 DOI，也可能是 `cnki:…` / `fp:…`
+ * 这类平台键：真 DOI 原样显示，平台键显示紧凑徽章、完整键进 tooltip，没有就
+ * 老老实实给一个 `—`（不再出现"有行、有题名、标识列却是空的"）。
+ */
+interface IdentifierCellProps {
+  /** Stage-2 / Stage-3 的 `doi` 位，或队列预览行的 `record.doi`。 */
+  value?: string | null;
+  /** 队列预览行：给整条记录时优先走 `recordIdentifierBadge`（含平台标识与学位）。 */
+  record?: BibRecordDict;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+}
+
+function IdentifierCell({ value, record, t }: IdentifierCellProps) {
+  const text = String(value ?? "").trim();
+  const badge = record ? recordIdentifierBadge(record, t) : identifierBadge(text, t);
+  const degree = record ? recordDegreeLabel(record, t) : null;
+  return (
+    <>
+      {text ? text : badge ? (
+        <span className="badge id-badge" title={badge.title}>{badge.label}</span>
+      ) : "—"}
+      {degree ? (
+        <span className="badge degree-badge" title={record?.institution ?? ""}>{degree}</span>
+      ) : null}
+    </>
+  );
+}
+
 interface QueuePreviewProps {
   queue: BibRecordDict[];
   doisCount: number;
@@ -206,9 +238,9 @@ const QueuePreviewCard = memo(function QueuePreviewCard({
               colSpan={4}
               rowHeight={36}
               renderRow={({ record, index }) => (
-                <tr key={`${record.doi ?? "row"}-${index}`}>
-                  <td className="mono ellip" title={record.doi ?? ""}>
-                    {record.doi || "—"}
+                <tr key={`${record.doi ?? record.work_key ?? "row"}-${index}`}>
+                  <td className="mono ellip" title={record.doi ?? record.work_key ?? ""}>
+                    <IdentifierCell value={record.doi} record={record} t={t} />
                   </td>
                   <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
                     {record.title || record.raw_citation || "—"}
@@ -304,9 +336,9 @@ const SessionQueuePreviewCard = memo(function SessionQueuePreviewCard({
               colSpan={4}
               rowHeight={36}
               renderRow={(record) => (
-                <tr key={String(record.row_id ?? record.doi ?? "row")}>
-                  <td className="mono ellip" title={record.doi ?? ""}>
-                    {record.doi || "—"}
+                <tr key={String(record.row_id ?? record.doi ?? record.work_key ?? "row")}>
+                  <td className="mono ellip" title={record.doi ?? record.work_key ?? ""}>
+                    <IdentifierCell value={record.doi} record={record} t={t} />
                   </td>
                   <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
                     {record.title || record.raw_citation || "—"}
@@ -374,11 +406,12 @@ export default function AcquirePage(props: Props) {
     },
   });
 
-  /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。 */
+  /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。
+   *  V4.4-W35B：只收真 DOI——`cnki:…` / `fp:…` 复制到别处查不到东西。 */
   const queueDois = useMemo(() => {
     const seen = new Set<string>();
     for (const record of queue) {
-      const doi = String(record.doi ?? "").trim();
+      const doi = isRealDoi(record.doi) ? String(record.doi ?? "").trim() : "";
       if (doi) seen.add(doi);
     }
     return Array.from(seen);
@@ -550,7 +583,10 @@ export default function AcquirePage(props: Props) {
     try {
       const page = await api.discoverSessionRows(sessionQueue.session_id, {
         status: "confirmed",
-        only_with_doi: true,
+        /* V4.4-W35B：口径换成 `only_queueable`——原来的 only_with_doi: true, 会把
+           无 DOI 的中文文献整条挡在预览之外，而它们现在**是**能进队列的
+           （后端按 `is_queueable` 精确判定）。 */
+        only_queueable: true,
         offset: cursor.offset,
         limit: 1000,
       });
@@ -952,6 +988,12 @@ export default function AcquirePage(props: Props) {
     async (doi: string | null | undefined) => {
       const value = String(doi ?? "").trim();
       if (!value) return;
+      /* V4.4-W35B：`cnki:…` / `fp:…` 不是 DOI——复制出去只会让人拿去查不到东西。 */
+      if (!isRealDoi(value)) {
+        playSound("warn");
+        onNotice(t("这一条没有 DOI（中文文献常用 CNKI / 万方标识）"));
+        return;
+      }
       const ok = await copyText(value);
       playSound(ok ? "tap" : "warn");
       onNotice(ok ? t("已复制 {n} 条 DOI", { n: 1 }) : t("复制失败：剪贴板不可用"));
@@ -972,7 +1014,7 @@ export default function AcquirePage(props: Props) {
       if (typeof item.job_item_id !== "number" || !dismissSelected.has(item.job_item_id)) {
         return;
       }
-      const doi = String(item.doi ?? "").trim();
+      const doi = isRealDoi(item.doi) ? String(item.doi ?? "").trim() : "";
       if (doi) seen.add(doi);
     });
     const dois = Array.from(seen);
@@ -1021,7 +1063,7 @@ export default function AcquirePage(props: Props) {
           id: "copy-doi",
           label: t("复制 DOI"),
           icon: <Copy size={13} />,
-          disabled: !String(doi ?? "").trim(),
+          disabled: !String(doi ?? "").trim() || !isRealDoi(doi),
           separatorBefore: batch.length > 0,
           onSelect: () => void copyRowDoi(doi),
         },
@@ -1258,11 +1300,11 @@ export default function AcquirePage(props: Props) {
                         className={expandable ? `is-expandable${open ? " is-open" : ""}` : undefined}
                         onClick={expandable ? () => toggleDiag(key) : undefined}
                       >
-                        <td className="mono ellip c-doi" title={item.doi ?? ""}>
+                        <td className="mono ellip c-doi" title={item.doi ?? item.work_key ?? ""}>
                           {expandable ? (
                             <ChevronRight size={12} className="diag-caret" aria-hidden />
                           ) : null}
-                          {item.doi ?? "—"}
+                          <IdentifierCell value={item.doi} t={t} />
                         </td>
                         <td className="c-status">
                           <span className={item.status === "failed" ? "badge warn" : "badge"}>
@@ -1727,7 +1769,9 @@ export default function AcquirePage(props: Props) {
                           }}
                         />
                       </td>
-                      <td className="mono ellip" title={item.doi ?? ""}>{item.doi ?? "—"}</td>
+                      <td className="mono ellip" title={item.doi ?? item.work_key ?? ""}>
+                        <IdentifierCell value={item.doi} t={t} />
+                      </td>
                       <td className="c-status">
                         <span className="badge">{item.publisher_hint ?? "unknown"}</span>
                       </td>

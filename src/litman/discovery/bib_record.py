@@ -33,6 +33,51 @@ DECIDED_BY = ("auto", "human", "llm", "direct_doi", "")
 TIERS = ("A", "B", "C", "DIRECT")
 KINDS = ("ARTICLE", "BOOK", "CHAPTER")
 
+#: 中文平台的权威标识，按"多具体就多优先"排列（Wave 35A）。
+#: 顺序就是 :func:`compute_work_key` 挑键的顺序：知网最具体，公共学术搜索最后。
+EXTERNAL_ID_PRIORITY = ("cnki", "wanfang", "cqvip", "ncpssd", "pubscholar")
+
+#: ``BibRecord.external_ids`` 的键 → ``job_items.doi_key`` / ``works.work_key`` 用的
+#: 命名空间。**维普刻意映射成 ``vip``**：Wave 15 已经把 ``vip:`` 写进了
+#: ``WORK_KEY_PREFIXES`` 与 ``list_unresolved_job_items`` 的连接条件，另造一个
+#: ``cqvip:`` 只会让同一篇文献在库里变成两个身份。
+EXTERNAL_ID_WORK_NAMESPACE = {
+    "cnki": "cnki",
+    "wanfang": "wanfang",
+    "cqvip": "vip",
+    "ncpssd": "ncpssd",
+    "pubscholar": "pubscholar",
+    "cstr": "cstr",
+}
+
+#: ``BibRecord.external_ids`` 的键 → ``works.external_ids_json`` 的列键。
+#: 这两个名字必须分开：前者是"哪个平台"，后者是"库里哪一列"，库里早就有
+#: ``cnki_id`` / ``wanfang_id`` / ``vip_id`` 三列，改不动也不该改。
+EXTERNAL_ID_DB_COLUMNS = {
+    "cstr": "cstr",
+    "cnki": "cnki_id",
+    "wanfang": "wanfang_id",
+    "cqvip": "vip_id",
+    "ncpssd": "ncpssd_id",
+    "pubscholar": "pubscholar_id",
+}
+
+#: 反过来：库里的列键 / 旧写法 → 规范平台名（``from_dict`` 与人工补录都走这里）。
+_EXTERNAL_ID_ALIASES = {
+    "cnki_id": "cnki",
+    "wanfang_id": "wanfang",
+    "vip": "cqvip",
+    "vip_id": "cqvip",
+    "cqvip_id": "cqvip",
+    "ncpssd_id": "ncpssd",
+    "pubscholar_id": "pubscholar",
+}
+
+#: 文献细类。``kind`` 只有三档（``works.kind`` 的 CHECK 约束），中文硕博论文
+#: 仍是 ``ARTICLE``，靠 ``doc_type="THESIS"`` 精确区分。
+DOC_TYPES = ("", "JOURNAL", "THESIS", "BOOK", "CHAPTER", "CONFERENCE",
+             "NEWSPAPER", "REPORT", "STANDARD", "PATENT", "PREPRINT")
+
 # DOFE 的 kind 写法（Crossref type / 自判结果）→ LM 规范三分类
 _KIND_MAP = {
     "book": "BOOK",
@@ -90,6 +135,24 @@ class BibRecord:
     source: str = ""
     tier: str = "C"
     raw_citation: str = ""
+    # ---- Wave 35A：无 DOI 中文文献的身份与细类 ----------------------------
+    #: 平台标识，``(("cnki", "CJFD2024:JYYJ202401002"), …)``。用元组存：``BibRecord``
+    #: 是 frozen 的，元组才能保证"同一行在两次 ``to_dict`` 之间完全一致"。
+    external_ids: tuple = ()
+    #: 详情页 / OA 链接（知网 ``kns.cnki.net`` 或出版商落地页）。
+    source_url: str = ""
+    #: ``""`` / ``"THESIS"`` / ``"CONFERENCE"`` / ``"JOURNAL"`` …——``kind`` 装不下的细类。
+    doc_type: str = ""
+    #: 学位：``"硕士"`` / ``"博士"``（只有学位论文有）。
+    degree: str = ""
+    #: 学位授予单位（中文题录里对应 ``PB`` / ``{Publisher}``）。
+    institution: str = ""
+    #: ``"zh"`` / ``"en"`` / ``""``。
+    language: str = ""
+    #: 空值时由 :func:`compute_work_key` 在 ``__post_init__`` 里派生。
+    work_key: str = ""
+    #: 期号。``volume`` 只装卷（"45"），期在中文题录里几乎总有，丢掉就没法追。
+    issue: str = ""
 
     def __post_init__(self) -> None:
         if self.confirmation_status not in CONFIRMED_STATUSES:
@@ -102,14 +165,54 @@ class BibRecord:
             raise ValueError("decided_by must be one of %s" % (DECIDED_BY,))
         object.__setattr__(self, "doi", normalize_doi(self.doi))
         object.__setattr__(self, "authors", tuple(self.authors or ()))
+        object.__setattr__(self, "external_ids", normalize_external_ids(self.external_ids))
+        for name in ("source_url", "doc_type", "degree", "institution", "language",
+                     "work_key", "issue"):
+            object.__setattr__(self, name, str(getattr(self, name) or "").strip())
+        if not self.work_key:
+            object.__setattr__(self, "work_key", compute_work_key(self))
 
     @property
     def is_confirmed(self) -> bool:
         return self.confirmation_status == "confirmed"
 
+    @property
+    def item_key(self) -> str:
+        """``job_items.doi_key`` 的值：有 DOI 就是 DOI（与旧 Stage-2 同键）。
+
+        没有 DOI 时退回命名空间键（``cnki:…`` / ``fp:…``）。这条"有 DOI 绝不加
+        前缀"的规矩是硬要求：``works.doi`` 与 ``job_items.doi_key`` 的历史数据
+        都按裸 DOI 存，加一个 ``doi:`` 前缀会让每一篇老文献都变成"新条目"。
+        """
+        if self.doi:
+            return self.doi.casefold()
+        return self.work_key or ""
+
+    @property
+    def is_queueable(self) -> bool:
+        """能不能进入 Stage-2 队列（替代旧代码里"必须有 DOI"的强校验）。
+
+        四条路：已确认 **且**（有 DOI / 有平台标识 / 题名+作者+年份齐全）。
+        刻意**不**接受"只有题名"：一个光秃秃的标题既查不到也认不回，放它进队列
+        只会把彻底无法定位的条目变成一堆"下载失败"。
+        """
+        if not self.is_confirmed:
+            return False
+        if self.doi or self.external_ids:
+            return True
+        return bool(self.title and (self.first_author_family or self.authors) and self.year)
+
+    def external_ids_dict(self) -> dict:
+        return dict(self.external_ids)
+
+    def db_external_ids(self) -> dict:
+        """``works.external_ids_json`` 的形状（平台名 → 库里的列键）。"""
+        return external_ids_for_db(self.external_ids)
+
     def to_dict(self) -> dict:
         data = asdict(self)
         data["authors"] = list(self.authors)
+        data["external_ids"] = dict(self.external_ids)
         return data
 
     @classmethod
@@ -124,6 +227,7 @@ class BibRecord:
         clean["authors"] = tuple(str(a) for a in authors)
         year = clean.get("year")
         clean["year"] = int(year) if isinstance(year, (int, float, str)) and str(year) != "" else None
+        clean["external_ids"] = normalize_external_ids(clean.get("external_ids"))
         return cls(**clean)
 
 
@@ -136,6 +240,100 @@ def normalize_doi(value) -> str | None:
         return None
     text = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", text, flags=re.I)
     return text.strip().casefold() or None
+
+
+def normalize_external_ids(value) -> tuple:
+    """外部标识 → 规范化的有序对元组（平台名小写、值去空白、同键去重）。
+
+    接受的形状：``{"cnki": "X"}``、``{"CNKI_ID": "X"}``（库里的列键写法）、
+    ``[["cnki", "X"]]``、``(("cnki", "X"),)``、以及单条 ``"X"``（纯值不给键没有
+    意义，直接丢弃）。空键 / 空值一律不保留——"没有"就是没有。
+    """
+    if not value:
+        return ()
+    pairs = []
+    if isinstance(value, dict):
+        pairs = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, dict):
+                pairs.extend(item.items())
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((item[0], item[1]))
+    seen, out = set(), []
+    for key, item in pairs:
+        text = str(key or "").strip().casefold()
+        text = _EXTERNAL_ID_ALIASES.get(text, text)
+        body = str(item or "").strip()
+        if not text or not body or text in seen:
+            continue
+        seen.add(text)
+        out.append((text, body))
+    return tuple(out)
+
+
+def external_ids_for_db(value) -> dict:
+    """规范平台名 → ``works.external_ids_json`` 的列键（未知平台保留原键）。"""
+    out = {}
+    for key, item in normalize_external_ids(value):
+        out[EXTERNAL_ID_DB_COLUMNS.get(key, key)] = item
+    return out
+
+
+def _plain_of(record_or_dict) -> dict:
+    """``BibRecord`` / dict → 计算身份所需的最小字段表（绝不因坏字段抛异常）。"""
+    if isinstance(record_or_dict, BibRecord):
+        return {"doi": record_or_dict.doi, "title": record_or_dict.title,
+                "first_author_family": record_or_dict.first_author_family,
+                "authors": record_or_dict.authors, "year": record_or_dict.year,
+                "external_ids": normalize_external_ids(record_or_dict.external_ids),
+                "work_key": record_or_dict.work_key}
+    data = record_or_dict if isinstance(record_or_dict, dict) else {}
+    try:
+        year = int(data.get("year")) if str(data.get("year") or "") != "" else None
+    except (TypeError, ValueError):
+        year = None
+    return {"doi": data.get("doi"), "title": str(data.get("title") or ""),
+            "first_author_family": data.get("first_author_family"),
+            "authors": tuple(data.get("authors") or ()), "year": year,
+            "external_ids": normalize_external_ids(data.get("external_ids")),
+            "work_key": str(data.get("work_key") or "")}
+
+
+def compute_work_key(record_or_dict, *, doi_prefix: bool = False) -> str:
+    """一条记录跨库的唯一身份。四种形状，按优先级：
+
+    1. 有 DOI → 规范化 DOI 本身（**不加前缀**）；
+    2. 有平台标识 → ``cnki:CJFD2024:JYYJ202401002`` 这类命名空间键；
+    3. 题名齐备 → ``database.compute_work_fingerprint`` 的 ``fp:<16hex>``
+       （与库里的 ``works.fingerprint`` 逐字节同源，跨进程稳定）；
+    4. 什么都没有 → ``""``（"没有身份"比编一个更安全）。
+
+    第 1 条**故意返回裸 DOI**而不是 ``doi:`` 形式：``works.doi`` 与
+    ``job_items.doi_key`` 的历史数据都按裸 DOI 存，加前缀等于让每一篇老文献
+    换一个身份。需要带前缀的展示形态时传 ``doi_prefix=True``。
+
+    指纹用的是库层同一个函数（惰性导入，避免 ``db`` ↔ ``discovery`` 循环）。
+    """
+    plain = _plain_of(record_or_dict)
+    doi = normalize_doi(plain.get("doi"))
+    if doi:
+        return ("doi:" + doi) if doi_prefix else doi
+    ids = plain.get("external_ids") or ()
+    ordered = [key for key in EXTERNAL_ID_PRIORITY
+               if any(item for name, item in ids if name == key)]
+    ordered += [name for name, _ in ids if name not in EXTERNAL_ID_PRIORITY]
+    for name in ordered:
+        for key, value in ids:
+            if key == name and value:
+                return "%s:%s" % (EXTERNAL_ID_WORK_NAMESPACE.get(key, key), value)
+    title = str(plain.get("title") or "").strip()
+    if not title:
+        return ""
+    from ..db.database import compute_work_fingerprint
+
+    return compute_work_fingerprint(
+        title=title, first_author_family=plain.get("first_author_family"), year=plain.get("year")) or ""
 
 
 def extract_first_author_family(authors_or_str) -> str | None:
@@ -388,6 +586,12 @@ def bib_record_to_work_target(record: BibRecord) -> WorkTarget:
         kind=kind,
         isbn=record.isbn or None,
         edition=record.edition or None,
+        # Wave 35A：期刊/卷/页与学位单位是"缺年份老扫描件"的独立证据，
+        # 不传过去等于让身份闸门少四张牌。
+        journal=record.journal or None,
+        volume=record.volume or None,
+        pages=record.pages or None,
+        institution=record.institution or None,
     )
 
 

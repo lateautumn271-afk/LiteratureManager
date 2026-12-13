@@ -252,3 +252,27 @@
   background: color-mix(in srgb, #ff9d94 12%, transparent);
   border-color: color-mix(in srgb, #ff9d94 26%, transparent);
 }
+
+/* V4.4-W35B：无 DOI 中文文献的标识徽章。
+   它替代标识列里那个空洞的 `—`：用户要的是"这条凭什么认得回来"，所以标签给
+   平台名（CNKI / 万方 / 指纹），完整键进 tooltip。刻意克制——与次要墨色同级、
+   只有一层淡底，绝不压过标题列。 */
+.badge.id-badge {
+  padding: 0 5px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--lm-ink-2);
+  background: color-mix(in srgb, var(--lm-fg) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--lm-fg) 14%, transparent);
+}
+
+/* 学位标签：跟在标识后面，回答"这是不是一篇学位论文"。虚线描边表示它是
+   补充信息，不是状态。 */
+.badge.degree-badge {
+  margin-left: 4px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  color: var(--lm-ink-3);
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}

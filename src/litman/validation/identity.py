@@ -51,6 +51,9 @@ class WorkTarget:
     journal: str | None = None
     volume: str | None = None
     pages: str | None = None
+    #: 学位授予单位（``"北京师范大学"``）。中文硕博论文没有期刊名，封面/页眉上
+    #: 印的学校名就是那份"venue"级别的独立证据。
+    institution: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -111,6 +114,52 @@ _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 def has_cjk(text: str | None) -> bool:
     return bool(_CJK_CHAR_RE.search(str(text or "")))
+
+
+def _cjk_char_count(text: str | None) -> int:
+    """汉字个数（"≥6 个汉字才算一个像样的中文标题"这条阈值的唯一来源）。"""
+    return len(_CJK_CHAR_RE.findall(str(text or "")))
+
+
+#: 作者字段里除了姓名之外的常见杂物：上标数字、通讯作者星号、括号单位、顿号。
+_CN_AUTHOR_NOISE = "0123456789*†‡§¶①②③④⑤⑥⑦⑧⑨⑩"
+_CN_AUTHOR_SPLIT = re.compile(r"[,，、;；/]")
+#: 括号里的单位/职称先行整体剔除：``王小明（北京大学）`` 的姓名是三字，不是七字。
+_CN_BRACKETS_RE = re.compile(r"[（(【\[][^）)】\]]*[）)】\]]")
+
+
+def extract_cn_first_author(target: str | None) -> str:
+    """中文第一作者的**纯净汉字姓名**；不足两个汉字一律返回空串。
+
+    为什么要这条：``"张"`` 是一个常见汉字，任何一篇中文论文的正文里都能找到它。
+    只要允许单字匹配，身份闸门就等于对所有中文 PDF 一律放行——那比"不够聪明"
+    严重得多。所以这里只有两种结果：两个汉字以上的姓名，或者"没有可用姓名"。
+    """
+    text = str(target or "").strip()
+    if not text or not has_cjk(text):
+        return ""
+    text = _CN_BRACKETS_RE.sub(" ", text)
+    first = _CN_AUTHOR_SPLIT.split(text)[0].strip()
+    for noise in _CN_AUTHOR_NOISE:
+        first = first.replace(noise, "")
+    name = "".join(ch for ch in first if "\u4e00" <= ch <= "\u9fff")
+    if name.endswith("等") and len(name) >= 3:
+        name = name[:-1]
+    return name if len(name) >= 2 else ""
+
+
+def cn_author_hit(target_author: str | None, corpus: str) -> bool:
+    """中文姓名是否出现在正文 / PDF 元数据里。
+
+    汉字之间允许 0–3 个空白：中文 PDF 抽取出来常是 ``张  三``、``王 小 明``，
+    甚至被折行切开（``张\\n三``）。英文作者仍走 :func:`_fold` 的整串包含，
+    一字不动。
+    """
+    name = extract_cn_first_author(target_author)
+    if not name or not corpus:
+        return False
+    pattern = r"\s{0,3}".join(re.escape(ch) for ch in name)
+    return bool(re.search(pattern, corpus))
 
 
 def cjk_bigrams(text: str | None) -> set:
@@ -277,6 +326,35 @@ def journal_hit_in(target_journal: str | None, corpus: str) -> bool:
     return found / len(words) >= 0.85
 
 
+_CN_DEGREE_RE = re.compile(r"(博士|硕士)(?:学位)?(?:研究生)?(?:论文)?")
+
+
+def institution_hit_in(target_institution: str | None, corpus: str) -> bool:
+    """学位授予单位命中：去掉空白后整串包含（≥4 个字符）。
+
+    中文 PDF 的封面常写 ``北京 师范大学`` 或把校名折成两行，所以比的是**去空白**
+    的紧凑串。少于 4 个字符的"单位名"（``"北大"`` 之类口语简称）不当证据。
+    """
+    name = "".join(ch for ch in _fold(str(target_institution or ""))
+                   if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    if len(name) < 4:
+        return False
+    compact = "".join(ch for ch in _fold(corpus or "")
+                      if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+    return bool(compact) and name in compact
+
+
+def is_thesis_with_degree(target: WorkTarget, corpus: str) -> bool:
+    """是不是"封面写了学位授予单位、正文写了硕/博"的学位论文。
+
+    这条只用来**免除**卷号与页码的要求：学位论文本来就没有卷号页码，硬要一项
+    就等于永远判不过。
+    """
+    if not target.institution or target.kind != "ARTICLE":
+        return False
+    return institution_hit_in(target.institution, corpus) and bool(_CN_DEGREE_RE.search(corpus))
+
+
 def volume_hit_in(target_volume: str | None, corpus: str) -> bool:
     """卷号命中：``Vol. 31`` / ``Volume 31`` / ``No. 31``，或独立数字边界。"""
     digits = re.sub(r"[^0-9]", "", str(target_volume or ""))
@@ -371,6 +449,10 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
             title_score = cjk_score
     author_hit = bool(target.first_author_family) and \
         _fold(target.first_author_family) in _fold(corpus)
+    # 中文姓名走专用比对：英文那条整串包含对单字姓毫无分辨力（"张" 在正文里
+    # 到处都是），所以只要有汉字就换 :func:`cn_author_hit`，少于两个汉字直接 False。
+    if has_cjk(target.first_author_family):
+        author_hit = cn_author_hit(target.first_author_family, corpus)
 
     # 出版年：先精确匹配；未命中再给 ±1 年（online-first 与卷期印刷年常见跨 1 年）。
     year_exact = bool(target.year) and str(target.year) in corpus
@@ -388,13 +470,18 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
     journal_hit = journal_hit_in(target.journal, corpus)
     volume_hit = volume_hit_in(target.volume, corpus)
     pages_hit = pages_hit_in(target.pages, corpus)
+    # 学位论文没有刊名，授予单位是等价的 venue 证据（Wave 35A）。
+    institution_hit = institution_hit_in(target.institution, corpus)
+    venue_hit = bool(journal_hit or institution_hit)
+    thesis_with_degree = is_thesis_with_degree(target, corpus)
+    cjk_chars = _cjk_char_count(target.title)
 
     evidence = {
         "target": {"doi": target_doi, "title": target.title, "kind": target.kind,
                    "isbn": target_isbn, "edition": target_edition,
                    "year": target.year, "first_author_family": target.first_author_family,
                    "journal": target.journal, "volume": target.volume,
-                   "pages": target.pages},
+                   "pages": target.pages, "institution": target.institution},
         "extracted": {"dois": dois, "isbns": isbns, "editions": editions,
                       "chapter_marker": chapter, "page_count": page_count,
                       "has_text_layer": has_text_layer,
@@ -406,8 +493,12 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
                    "year_tolerance_used": bool(year_tolerance_used),
                    "isbn_matched": isbn_hit,
                    "journal_found": bool(journal_hit),
+                   "institution_found": bool(institution_hit),
                    "volume_found": bool(volume_hit),
                    "pages_found": bool(pages_hit),
+                   "thesis_with_degree": bool(thesis_with_degree),
+                   "cn_author_name": extract_cn_first_author(target.first_author_family) or None,
+                   "cjk_title_chars": cjk_chars,
                    "title_similarity_cjk": cjk_score},
     }
 
@@ -473,8 +564,13 @@ def classify_identity(metadata: dict, text_sample: str, target: WorkTarget,
     # 里就是没有 1994），只认 title+author+year 会把整篇真论文掐死。这里给一条
     # **严格等价**分支：≥4 词的高精度标题 + 第一作者 + 期刊名 + 卷号或页码，
     # 四项相互独立、且都不是从标题推出来的。绝不接受"只有标题+作者"放行。
-    fields_match = (title_ok and len(_words(target.title or "")) >= 4 and author_hit
-                    and journal_hit and (volume_hit or pages_hit))
+    #
+    # Wave 35A 的两处扩口子都只针对中文，且各自仍要求四项独立证据：
+    # * 中文标题没有空格，`_words` 数出来是一条巨型 token，改用"≥6 个汉字"；
+    # * 中文硕博论文没有刊名/卷号/页码，改用"授予单位 + 硕/博字样"顶替。
+    long_title = len(_words(target.title or "")) >= 4 or cjk_chars >= 6
+    fields_match = (title_ok and long_title and author_hit and venue_hit
+                    and (volume_hit or pages_hit or thesis_with_degree))
     if fields_match:
         evidence["reason"] = "composite_fields_evidence"
         return IdentityResult("MATCHED_BY_COMPOSITE_EVIDENCE", evidence)

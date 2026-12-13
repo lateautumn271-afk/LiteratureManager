@@ -28,6 +28,11 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..acquisition.cn_oa import (
+    CN_SOURCE_NAMES,
+    cn_sources_available,
+    collect_cn_candidates,
+)
 from ..acquisition.downloader import StreamDownloader
 from ..acquisition.sources import (
     PUBLISHER_HOSTS,
@@ -42,13 +47,17 @@ from ..acquisition.temp_workspace import TempBudgetExceeded, TempWorkspace
 from ..archive import ArchiveError, archive_verified, copy_verified_across_libraries
 from ..archive import planner as planner_mod
 from ..discovery import dofe_facade as dofe
-from ..discovery import doi_pdf_source, doi_storage
+from ..discovery import cn_parser, doi_pdf_source, doi_storage
+from ..discovery.cn_sources import enrich_cn_record
 from ..discovery.bib_record import (
     BibRecord,
+    EXTERNAL_ID_PRIORITY,
+    compute_work_key,
     extract_first_author_family,
     load_bib_batch,
     map_dofe_kind,
     normalize_doi,
+    normalize_external_ids,
     save_bib_batch,
     session_to_bib_records,
 )
@@ -65,7 +74,9 @@ from ..validation import validate_candidate
 from ..validation.pdf_tech import sha256_of
 from .metadata import resolve_work_target
 
-INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text")
+#: ``text`` = 自由引文；``bib_export`` = 平台导出的题录文件（RefWorks / RIS /
+#: EndNote / NoteExpress）。后者由 ``discovery.cn_parser`` 解析，不走 DOFE。
+INPUT_KINDS = ("pdf", "bib_batch", "doi_list", "text", "bib_export")
 MODES = ("two-stage", "unattended")
 
 # --------------------------------------------------------------------------- #
@@ -84,7 +95,8 @@ MAX_BATCH_FILES = 2000
 INLINE_RECORDS_LIMIT = 500
 
 #: 批量目录扫描认的扩展名——与 ``DISCOVER_SUFFIXES`` 保持一致，同一份判定。
-BATCH_SUFFIXES = (".pdf", ".txt", ".json")
+#: Wave 35A 补 ``.ris`` / ``.enw``：中文题录导出的两个标准后缀。
+BATCH_SUFFIXES = (".pdf", ".txt", ".json", ".ris", ".enw")
 
 #: 每条待核实条目随结果带走的候选上限（Wave 24 的裁决白名单）。
 MAX_ROW_CANDIDATES = 5
@@ -211,7 +223,14 @@ def doi_of_line(line: str) -> str | None:
 
 
 def classify_input(path) -> str:
-    """按内容而不是扩展名判断输入类型——用户手里常常是 .txt 包着 DOI 列表。"""
+    """按内容而不是扩展名判断输入类型——用户手里常常是 .txt 包着 DOI 列表。
+
+    Wave 35A 多了一档 ``bib_export``：RefWorks / RIS / EndNote / NoteExpress
+    四种题录导出。它们**必须靠内容认**——知网导出的文件叫 ``.txt``，EndNote
+    导出的叫 ``.enw``，而万方的 RIS 有时干脆没有后缀。认错的代价是把一份结构
+    化题录当自由引文丢给 DOFE，换来一堆"待核实"，所以顺序是：先认题录，再认
+    DOI 列表，剩下的才是自由引文。
+    """
     target = Path(path)
     suffix = target.suffix.lower()
     if suffix == ".pdf":
@@ -219,6 +238,8 @@ def classify_input(path) -> str:
     if suffix == ".json":
         return "bib_batch"
     text = read_text(target)
+    if cn_parser.detect_bib_format(text):
+        return "bib_export"
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if lines and all(doi_of_line(line) for line in lines):
         return "doi_list"
@@ -570,12 +591,15 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                   api_client=None, settings: Settings | None = None,
                   grobid_base: str | None = None,
                   on_progress=None, cancel_event=None, wait_if_paused=None,
-                  collect_candidates: bool = False) -> DiscoveryResult:
+                  collect_candidates: bool = False, cn_clients=None) -> DiscoveryResult:
     """把一份输入变成 `BibRecord` 列表；两段式与无人值守共用这一段。
 
     Wave 23 起这里也负责"能不能停下来"：``wait_if_paused`` 阻塞式检查点 +
     ``cancel_event``。中止不是失败——已完成的条目照样带出，只把
     ``cancelled`` 标成真，调用方据此显示"这是部分结果"。
+
+    ``cn_clients``（Wave 36A）是可注入的中文 L1 检索客户端清单：默认按需构造
+    NCPSSD / PubScholar，测试可以塞假客户端从而 100% 离线。
     """
     config = config or PortableConfig()
     # 必须先绑定：Settings 的默认 output_dir / cache_path 在实例化时取值。
@@ -590,6 +614,18 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
 
     if kind == "bib_batch":
         records = load_bib_batch(input_path)
+        return _discovery_result(kind, source_path, records, pdf_tiers={}, grobid_used=False,
+                                 llm_summary={"requested": False}, warnings=warnings)
+
+    if kind == "bib_export":
+        # 平台导出的题录文件：字段边界由平台保证，解析完即为可信记录。
+        # 解析不出来时**不抛异常**——一份 2000 行的导出里偶尔有一块残片，
+        # 记一条 warning 比让整批失败有用得多。
+        records = cn_parser.parse_bib_export_text(read_text(input_path),
+                                                  source=Path(input_path).name)
+        if not records:
+            warnings.append("%s：识别为题录导出但没有解析出任何条目"
+                            % Path(input_path).name)
         return _discovery_result(kind, source_path, records, pdf_tiers={}, grobid_used=False,
                                  llm_summary={"requested": False}, warnings=warnings)
 
@@ -621,6 +657,7 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                                  warnings=warnings, cancelled=True)
 
     session = Session()
+    mixed_plan = None
     if kind == "pdf":
         # 显式参数 → 设置页里的回环地址 → load_pdf 自带默认值。以前只有显式
         # 参数一条路，用户在界面上改了端口等于没改。
@@ -638,7 +675,29 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
         _gate_pdf_entries(session, import_result)
     else:
         text = read_text(input_path)
-        session.replace(_refs_from_text(text, settings))
+        plan, notes = cn_parser.split_bilingual_citations(text)
+        warnings.extend(_mixed_warnings(notes))
+        if any(segment == "cn" for segment, _payload in plan):
+            # 有中文引文：中英分流，中文那条不再进 DOFE（它读不懂），英文块原样
+            # 走既有链路。纯英文文本的 plan 里只有 ("en", 全文) 一块，会走
+            # 下面的老路径，逐字节不变。
+            mixed_plan = plan
+        else:
+            session.replace(_refs_from_text(text, settings))
+
+    if mixed_plan is not None:
+        records, candidates_list, script_notes, cancelled = _resolve_mixed(
+            mixed_plan, settings=settings,
+            client_factory=lambda: _make_client(settings, proxy_url or config.proxy_url),
+            offline=offline, collect_candidates=collect_candidates,
+            on_progress=on_progress, cancel_event=cancel_event,
+            wait_if_paused=wait_if_paused, warnings=warnings,
+            proxy_url=proxy_url or config.proxy_url, cn_clients=cn_clients)
+        return _discovery_result(kind, source_path, records, pdf_tiers=pdf_tiers,
+                                 grobid_used=grobid_used, llm_summary=_llm_retired(),
+                                 warnings=warnings, cancelled=cancelled,
+                                 candidates_list=candidates_list if collect_candidates else [],
+                                 script_notes=script_notes if collect_candidates else [])
 
     if offline:
         records = session_to_bib_records(session)
@@ -689,6 +748,72 @@ def run_discovery(input_path, *, paths, config: PortableConfig | None = None,
                              grobid_used=grobid_used, llm_summary=llm_summary,
                              warnings=warnings, cancelled=cancelled,
                              candidates_list=candidates_list, script_notes=script_notes)
+
+
+def _mixed_warnings(notes) -> list:
+    """把 cn_parser 的"跳过了第 N 行"提示变成批次 warnings 的一部分。"""
+    return [str(note) for note in (notes or ()) if str(note or "").strip()]
+
+
+def _resolve_mixed(plan, *, settings, client_factory, offline, collect_candidates,
+                   on_progress, cancel_event, wait_if_paused, warnings,
+                   proxy_url: str | None = None, cn_clients=None) -> tuple:
+    """中英混合引文：中文逐条解析，连续的英文块仍交给 DOFE 检索。
+
+    为什么按"块"而不是"整篇一次性检索"：DOFE 只认英文语法，把中文行一起喂进去
+    会得到一堆与题无关的候选；而把整篇英文拆成多块则是为了**保持原序**——用户
+    粘贴的次序就是他要的结果次序，任何重排都会让"第 3 条去哪了"变成悬案。
+
+    代价说明：一份中英交替的文件会发起多轮检索，DOFE 的进度计数每块重新开始。
+    这在真实语料里很少见（中文引文通常集中在一段），换来的确定性值得。
+
+    返回 ``(records, candidates_list, script_notes, cancelled)``，四条列表严格等长。
+    """
+    records: list = []
+    candidates_list: list = []
+    script_notes: list = []
+    cancelled = False
+    client = None
+    for segment, payload in plan or ():
+        if segment == "cn":
+            # Wave 36A：中文自由引文先是 ``review``，这里用 L1 合法中文源（NCPSSD /
+            # PubScholar）补全；只有"题名 ≥0.90 + 完整中文首作者 + 年份一致"三条
+            # 同时成立才升格 ``confirmed``，且只补空位（ADR-0002）。离线时零请求。
+            enriched, cn_candidates, cn_note = enrich_cn_record(
+                payload, clients=cn_clients, offline=offline, proxy_url=proxy_url)
+            records.append(enriched)
+            candidates_list.append(cn_candidates)
+            script_notes.append(cn_note)
+            continue
+        session = Session()
+        session.replace(_refs_from_text(payload, settings))
+        if not offline:
+            if client is None:
+                client = client_factory()
+                if hasattr(client, "source_flags"):
+                    client.source_flags = {
+                        "europepmc": settings.use_europepmc,
+                        "openalex": settings.use_openalex,
+                        "semantic_scholar": getattr(settings, "use_semantic_scholar", True)}
+            if not _wait_turn(wait_if_paused, cancel_event):
+                cancelled = True
+                break
+            cancelled = _search_session(session, client, settings, on_progress=on_progress,
+                                        cancel_event=cancel_event,
+                                        wait_if_paused=wait_if_paused)
+        segment_records = session_to_bib_records(session)
+        records.extend(segment_records)
+        if collect_candidates and not offline:
+            seg_candidates, seg_notes = _session_candidate_lists(session, segment_records)
+            candidates_list.extend(seg_candidates)
+            script_notes.extend(seg_notes)
+        else:
+            candidates_list.extend([[] for _ in segment_records])
+            script_notes.extend(["" for _ in segment_records])
+        if cancelled:
+            warnings.append("中英混合引文在英文块检索时被中止，已完成的条目仍然有效")
+            break
+    return records, candidates_list, script_notes, cancelled
 
 
 # B 档题名进入自动检索的门槛：这是"值不值得花一次接口"的**入口闸**，
@@ -952,7 +1077,8 @@ _STATUS_RANK = {"confirmed": 3, "review": 2, "not_found": 1}
 _TIER_RANK = {"DIRECT": 4, "A": 3, "B": 2, "C": 1}
 #: 合并同一 DOI 时可以从"较弱的副本"里补的空位（ADR-0002：只补空，不覆盖）。
 _FILL_FIELDS = ("title", "authors", "first_author_family", "year", "journal",
-                "volume", "pages")
+                "volume", "pages", "issue", "institution", "degree", "doc_type",
+                "source_url", "language", "external_ids")
 
 
 def _sanitize_candidate(candidate) -> dict:
@@ -1073,10 +1199,22 @@ def _absorb(entry: dict, incoming: dict) -> None:
 
 
 def _merge_key(payload: dict, source: str, index: int, merged: dict) -> tuple:
-    """一条记录在合并表里的身份：有 DOI 用 DOI，没有就只在跨文件同文时才合并。"""
+    """一条记录在合并表里的身份：DOI → 平台标识 → 只在跨文件同文时才合并。"""
     doi = normalize_doi(payload.get("doi"))
     if doi:
         return ("doi", doi)
+    # Wave 35A：没有 DOI 但有平台标识（``cnki:…``）时按平台标识跨文件合并——
+    # 同一份知网题录被两个文件各导一次，是同一篇文献，不是两条。
+    ids = dict(normalize_external_ids(payload.get("external_ids")))
+    for name in EXTERNAL_ID_PRIORITY:
+        value = ids.get(name)
+        if not value:
+            continue
+        key = ("ext", name, value)
+        existing = merged.get(key)
+        if existing is None or source not in existing["sources"]:
+            return key
+        break
     title = str(payload.get("title") or "").strip()
     raw = str(payload.get("raw_citation") or "").strip()
     if title and raw:
@@ -1390,6 +1528,31 @@ def _enabled_adapter(chain, name: str):
     return None
 
 
+def _record_key(record) -> str:
+    """``job_items.doi_key`` 该写什么：有 DOI 就是 DOI，没有就是命名空间键。
+
+    单独抽一个函数是因为这条规矩要在四处保持一致（入队、短路、去重、元数据
+    补录）。``record.item_key`` 是唯一实现，这里只是把"记录可能是 dict"这件事
+    挡在外面——``BibRecord`` 是常态，但 ``execute_bib_records`` 也接受鸭子类型。
+    """
+    item_key = getattr(record, "item_key", None)
+    if isinstance(item_key, str) and item_key.strip():
+        return item_key.strip()
+    doi = str(getattr(record, "doi", None) or "").strip()
+    if doi:
+        return doi.casefold()
+    return str(getattr(record, "work_key", "") or "").strip()
+
+
+def _work_of_key(db, record, key: str):
+    """按记录的身份去库里找已有著作：有 DOI 走老查询，无 DOI 走通用键查询。"""
+    doi = str(getattr(record, "doi", None) or "").strip()
+    if doi:
+        return db.get_work_by_doi(doi)
+    lookup = getattr(db, "get_work_by_key", None)
+    return lookup(key) if callable(lookup) else None
+
+
 def _network_needed_dois(db, records, library_id: str) -> list:
     """只读筛出真正要联网的 DOI（本库已有登记文件的条目会短路，无需查源）。
 
@@ -1473,11 +1636,18 @@ def _needs_network(db, library_id: str, record) -> bool:
     主线程按旧逻辑处理（已有完好文件 / 损坏待审批 / 跨库 donor / 未确认 / 离线），
     因此并发窗口里只有「确实需要联网」的条目。
     """
-    if not record.is_confirmed or not record.doi:
+    key = _record_key(record)
+    if not record.is_confirmed or not key:
         return False
-    work = db.get_work_by_doi(record.doi)
+    work = _work_of_key(db, record, key)
     links = db.list_work_files(work_id=work["id"], library_id=library_id) if work else []
     if links:
+        return False
+    if not record.doi:
+        # 无 DOI 的中文条目（Wave 36A 起由 NCPSSD / PubScholar 供全文）**不进并发
+        # 窗口**：它们的检索是"题名 + 作者 + 年份"的关键词查询，公益平台不该被
+        # 3 个并发线程同时压着打；而且它们本来就没有可预取的 DOI，留在主线程
+        # 串行执行既礼貌又不拖慢任何英文条目。主线程仍会正常走查源 → 下载 → 校验。
         return False
     return _pick_donor(db, record.doi, library_id) is None
 
@@ -1499,16 +1669,24 @@ def _persist_work_metadata(db, record) -> int | None:
           因为写库失败而掉出下载链。
     """
     doi = (getattr(record, "doi", "") or "").strip()
-    if not doi:
+    key = _record_key(record)
+    if not doi and not key:
         return None
     try:
         target, bib = resolve_work_target(record)
         if not target.title and not target.first_author_family:
             return None
+        external_ids = (record.db_external_ids()
+                        if callable(getattr(record, "db_external_ids", None)) else None)
         return db.upsert_work(doi=target.doi, kind=target.kind, title=target.title,
                               first_author_family=target.first_author_family,
                               isbn=target.isbn, edition=target.edition,
-                              year=target.year, bib=bib)
+                              year=target.year, bib=bib,
+                              external_ids=external_ids or None,
+                              abstract=(bib or {}).get("abstract") or None,
+                              language=(bib or {}).get("language") or None,
+                              # 无 DOI 的著作只能靠指纹被下一次导入认出来。
+                              fingerprint=key if key.startswith("fp:") else None)
     except Exception:  # noqa: BLE001 - 补录失败不得中断作业
         return None
 
@@ -1604,7 +1782,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         ``content.openalex.org/W2039139796.pdf``。现在只对**确实在 prefetched 里**
         的 DOI 跳过，其余传 None 让单条查源兜底。
         """
-        return skip_sources if (skip_sources and doi.casefold() in prefetched) else None
+        return (skip_sources
+                if (skip_sources and str(doi or "").casefold() in prefetched) else None)
 
     def _pump_window() -> None:
         while executor is not None and len(inflight) < concurrency and window_queue:
@@ -1624,7 +1803,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
         # 的条目一律不下载，仍由主线程按旧逻辑短路处理。
         _seen_pre: set = set()
         for _idx, _rec in enumerate(pending):
-            _key = (_rec.doi or "").casefold()
+            _key = _record_key(_rec).casefold()
             if _key and _key in _seen_pre:
                 continue
             if _key:
@@ -1654,6 +1833,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 prefetched=prefetched.get((rec.doi or "").casefold()),
                 precollected=None, skip_sources=_skip_for(rec.doi))
 
+
     try:
         for index, record in enumerate(pending):
             if should_stop is not None and should_stop():
@@ -1664,23 +1844,25 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
             _submit_stage2()
             _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
                            stage="RUNNING", counts=counts)
-            if not record.is_confirmed or not record.doi:
+            record_key = _record_key(record)
+            if not record.is_confirmed or not record_key:
                 status = "not_found" if record.confirmation_status == "not_found" else "review"
                 counts[status] += 1
                 counts["total"] += 1
-                entry = {"doi": record.doi or "", "title": record.title,
+                entry = {"doi": record.doi or "", "work_key": record_key or None,
+                         "title": record.title,
                          "status": status, "stage": status.upper(),
                          "detail": "未确认条目：不进入下载链"}
                 items.append(entry)
                 _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
                                stage=entry["stage"], counts=counts, detail=entry["detail"])
                 continue
-            if record.doi.casefold() in seen:
+            if record_key.casefold() in seen:
                 continue
-            seen.add(record.doi.casefold())
+            seen.add(record_key.casefold())
             counts["confirmed"] += 1
             counts["total"] += 1
-            folded = record.doi.casefold()
+            folded = (record.doi or "").casefold()
             entry_prefetch = prefetched.get(folded)
             if metadata_top_up:
                 # 旧 bib_batch.json / 离线发现→在线执行：归档需要标题与第一作者，
@@ -1693,7 +1875,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                     precollected = future.result()
                 except Exception:  # noqa: BLE001 - 预取失败退回同步收集
                     precollected = None
-            item_id = db.add_job_item(job_id, record.doi, record.source or "discovery")
+            # job_items.doi_key 是 NOT NULL：无 DOI 条目写它的命名空间键。
+            item_id = db.add_job_item(job_id, record_key, record.source or "discovery")
             # V2.10：书目元数据独立于字节持久化，Stage-3 兜底导出/归档才有依据。
             _persist_work_metadata(db, record)
             stage2_future = stage2_inflight.pop(index, None)
@@ -1792,9 +1975,12 @@ def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain
                  skip_sources=None) -> dict:
     """单条记录的完整判定链。返回的是"条目结果"，不是异常。"""
     doi = record.doi
-    base = {"doi": doi, "title": record.title, "rel_path": None, "detail": ""}
+    key = _record_key(record)
+    base = {"doi": doi, "work_key": key or None, "title": record.title,
+            "doc_type": getattr(record, "doc_type", "") or "",
+            "rel_path": None, "detail": ""}
 
-    work = db.get_work_by_doi(doi)
+    work = _work_of_key(db, record, key)
     links = db.list_work_files(work_id=work["id"], library_id=library_id) if work else []
 
     if links:
@@ -1804,13 +1990,33 @@ def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain
             return {**base, "status": "short_circuited_existing", "stage": "SUCCESS_EXISTING",
                     "rel_path": healthy[0]["rel_path"], "verified": True,
                     "detail": "目标库已有完好文件（零网络请求）"}
+        if not doi:
+            # 无 DOI 条目没有"重新下载"这条路可走，损坏的登记文件只能交给人。
+            return _mark_review(db, item_id, base, "E_EXISTING_BROKEN",
+                                "已有登记文件损坏/哈希漂移；无 DOI 条目需人工替换")
         # 已有登记文件但损坏 / 哈希漂移 / tech_state != OK → 硬停审批。
         return _approval_path(db=db, root=root, library_id=library_id, record=record,
                               item_id=item_id, old_link=broken[0], chain=chain,
                               downloader=downloader, validator_backend=validator_backend,
                               allow_network=allow_network, base=base)
 
-    donor = _pick_donor(db, doi, library_id)
+    if not doi:
+        # 无 DOI 的中文条目（Wave 36A）：只要链上有**已启用的中文 L1 源**
+        # （NCPSSD / PubScholar），就走正常的"查源 → 下载 → 双重校验 → 归档"
+        # 流程——它们的检索入口不是 DOI，而是题名 + 作者 + 年份。
+        if not allow_network:
+            db.update_item_stage(item_id, "QUEUED_OFFLINE", state="PENDING")
+            return {**base, "status": "queued_offline", "stage": "QUEUED_OFFLINE",
+                    "detail": "离线模式：未发起任何网络请求"}
+        if not cn_sources_available(chain):
+            # 链上没有中文源（旧调用方、只跑英文源的桩链）：与 Wave 35A 完全一致，
+            # 干净地记成"无可用源"，书目留在未完成清单里交给 Stage-3。
+            return _mark_failed(db, item_id, base, "E_NO_DOI_SOURCE",
+                                "无 DOI：链上没有可用的中文 OA 源，已列入未完成清单")
+        # 有中文源：继续往下走。donor 只能按 DOI 找，这里没有 DOI 可找。
+        donor = None
+    else:
+        donor = _pick_donor(db, doi, library_id)
     if donor is not None:
         target, _bib = resolve_work_target(record)
         try:
@@ -1956,8 +2162,11 @@ def _pick_failure(current, candidate) -> dict:
 _L2_SOURCE_NAMES = frozenset({"scihub"})
 
 #: trail 里**不算失败**的码：成功聚合、预处理跳过、L2 自身门控拒绝。
+#: ``SKIPPED_NOT_CHINESE``（Wave 36A）也算——那是中文 L1 源对英文目标的一句
+#: "与我无关"，写进 ``source_attempts`` 只会给每条英文文献添两行假失败。
 _TRAIL_NON_FAILURE = frozenset({"CANDIDATES", "SKIPPED_PREFETCHED", "SKIPPED_DISABLED",
-                                "SKIPPED_L1_NOT_EXHAUSTED", "DEFERRED_UNTIL_L1_EXHAUSTED"})
+                                "SKIPPED_L1_NOT_EXHAUSTED", "DEFERRED_UNTIL_L1_EXHAUSTED",
+                                "SKIPPED_NOT_CHINESE"})
 
 
 def _collect_candidates(chain, doi: str, item_id, skip_sources=None) -> tuple:
@@ -2030,6 +2239,40 @@ def _collect_last_resort(chain, doi: str, item_id) -> tuple:
     except Exception as exc:  # noqa: BLE001 - L2 出问题不能毁掉已经跑完的 L1
         return [], [{"source": "scihub", "code": "SOURCE_ERROR",
                      "detail": type(exc).__name__}]
+
+
+#: 中文 L1 源能给出的"有意义"的失败码，按信息量从高到低。
+_CN_INFORMATIVE_CODES = ("CAPTCHA_REQUIRED", "LOGIN_REQUIRED", "RATE_LIMITED",
+                         "HTTP_ERROR", "TRANSPORT_ERROR", "SOURCE_ERROR")
+
+
+def _cn_failure_code(trail) -> str:
+    """中文 L1 全失败时给条目的错误码：能说"要人去浏览器点一下"就别只说"没有源"。"""
+    codes = {str(row.get("code") or "") for row in trail or ()
+             if isinstance(row, dict)}
+    for code in _CN_INFORMATIVE_CODES:
+        if code in codes:
+            return code
+    return "E_NO_DOI_SOURCE"
+
+
+def _cn_failure_detail(trail) -> str:
+    """把中文 L1 的 trail 压成一行可读的原因（写进 job_items.detail）。"""
+    parts = []
+    for row in trail or ():
+        if not isinstance(row, dict):
+            continue
+        code = str(row.get("code") or "")
+        if not code or code in _TRAIL_NON_FAILURE:
+            continue
+        parts.append("%s=%s" % (row.get("source") or "cn", code))
+    suffix = "（%s）" % "；".join(parts) if parts else ""
+    code = _cn_failure_code(trail)
+    if code == "CAPTCHA_REQUIRED":
+        return ("无 DOI：中文 L1 源命中人机验证，需人工在浏览器处理，程序不绕过" + suffix)
+    if code == "LOGIN_REQUIRED":
+        return ("无 DOI：中文 L1 源需要登录查看，程序不绕过" + suffix)
+    return ("无 DOI：中文 L1 源均未给出可下载的公开全文，已列入未完成清单" + suffix)
 
 
 def _backfill_l1_trail(trail, record_attempt) -> None:
@@ -2299,8 +2542,28 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
     pending = list(entry.get("fallback_candidates") or ())
     fetch_error = None
     l1_trail: list = []
+    # Wave 36A：无 DOI 的中文条目根本没有 DOI 可问，英文源链对它一个候选也给不出。
+    # 这里改走中文 L1 源（NCPSSD / PubScholar）按题名检索；候选仍然进同一个镜像
+    # 队列，由同一条"下载 → pdf_tech → identity → archive_verified"链路把关。
+    cn_only = not str(getattr(record, "doi", None) or "").strip()
     if collected is not None:
         pending.extend(collected)
+    elif cn_only:
+        cn_rows, cn_trail = collect_cn_candidates(chain, target)
+        pending = list(cn_rows) + pending
+        # 中文 L1 的每一次尝试**当场**留痕（含 CAPTCHA_REQUIRED / LOGIN_REQUIRED）：
+        # 开关关着时根本不会进 L2 阶段，等 ``_backfill_l1_trail`` 就太晚了。
+        for row in cn_trail:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("code") or "") in _TRAIL_NON_FAILURE:
+                continue
+            _record_failure(db, item_id, str(row.get("source") or ""), "",
+                            str(row.get("code") or ""),
+                            http_status=row.get("http_status"))
+        if not cn_rows:
+            fetch_error = {"ok": False, "kind": "failed", "code": _cn_failure_code(cn_trail),
+                           "detail": _cn_failure_detail(cn_trail)}
     elif chain is not None:
         # 只有链上真的开启了 L2 时才需要 trail（它是 l1_exhausted 的证据）；
         # 开关关着就走老的 ``_collect_candidates`` 通道，行为与遥测逐字节不变。

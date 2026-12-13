@@ -52,7 +52,10 @@ PIPELINE = web.AppKey("pipeline", object)
 # be a cycle).
 GUARD_KEY = web.AppKey("guard", object)
 
-DISCOVER_SUFFIXES = (".pdf", ".txt", ".json")
+#: 发现入口接受的扩展名。Wave 35A 补上中文题录的两个标准后缀：``.ris``
+#: （RIS，知网/万方/维普都导出这个）与 ``.enw``（EndNote）。判定不靠后缀，
+#: 靠内容（``classify_input``），后缀只决定"这个文件能不能进门"。
+DISCOVER_SUFFIXES = (".pdf", ".txt", ".json", ".ris", ".enw")
 DISCOVER_MAX_BYTES = 128 * 1024 * 1024
 UPLOAD_CHUNK = 64 * 1024
 
@@ -1086,6 +1089,9 @@ async def _session_rows(request: web.Request) -> web.Response:
         q=str(query.get("q") or ""),
         adjudication=str(query.get("adjudication") or ""),
         only_with_doi=_truthy(query.get("only_with_doi")),
+        # Wave 35A：``only_queueable=1`` 只返回"能进 Stage-2 队列的行"，中文无 DOI
+        # 条目不会被"必须有 DOI"这个旧漏斗漏掉。
+        only_queueable=_truthy(query.get("only_queueable")),
         offset=_clamp_int(query.get("offset"), 0, low=0, high=10 ** 7),
         limit=_clamp_int(query.get("limit"), DEFAULT_QUERY_LIMIT,
                          low=1, high=MAX_QUERY_LIMIT))
@@ -1508,9 +1514,9 @@ async def _pipeline_start(request: web.Request) -> web.Response:
             return _json({"ok": False, "error": "E_BAD_RECORDS",
                           "detail": "会话里没有符合选择条件的记录"}, 400)
         for record in selected:
-            if not record.is_confirmed or not record.doi:
+            if not record.is_queueable:
                 return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
-                              "detail": record.doi or record.title}, 400)
+                              "detail": record.item_key or record.doi or record.title}, 400)
             records.append(record)
     else:
         if not isinstance(raw_records, list) or not raw_records:
@@ -1521,9 +1527,9 @@ async def _pipeline_start(request: web.Request) -> web.Response:
             except (TypeError, ValueError):
                 return _json({"ok": False, "error": "E_RECORD_INVALID",
                               "detail": str(entry)[:160]}, 400)
-            if not record.is_confirmed or not record.doi:
+            if not record.is_queueable:
                 return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
-                              "detail": record.doi or record.title}, 400)
+                              "detail": record.item_key or record.doi or record.title}, 400)
             records.append(record)
 
     try:

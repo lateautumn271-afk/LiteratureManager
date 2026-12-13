@@ -294,8 +294,10 @@ def collect_unresolved(db, job_id: int) -> dict:
         bib = _bib_of(row)
         authors = bib.get("authors") or []
         external_ids = _external_ids_of(row, bib)
-        landing_url = (str(bib.get("landing_url") or bib.get("cnki_url") or "").strip()
-                       or None)
+        # Wave 35A：中文条目自己带着详情页（``source_url``），它比"由 DOI 推出
+        # 的 doi.org 链接"精确得多——知网独家条目根本没有 DOI 可推。
+        landing_url = (str(bib.get("source_url") or bib.get("landing_url")
+                           or bib.get("cnki_url") or "").strip() or None)
         if landing_url is None and doi:
             landing_url = "https://doi.org/%s" % doi
         items.append({
@@ -319,6 +321,14 @@ def collect_unresolved(db, job_id: int) -> dict:
             "kind": row.get("kind"),
             "isbn": row.get("isbn"),
             "edition": row.get("edition"),
+            # Wave 35A：中文侧的细类与学位信息。Stage-3 的知网 CDP 与人工下载都
+            # 需要"这是硕士还是博士、授予单位是谁"，否则归档命名没法核对。
+            "doc_type": bib.get("doc_type") or None,
+            "degree": bib.get("degree") or None,
+            "institution": bib.get("institution") or None,
+            "issue": bib.get("issue") or None,
+            "source_url": landing_url,
+            "language": row.get("language") or bib.get("language") or None,
             "suggested_filename": (suggested_staging_filename(doi) if doi
                                    else work_key_filename(key) if key else None),
         })

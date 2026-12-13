@@ -202,23 +202,32 @@ WORK_V4_COLUMNS = (
 )
 
 #: External-id keys strong enough to identify a work on their own. Ordered —
-#: CSTR is the most specific, VIP the last resort.
-STRONG_EXTERNAL_KEYS = ("cstr", "cnki_id", "wanfang_id", "vip_id")
+#: CSTR is the most specific, VIP the last resort. Wave 35A 在后面补了两个中文
+#: 开放平台（NCPSSD / PubScholar）：它们的 id 同样一望即知属于哪篇文献。
+STRONG_EXTERNAL_KEYS = ("cstr", "cnki_id", "wanfang_id", "vip_id",
+                        "ncpssd_id", "pubscholar_id")
 
 #: External-id column key → the ``job_items.doi_key`` namespace prefix it uses.
 #: ``cstr:32123.14.abc`` in the key column means ``external_ids_json.cstr``.
+#:
+#: 维普的命名空间是 ``vip``：Wave 15 已经把它写进了 ``WORK_KEY_PREFIXES`` 与
+#: ``list_unresolved_job_items`` 的连接条件，另起一个 ``cqvip:`` 只会让同一篇
+#: 文献在库里长出第二个身份。
 EXTERNAL_ID_NAMESPACES = {
     "cstr": "cstr",
     "cnki_id": "cnki",
     "wanfang_id": "wanfang",
     "vip_id": "vip",
+    "ncpssd_id": "ncpssd",
+    "pubscholar_id": "pubscholar",
 }
 
 #: ``job_items.doi_key`` carries one identifier per item and the column is NOT
 #: NULL, so a work without a DOI stores a namespaced key instead. This tuple is
 #: the single source of truth for those prefixes — the export bridge, the entry
 #: bridge and the archive commit path all read it.
-WORK_KEY_PREFIXES = ("fp:", "cstr:", "cnki:", "wanfang:", "vip:")
+WORK_KEY_PREFIXES = ("fp:", "cstr:", "cnki:", "wanfang:", "vip:",
+                     "ncpssd:", "pubscholar:")
 
 
 def is_work_key(value) -> bool:
@@ -1431,7 +1440,11 @@ class Database:
                "  OR (i.doi_key LIKE 'wanfang:%' AND json_valid(w.external_ids_json)"
                "      AND json_extract(w.external_ids_json, '$.wanfang_id') = substr(i.doi_key, 9))"
                "  OR (i.doi_key LIKE 'vip:%' AND json_valid(w.external_ids_json)"
-               "      AND json_extract(w.external_ids_json, '$.vip_id') = substr(i.doi_key, 5)))"
+               "      AND json_extract(w.external_ids_json, '$.vip_id') = substr(i.doi_key, 5))"
+               "  OR (i.doi_key LIKE 'ncpssd:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.ncpssd_id') = substr(i.doi_key, 8))"
+               "  OR (i.doi_key LIKE 'pubscholar:%' AND json_valid(w.external_ids_json)"
+               "      AND json_extract(w.external_ids_json, '$.pubscholar_id') = substr(i.doi_key, 12)))"
                " WHERE 1 = 1")
         params: list = []
         if job_id is not None:
@@ -1608,10 +1621,12 @@ class Database:
         if lowered.startswith("fp:"):
             row = self._conn.execute(
                 "SELECT * FROM works WHERE fingerprint = ? LIMIT 1", (text,)).fetchone()
-        elif lowered.startswith(("cstr:", "cnki:", "wanfang:", "vip:")):
+        elif lowered.startswith(("cstr:", "cnki:", "wanfang:", "vip:",
+                                 "ncpssd:", "pubscholar:")):
             prefix, _, value = text.partition(":")
             field = {"cstr": "cstr", "cnki": "cnki_id", "wanfang": "wanfang_id",
-                     "vip": "vip_id"}.get(prefix.casefold())
+                     "vip": "vip_id", "ncpssd": "ncpssd_id",
+                     "pubscholar": "pubscholar_id"}.get(prefix.casefold())
             if field and value.strip():
                 row = self._conn.execute(
                     "SELECT * FROM works WHERE json_valid(external_ids_json)"

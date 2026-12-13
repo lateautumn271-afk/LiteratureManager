@@ -73,7 +73,9 @@ class CampusDirectSourceTests(unittest.TestCase):
         self.assertEqual(builtin_sources.BUILTIN_NAMES[-1], "campus_direct")
         self.assertEqual([spec["name"] for spec in builtin_sources.BUILTIN_SPECS],
                          list(builtin_sources.BUILTIN_NAMES))
-        self.assertEqual(len(builtin_sources.BUILTIN_NAMES), 12)
+        # V4.0 Wave 36A 在 campus_direct 之前插入两个中文 L1 公益源（ncpssd /
+        # pubscholar）：12 → 14。语义没变——"零网络直连恒排最末"这一条仍在守。
+        self.assertEqual(len(builtin_sources.BUILTIN_NAMES), 14)
 
     def test_springer_families_map_to_the_content_endpoint(self):
         for prefix in ("10.1007/", "10.1023/", "10.1186/", "10.1057/", "10.1134/"):

@@ -300,6 +300,9 @@ export const api = {
       if (value) params.set(key, String(value));
     }
     if (query.only_with_doi) params.set("only_with_doi", "1");
+    /* V4.4-W35B：中文无 DOI 文献也该出现在队列预览里——服务端按 `is_queueable`
+       精确判定，`only_with_doi` 留着只是兼容旧调用方。 */
+    if (query.only_queueable) params.set("only_queueable", "1");
     if (query.offset) params.set("offset", String(query.offset));
     if (query.limit) params.set("limit", String(query.limit));
     const tail = params.toString();

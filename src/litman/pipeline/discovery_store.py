@@ -35,7 +35,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from litman.discovery.bib_record import BibRecord, normalize_doi
+from litman.discovery.bib_record import (BibRecord, EXTERNAL_ID_PRIORITY,
+                                         normalize_doi, normalize_external_ids)
 from litman.discovery.candidates import STAGING_DISCOVERY_DIRNAME
 
 #: 会话库文件名。与主库 ``data/litman.sqlite3`` 完全分开，见模块文档。
@@ -60,9 +61,12 @@ DEFAULT_QUERY_LIMIT = 200
 MAX_QUERY_LIMIT = 1000
 
 #: ``BibRecord`` 的字段名，用于把库里的 ``record_json`` 还原成"纯记录"。
+#: 人工改行时只有这里列出的键会被写回（Wave 35A 补上中文侧的新字段）。
 _BIB_FIELDS = ("doi", "title", "first_author_family", "authors", "year", "kind",
                "isbn", "edition", "journal", "volume", "pages",
-               "confirmation_status", "decided_by", "source", "tier", "raw_citation")
+               "confirmation_status", "decided_by", "source", "tier", "raw_citation",
+               "external_ids", "source_url", "doc_type", "degree", "institution",
+               "language", "work_key", "issue")
 
 #: 人工改行时允许写回的额外字段（不属于 ``BibRecord``，但属于一条"行"）。
 _ROW_EXTRA_FIELDS = ("row_id", "sources", "source_count", "candidates", "script_note",
@@ -547,13 +551,19 @@ class DiscoverySessionStore:
 
     def query_rows(self, session_id: str, *, status: str = "", tier: str = "",
                    source: str = "", q: str = "", adjudication: str = "",
-                   only_with_doi: bool = False, offset: int = 0,
-                   limit: int = DEFAULT_QUERY_LIMIT) -> dict:
+                   only_with_doi: bool = False, only_queueable: bool = False,
+                   offset: int = 0, limit: int = DEFAULT_QUERY_LIMIT) -> dict:
         """服务端筛选 + 搜索 + 分页。
 
-        搜索覆盖 ``doi`` / ``title`` / 原引文 / 作者：前三者用列，作者在
-        ``record_json`` 里，用 ``json_extract`` 取出来一起比——前端不必把
-        2000 行全下载到浏览器里再过滤。
+        搜索覆盖 ``doi`` / 题名 / 原引文 / 作者 / **平台键**（``work_key``）/
+        **平台标识**（``external_ids``）/ **学位授予单位**：前三者用列，其余在
+        ``record_json`` 里用 ``json_extract`` 取出来一起比——前端不必把 2000 行
+        全下载到浏览器里再过滤。
+
+        ``only_queueable`` 是 Wave 35A 的新筛选项（"只显示能进队列的"）：
+        ``is_queueable`` 是 ``BibRecord`` 上的判定，SQL 表达不了，所以这里先用
+        SQL 粗筛掉明显不合格的行（未确认），再在 Python 侧精确过滤，分页按过滤
+        后的总数算。
         """
         start = max(0, int(offset or 0))
         capped = max(1, min(MAX_QUERY_LIMIT, int(limit or DEFAULT_QUERY_LIMIT)))
@@ -573,6 +583,8 @@ class DiscoverySessionStore:
             params.append(_text(adjudication))
         if only_with_doi:
             where.append("doi <> ''")
+        if only_queueable:
+            where.append("confirmation_status = 'confirmed'")
         if _text(source):
             # json_each 比 LIKE '"name"' 可靠：源名里带 % 或 _ 不会变成通配符。
             where.append("EXISTS (SELECT 1 FROM json_each(discovery_rows.sources_json)"
@@ -582,13 +594,34 @@ class DiscoverySessionStore:
         if needle:
             pattern = "%" + needle.casefold() + "%"
             where.append("(LOWER(doi) LIKE ? OR LOWER(title) LIKE ?"
+                         " OR LOWER(doi_key) LIKE ?"
                          " OR LOWER(COALESCE(json_extract(record_json, '$.raw_citation'), ''))"
                          " LIKE ?"
                          " OR LOWER(COALESCE(json_extract(record_json, '$.authors'), ''))"
+                         " LIKE ?"
+                         " OR LOWER(COALESCE(json_extract(record_json, '$.work_key'), ''))"
+                         " LIKE ?"
+                         " OR LOWER(COALESCE(json_extract(record_json, '$.external_ids'), ''))"
+                         " LIKE ?"
+                         " OR LOWER(COALESCE(json_extract(record_json, '$.institution'), ''))"
                          " LIKE ?)")
-            params.extend([pattern] * 4)
+            params.extend([pattern] * 8)
         clause = " AND ".join(where)
         with self._connect() as conn:
+            if only_queueable:
+                # SQL 粗筛之后再由 is_queueable 精确判定，所以"总数"必须是过滤之后
+                # 的数——否则前端会看到一个永远翻不到底的页码。
+                fetched = conn.execute(
+                    "SELECT record_json, row_seq, adjudication_verdict FROM discovery_rows"
+                    " WHERE " + clause + " ORDER BY row_seq", params).fetchall()
+                keep = [row for row in fetched if _row_is_queueable(row["record_json"])]
+                window = keep[start:start + capped]
+                rows = []
+                for row in window:
+                    payload = _json_load(row["record_json"], {})
+                    payload["row_seq"] = int(row["row_seq"] or 0)
+                    rows.append(payload)
+                return {"total": len(keep), "offset": start, "limit": capped, "rows": rows}
             total = conn.execute(
                 "SELECT COUNT(*) AS n FROM discovery_rows WHERE " + clause,
                 params).fetchone()["n"]
@@ -801,11 +834,19 @@ class DiscoverySessionStore:
 
         三种模式：
 
-        * ``None`` / ``{"mode": "all_confirmed"}`` —— 全部已确认且有 DOI 的行；
+        * ``None`` / ``{"mode": "all_confirmed"}`` —— 全部**可入队**的已确认行；
         * ``{"mode": "include_row_ids", "row_ids": [...]}`` —— 只取这些行
           （确认与否由调用方校验，以便沿用既有的 ``E_RECORD_UNCONFIRMED``）；
-        * ``{"mode": "exclude_row_ids", "row_ids": [...]}`` —— 已确认且有 DOI，
+        * ``{"mode": "exclude_row_ids", "row_ids": [...]}`` —— 可入队的已确认行，
           去掉这些行。
+
+        **Wave 35A：不再硬筛"必须有 DOI"。** 判定改用
+        :attr:`BibRecord.is_queueable`——有 DOI、或有平台标识（``cnki:…``）、
+        或题名+作者+年份齐全，三者任一即可。中文文献在 M2 接入开放平台之前没有
+        DOI，旧口径会把它们整批挡在队列外面，而它们恰恰是最需要归档的那批。
+
+        ``include_row_ids`` 模式**不**在这里过滤：用户点名了就是点名了，
+        该不该收由 ``_pipeline_start`` 的 ``E_RECORD_UNCONFIRMED`` 说了算。
 
         这是"零 413"的主通道：前端只发一个 session_id + 一个 selection，不再把
         1600 条记录塞进请求体。
@@ -821,7 +862,7 @@ class DiscoverySessionStore:
             sql += " AND row_id IN (%s)" % ",".join("?" * len(wanted))
             params.extend(wanted)
         else:
-            sql += " AND confirmation_status = 'confirmed' AND doi <> ''"
+            sql += " AND confirmation_status = 'confirmed'"
             if mode == "exclude_row_ids" and wanted:
                 sql += " AND row_id NOT IN (%s)" % ",".join("?" * len(wanted))
                 params.extend(wanted)
@@ -830,9 +871,12 @@ class DiscoverySessionStore:
         with self._connect() as conn:
             for row in conn.execute(sql, params).fetchall():
                 try:
-                    out.append(BibRecord.from_dict(_json_load(row["record_json"], {})))
+                    record = BibRecord.from_dict(_json_load(row["record_json"], {}))
                 except (TypeError, ValueError):  # pragma: no cover - 库里只会是合法行
                     continue
+                if mode != "include_row_ids" and not record.is_queueable:
+                    continue
+                out.append(record)
         return out
 
     def export_selected_dois(self, session_id: str, selection=None) -> list:
@@ -879,6 +923,21 @@ class DiscoverySessionStore:
         doi = normalize_doi(payload.get("doi"))
         if doi:
             return "doi:" + doi
+        # Wave 35A：没有 DOI 但有平台标识时，按 ``ext:<平台>:<id>`` 跨文件合并。
+        # 同一份文件里出现两遍同一个 cnki 号仍是两条独立条目（和下面的 title/raw
+        # 规则同一条口径：同一来源的重复引用不是合并理由）。
+        ids = dict(normalize_external_ids(payload.get("external_ids")))
+        for name in EXTERNAL_ID_PRIORITY:
+            value = ids.get(name)
+            if not value:
+                continue
+            key = "ext:%s:%s" % (name, value)
+            existing = conn.execute(
+                "SELECT sources_json FROM discovery_rows WHERE session_id = ?"
+                " AND merge_key = ?", (session_id, key)).fetchone()
+            if existing is None or source not in _json_load(existing["sources_json"], []):
+                return key
+            break
         title = _text(payload.get("title"))
         raw = _text(payload.get("raw_citation"))
         if title and raw:
@@ -945,7 +1004,10 @@ class DiscoverySessionStore:
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (session_id, entry["row_seq"], entry["row_id"], entry["merge_key"],
              _text(payload.get("doi")),
-             (_text(payload.get("doi")) or "").casefold(),
+             # doi_key：有 DOI 就是 DOI，否则是命名空间键（``cnki:…`` / ``fp:…``），
+             # 与 ``BibRecord.item_key`` 同一个口径，搜索与去重都靠它。
+             (_text(payload.get("doi")) or "").casefold()
+             or _text(payload.get("work_key")),
              _text(payload.get("title")),
              _text(payload.get("confirmation_status")) or "review",
              _text(payload.get("tier")) or "C",
@@ -962,7 +1024,8 @@ class DiscoverySessionStore:
             " adjudication_verdict = ?, adjudication_reason = ?, record_json = ?"
             " WHERE session_id = ? AND row_id = ?",
             (entry["merge_key"], _text(payload.get("doi")),
-             (_text(payload.get("doi")) or "").casefold(),
+             (_text(payload.get("doi")) or "").casefold()
+             or _text(payload.get("work_key")),
              _text(payload.get("title")),
              _text(payload.get("confirmation_status")) or "review",
              _text(payload.get("tier")) or "C",
@@ -1080,6 +1143,14 @@ class DiscoverySessionStore:
                  "display_name": item["display_name"], "error": item["error"]}
                 for item in files if item["status"] == "failed"]
         return payload
+
+
+def _row_is_queueable(record_json) -> bool:
+    """库里一行 → :attr:`BibRecord.is_queueable`（坏行一律当"不可入队"）。"""
+    try:
+        return BibRecord.from_dict(_json_load(record_json, {})).is_queueable
+    except (TypeError, ValueError):  # pragma: no cover - 库里只会是合法行
+        return False
 
 
 def _selection_of(selection) -> tuple[str, list]:

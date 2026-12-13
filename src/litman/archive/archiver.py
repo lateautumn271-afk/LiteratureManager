@@ -422,11 +422,11 @@ class _Candidate:
     """
 
     __slots__ = ("target", "job_item_id", "work_key", "external_ids",
-                 "suggested_filename", "abstract", "language")
+                 "suggested_filename", "abstract", "language", "bib_extra")
 
     def __init__(self, target: WorkTarget, job_item_id=None, *, work_key=None,
                  external_ids=None, suggested_filename=None, abstract=None,
-                 language=None) -> None:
+                 language=None, bib_extra=None) -> None:
         self.target = target
         self.job_item_id = job_item_id
         self.work_key = work_key
@@ -434,10 +434,22 @@ class _Candidate:
         self.suggested_filename = suggested_filename
         self.abstract = abstract
         self.language = language
+        #: Wave 35A：中文侧的书目细类（``doc_type`` / ``degree`` / ``institution`` /
+        #: ``source_url`` / ``work_key``）。归档时必须原样写回 ``works.bib_json``，
+        #: 否则一条"硕士论文"在 Stage-3 回收之后会变成一个没有任何细类信息的
+        #: 普通著作，下次再导入就认不出它是学位论文了。
+        self.bib_extra = {str(key): value for key, value in dict(bib_extra or {}).items()
+                          if str(value or "").strip()}
 
     def bib_payload(self) -> dict:
         """Provenance for ``archive_verified(bib=…)`` — empty when nothing to say."""
-        payload: dict = {}
+        payload: dict = dict(self.bib_extra)
+        if self.target.journal:
+            payload.setdefault("journal", self.target.journal)
+        if self.target.volume:
+            payload.setdefault("volume", self.target.volume)
+        if self.target.pages:
+            payload.setdefault("pages", self.target.pages)
         if self.external_ids:
             payload["external_ids"] = dict(self.external_ids)
         if self.abstract:
@@ -498,6 +510,18 @@ def _external_ids_of_item(item) -> dict:
     return merged
 
 
+def _bib_payload_of(item) -> dict:
+    """清单行 / 库行 → 解析后的 ``bib_json``（没有就空字典，绝不再猜）。"""
+    blob = item.get("bib_json") if isinstance(item, dict) else None
+    if not blob:
+        return {}
+    try:
+        parsed = json.loads(blob) if isinstance(blob, str) else blob
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _bib_external_ids(blob) -> dict:
     if not blob:
         return {}
@@ -524,6 +548,7 @@ def _target_from_item(item):
         # 无 DOI 且无标题：没有任何可用于比对的证据，认领它就是猜。
         return None
     kind = item.get("kind")
+    bib = _bib_payload_of(item)
     return WorkTarget(
         doi=doi,
         title=title,
@@ -532,6 +557,13 @@ def _target_from_item(item):
         kind=kind if kind in KINDS else "ARTICLE",
         isbn=(str(item.get("isbn") or "").strip() or None),
         edition=(str(item.get("edition") or "").strip() or None),
+        # Wave 35A：中文条目的卷/页/授予单位只存在 ``bib_json`` 里，不取出来
+        # 等于让身份闸门少三张牌，缺年份的学位论文永远判不过。
+        journal=(str(bib.get("journal") or item.get("journal") or "").strip() or None),
+        volume=(str(bib.get("volume") or item.get("volume") or "").strip() or None),
+        pages=(str(bib.get("pages") or item.get("pages") or "").strip() or None),
+        institution=(str(bib.get("institution") or item.get("institution") or "").strip()
+                     or None),
     )
 
 
@@ -545,13 +577,17 @@ def _candidate_from_item(item):
     if not key:
         key = work_key_of(doi=target.doi, external_ids=external_ids, title=target.title,
                           first_author_family=target.first_author_family, year=target.year)
+    bib = _bib_payload_of(item)
     return _Candidate(
         target, item.get("job_item_id"),
         work_key=key or None,
         external_ids=external_ids,
         suggested_filename=(str(item.get("suggested_filename") or "").strip() or None),
-        abstract=(str(item.get("abstract") or "").strip() or None),
-        language=(str(item.get("language") or "").strip() or None),
+        abstract=(str(item.get("abstract") or bib.get("abstract") or "").strip() or None),
+        language=(str(item.get("language") or bib.get("language") or "").strip() or None),
+        bib_extra={name: (bib.get(name) or item.get(name) or "")
+                   for name in ("doc_type", "degree", "institution", "source_url",
+                                "work_key", "issue", "raw_citation")},
     )
 
 

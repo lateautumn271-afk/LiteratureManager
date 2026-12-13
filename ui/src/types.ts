@@ -64,6 +64,21 @@ export interface UiSettings {
   /** V3.3 Wave 17：Zotero 手动覆盖。空字符串 = 自动探测，永不写入 Zotero。 */
   zotero_exe_path: string;
   zotero_data_dir: string;
+  /**
+   * V4.3-W39A：内置双层下载加速 + 外部下载器。
+   *
+   * `temp_max_mb` 是 `temp_max_bytes` 的整数 MiB 视图（唯一非持久化键）；
+   * `downloaders` 本体也能从 `PATCH /api/settings/ui` 写，但界面只走
+   * `/api/downloaders` 系列——两路共用服务端同一条规范化。
+   */
+  temp_max_mb?: number;
+  download_concurrency?: number;
+  download_segments?: number;
+  download_segment_min_mb?: number;
+  external_downloader_enabled?: boolean;
+  default_downloader_id?: string;
+  external_downloader_min_mb?: number;
+  downloaders?: DownloaderEntry[];
 }
 
 /** `GET /api/grobid/status` —— 本机 GROBID 的实时状态（只读，不含任何路径隐私）。 */
@@ -847,6 +862,15 @@ export interface PipelineAttempt {
   http_status?: number | null;
   error_type?: string | null;
   url?: string;
+  /**
+   * V4.3-W40B：冷却剩余秒数 / 下载通道的人话补充。
+   *
+   * 服务端把 `detail` 写在 `source_attempts.candidate_json` 里，而状态快照的
+   * `attempts` 只回四个字段——所以这两个键**可能没有**，界面必须容错。
+   */
+  detail?: string | null;
+  /** `builtin_segmented` / `builtin_single` / `external:<id>`。 */
+  channel?: string | null;
 }
 
 export interface PipelineItem {
@@ -889,6 +913,8 @@ export interface PipelineSnapshot {
   unresolved_count: number | null;
   pending_approval_plans: unknown[];
   warnings: string[];
+  /** V4.3-W38A：`E_TEMP_BUDGET` 表示临时配额用尽，不是错误。 */
+  pause_reason?: string | null;
   error: { code: string; detail: string } | null;
   started_at: string | null;
   finished_at: string | null;
@@ -1581,4 +1607,82 @@ export interface CnkiStage3Status {
   delay_max: number;
   items: CnkiStage3ItemResult[];
   error: { code: string; detail: string } | null;
+}
+
+/* ------------------------------------------------------- V4.3-W40B ------ */
+
+/**
+ * `GET /api/pipeline/checkpoint` 的断点摘要。
+ *
+ * `remaining` 是**条数**（整份待跑记录留在断点文件里，续跑由服务端自己读）。
+ */
+export interface PipelineCheckpoint {
+  job_id: number | null;
+  library: string | null;
+  total: number;
+  completed: number;
+  remaining: number;
+  state: string;
+  reason: string;
+  updated_at: string;
+  started_at: string;
+}
+
+export interface PipelineCheckpointPayload {
+  ok: boolean;
+  has_checkpoint: boolean;
+  checkpoint: PipelineCheckpoint | null;
+  state: string;
+}
+
+/** `POST /api/pipeline/resume` / `DELETE /api/pipeline/checkpoint` 的响应。 */
+export interface PipelineCheckpointAction {
+  ok: boolean;
+  resumed?: number;
+  cleared?: boolean;
+  total?: number;
+  error?: string;
+  detail?: string;
+}
+
+/** 一个外部下载器条目（内置预设与自定义项同形）。 */
+export interface DownloaderEntry {
+  id: string;
+  name: string;
+  kind: "aria2_rpc" | "cli";
+  /** `aria2_rpc` 专用：只接受回环地址。 */
+  endpoint: string;
+  /** 只填**环境变量名**，绝不存明文密钥。 */
+  rpc_secret_env: string;
+  executable: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  builtin: boolean;
+  /** 本机探测到的可执行文件（`cli`）；`aria2_rpc` 不探测。 */
+  resolved_executable?: string;
+  detected?: boolean;
+  is_default?: boolean;
+}
+
+/** `GET /api/downloaders` 与其余四个动词共用的读视图。 */
+export interface DownloadersView {
+  ok: boolean;
+  enabled: boolean;
+  default_id: string;
+  min_mb: number;
+  downloaders: DownloaderEntry[];
+}
+
+/** `POST /api/downloaders/{id}/test`：只探测连通性，绝不发真实下载任务。 */
+export interface DownloaderTestResult {
+  ok: boolean;
+  id?: string;
+  kind?: string;
+  version?: string;
+  enabled_features?: string[];
+  executable?: string;
+  elapsed_ms?: number;
+  error?: string;
+  detail?: string;
 }

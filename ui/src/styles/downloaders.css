@@ -1,0 +1,172 @@
+/* V4.3-W40B：下载加速 / 外部下载器 / 跨重启断点 / L2 门控区。
+ *
+ * 独立成表而不是塞进 library.css（695）、workspace.css（685）、pipeline.css（678）
+ * 或 fluent.css（499）：那四张表离 700 行天花板只剩 2–20 行，而这一波要加的规则
+ * 是一整块新表面。层叠顺序排在最后（app.css 末尾 import），因此它是对既有规则的
+ * **增强**，不需要任何 !important。
+ *
+ * 颜色一律从 --lm-* 令牌派生：Dracula / Win11 Dark / Win11 Light / 高对比四套主题
+ * 共用同一套规则。 */
+
+.stage2-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--lm-space-2);
+  margin: var(--lm-space-2) 0;
+  padding: 6px var(--lm-space-3);
+  border-radius: 6px;
+  font-size: var(--lm-text-meta);
+  color: var(--lm-ink-2);
+  background: var(--lm-warn-bg);
+}
+
+.stage2-banner.is-err {
+  background: var(--lm-danger-bg);
+}
+
+.stage2-banner .mono {
+  min-width: 0;
+  color: var(--lm-ink-3);
+}
+
+.checkpoint-card {
+  margin: var(--lm-space-3) 0;
+  padding: var(--lm-space-3) var(--lm-space-4);
+  border-radius: 8px;
+  background: var(--lm-surface-elevated);
+  box-shadow: inset 0 1px 0 var(--lm-rim), var(--lm-shadow-card);
+}
+
+.checkpoint-card .card-head {
+  margin-bottom: var(--lm-space-2);
+}
+
+.checkpoint-card .field-row {
+  margin-top: var(--lm-space-2);
+  flex-wrap: wrap;
+}
+
+.diag-attempts .diag-cooldown {
+  font-size: var(--lm-text-meta);
+  color: var(--lm-warn-fg);
+}
+
+/* ---------------------------------------------------------- 下载器卡片 ---- */
+
+.downloaders-card {
+  margin-top: var(--lm-space-4);
+}
+
+.dl-h {
+  margin: var(--lm-space-4) 0 var(--lm-space-2);
+  font-size: var(--lm-text-section);
+  font-weight: 600;
+  color: var(--lm-ink-1);
+}
+
+.dl-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--lm-space-3);
+}
+
+.dl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: var(--lm-space-3) 0;
+}
+
+.dl-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px var(--lm-space-2);
+  border-radius: 6px;
+  transition: background var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+.dl-row:hover {
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+.dl-row.is-default {
+  box-shadow: inset 2px 0 0 var(--lm-accent);
+}
+
+.dl-name {
+  font-size: var(--lm-text-body);
+  font-weight: 500;
+  color: var(--lm-ink-1);
+}
+
+.dl-endpoint {
+  min-width: 0;
+  max-width: 280px;
+  font-size: var(--lm-text-mono);
+  color: var(--lm-ink-3);
+}
+
+.dl-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--lm-space-3);
+  margin-top: var(--lm-space-3);
+  padding: var(--lm-space-3);
+  border-radius: 8px;
+  background: var(--lm-surface-elevated);
+  box-shadow: inset 0 1px 0 var(--lm-rim), var(--lm-shadow-card);
+}
+
+.dl-args {
+  resize: vertical;
+  min-height: 72px;
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------------------ L2 门控 ---- */
+
+.l2-gate {
+  margin-bottom: var(--lm-space-3);
+}
+
+.l2-source-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: var(--lm-space-2) 0;
+}
+
+.l2-row {
+  transition: background var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+.l2-row:hover {
+  background: color-mix(in srgb, var(--lm-fg) 3%, transparent);
+}
+
+/* ------------------------------------------------------ 窄容器与减弱动效 ---- */
+
+@container (max-width: 860px) {
+  .dl-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dl-endpoint {
+    max-width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dl-row,
+  .l2-row {
+    transition: none;
+  }
+}
+
+:root[data-motion="reduced"] .dl-row,
+:root[data-motion="reduced"] .l2-row {
+  transition: none;
+}

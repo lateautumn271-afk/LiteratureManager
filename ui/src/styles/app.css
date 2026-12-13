@@ -24,6 +24,11 @@
 @import "./discover.css";
 @import "./appearance.css";
 @import "./tasks.css";
+/* V4.3 Wave 40B：下载加速 / 外部下载器 / 跨重启断点 / L2 门控区。
+ * 排在 fluent 之前：fluent 是对 .card / .btn / .nav-item 这些**既有**表面的增强层，
+ * 必须留在最后（tests/test_v4_ui_governance.py 钉死这一条）；这一张表只新增
+ * .dl-* / .stage2-banner / .checkpoint-card / .l2-* 这些新类名，与 fluent 无交集。 */
+@import "./downloaders.css";
 /* V4.0.0 Wave 26: Fluent 2 材质、镜面细线、Reveal 微光、弹层/折叠条与动效令牌。
  * 放在最后一条 import 是有意的：这一层是对已有规则的**增强**（`.card` 的表面、
  * `.nav-item` 的指示条），必须排在旧规则之后才能生效。 */

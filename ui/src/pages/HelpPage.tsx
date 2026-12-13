@@ -6,6 +6,7 @@ import {
   ClipboardCopy,
   CircleHelp,
   Database,
+  Download,
   FileSearch,
   KeyRound,
   RefreshCw,
@@ -170,6 +171,10 @@ const GROUPS = [
   { id: "codebuddy-setup", title: "CodeBuddy CLI 与校园网补齐配置", icon: Terminal },
   { id: "agent-setup", title: "Agent 引擎（Codex / Claude / 自定义 CLI）", icon: Sparkles },
   { id: "faq", title: "常见问题、文献库与快捷键", icon: CircleHelp },
+  /* V4.3-W40B：两块新指南**追加**在末尾——上面七条按 groups[0..6] 渲染，
+     插在中间会把既有下标全部顶歪。 */
+  { id: "cn-guide", title: "中文文献检索与知网 CDP 下载指南", icon: FileSearch },
+  { id: "download-accel", title: "下载加速与外部下载器配置指南", icon: Download },
 ];
 
 const GROBID_DOCKER =
@@ -715,6 +720,60 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
               );
             })}
           </div>
+        </div>
+      </section>
+
+      {/* ------------------------------------ 8 中文文献与知网 CDP（40B） ---- */}
+      <section id="cn-guide" className={anchorClass("cn-guide")}>
+        <h3 className="help-h">{groups[7].label}</h3>
+        <div className="card">
+          <p className="help-p">
+            {t("中文文献没有 DOI，所以走的不是同一条链：先由合法开放获取源补书目，再由你在浏览器里登录知网，程序只读你已经打开的那一页。")}
+          </p>
+          <h4 className="help-h4">{t("第一步：中文合法 OA 源")}</h4>
+          <ul className="help-ul">
+            <li>{t("OpenAlex / CrossRef：补标题、作者、年份与可能的 OA 位置，零配置可用。")}</li>
+            <li>{t("NSTL 与馆际互借：国内文献的合法获取入口，下不到时留给人工。")}</li>
+            <li>{t("PubScholar 等公开检索平台：只取元数据与开放链接，不绕过人机验证。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("第二步：知网只读 CDP 工作流")}</h4>
+          <ol className="help-ol">
+            <li>{t("在「下载与补齐」点「启动 Chrome」，程序拉起带调试端口 :9333 的浏览器。")}</li>
+            <li>{t("你自己登录知网、自己过验证码——程序绝不代劳，遇到验证码就停下来等你。")}</li>
+            <li>{t("停在要抓的那一页，点「读取当前知网页」：只读当前可见 DOM，不检索、不翻页。")}</li>
+            <li>{t("需要补全字段时点「补查知网元数据」，它按礼貌间隔串行补查，可随时停止。")}</li>
+            <li>{t("下不到 PDF 的条目走 Stage-3 知网补齐；只给 CAJ 的会标成「仅 CAJ（需人工）」交给你。")}</li>
+          </ol>
+          <span className="field-hint">
+            {t("安全边界：CDP 只连本机 127.0.0.1:9333，只读你已打开的页面；不存账号密码，不自动过验证码。")}
+          </span>
+        </div>
+      </section>
+
+      {/* ------------------------------- 9 下载加速与外部下载器（40B） ---- */}
+      <section id="download-accel" className={anchorClass("download-accel")}>
+        <h3 className="help-h">{groups[8].label}</h3>
+        <div className="card">
+          <h4 className="help-h4">{t("内置加速：跨主机并发 + Range 分片")}</h4>
+          <ul className="help-ul">
+            <li>{t("跨主机并发（1–6）：不同主机并行下载；同一个域名自动串行并保持礼貌间隔。")}</li>
+            <li>{t("单文件 Range 分片（1–8）：只对足够大的文件启用，小文件一律单流。")}</li>
+            <li>{t("临时目录配额默认 1024 MiB：不够时 Stage-2 会暂停并留下断点，释放空间后可继续。")}</li>
+            <li>{t("断点续跑：跑一半关掉程序，下次打开会在「下载与补齐」看到「继续剩余 N 条」。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("外部下载器：Motrix / Ghost Downloader / IDM")}</h4>
+          <ul className="help-ul">
+            <li>{t("aria2 RPC（Motrix / Ghost Downloader）：端点填 http://127.0.0.1:16800/jsonrpc，只接受本机回环地址。")}</li>
+            <li>{t("RPC 密钥只填环境变量名（如 MOTRIX_RPC_SECRET），程序绝不保存密钥本身。")}</li>
+            <li>{t("命令行（IDM）：填可执行文件路径与参数模板，支持 {url} {dir} {filename} 占位符。")}</li>
+            <li>{t("委托最小体积填 0 表示所有无密钥直链都交给外部下载器；测试连接只探测连通性，不会真的发起下载。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("安全边界")}</h4>
+          <ul className="help-ul">
+            <li>{t("含 API 密钥的受保护 TDM 源强制走内置下载器——外部程序拿不到你的鉴权头。")}</li>
+            <li>{t("外部落盘之后仍然要过完整的 SHA-256 与 PDF 验真才会归档。")}</li>
+            <li>{t("设置里只保存环境变量名；密钥类字段一律被服务端拒绝写入。")}</li>
+          </ul>
         </div>
       </section>
 

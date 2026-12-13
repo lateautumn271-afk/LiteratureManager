@@ -15,10 +15,15 @@ import type {
   DiscoverStartBody,
   DiscoverStartPayload,
   DiscoveryCandidatesPayload,
+  DownloaderEntry,
+  DownloadersView,
+  DownloaderTestResult,
   FolderPickPayload,
   ImportCandidatesPayload,
   LibraryRemovePayload,
   McpConfigPayload,
+  PipelineCheckpointAction,
+  PipelineCheckpointPayload,
   SessionExportDoisPayload,
   SessionSelection,
   Stage3DismissPayload,
@@ -424,6 +429,62 @@ export const api = {
   stopStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}),
   getStage3CnkiStatus: () => request<CnkiStage3Status>("GET", "/api/stage3/cnki/status"),
 };
+
+/* ---------------------------------------------------------- V4.3-W40B ----
+ * 跨重启断点（Stage-2）与外部下载器注册表。
+ *
+ * 这两组都走独立的具名函数而不是塞进 `api` 对象：断点续跑只在「下载与补齐」页
+ * 用一次，下载器只在设置页用一次，具名导出让调用点的意图一眼可读。 */
+
+export function getPipelineCheckpoint(): Promise<PipelineCheckpointPayload> {
+  return request<PipelineCheckpointPayload>("GET", "/api/pipeline/checkpoint");
+}
+
+/** 202：已按断点重排剩余条目；409 `E_PIPELINE_BUSY` / 404 `E_NO_CHECKPOINT` 走 ApiError。 */
+export function resumePipelineCheckpoint(): Promise<PipelineCheckpointAction> {
+  return request<PipelineCheckpointAction>("POST", "/api/pipeline/resume", {});
+}
+
+/** 只删断点文件，不删任何记录。 */
+export function clearPipelineCheckpoint(): Promise<PipelineCheckpointAction> {
+  return request<PipelineCheckpointAction>("DELETE", "/api/pipeline/checkpoint");
+}
+
+export function listDownloaders(): Promise<DownloadersView> {
+  return request<DownloadersView>("GET", "/api/downloaders");
+}
+
+/** 新增自定义项或覆盖内置预设；`make_default` 同时把它设为默认。 */
+export function upsertDownloader(
+  downloader: Partial<DownloaderEntry> & { id: string },
+  makeDefault = false,
+): Promise<DownloadersView> {
+  return request<DownloadersView>("POST", "/api/downloaders", {
+    downloader,
+    make_default: makeDefault,
+  });
+}
+
+export function setDefaultDownloader(id: string): Promise<DownloadersView> {
+  return request<DownloadersView>("POST", "/api/downloaders/default", { id });
+}
+
+/** 内置预设删不掉：服务端回 409 `E_DOWNLOADER_BUILTIN`。 */
+export function deleteDownloader(id: string): Promise<DownloadersView> {
+  return request<DownloadersView>("DELETE", `/api/downloaders/${encodeURIComponent(id)}`);
+}
+
+/**
+ * 连通性自测。**失败也是 HTTP 400**，所以这里会抛 `ApiError`——调用方要用
+ * `catch` 读 `code` / `message`，而不是判断返回值里的 `ok`。
+ */
+export function testDownloader(id: string): Promise<DownloaderTestResult> {
+  return request<DownloaderTestResult>(
+    "POST",
+    `/api/downloaders/${encodeURIComponent(id)}/test`,
+    {},
+  );
+}
 
 export function wsUrl(path: string): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";

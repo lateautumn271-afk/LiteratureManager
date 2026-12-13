@@ -17,7 +17,7 @@ import {
   Square,
   Wrench,
 } from "lucide-react";
-import { api, wsUrl } from "../api";
+import { api, clearPipelineCheckpoint, getPipelineCheckpoint, resumePipelineCheckpoint, wsUrl } from "../api";
 import ActivityBar from "../components/ActivityBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import EmptyState from "../components/EmptyState";
@@ -30,6 +30,8 @@ import type {
   BibRecordDict,
   CnkiStage3Status,
   LibraryEntry,
+  PipelineAttempt,
+  PipelineCheckpoint,
   PipelineSnapshot,
   SessionQueueHandoff,
   Stage3DismissPayload,
@@ -113,7 +115,34 @@ const ERROR_LABEL: Record<string, string> = {
   NEED_REVIEW: "已下载待核实",
   /** V4.4-W37B：知网只给 CAJ——不是网络失败，是"这篇得人工下"。 */
   CAJ_ONLY: "仅 CAJ（需人工）",
+  /** V4.3-W38A：这个源在冷却期，本次一个请求都没发（不是失败）。 */
+  COOLDOWN_SKIPPED: "源冷却跳过",
 };
+
+/** V4.3-W39A：下载通道 → 一句人话（`external:<id>` 由调用点单独拼）。 */
+const CHANNEL_LABEL: Record<string, string> = {
+  builtin_segmented: "内置分片",
+  builtin_single: "内置单流",
+};
+
+const EXTERNAL_CHANNEL_PREFIX = "external:";
+
+/**
+ * 一条尝试的下载通道。
+ *
+ * 顺序是刻意的：`channel` 字段最准；否则从 `detail` 里捞——服务端把
+ * `channel=…` 写进 `source_attempts.candidate_json` 的 detail，而状态快照默认
+ * 不回传它，所以这里对"没有就是没有"必须容错，绝不能因为读不到就编一个。
+ */
+function attemptChannel(attempt: PipelineAttempt, itemDetail?: string | null): string {
+  const direct = String(attempt.channel ?? "").trim();
+  if (direct) return direct;
+  for (const raw of [attempt.detail ?? "", itemDetail ?? ""]) {
+    const match = /channel=([^\s]+)/.exec(String(raw));
+    if (match) return match[1];
+  }
+  return "";
+}
 
 /** 一次尝试算成功还是失败：`error_type` 为空即视为成功。 */
 function attemptTone(errorType: string | null | undefined): string {
@@ -475,6 +504,10 @@ export default function AcquirePage(props: Props) {
   /* V4.2-W31B：Stage-2 逐源诊断的展开态。键是 `doi#index` 而不是 doi 本身——
      同一个 DOI 可能在一次作业里出现两次（下标不同），只按 doi 记会一起展开。 */
   const [openDiag, setOpenDiag] = useState<Set<string>>(new Set());
+  /* V4.3-W40B：跨重启断点。它是**服务端文件**上的状态，不是本次会话的内存，
+     所以只在挂载与"这一轮不再跑了"时拉一次——每次进度推送都拉等于白烧一个往返。 */
+  const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint | null>(null);
+  const [checkpointBusy, setCheckpointBusy] = useState("");
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
@@ -507,11 +540,22 @@ export default function AcquirePage(props: Props) {
     }
   }, []);
 
+  /* V4.3-W40B：断点摘要。没有断点是正常状态（`has_checkpoint: false`），不是错误。 */
+  const loadCheckpoint = useCallback(async () => {
+    try {
+      const payload = await getPipelineCheckpoint();
+      setCheckpoint(payload.has_checkpoint ? payload.checkpoint : null);
+    } catch {
+      /* 读不到就当没有：横幅消失比显示一条假信息安全 */
+    }
+  }, []);
+
   useEffect(() => {
     void loadLibraries();
     void loadStatus();
     void loadStage3();
-  }, [loadLibraries, loadStatus, loadStage3]);
+    void loadCheckpoint();
+  }, [loadLibraries, loadStatus, loadStage3, loadCheckpoint]);
 
   useEffect(() => {
     let alive = true;
@@ -549,6 +593,8 @@ export default function AcquirePage(props: Props) {
             setSnapshot(message.snapshot);
             void loadStage3();
             void loadLibraries();
+            /* 这一轮结束了：断点要么被服务端清掉，要么正好是"还剩多少"的新答案。 */
+            void loadCheckpoint();
             onOverviewRefresh();
           }
         } catch {
@@ -566,7 +612,14 @@ export default function AcquirePage(props: Props) {
       if (timer) clearTimeout(timer);
       socket?.close();
     };
-  }, [loadLibraries, loadStage3, onOverviewRefresh]);
+  }, [loadLibraries, loadStage3, loadCheckpoint, onOverviewRefresh]);
+
+  /* 状态一离开"在跑"，断点就是界面该说的话：暂停（配额用尽）、出错、跑完，
+     三种都要立刻知道"还剩多少条"。 */
+  useEffect(() => {
+    if (running) return;
+    void loadCheckpoint();
+  }, [running, snapshot?.state, loadCheckpoint]);
 
   /* V4.3-W34：按需把预览往后翻一页。
    *
@@ -665,12 +718,45 @@ export default function AcquirePage(props: Props) {
   const refreshAll = useCallback(async () => {
     setBusy("refresh");
     try {
-      await Promise.all([loadLibraries(), loadStatus(), loadStage3()]);
+      await Promise.all([loadLibraries(), loadStatus(), loadStage3(), loadCheckpoint()]);
       onOverviewRefresh();
     } finally {
       setBusy("");
     }
-  }, [loadLibraries, loadStatus, loadStage3, onOverviewRefresh]);
+  }, [loadLibraries, loadStatus, loadStage3, loadCheckpoint, onOverviewRefresh]);
+
+  /* V4.3-W40B：断点续跑的两个动作。续跑只重排**剩余**条目——已经跑完的结果
+     一个字节都不会重跑；放弃也只删断点文件，不删任何记录。 */
+  const resumeCheckpoint = useCallback(async () => {
+    setCheckpointBusy("resume");
+    setError("");
+    try {
+      await resumePipelineCheckpoint();
+      playSound("tap");
+      setCheckpoint(null);
+      await loadStatus();
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("续跑失败"));
+    } finally {
+      setCheckpointBusy("");
+    }
+  }, [loadStatus]);
+
+  const dropCheckpoint = useCallback(async () => {
+    setCheckpointBusy("clear");
+    setError("");
+    try {
+      await clearPipelineCheckpoint();
+      playSound("tap");
+      setCheckpoint(null);
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("放弃断点失败"));
+    } finally {
+      setCheckpointBusy("");
+    }
+  }, []);
 
   const launchChrome = useCallback(async (): Promise<boolean> => {
     setBusy("chrome");
@@ -1321,6 +1407,70 @@ export default function AcquirePage(props: Props) {
         </div>
         {pipelineLabel ? <ActivityBar label={pipelineLabel} /> : null}
 
+        {/* V4.3-W40B：暂停/出错**不是**"什么都没有"。横幅只负责解释为什么停，
+            下面的统计与明细一个字都不少——已跑出的条目是用户唯一能复盘的证据。 */}
+        {snapshot?.state === "PAUSED" ? (
+          <div className="stage2-banner is-warn">
+            <span className="badge warn">{t("已暂停")}</span>
+            <span>
+              {snapshot.pause_reason === "E_TEMP_BUDGET"
+                ? t("临时目录配额用尽：释放空间后可从断点继续")
+                : t("Stage-2 已暂停：{reason}", { reason: snapshot.pause_reason || "—" })}
+            </span>
+          </div>
+        ) : null}
+        {snapshot?.state === "ERROR" ? (
+          <div className="stage2-banner is-err">
+            <span className="badge warn">{t("出错")}</span>
+            <span>{t("Stage-2 出错：{code}", { code: snapshot.error?.code || "—" })}</span>
+            {snapshot.error?.detail ? (
+              <span className="mono ellip" title={snapshot.error.detail}>
+                {snapshot.error.detail}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* 跨重启断点：只在"没在跑"时出现。续跑只跑剩余条目，放弃只删断点文件。 */}
+        {checkpoint && !running ? (
+          <div className="checkpoint-card">
+            <div className="card-head">
+              <span className="card-title">{t("上次还有未跑完的条目")}</span>
+              <span className="spacer" />
+              <span className="badge mono" title={t("断点所属的目标库")}>
+                {checkpoint.library || "—"}
+              </span>
+            </div>
+            <p className="field-hint">
+              {t("已完成 {done} / 共 {total} 条 · 剩余 {left} 条", {
+                done: checkpoint.completed,
+                total: checkpoint.total,
+                left: checkpoint.remaining,
+              })}
+              {checkpoint.reason ? ` · ${checkpoint.reason}` : ""}
+            </p>
+            <div className="field-row">
+              <button
+                className="btn primary"
+                disabled={checkpointBusy !== ""}
+                onClick={() => void resumeCheckpoint()}
+              >
+                {t("继续剩余 {n} 条", { n: checkpoint.remaining })}
+              </button>
+              <button
+                className="btn"
+                disabled={checkpointBusy !== ""}
+                onClick={() => void dropCheckpoint()}
+              >
+                {t("放弃断点")}
+              </button>
+              <span className="hint-inline">
+                {t("续跑只跑剩余条目；放弃只删断点，不删任何记录")}
+              </span>
+            </div>
+          </div>
+        ) : null}
+
         {/* 一句话统计：七个彩色大方块换成一行安静的数字 + 语义点。
             原来那七块各占 64px 宽、各有底色，读者的第一眼落在"颜色"而不是
             "还剩几篇"。数字加粗、标签弱化，失败与待审批才配一个点。 */}
@@ -1423,22 +1573,42 @@ export default function AcquirePage(props: Props) {
                             {item.detail ? <p className="diag-detail">{item.detail}</p> : null}
                             {attempts.length ? (
                               <ul className="diag-attempts">
-                                {attempts.map((attempt, position) => (
-                                  <li key={`${attempt.source}-${position}`}>
-                                    <span className="diag-source mono">{attempt.source}</span>
-                                    <span className={`badge ${attemptTone(attempt.error_type)}`}>
-                                      {attempt.error_type
-                                        ? t(ERROR_LABEL[attempt.error_type] ?? attempt.error_type)
-                                        : t("成功")}
-                                      {attempt.http_status ? ` · ${attempt.http_status}` : ""}
-                                    </span>
-                                    {attempt.url ? (
-                                      <span className="diag-url mono ellip" title={attempt.url}>
-                                        {attempt.url}
+                                {attempts.map((attempt, position) => {
+                                  const channel = attemptChannel(attempt, item.detail);
+                                  const cooldown = attempt.error_type === "COOLDOWN_SKIPPED"
+                                    ? String(attempt.detail ?? "").trim()
+                                    : "";
+                                  return (
+                                    <li key={`${attempt.source}-${position}`}>
+                                      <span className="diag-source mono">{attempt.source}</span>
+                                      <span className={`badge ${attemptTone(attempt.error_type)}`}>
+                                        {attempt.error_type
+                                          ? t(ERROR_LABEL[attempt.error_type] ?? attempt.error_type)
+                                          : t("成功")}
+                                        {attempt.http_status ? ` · ${attempt.http_status}` : ""}
                                       </span>
-                                    ) : null}
-                                  </li>
-                                ))}
+                                      {/* V4.3-W40B：这份 PDF 是谁搬进来的。 */}
+                                      {channel ? (
+                                        <span className="badge" title={channel}>
+                                          {channel.startsWith(EXTERNAL_CHANNEL_PREFIX)
+                                            ? `${t("外部下载器")} · ${
+                                              channel.slice(EXTERNAL_CHANNEL_PREFIX.length)
+                                            }`
+                                            : t(CHANNEL_LABEL[channel] ?? channel)}
+                                        </span>
+                                      ) : null}
+                                      {/* 冷却跳过不是失败：把"还剩多少秒"原样摆出来。 */}
+                                      {cooldown ? (
+                                        <span className="diag-cooldown">{cooldown}</span>
+                                      ) : null}
+                                      {attempt.url ? (
+                                        <span className="diag-url mono ellip" title={attempt.url}>
+                                          {attempt.url}
+                                        </span>
+                                      ) : null}
+                                    </li>
+                                  );
+                                })}
                               </ul>
                             ) : null}
                           </td>

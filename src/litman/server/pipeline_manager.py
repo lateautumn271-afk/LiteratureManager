@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
 import uuid
@@ -33,6 +34,12 @@ from aiohttp import WSMsgType, web
 
 from litman.discovery.bib_record import BibRecord
 from litman.portable import PortableConfig, PortableError, init_portable_root
+from litman.pipeline.discovery_store import (
+    DEFAULT_QUERY_LIMIT,
+    MAX_QUERY_LIMIT,
+    DiscoverySessionError,
+    DiscoverySessionStore,
+)
 
 from . import db_access
 from .auth import AccessGuard
@@ -683,7 +690,7 @@ async def _receive_uploads(request: web.Request,
     count cap. On any failure every file staged so far is dropped: a half-received
     batch must not leave orphan blobs behind.
     """
-    from litman.pipeline.orchestrator import MAX_BATCH_FILES
+    from litman.pipeline.orchestrator import MAX_BATCH_FILES, batch_too_many_message
 
     directory = _upload_dir(root)
     options = {"use_grobid": True, "offline": False}
@@ -694,7 +701,8 @@ async def _receive_uploads(request: web.Request,
             if field.name == "file":
                 if len(staged) >= MAX_BATCH_FILES:
                     raise PipelineInputError(
-                        "E_BATCH_TOO_MANY", "最多 %d 个文件" % MAX_BATCH_FILES)
+                        "E_BATCH_TOO_MANY",
+                        batch_too_many_message(len(staged) + 1, MAX_BATCH_FILES))
                 filename = Path(field.filename or "").name
                 suffix = Path(filename).suffix.lower()
                 if suffix not in DISCOVER_SUFFIXES:
@@ -758,7 +766,9 @@ def _prepare_batch_input(payload: dict,
     and a ``file_path`` that may itself contain several newline-separated paths
     (what the desktop shell's drag-and-drop produces).
     """
-    from litman.pipeline.orchestrator import MAX_BATCH_FILES, collect_batch_files
+    from litman.pipeline.orchestrator import (
+        MAX_BATCH_FILES, batch_too_many_message, collect_batch_files,
+    )
 
     options = {
         "use_grobid": bool(payload.get("use_grobid", True)),
@@ -784,7 +794,8 @@ def _prepare_batch_input(payload: dict,
             raise PipelineInputError("E_DISCOVER_NO_INPUT")
         if len(cleaned) > MAX_BATCH_FILES:
             raise PipelineInputError(
-                "E_BATCH_TOO_MANY", "%d > %d" % (len(cleaned), MAX_BATCH_FILES))
+                "E_BATCH_TOO_MANY",
+                batch_too_many_message(len(cleaned), MAX_BATCH_FILES))
         return [_checked_local_file(item) for item in cleaned], options, False
 
     raw_path = payload.get("file_path")
@@ -793,7 +804,7 @@ def _prepare_batch_input(payload: dict,
         lines = [line for line in lines if line]
         if len(lines) > MAX_BATCH_FILES:
             raise PipelineInputError(
-                "E_BATCH_TOO_MANY", "%d > %d" % (len(lines), MAX_BATCH_FILES))
+                "E_BATCH_TOO_MANY", batch_too_many_message(len(lines), MAX_BATCH_FILES))
         return [_checked_local_file(item) for item in lines], options, False
 
     raise PipelineInputError("E_DISCOVER_NO_INPUT")
@@ -880,16 +891,58 @@ async def _discover(request: web.Request) -> web.Response:
             _drop(staged, manager.root)
 
 
+def _session_store(manager: PipelineManager) -> DiscoverySessionStore:
+    """会话库门面。它只是"便携根 + 路径"，没有常驻连接，所以缓存一个就够。"""
+    store = getattr(manager, "session_store", None)
+    if not isinstance(store, DiscoverySessionStore):
+        store = DiscoverySessionStore(manager.root)
+        try:
+            manager.session_store = store
+        except AttributeError:  # pragma: no cover - 被注入的假 manager
+            pass
+    return store
+
+
+def _inline_records(payload: dict) -> dict:
+    """超过 ``INLINE_RECORDS_LIMIT`` 就把内联记录截断，全量行走会话分页接口。
+
+    任务 result 会经 SSE 一路推到浏览器：1600 条记录约 2 MiB，塞进去等于让
+    "进度"这个通道背着结果跑。所以大结果只留前 N 条做"立即预览"，``total_records``
+    与 ``records`` 的差异就是"还有多少条要去 /rows 翻"。
+    """
+    from litman.pipeline.orchestrator import INLINE_RECORDS_LIMIT
+
+    if not isinstance(payload, dict):
+        return payload
+    records = payload.get("records")
+    if not isinstance(records, list):
+        return payload
+    total = len(records)
+    payload["total_records"] = total
+    limit = max(0, int(INLINE_RECORDS_LIMIT))
+    if total > limit:
+        payload["records"] = records[:limit]
+        payload["records_truncated"] = True
+    else:
+        payload["records_truncated"] = False
+    return payload
+
+
 async def _discover_start(request: web.Request) -> web.Response:
     """``POST /api/discover/start`` — batch discovery as a background task (Wave 23).
 
-    Returns 202 immediately: 50 PDFs take minutes, and the browser must be able
+    Returns 202 immediately: 2000 PDFs take hours, and the browser must be able
     to show a progress bar (and a pause button) instead of a spinner on a request
     that will outlive the gateway timeout.
 
     Everything the user picked is resolved to a concrete ``[(path, name)]`` list
     here — before the task starts — so a bad path is still a clean 400 rather
     than a task that fails ten seconds later.
+
+    **V4.0 Wave 33A**：每次批量发现都先建一个持久化会话（``sessions.sqlite3``），
+    任务每完成一个文件就落一次盘。这让 202 的响应体同时带上 ``session_id``：
+    前端可以立刻按会话分页读行，也可以在中断后按会话续跑。上传的临时文件跑完
+    就删，所以那类会话标 ``resumable=False``——承诺不了的续跑不如明说做不到。
     """
     from litman.pipeline.orchestrator import MAX_BATCH_FILES, run_discovery_batch
 
@@ -898,6 +951,7 @@ async def _discover_start(request: web.Request) -> web.Response:
     ctype = (request.headers.get("Content-Type") or "").casefold()
     entries: list[tuple[Path, str]] = []
     disposable: list[Path] = []
+    options: dict = {"use_grobid": True, "offline": False}
     try:
         if ctype.startswith("multipart/"):
             entries, options = await _receive_uploads(request, manager.root)
@@ -914,17 +968,30 @@ async def _discover_start(request: web.Request) -> web.Response:
 
     paths = init_portable_root(manager.root)
     config = manager.config
+    store = _session_store(manager)
+    session_id = store.create_session(
+        entries, input_kind="batch", resumable=not disposable, options=options)
 
     def worker(emit, cancel, wait_if_paused):
         # ``finally`` is the whole point: a cancelled or failed batch must not
         # leave the uploaded copies in ``temp/ui_discover`` for the next run to
         # trip over.
         try:
-            return run_discovery_batch(
+            payload = run_discovery_batch(
                 entries, paths=paths, config=config,
                 use_grobid=bool(options.get("use_grobid", True)),
                 offline=bool(options.get("offline", False)),
-                on_progress=emit, cancel_event=cancel, wait_if_paused=wait_if_paused)
+                on_progress=emit, cancel_event=cancel, wait_if_paused=wait_if_paused,
+                session_store=store, session_id=session_id)
+            return _inline_records(payload)
+        except BaseException as exc:  # noqa: BLE001 - 会话不能永远停在 running
+            try:
+                store.finalize_session(
+                    session_id, status="failed",
+                    warnings=["批量发现中断：%s" % exc])
+            except Exception:  # noqa: BLE001 - 已经在异常路径上，别再抛
+                pass
+            raise
         finally:
             for path in disposable:
                 _drop(path, manager.root)
@@ -936,8 +1003,230 @@ async def _discover_start(request: web.Request) -> web.Response:
     except Exception:  # pragma: no cover - the runner itself never raises today
         for path in disposable:
             _drop(path, manager.root)
+        try:
+            store.finalize_session(session_id, status="failed",
+                                   warnings=["任务未能启动"])
+        except Exception:  # noqa: BLE001
+            pass
         raise
-    return _json({"ok": True, "task_id": snapshot["task_id"], "task": snapshot}, 202)
+    # 会话号也挂进任务 meta：任务中心的每一行都能一眼认出"这是哪次会话"。
+    task = runner.update(snapshot["task_id"], meta={"session_id": session_id}) or snapshot
+    return _json({"ok": True, "task_id": snapshot["task_id"],
+                  "session_id": session_id, "task": task}, 202)
+
+
+# --------------------------------------------------------------------------- #
+# /api/discover/sessions —— 持久化发现会话（V4.0 Wave 33A）
+# --------------------------------------------------------------------------- #
+
+
+def _clamp_int(raw, default: int, *, low: int, high: int) -> int:
+    """查询参数 → 夹到合法区间的整数；坏值一律退回默认，不报 400。
+
+    分页参数是"刷列表"路径上的东西：一个手抖写坏的 ``limit=abc`` 不该让整页
+    数据变成错误码，退回默认值反而是用户想要的。
+    """
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+def _truthy(raw) -> bool:
+    return str(raw or "").strip().casefold() in ("1", "true", "yes", "on")
+
+
+def _session_missing(session_id: str) -> web.Response:
+    return _json({"ok": False, "error": "E_SESSION_NOT_FOUND",
+                  "detail": session_id}, 404)
+
+
+async def _sessions_list(request: web.Request) -> web.Response:
+    """``GET /api/discover/sessions`` —— 最近多少次批量发现。"""
+    store = _session_store(request.app[PIPELINE])
+    limit = _clamp_int(request.query.get("limit"), 20, low=1, high=200)
+    sessions = await asyncio.to_thread(store.list_sessions, limit)
+    return _json({"ok": True, "count": len(sessions), "sessions": sessions})
+
+
+async def _sessions_latest(request: web.Request) -> web.Response:
+    """``GET /api/discover/sessions/latest`` —— 页面重开时"上次那批还在不在"。"""
+    store = _session_store(request.app[PIPELINE])
+    session = await asyncio.to_thread(store.get_latest_session)
+    return _json({"ok": True, "found": session is not None, "session": session})
+
+
+async def _session_detail(request: web.Request) -> web.Response:
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    store = _session_store(request.app[PIPELINE])
+    session = await asyncio.to_thread(store.get_session, session_id)
+    if session is None:
+        return _session_missing(session_id)
+    return _json({"ok": True, "session": session})
+
+
+async def _session_rows(request: web.Request) -> web.Response:
+    """``GET /api/discover/sessions/{id}/rows`` —— 服务端筛选 + 搜索 + 分页。
+
+    这是大结果的分发口：任务 result 里只内联前 ``INLINE_RECORDS_LIMIT`` 条，
+    剩下的（以及筛选后的任意视图）都从这里按需取。
+    """
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    store = _session_store(request.app[PIPELINE])
+    session = await asyncio.to_thread(store.get_session, session_id)
+    if session is None:
+        return _session_missing(session_id)
+    query = request.query
+    page = await asyncio.to_thread(
+        store.query_rows, session_id,
+        status=str(query.get("status") or ""),
+        tier=str(query.get("tier") or ""),
+        source=str(query.get("source") or ""),
+        q=str(query.get("q") or ""),
+        adjudication=str(query.get("adjudication") or ""),
+        only_with_doi=_truthy(query.get("only_with_doi")),
+        offset=_clamp_int(query.get("offset"), 0, low=0, high=10 ** 7),
+        limit=_clamp_int(query.get("limit"), DEFAULT_QUERY_LIMIT,
+                         low=1, high=MAX_QUERY_LIMIT))
+    return _json({"ok": True, "session_id": session_id,
+                  "counts": session["counts"], "tier_counts": session["tier_counts"],
+                  **page})
+
+
+async def _session_row_patch(request: web.Request) -> web.Response:
+    """``PATCH /api/discover/sessions/{id}/rows/{row_id}`` —— 人工确认/改行。
+
+    以前人工确认只活在前端内存里：刷新一次就回到原样，导出时还得把整张表回传。
+    现在这一步直接落库，``counts`` 随即刷新。
+    """
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    row_id = str(request.match_info.get("row_id") or "").strip()
+    store = _session_store(request.app[PIPELINE])
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    if not payload:
+        return _json({"ok": False, "error": "E_BAD_JSON",
+                      "detail": "patch 不能为空"}, 400)
+    try:
+        updated = await asyncio.to_thread(store.update_row, session_id, row_id, payload)
+    except DiscoverySessionError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 404)
+    except ValueError as exc:
+        return _json({"ok": False, "error": "E_RECORD_INVALID",
+                      "detail": str(exc)[:200]}, 400)
+    except sqlite3.Error as exc:  # pragma: no cover - 库坏了要如实说
+        return _json({"ok": False, "error": "E_SESSION_WRITE",
+                      "detail": str(exc)[:200]}, 500)
+    if updated is None:
+        return _json({"ok": False, "error": "E_ROW_NOT_FOUND",
+                      "detail": "%s/%s" % (session_id, row_id)}, 404)
+    return _json({"ok": True, "session_id": session_id, **updated})
+
+
+async def _session_resume(request: web.Request) -> web.Response:
+    """``POST /api/discover/sessions/{id}/resume`` —— 只跑剩下的 ``pending`` 文件。
+
+    续跑沿用原来的 ``file_index``：那是 ``row:<file_index>:<idx>`` 这类合并键的
+    一部分，重排就等于把无 DOI 条目的身份换了一遍。
+    """
+    from litman.pipeline.orchestrator import run_discovery_batch
+
+    manager: PipelineManager = request.app[PIPELINE]
+    runner = request.app[TASKS]
+    store = _session_store(manager)
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    session = await asyncio.to_thread(store.get_session, session_id)
+    if session is None:
+        return _session_missing(session_id)
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    include_failed = bool(payload.get("include_failed", False))
+
+    pending = await asyncio.to_thread(store.get_pending_files, session_id,
+                                      include_failed=include_failed)
+    if not pending:
+        return _json({"ok": False, "error": "E_SESSION_NOTHING_TO_RESUME",
+                      "detail": "这次会话没有待解析的文件", "session_id": session_id}, 400)
+    if not session["resumable"]:
+        return _json({"ok": False, "error": "E_SESSION_NOT_RESUMABLE",
+                      "detail": "这次发现用的是上传的临时文件，任务结束时已清理，"
+                                "无法续跑；请重新选择原来的文件或目录",
+                      "session_id": session_id}, 400)
+    missing = [item for item in pending if not Path(item["path"]).is_file()]
+    if missing:
+        return _json({"ok": False, "error": "E_SESSION_NOT_RESUMABLE",
+                      "detail": "有 %d 个文件已不在原位置（可能被移动或删除），"
+                                "请重新导入。第一个：%s"
+                                % (len(missing), missing[0]["display_name"] or
+                                   missing[0]["path"]),
+                      "session_id": session_id,
+                      "missing_files": [item["display_name"] or item["path"]
+                                        for item in missing[:20]]}, 400)
+    busy = runner.busy(kind="discover")
+    if busy is not None:
+        return _json({"ok": False, "error": "E_DISCOVER_BUSY",
+                      "detail": "已有一次批量发现在运行，请等它结束或先取消",
+                      "task_id": busy.get("task_id")}, 409)
+
+    entries = [(Path(item["path"]), item["display_name"]) for item in pending]
+    metas = [{"file_index": int(item["file_index"]),
+              "display_name": item["display_name"]} for item in pending]
+    options = session.get("options") or {}
+    paths = init_portable_root(manager.root)
+    config = manager.config
+
+    def worker(emit, cancel, wait_if_paused):
+        try:
+            result = run_discovery_batch(
+                entries, paths=paths, config=config,
+                use_grobid=bool(options.get("use_grobid", True)),
+                offline=bool(options.get("offline", False)),
+                on_progress=emit, cancel_event=cancel, wait_if_paused=wait_if_paused,
+                session_store=store, session_id=session_id,
+                file_entries_meta=metas)
+            return _inline_records(result)
+        except BaseException as exc:  # noqa: BLE001 - 会话不能永远停在 paused
+            try:
+                store.finalize_session(session_id, status="failed",
+                                       warnings=["续跑中断：%s" % exc])
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    snapshot = runner.start("discover", worker, pausable=True, cancellable=True,
+                            total=len(entries), message="resume")
+    task = runner.update(snapshot["task_id"], meta={"session_id": session_id}) or snapshot
+    return _json({"ok": True, "session_id": session_id, "task_id": snapshot["task_id"],
+                  "resumed_files": len(entries), "task": task}, 202)
+
+
+async def _session_export_dois(request: web.Request) -> web.Response:
+    """``POST /api/discover/sessions/{id}/export-dois`` —— 去重保序的 DOI 列表。
+
+    大队列里点「批量复制 DOI」时前端只有一张虚拟列表，没有全量记录；这条接口
+    在库里筛、在库里排序，只回一列字符串。
+    """
+    store = _session_store(request.app[PIPELINE])
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    session = await asyncio.to_thread(store.get_session, session_id)
+    if session is None:
+        return _session_missing(session_id)
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    selection = payload.get("selection")
+    try:
+        dois = await asyncio.to_thread(store.export_selected_dois, session_id, selection)
+    except ValueError as exc:
+        return _json({"ok": False, "error": "E_BAD_SELECTION",
+                      "detail": str(exc)[:200]}, 400)
+    return _json({"ok": True, "session_id": session_id, "dois": dois, "count": len(dois)})
 
 
 async def _lookup_doi(request: web.Request) -> web.Response:
@@ -977,6 +1266,11 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
     V4.0 Wave 26：可选 ``exclude_row_ids``——前端已经裁决过的行号。批次里再出现
     它们就意味着"同一批被拒条目被无限重发"，所以这条参数是游标前进的显式契约；
     服务端同时按 ``adjudication_verdict`` 自查一遍，两道防线互不依赖。
+
+    V4.0 Wave 33A：可选 ``session_id``——记录不再由前端回传，服务端直接按会话
+    从库里取待裁决行与锚点。请求体因此从"整批记录"（几百 KB 到几 MB）缩成
+    "一个会话号"（< 1 KB），0 条待裁决时会返回一个 ``total: 0`` 的空批次，
+    前端据此认定游标已走完。
     """
     from litman.discovery.adjudication import (
         AdjudicationError, prepare_adjudication_batch,
@@ -988,22 +1282,38 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
     except PipelineInputError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
 
+    session_id = str(payload.get("session_id") or "").strip()
     records = payload.get("records")
-    if not isinstance(records, list) or not records:
-        return _json({"ok": False, "error": "E_BAD_RECORDS",
-                      "detail": "records 必须是非空数组"}, 400)
-
+    source_name = str(payload.get("source_name") or "")
     anchors = payload.get("anchors")
     if anchors is not None and not isinstance(anchors, list):
         anchors = None
     raw_excluded = payload.get("exclude_row_ids")
     exclude_row_ids = ([str(item) for item in raw_excluded if str(item or "").strip()]
                        if isinstance(raw_excluded, list) else None)
+    if session_id:
+        store = _session_store(manager)
+        try:
+            session = await asyncio.to_thread(store.get_session, session_id)
+            if session is None:
+                return _session_missing(session_id)
+            records, anchor_items, source_name = await asyncio.to_thread(
+                store.load_for_adjudication, session_id,
+                exclude_row_ids=exclude_row_ids)
+            if anchors is None:
+                anchors = [str(item.get("title") or "") for item in anchor_items
+                           if str(item.get("title") or "").strip()]
+        except DiscoverySessionError as exc:
+            return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 404)
+    elif not isinstance(records, list) or not records:
+        return _json({"ok": False, "error": "E_BAD_RECORDS",
+                      "detail": "records 必须是非空数组"}, 400)
+
     proxy_url = getattr(manager.config, "proxy_url", None) or None
     try:
         result = await asyncio.to_thread(
             prepare_adjudication_batch, manager.root, records,
-            source_name=str(payload.get("source_name") or ""),
+            source_name=source_name,
             anchors=anchors,
             enrich_abstracts=bool(payload.get("enrich_abstracts", True)),
             proxy_url=proxy_url,
@@ -1014,7 +1324,77 @@ async def _adjudicate_prepare(request: web.Request) -> web.Response:
     except Exception as exc:  # noqa: BLE001 - 前端只要稳定码
         return _json({"ok": False, "error": "E_ADJUDICATE_PREPARE",
                       "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if session_id:
+        result = dict(result, session_id=session_id)
     return _json(result)
+
+
+async def _adjudicate_apply(request: web.Request) -> web.Response:
+    """``POST /api/discover/adjudicate/apply`` —— 裁决结果直接写回会话库（Wave 33A）。
+
+    以前 ``apply`` 只活在前端内存里：Agent 的结论要么靠人工再点一次导出，要么
+    丢在一次刷新里。这里把它落成一条原子事务：``read_adjudication_result`` 先
+    过 ADR-0002 的硬门，再按 ``row_id`` 写回对应行，``counts`` 当场重算。
+
+    结果文件还没生成是**正常状态**（``found: false``）——Agent 还在读批次。
+    """
+    from litman.discovery.adjudication import AdjudicationError, read_adjudication_result
+
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    session_id = str(payload.get("session_id") or "").strip()
+    if not session_id:
+        return _json({"ok": False, "error": "E_SESSION_REQUIRED",
+                      "detail": "session_id 不能为空"}, 400)
+    store = _session_store(manager)
+    session = await asyncio.to_thread(store.get_session, session_id)
+    if session is None:
+        return _session_missing(session_id)
+    batch_id = str(payload.get("batch_id") or "").strip()
+    proxy_url = getattr(manager.config, "proxy_url", None) or None
+    try:
+        result = await asyncio.to_thread(
+            read_adjudication_result, manager.root, batch_id=batch_id or None,
+            proxy_url=proxy_url)
+    except AdjudicationError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    except Exception as exc:  # noqa: BLE001
+        return _json({"ok": False, "error": "E_ADJUDICATE_READ",
+                      "detail": "%s: %s" % (type(exc).__name__, exc)}, 500)
+    if not result.get("found"):
+        return _json({"ok": True, "found": False, "session_id": session_id,
+                      "batch_id": batch_id, "applied": 0,
+                      "counts": session["counts"],
+                      "tier_counts": session["tier_counts"],
+                      "summary": {}, "result": result})
+    try:
+        applied = await asyncio.to_thread(
+            store.apply_adjudication_decisions, session_id, result)
+    except DiscoverySessionError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 404)
+    except ValueError as exc:
+        return _json({"ok": False, "error": "E_ADJUDICATE_APPLY",
+                      "detail": str(exc)[:200]}, 400)
+    except sqlite3.Error as exc:  # pragma: no cover
+        return _json({"ok": False, "error": "E_SESSION_WRITE",
+                      "detail": str(exc)[:200]}, 500)
+    return _json({
+        "ok": True, "found": True, "session_id": session_id,
+        "batch_id": str(result.get("batch_id") or batch_id),
+        "applied": int(applied.get("applied") or 0),
+        "confirmed": int(applied.get("confirmed") or 0),
+        "recovered": int(applied.get("recovered") or 0),
+        "rejected": int(applied.get("rejected") or 0),
+        "blocked": int(applied.get("blocked") or 0),
+        "counts": applied.get("counts") or session["counts"],
+        "tier_counts": applied.get("tier_counts") or session["tier_counts"],
+        "summary": dict(result.get("summary") or {}),
+        "result": result,
+    })
 
 
 async def _adjudicate_result(request: web.Request) -> web.Response:
@@ -1104,21 +1484,47 @@ async def _pipeline_start(request: web.Request) -> web.Response:
     if not library_id:
         return _json({"ok": False, "error": "E_LIBRARY_REQUIRED"}, 400)
 
+    # V4.0 Wave 33A：session_id + selection 是从"零 413"那条路进来的入口。
+    # 只要没带 records（或 records 是空数组），就以会话里的行为准。
+    session_id = str(payload.get("session_id") or "").strip()
     raw_records = payload.get("records")
-    if not isinstance(raw_records, list) or not raw_records:
-        return _json({"ok": False, "error": "E_BAD_RECORDS"}, 400)
-
-    records = []
-    for entry in raw_records:
+    has_inline = isinstance(raw_records, list) and bool(raw_records)
+    records: list = []
+    if session_id and not has_inline:
+        store = _session_store(manager)
+        session = await asyncio.to_thread(store.get_session, session_id)
+        if session is None:
+            return _session_missing(session_id)
         try:
-            record = BibRecord.from_dict(entry)
-        except (TypeError, ValueError):
-            return _json({"ok": False, "error": "E_RECORD_INVALID",
-                          "detail": str(entry)[:160]}, 400)
-        if not record.is_confirmed or not record.doi:
-            return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
-                          "detail": record.doi or record.title}, 400)
-        records.append(record)
+            selected = await asyncio.to_thread(
+                store.export_selected_records, session_id, payload.get("selection"))
+        except ValueError as exc:
+            return _json({"ok": False, "error": "E_BAD_SELECTION",
+                          "detail": str(exc)[:200]}, 400)
+        except sqlite3.Error as exc:  # pragma: no cover
+            return _json({"ok": False, "error": "E_SESSION_READ",
+                          "detail": str(exc)[:200]}, 500)
+        if not selected:
+            return _json({"ok": False, "error": "E_BAD_RECORDS",
+                          "detail": "会话里没有符合选择条件的记录"}, 400)
+        for record in selected:
+            if not record.is_confirmed or not record.doi:
+                return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
+                              "detail": record.doi or record.title}, 400)
+            records.append(record)
+    else:
+        if not isinstance(raw_records, list) or not raw_records:
+            return _json({"ok": False, "error": "E_BAD_RECORDS"}, 400)
+        for entry in raw_records:
+            try:
+                record = BibRecord.from_dict(entry)
+            except (TypeError, ValueError):
+                return _json({"ok": False, "error": "E_RECORD_INVALID",
+                              "detail": str(entry)[:160]}, 400)
+            if not record.is_confirmed or not record.doi:
+                return _json({"ok": False, "error": "E_RECORD_UNCONFIRMED",
+                              "detail": record.doi or record.title}, 400)
+            records.append(record)
 
     try:
         with db_access.short_db(manager.root) as database:
@@ -1135,8 +1541,13 @@ async def _pipeline_start(request: web.Request) -> web.Response:
                                  loop=asyncio.get_running_loop())
     except PipelineBusy:
         return _json({"ok": False, "error": "E_PIPELINE_BUSY"}, 409)
-    return _json({"ok": True, "state": snapshot["state"], "library_id": library_id,
-                  "total": len(records), "snapshot": snapshot}, 202)
+    payload_out = {"ok": True, "state": snapshot["state"], "library_id": library_id,
+                   "total": len(records), "snapshot": snapshot}
+    if session_id and not has_inline:
+        payload_out["session_id"] = session_id
+        payload_out["selection"] = dict(payload.get("selection") or {}) \
+            if isinstance(payload.get("selection"), dict) else {"mode": "all_confirmed"}
+    return _json(payload_out, 202)
 
 
 async def _pipeline_stop(request: web.Request) -> web.Response:
@@ -1279,10 +1690,23 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router.add_post("/api/discover", _discover)
     router.add_post("/api/discover/start", _discover_start)
     router.add_post("/api/discover/lookup-doi", _lookup_doi)
+    # V4.0-W33A：持久化会话。注册顺序是契约的一部分——aiohttp 按注册顺序匹配，
+    # 静态的 ``/latest`` 必须排在 ``/{session_id}`` 之前，否则会被当成会话号。
+    router.add_get("/api/discover/sessions", _sessions_list)
+    router.add_get("/api/discover/sessions/latest", _sessions_latest)
+    router.add_get("/api/discover/sessions/{session_id}", _session_detail)
+    router.add_get("/api/discover/sessions/{session_id}/rows", _session_rows)
+    router.add_patch("/api/discover/sessions/{session_id}/rows/{row_id}",
+                     _session_row_patch)
+    router.add_post("/api/discover/sessions/{session_id}/resume", _session_resume)
+    router.add_post("/api/discover/sessions/{session_id}/export-dois",
+                    _session_export_dois)
     # V3.5-W24：侧栏 Agent 裁决 —— 写批次 / 读结果 / 校验并落盘。
     router.add_post("/api/discover/adjudicate/prepare", _adjudicate_prepare)
     router.add_get("/api/discover/adjudicate/result", _adjudicate_result)
     router.add_post("/api/discover/adjudicate/submit", _adjudicate_submit)
+    # V4.0-W33A：裁决结论直接写回会话库（不再只活在前端内存里）。
+    router.add_post("/api/discover/adjudicate/apply", _adjudicate_apply)
     router.add_get("/api/discovery/candidates", _discovery_candidates)
     router.add_post("/api/discovery/import-candidates", _import_candidates)
     router.add_get("/api/libraries", _libraries)

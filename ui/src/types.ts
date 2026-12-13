@@ -252,6 +252,13 @@ export interface BibRecordDict {
   /* ---------------------------------------------------- V3.5-W23 batch ---- */
   /** 合并表里的稳定行号（`r0001`…）；单文件解析没有这个字段。 */
   row_id?: string;
+  /**
+   * V4.3-W34：会话行的稳定排序键（服务端 `query_rows` 附加）。
+   *
+   * 「Agent 已拒」要合并 `rejected` / `blocked` 两次查询的结果，两次都没有的
+   * 排序键就是 `row_id`，按它排才对得回原顺序。
+   */
+  row_seq?: number;
   /** 这一行来自哪些文件（去重、按首次出现顺序）。 */
   sources?: string[];
   source_count?: number;
@@ -297,6 +304,20 @@ export interface DiscoverPayload {
   failed_files?: { name: string; error: string }[];
   /** 用户按了「中止」：`records` 是**已完成的**那部分，不是完整结果。 */
   cancelled?: boolean;
+  /* ---------------------------------------------------- V4.3-W34 会话 ---- */
+  /**
+   * V4.3-W34：这一批结果背后是否有一个持久化会话。
+   *
+   * `records` 最多只内联前 500 条（`INLINE_RECORDS_LIMIT`）；`records_truncated`
+   * 为真时**必须**改走 `GET /api/discover/sessions/{id}/rows` 分页读，
+   * 否则 3,000 行的结果只有前 500 行能看见。
+   */
+  session_id?: string;
+  records_truncated?: boolean;
+  total_records?: number;
+  session_status?: string;
+  pending_files?: number;
+  resumable?: boolean;
 }
 
 /** 单条 DOI 的注册接口查询结果（`POST /api/discover/lookup-doi`）。 */
@@ -547,6 +568,8 @@ export interface DiscoverStartPayload {
   ok: boolean;
   task_id: string;
   task: DiscoverTaskSnapshot;
+  /** V4.3-W34：批量发现恒建会话；单文件/粘贴文本没有（`""` 或缺失）。 */
+  session_id?: string;
 }
 
 /** `POST /api/discover/start` 的 JSON 请求体（四选一，优先级由后端决定）。 */
@@ -1298,5 +1321,149 @@ export interface AdjudicationDecision {
   override_used: boolean;
   recovered: boolean;
   metadata: Partial<BibRecordDict>;
+}
+
+/* ---------------------------------------------------------- V4.3-W34 ---- */
+
+/**
+ * 持久化发现会话（`sessions.sqlite3`）的对外摘要。
+ *
+ * 字段与 `GET /api/discover/sessions/{id}` 一一对应。`failed_files` 只有详情接口
+ * 才带（列表接口省掉它），所以是可选的。
+ */
+export interface DiscoverySessionSummary {
+  session_id: string;
+  status: "running" | "paused" | "completed" | "failed" | "cancelled";
+  source_name: string;
+  input_kind: string;
+  /** 上传临时文件的会话是 `false`：任务结束时文件已清理，续跑无从谈起。 */
+  resumable: boolean;
+  options: Record<string, unknown>;
+  total_files: number;
+  completed_files: number;
+  failed_files_count: number;
+  /** 还没解析的文件数；`> 0` 且 `resumable` 时界面要给「继续解析剩余文件」。 */
+  pending_files: number;
+  counts: { total: number; confirmed: number; review: number; not_found: number };
+  tier_counts: Record<string, number>;
+  sources: string[];
+  warnings: string[];
+  grobid_used: boolean;
+  created_at: string;
+  updated_at: string;
+  failed_files?: {
+    file_index: number;
+    path: string;
+    display_name: string;
+    error: string | null;
+  }[];
+}
+
+export type SessionSelectionMode =
+  | "all_confirmed"
+  | "include_row_ids"
+  | "exclude_row_ids";
+
+/**
+ * 会话态的选择集——**按 `row_id`，不按数组下标**。
+ *
+ * 这是"零 413"的另一半：5,000 条已确认文献不需要全塞进浏览器再 POST 回去，
+ * 只发一个 `mode`（外加必要的 `row_ids`）即可。
+ */
+export interface SessionSelection {
+  mode: SessionSelectionMode;
+  row_ids?: string[];
+}
+
+/**
+ * 「送入下载队列」在会话态下交给 App 的轻量载荷。
+ *
+ * `previewRows` **只是首屏预览**：完整数据在服务端 `sessions.sqlite3` 里，
+ * Stage-2 启动时按 `session_id + selection` 取，前端一个字节都不多传。
+ */
+export interface SessionQueueHandoff {
+  session_id: string;
+  selection: SessionSelection;
+  /** 这一批一共多少条（服务端口径），不是 `previewRows.length`。 */
+  totalCount: number;
+  previewRows: BibRecordDict[];
+  sourceName?: string;
+}
+
+export interface DiscoverSessionLatestPayload {
+  ok: boolean;
+  found: boolean;
+  session: DiscoverySessionSummary | null;
+}
+
+export interface DiscoverSessionDetailPayload {
+  ok: boolean;
+  session: DiscoverySessionSummary;
+}
+
+/** `GET /api/discover/sessions/{id}/rows` 的查询条件（全部可空）。 */
+export interface DiscoverSessionRowsQuery {
+  status?: string;
+  tier?: string;
+  source?: string;
+  q?: string;
+  adjudication?: string;
+  only_with_doi?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface DiscoverSessionRowsPayload {
+  ok: boolean;
+  session_id: string;
+  counts: { total: number; confirmed: number; review: number; not_found: number };
+  tier_counts: Record<string, number>;
+  /** 满足筛选条件的总行数（不是 `rows.length`）。 */
+  total: number;
+  offset: number;
+  limit: number;
+  rows: BibRecordDict[];
+}
+
+/** `PATCH /api/discover/sessions/{id}/rows/{row_id}`。 */
+export interface DiscoverSessionRowPatchPayload {
+  ok: boolean;
+  session_id: string;
+  row: BibRecordDict;
+  counts: { total: number; confirmed: number; review: number; not_found: number };
+  tier_counts: Record<string, number>;
+}
+
+export interface DiscoverSessionResumePayload {
+  ok: boolean;
+  task_id: string;
+  session_id: string;
+  resumed_files: number;
+  task: DiscoverTaskSnapshot;
+}
+
+export interface SessionExportDoisPayload {
+  ok: boolean;
+  session_id: string;
+  dois: string[];
+  count: number;
+}
+
+/** `POST /api/discover/adjudicate/apply`——服务端原子写回会话库。 */
+export interface AdjudicateApplyPayload {
+  ok: boolean;
+  /** `false` 表示 Agent 还没提交：正常状态，不是错误。 */
+  found: boolean;
+  session_id: string;
+  batch_id: string;
+  applied: number;
+  confirmed?: number;
+  recovered?: number;
+  rejected?: number;
+  blocked?: number;
+  counts: { total: number; confirmed: number; review: number; not_found: number };
+  tier_counts: Record<string, number>;
+  summary: Record<string, number>;
+  result: AdjudicationResultPayload;
 }
 

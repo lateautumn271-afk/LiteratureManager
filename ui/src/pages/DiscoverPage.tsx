@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   CheckCheck,
@@ -31,16 +31,21 @@ import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { formatDuration } from "../components/TaskProgressBar";
+import VirtualRows from "../components/VirtualRows";
 import { playSound } from "../sound";
 import type {
   AdjudicationResultPayload,
   BibRecordDict,
   DiscoverPayload,
+  DiscoverSessionRowsQuery,
   DiscoverTaskSnapshot,
   DiscoveryCandidatesPayload,
+  DiscoverySessionSummary,
   GrobidStatus,
   LibraryEntry,
   LookupPayload,
+  SessionSelection,
+  SessionQueueHandoff,
   SettingsSection,
   ZoteroCollection,
   ZoteroImportMissingPayload,
@@ -51,6 +56,13 @@ import { useT } from "../i18n";
 
 interface Props {
   onQueue: (records: BibRecordDict[]) => void;
+  /**
+   * V4.3-W34：会话态的「送入下载队列」。
+   *
+   * 与 `onQueue` 互斥：会话态只交一个 `session_id + selection`（几百字节），
+   * 完整数据留在 `sessions.sqlite3` 里由 Stage-2 按需取——5,000 条也不会 413。
+   */
+  onQueueSession?: (handoff: SessionQueueHandoff) => void;
   onOpenHelp: (anchor: string) => void;
   /** 「配置启动途径」直接跳设置页的常规 tab（GROBID 卡就在那儿）。 */
   onOpenSettings: (section: SettingsSection) => void;
@@ -91,11 +103,23 @@ const STATUS_CLASS: Record<Status, string> = {
 /** 芯片顺序固定：DIRECT（引文自带）→ A（自动）→ B（人工/模型）→ C（未定）。 */
 const TIER_ORDER: ReadonlyArray<string> = ["DIRECT", "A", "B", "C"];
 
-/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出的部分在前端就挡掉，不发请求。 */
-const MAX_STAGE_FILES = 50;
+/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出的部分在前端就挡掉，不发请求。
+ *  V4.3-W34：后端 Wave 33A 已把上限提到 2000，前端跟着提——旧的前端 50 篇墙
+ *  比后端更早把用户挡住，用户看到的是"最多 50 个文件"而不是后端真正的能力。 */
+const MAX_STAGE_FILES = 2000;
 
 /** 任务落地状态：SSE 收到其中之一就立刻收尾并断开流。 */
 const TERMINAL_STATES = new Set(["done", "cancelled", "error"]);
+
+/** 展开的核验抽屉占的额外高度（px）：虚拟滚动按它做高度补偿。
+ *  取值只影响滚动条长度与滚到展开行时的定位精度，不影响布局本身。 */
+const REVIEW_ROW_HEIGHT = 320;
+
+/** V4.3-W34：会话分页的每页条数。服务端上限是 1000，500 是首屏与响应体之间的折中。 */
+const SESSION_PAGE_SIZE = 500;
+
+/** V4.3-W34：「Agent 已拒」在服务端要查两个 verdict，各取一页（服务端上限）。 */
+const SESSION_REJECTED_PAGE = 1000;
 
 const PRESETS: GridPreset[] = [
   {
@@ -219,8 +243,289 @@ function toQueueRecord(record: BibRecordDict): BibRecordDict {
   return rest;
 }
 
+/**
+ * V4.3-W34：会话队列的**预览**行——保留 `row_id`。
+ *
+ * 会话态下 `previewRows` 永远不会进请求体（Stage-2 走 `session_id + selection`），
+ * 所以「剥掉 `row_id`」这条本地态的规矩在这里不适用；相反，下载页要靠 `row_id`
+ * 才能把一行从 `selection` 里移出去。游标字段照样剥掉。
+ */
+function toPreviewRecord(record: BibRecordDict): BibRecordDict {
+  return { ...toQueueRecord(record), row_id: record.row_id };
+}
+
+/* V4.3-W33B：结果行抽成 `React.memo` + 表格虚拟滚动。
+ *
+ * 3,000 条结果 × 9 列 = 27,000 个 `<td>`。勾一个复选框，`selected` 变了，
+ * 整张表重渲染一遍——而 2,999 行的输出与上一次逐字节相同。`memo` 之后只有
+ * 真正变了的那一行重渲染；`VirtualRows` 再把真实 DOM 压到二三十行。
+ *
+ * 回调通过 `actions` 传进来，且 `actions` 的引用是稳定的（父组件用 ref 转发
+ * 最新闭包）——否则每次渲染都是新函数，`memo` 等于没写。 */
+interface RowActions {
+  toggle: (index: number) => void;
+  undoRow: (index: number) => void;
+  confirmRow: (index: number) => void;
+  toggleReview: (index: number) => void;
+  markVerified: (index: number) => void;
+  lookupRow: (index: number) => Promise<void>;
+  copyDoi: (doi: string) => Promise<void>;
+  setDraftDoi: (value: string) => void;
+  closeReview: () => void;
+}
+
+interface RowReviewState {
+  draftDoi: string;
+  lookupBusy: boolean;
+  lookup: LookupPayload | null;
+  note: string;
+}
+
+interface ResultRowProps {
+  record: BibRecordDict;
+  index: number;
+  isOpen: boolean;
+  canPick: boolean;
+  checked: boolean;
+  showSourceColumn: boolean;
+  /** 只有展开的那一行才传：其余行拿到 `null`，`memo` 才能挡住重渲染。 */
+  review: RowReviewState | null;
+  actions: RowActions;
+  t: (key: string, vars?: Record<string, string | number>) => string;
+}
+
+const ResultRow = memo(function ResultRow({
+  record,
+  index,
+  isOpen,
+  canPick,
+  checked,
+  showSourceColumn,
+  review,
+  actions,
+  t,
+}: ResultRowProps) {
+  const statusKey = record.confirmation_status as Status;
+  const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
+  const draftDoi = review?.draftDoi ?? "";
+  const lookup = review?.lookup ?? null;
+  return (
+    <Fragment>
+      <tr className={`${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`}>
+        <td className="c-check">
+          <input
+            type="checkbox"
+            checked={canPick && checked}
+            disabled={!canPick}
+            title={canPick ? "" : t("未确认或无 DOI，不可入队")}
+            onChange={() => actions.toggle(index)}
+          />
+        </td>
+        <td className="c-num">{index + 1}</td>
+        <td className="c-tier">
+          <span className="badge tier">{record.tier ?? "C"}</span>
+        </td>
+        <td className="c-status">
+          <span className={STATUS_CLASS[statusKey] ?? "badge"}>
+            {t(STATUS_LABEL[statusKey] ?? statusKey)}
+          </span>
+        </td>
+        <td className="mono ellip" title={record.doi ?? ""}>
+          {record.doi ?? "—"}
+        </td>
+        <td className="ellip c-title" title={record.title ?? ""}>
+          {record.title || record.raw_citation || "—"}
+          {isAdjudicatedRejected(record) ? (
+            <span className="badge reject-tag" title={record.adjudication_reason}>
+              {record.adjudication_verdict === "blocked" ? t("已拦截") : t("已拒")}
+            </span>
+          ) : null}
+        </td>
+        {showSourceColumn ? (
+          <td className="c-source">
+            {(record.sources?.length ?? 0) > 0 ? (
+              <span
+                className="badge source-badge"
+                title={(record.sources ?? []).join("\n")}
+              >
+                {(record.sources?.length ?? 0) >= 2
+                  ? `×${record.sources?.length}`
+                  : baseName(record.sources?.[0] ?? "")}
+              </span>
+            ) : null}
+          </td>
+        ) : null}
+        <td className="c-year">{record.year ?? ""}</td>
+        <td className="c-ops">
+          <div className="row-ops">
+            {record.decided_by === "human" ? (
+              <>
+                <span className="badge ok" title={t("由人工核实确认")}>
+                  {t("已确认")} · {t("人工")}
+                </span>
+                <button
+                  className="icon-btn mini"
+                  title={t("撤销人工确认，回到解析结果")}
+                  onClick={() => actions.undoRow(index)}
+                >
+                  <Undo2 size={12} />
+                </button>
+              </>
+            ) : record.decided_by === "llm" ? (
+              <>
+                <span
+                  className="badge ok"
+                  title={record.adjudication_reason
+                    || t("由侧栏 Agent 裁决确认（已过服务端硬门）")}
+                >
+                  {t("已确认")} · Agent
+                </span>
+                <button
+                  className="icon-btn mini"
+                  title={t("撤销 Agent 确认，回到解析结果")}
+                  onClick={() => actions.undoRow(index)}
+                >
+                  <Undo2 size={12} />
+                </button>
+              </>
+            ) : record.confirmation_status === "review" ? (
+              <button
+                className="btn tiny"
+                disabled={!canConfirm}
+                title={canConfirm
+                  ? t("人工确认这条 DOI（档位记为 B）")
+                  : t("先补一个合法 DOI 才能确认")}
+                onClick={() => actions.confirmRow(index)}
+              >
+                <ShieldCheck size={12} /> {t("确认")}
+              </button>
+            ) : null}
+            <button
+              className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
+              title={t("展开原始引文、改 DOI、联网核对")}
+              onClick={() => actions.toggleReview(index)}
+            >
+              <SearchCheck size={12} /> {t("核对")}
+            </button>
+          </div>
+        </td>
+      </tr>
+      {isOpen ? (
+        <tr className="review-row">
+          <td colSpan={showSourceColumn ? 9 : 8}>
+            <div className="review-panel">
+              <div className="review-block">
+                <span className="review-label">{t("原始引文")}</span>
+                <p className="review-raw">
+                  {record.raw_citation || t("（该条目没有留下原始引文）")}
+                </p>
+              </div>
+              {record.adjudication_reason ? (
+                <div className="review-block">
+                  <span className="review-label">{t("Agent 裁决理由")}</span>
+                  <p className="review-meta">{record.adjudication_reason}</p>
+                </div>
+              ) : null}
+              <div className="review-block">
+                <span className="review-label">DOI</span>
+                <div className="toolbar">
+                  <label className="search is-grow">
+                    <Search size={13} />
+                    <input
+                      className="input bare mono"
+                      placeholder="10.xxxx/xxxxx"
+                      value={draftDoi}
+                      spellCheck={false}
+                      onChange={(event) => actions.setDraftDoi(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void actions.lookupRow(index);
+                        }
+                      }}
+                    />
+                  </label>
+                  <button
+                    className="btn tiny"
+                    disabled={review?.lookupBusy ?? false}
+                    onClick={() => void actions.lookupRow(index)}
+                  >
+                    <RefreshCw size={12} /> {t("联网拉取书目")}
+                  </button>
+                  <button
+                    className="btn tiny subtle"
+                    disabled={!stripDoiPrefix(draftDoi)}
+                    onClick={() => void actions.copyDoi(stripDoiPrefix(draftDoi))}
+                  >
+                    <Copy size={12} /> {t("复制 DOI")}
+                  </button>
+                  <button
+                    className="btn tiny subtle"
+                    disabled={!isDoiLike(draftDoi)}
+                    onClick={() => window.open(
+                      `https://doi.org/${stripDoiPrefix(draftDoi)}`,
+                      "_blank",
+                      "noopener",
+                    )}
+                  >
+                    <ExternalLink size={12} /> doi.org
+                  </button>
+                </div>
+              </div>
+              {lookup?.found ? (
+                <div className="review-block">
+                  <span className="review-label">{t("注册接口")}</span>
+                  <p className="review-meta">
+                    <strong>{lookup.metadata.title || t("（无标题）")}</strong>
+                    <br />
+                    {[
+                      lookup.metadata.authors.join(", "),
+                      lookup.metadata.journal,
+                      lookup.metadata.year,
+                      lookup.metadata.volume
+                        ? `vol. ${lookup.metadata.volume}`
+                        : "",
+                      lookup.metadata.pages,
+                      lookup.metadata.kind,
+                    ].filter(Boolean).join(" · ") || t("（无作者/期刊信息）")}
+                  </p>
+                </div>
+              ) : null}
+              {lookup && !lookup.found ? (
+                <div className="review-block">
+                  <span className="review-label">{t("注册接口")}</span>
+                  <p className="review-meta">
+                    {lookup.doi} {t("查不到，请核对 DOI 或原始引文后再确认")}
+                  </p>
+                </div>
+              ) : null}
+              <div className="toolbar">
+                {review?.note ? <span className="hint-inline">{review.note}</span> : null}
+                <span className="spacer" />
+                <button
+                  className="btn tiny subtle"
+                  onClick={() => actions.closeReview()}
+                >
+                  {t("收起")}
+                </button>
+                <button
+                  className="btn tiny primary"
+                  onClick={() => actions.markVerified(index)}
+                >
+                  <ShieldCheck size={12} /> {t("标记为已核实并勾选")}
+                </button>
+              </div>
+            </div>
+          </td>
+        </tr>
+      ) : null}
+    </Fragment>
+  );
+});
+
 export default function DiscoverPage({
   onQueue,
+  onQueueSession,
   onOpenHelp,
   onOpenSettings,
   onOpenQueue,
@@ -267,6 +572,42 @@ export default function DiscoverPage({
   const [query, setQuery] = useState("");
   /** 批量结果的「来源文件」筛选：`all` 或某个文件名。 */
   const [sourceFilter, setSourceFilter] = useState("all");
+  /* ---------------------------------------------------------- V4.3-W34 ----
+   * 持久化发现会话。`sessionId !== null` 即"会话态"：结果行按页从
+   * `GET /api/discover/sessions/{id}/rows` 取，统计以服务端 `counts` 为准，
+   * 选择集按 `row_id` 走——这样 10,000 行也不需要全塞进浏览器。
+   *
+   * 无 `sessionId` 时全部退回本地态（单条粘贴 / 旧入口），行为与 Wave 33B 一致。
+   */
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [session, setSession] = useState<DiscoverySessionSummary | null>(null);
+  const [sessionBusy, setSessionBusy] = useState(false);
+  /** 当前筛选条件下已加载的行数 / 服务端总数：驱动「加载更多（已显示 X / 共 Y 条）」。 */
+  const [sessionLoaded, setSessionLoaded] = useState(0);
+  const [sessionTotal, setSessionTotal] = useState(0);
+  /** 会话态的统计一律以服务端为准：人工确认写回后 `counts` 跟着变。 */
+  const [serverCounts, setServerCounts] = useState<DiscoverPayload["counts"] | null>(null);
+  const [serverTierCounts, setServerTierCounts] = useState<Record<string, number> | null>(null);
+  /** `all_confirmed` 模式下服务端真正会导出的条数（已确认**且**有 DOI）。 */
+  const [exportableTotal, setExportableTotal] = useState(0);
+  /**
+   * 会话态的选择集：只有两种形态，没有第三种。
+   *
+   * * `allConfirmedSelected = true` → `all_confirmed`，被排除的行进 `excludedRowIds`；
+   * * `false` → `include_row_ids`，点名的行进 `includedRowIds`。
+   *
+   * 默认是前者：它与旧的 `defaultSelection`（已确认且带 DOI 的默认勾上）同义，
+   * 而且**不需要知道每一行的 row_id**——没加载到内存里的行也在选择集里。
+   */
+  const [allConfirmedSelected, setAllConfirmedSelected] = useState(false);
+  const [excludedRowIds, setExcludedRowIds] = useState<Set<string>>(new Set());
+  const [includedRowIds, setIncludedRowIds] = useState<Set<string>>(new Set());
+  /** 分页游标放 ref：`loadSessionPage` 不能依赖 `records`，否则会自激。 */
+  const sessionOffsetRef = useRef(0);
+  const restoreTriedRef = useRef(false);
+  /** 搜索框的防抖值：每敲一个字母就查一次服务端是纯粹的浪费。 */
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+
   const [dropping, setDropping] = useState(false);
   /**
    * V4.0-W26：「Agent 已拒 (N)」筛选。
@@ -427,6 +768,224 @@ export default function DiscoverPage({
     setNote("");
   };
 
+  /* ---------------------------------------------------------- V4.3-W34 ----
+   * 会话装载。全部放在 `applyTerminal` **之前**：任务落地时要立刻把 session_id
+   * 交给这一层，而 `useCallback` 的依赖数组在渲染期求值，后声明的 `const` 会撞
+   * TDZ——这一点与文件顶部那段裁决状态的注释是同一条规矩。
+   */
+
+  /** 会话摘要 → 一个够 `resultBody` 渲染的 `DiscoverPayload` 形状。 */
+  const payloadOfSession = useCallback((summary: DiscoverySessionSummary): DiscoverPayload => ({
+    ok: true,
+    input_kind: summary.input_kind,
+    source_name: summary.source_name,
+    // 真实行在 `records` 里按页装载；这里的 `records` 只是一个占位。
+    records: [],
+    counts: summary.counts,
+    tier_counts: summary.tier_counts,
+    grobid_used: summary.grobid_used,
+    llm_summary: {},
+    warnings: summary.warnings ?? [],
+    sources: summary.sources ?? [],
+    file_count: summary.total_files,
+    completed_files: summary.completed_files,
+    failed_files: (summary.failed_files ?? []).map((item) => ({
+      name: item.display_name || item.path,
+      error: item.error ?? "",
+    })),
+    session_id: summary.session_id,
+    records_truncated: true,
+    total_records: summary.counts.total,
+    session_status: summary.status,
+    pending_files: summary.pending_files,
+    resumable: summary.resumable,
+  }), []);
+
+  /** 搜索框 → 防抖值：300ms 之后才拿去查服务端。 */
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  /**
+   * 按当前筛选条件装载一页会话行。
+   *
+   * `append = false` 是"换筛选/刷新"，游标归零；`append = true` 是「加载更多」，
+   * 游标接着上一次。两条路都以服务端的 `counts` / `tier_counts` 为准——前端不再
+   * 从"已加载的那几百行"现算，否则「已确认 1,590」会和表里的 500 行对不上。
+   */
+  const loadSessionPage = useCallback(async (append: boolean) => {
+    if (!sessionId) return;
+    const offset = append ? sessionOffsetRef.current : 0;
+    setSessionBusy(true);
+    try {
+      const base: DiscoverSessionRowsQuery = {
+        status: status === "all" ? "" : status,
+        tier: tier === "all" ? "" : tier,
+        source: sourceFilter === "all" ? "" : sourceFilter,
+        q: debouncedQuery,
+        offset,
+        limit: SESSION_PAGE_SIZE,
+      };
+      let pageRows: BibRecordDict[];
+      let total: number;
+      let counts: DiscoverPayload["counts"];
+      let tierCounts: Record<string, number>;
+      if (showRejected) {
+        // 「Agent 已拒」是 rejected ∪ blocked 两个 verdict，而 rows 接口一次只收
+        // 一个值。分两次查再按 `row_seq` 合回原顺序；这一档不做「加载更多」，
+        // 两边各取服务端上限就是这一档的全部。
+        const [rejected, blocked] = await Promise.all([
+          api.discoverSessionRows(sessionId, {
+            ...base, adjudication: "rejected", offset: 0, limit: SESSION_REJECTED_PAGE,
+          }),
+          api.discoverSessionRows(sessionId, {
+            ...base, adjudication: "blocked", offset: 0, limit: SESSION_REJECTED_PAGE,
+          }),
+        ]);
+        pageRows = [...rejected.rows, ...blocked.rows].sort(
+          (left, right) => Number(left.row_seq ?? 0) - Number(right.row_seq ?? 0),
+        );
+        total = rejected.total + blocked.total;
+        counts = rejected.counts;
+        tierCounts = rejected.tier_counts;
+      } else {
+        const page = await api.discoverSessionRows(sessionId, base);
+        pageRows = page.rows;
+        total = page.total;
+        counts = page.counts;
+        tierCounts = page.tier_counts;
+      }
+      setServerCounts(counts);
+      setServerTierCounts(tierCounts);
+      setSessionTotal(total);
+      setRecords((current) => (append ? [...current, ...pageRows] : pageRows));
+      setPristine((current) => (append ? [...current, ...pageRows] : pageRows));
+      sessionOffsetRef.current = offset + pageRows.length;
+      setSessionLoaded(sessionOffsetRef.current);
+      // 只有「换筛选」才需要重新数一遍导出条数；加载更多不改变它。
+      if (!append && !showRejected) {
+        const exportable = await api.discoverSessionRows(sessionId, {
+          status: "confirmed", only_with_doi: true, limit: 1,
+        });
+        setExportableTotal(exportable.total);
+      }
+    } catch (caught) {
+      setNote(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("读取会话失败"));
+    } finally {
+      setSessionBusy(false);
+    }
+  }, [sessionId, status, tier, sourceFilter, debouncedQuery, showRejected, t]);
+
+  /** 拉一次会话详情：`pending_files` / `failed_files` 只在这里有。 */
+  const refreshSession = useCallback(async (id: string) => {
+    try {
+      const payload = await api.discoverSession(id);
+      setSession(payload.session);
+      setResult(payloadOfSession(payload.session));
+      setFailures((payload.session.failed_files ?? []).map((item) => ({
+        name: item.display_name || item.path,
+        error: item.error ?? "",
+      })));
+    } catch {
+      /* 会话详情拿不到不影响已经加载出来的行 */
+    }
+  }, [payloadOfSession]);
+
+  /** 筛选条件一变就回服务端重新查——会话态不做"在已加载的 500 行里过滤"，
+   *  那样筛出来的结果永远是残缺的。 */
+  useEffect(() => {
+    if (!sessionId) return;
+    sessionOffsetRef.current = 0;
+    void loadSessionPage(false);
+  }, [sessionId, loadSessionPage]);
+
+  /** 续跑：只跑剩下的 `pending` 文件，完成后由 `applyTerminal` 统一刷新。 */
+  const resumeSession = useCallback(async () => {
+    if (!sessionId || sessionBusy) return;
+    setSessionBusy(true);
+    try {
+      const payload = await api.resumeSession(sessionId);
+      setTask(payload.task);
+      setTaskId(payload.task_id);
+      setRunTone("ok");
+      setRunNotice(t("继续解析剩余 {n} 个文件", { n: payload.resumed_files }));
+      playSound("tap");
+    } catch (caught) {
+      setRunTone("warn");
+      setRunNotice(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("续跑失败"));
+      playSound("warn");
+    } finally {
+      setSessionBusy(false);
+    }
+  }, [sessionId, sessionBusy, t]);
+
+  /** 把一行的人工改动写回 `sessions.sqlite3`，并用服务端重算的统计覆盖本地。 */
+  const persistRow = useCallback(async (index: number, patch: Record<string, unknown>) => {
+    if (!sessionId) return;
+    const rowId = records[index]?.row_id;
+    if (!rowId) return;
+    try {
+      const payload = await api.patchSessionRow(sessionId, rowId, patch);
+      setServerCounts(payload.counts);
+      setServerTierCounts(payload.tier_counts);
+      // 用服务端归一化后的行覆盖本地：`BibRecord.from_dict` 会把非法字段丢掉，
+      // 本地乐观值与库里真正存下的可能不一样。
+      setRecords((current) => current.map((item, position) => (
+        position === index ? payload.row : item
+      )));
+    } catch (caught) {
+      setNote(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("写回会话失败"));
+    }
+  }, [sessionId, records, t]);
+
+  /**
+   * V4.3-W34：刷新页面后自动恢复上次会话。
+   *
+   * 只在"这一页真的空着"时做：没有结果、没有正在跑的任务、也没有文献库交接正在
+   * 接管。`found: false`（从来没跑过批量）是正常状态，静默什么也不做。
+   * 结果在 `sessions.sqlite3` 里，浏览器内存丢了它也还在——用户解析了半小时的
+   * 200 篇 PDF 不该因为一次 F5 就没了。
+   */
+  useEffect(() => {
+    if (restoreTriedRef.current) return;
+    if (sessionId || result || taskId || handoff) return;
+    restoreTriedRef.current = true;
+    let alive = true;
+    void (async () => {
+      try {
+        const payload = await api.discoverSessionLatest();
+        if (!alive || !payload.found || !payload.session) return;
+        const summary = payload.session;
+        if (!(summary.counts.total > 0 || summary.pending_files > 0)) return;
+        setSession(summary);
+        setResult(payloadOfSession(summary));
+        setSessionId(summary.session_id);
+        setAllConfirmedSelected(true);
+        setExcludedRowIds(new Set());
+        setIncludedRowIds(new Set());
+        setFailures((summary.failed_files ?? []).map((item) => ({
+          name: item.display_name || item.path,
+          error: item.error ?? "",
+        })));
+        setInputCollapsed(true);
+        setRunTone("ok");
+        setRunNotice(t("已恢复上次会话：{n} 条", { n: summary.counts.total }));
+      } catch {
+        /* 没有会话是正常状态；拿不到也不该打扰用户 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, result, taskId, handoff, payloadOfSession, t]);
+
   /* --------------------------------------------------------- V3.5-W23 ----
    * 三种输入共用一个暂存区：选文件 / 选文件夹 / 贴多行路径都只是"换一种来源"。
    * 切换来源时清掉另外两种，因为一个发现任务只认一种输入；留着会让人以为
@@ -549,11 +1108,26 @@ export default function DiscoverPage({
     setBusy(false);
     setAborting(false);
     const payload = (snapshot.result ?? null) as DiscoverPayload | null;
+    const metaSession = String((snapshot.meta ?? {})["session_id"] ?? "");
+    const landedSession = String(payload?.session_id || metaSession || "");
     if (payload && Array.isArray(payload.records)) {
       setResult(payload);
       setRecords(payload.records);
       setPristine(payload.records);
-      setSelected(defaultSelection(payload.records));
+      if (landedSession) {
+        // V4.3-W34：会话态。`payload.records` 只是前 500 条内联垫场，真正完整的
+        // 结果由 `loadSessionPage` 按页从会话库里取；选中态改成「全选全部已确认」
+        // 的 row_id 集合，所以没加载到内存里的行也在选择集里。
+        setSessionId(landedSession);
+        sessionOffsetRef.current = 0;
+        setAllConfirmedSelected(true);
+        setExcludedRowIds(new Set());
+        setIncludedRowIds(new Set());
+        setSelected(new Set());
+        void refreshSession(landedSession);
+      } else {
+        setSelected(defaultSelection(payload.records));
+      }
       resetDerived();
       // V4.0-W26：结果一落地就把输入卡收成摘要条——新的一批记录本身不带
       // `adjudication_verdict`，所以裁决标记在这里**自动**归零，不需要额外清理。
@@ -571,15 +1145,17 @@ export default function DiscoverPage({
     if (stopped) {
       setRunTone("warn");
       setRunNotice(t("已中止 · 已保留已完成条目（{n} 条）", {
-        n: payload?.records?.length ?? 0,
+        n: payload?.total_records ?? payload?.records?.length ?? 0,
       }));
       playSound("warn");
       return;
     }
     setRunTone("ok");
-    setRunNotice(t("解析完成：{n} 条", { n: payload?.records?.length ?? 0 }));
+    setRunNotice(t("解析完成：{n} 条", {
+      n: payload?.total_records ?? payload?.records?.length ?? 0,
+    }));
     playSound("success");
-  }, [t, resetAdjudicationState]);
+  }, [t, resetAdjudicationState, refreshSession]);
 
   /* SSE 断线的兜底：先补一次快照，还没落地就按 1 秒轮询，直到终态或卸载。 */
   const refetchTask = useCallback(async (id: string) => {
@@ -660,6 +1236,17 @@ export default function DiscoverPage({
     setRecords([]);
     setPristine([]);
     setSelected(new Set());
+    // V4.3-W34：新的一轮解析要丢掉上一轮的会话态——否则 `sessionId` 还指着旧会话，
+    // `loadSessionPage` 会把旧会话的行重新拉回新结果里。
+    setSessionId(null);
+    setSession(null);
+    setAllConfirmedSelected(false);
+    setExcludedRowIds(new Set());
+    setIncludedRowIds(new Set());
+    setServerCounts(null);
+    setServerTierCounts(null);
+    setExportableTotal(0);
+    sessionOffsetRef.current = 0;
     resetDerived();
     try {
       let payload;
@@ -691,6 +1278,16 @@ export default function DiscoverPage({
       }
       setTask(payload.task);
       setTaskId(payload.task_id);
+      // V4.3-W34：202 的响应体就带 `session_id`——任务还在跑，行已经可以按会话
+      // 分页读了，不必等它落地。
+      const started = String(payload.session_id ?? "");
+      if (started) {
+        setSessionId(started);
+        sessionOffsetRef.current = 0;
+        setAllConfirmedSelected(true);
+        setExcludedRowIds(new Set());
+        setIncludedRowIds(new Set());
+      }
       // 新的一轮解析：输入卡必须是展开的（用户刚点的就是它），裁决状态归零。
       setInputCollapsed(false);
       resetAdjudicationState();
@@ -765,6 +1362,19 @@ export default function DiscoverPage({
     setRecords([]);
     setPristine([]);
     setSelected(new Set());
+    // V4.3-W34：「清空」只清前端的展示态。磁盘上 `sessions.sqlite3` 里的历史一个
+    // 字节都不动——它是用户的解析成果，不该被一个 UI 按钮抹掉。
+    setSessionId(null);
+    setSession(null);
+    setAllConfirmedSelected(false);
+    setExcludedRowIds(new Set());
+    setIncludedRowIds(new Set());
+    setServerCounts(null);
+    setServerTierCounts(null);
+    setExportableTotal(0);
+    setSessionLoaded(0);
+    setSessionTotal(0);
+    sessionOffsetRef.current = 0;
     setFailures([]);
     setRunNotice("");
     setError("");
@@ -774,8 +1384,11 @@ export default function DiscoverPage({
   };
 
   /* 统计一律从当前 records 现算：后端给的 counts/tier_counts 是解析那一刻的
-     快照，人工确认后不跟着变，芯片上就会出现「已确认 7」但表里只有 6 行。 */
+     快照，人工确认后不跟着变，芯片上就会出现「已确认 7」但表里只有 6 行。
+     V4.3-W34：会话态反过来——`records` 只是已加载的那一页，统计必须以服务端
+     `counts` 为准，否则「已确认 1,590」会和表里那 500 行对不上。 */
   const counts = useMemo(() => {
+    if (sessionId && serverCounts) return serverCounts;
     const out = { total: records.length, confirmed: 0, review: 0, not_found: 0 };
     for (const record of records) {
       if (record.confirmation_status === "review") out.review += 1;
@@ -783,16 +1396,17 @@ export default function DiscoverPage({
       else out.confirmed += 1;
     }
     return out;
-  }, [records]);
+  }, [sessionId, serverCounts, records]);
 
   const tierCounts = useMemo(() => {
+    if (sessionId && serverTierCounts) return serverTierCounts;
     const out: Record<string, number> = {};
     for (const record of records) {
       const key = record.tier ?? "C";
       out[key] = (out[key] ?? 0) + 1;
     }
     return out;
-  }, [records]);
+  }, [sessionId, serverTierCounts, records]);
 
   const tiers = useMemo(() => {
     const known = TIER_ORDER.filter((name) => tierCounts[name]);
@@ -801,7 +1415,10 @@ export default function DiscoverPage({
   }, [tierCounts]);
 
   /** 批量结果的来源清单：后端给的顺序就是合并顺序，不重排。 */
-  const sourceNames = useMemo(() => result?.sources ?? [], [result]);
+  const sourceNames = useMemo(
+    () => session?.sources ?? result?.sources ?? [],
+    [session, result],
+  );
 
   /* 只有在"确实是批量"时才多画一列：单文件解析多一列空白纯属噪音。 */
   const showSourceColumn = useMemo(
@@ -810,8 +1427,14 @@ export default function DiscoverPage({
   );
 
   const rows = useMemo(() => {
-    const needle = query.trim().toLowerCase();
     const out: Array<{ record: BibRecordDict; index: number }> = [];
+    if (sessionId) {
+      // 会话态：筛选已经由服务端做完（`loadSessionPage` 带着 status/tier/source/q
+      // 去查的），这里原样输出——再过一遍本地过滤器只会把已经对的结果筛掉。
+      records.forEach((record, index) => out.push({ record, index }));
+      return out;
+    }
+    const needle = query.trim().toLowerCase();
     records.forEach((record, index) => {
       // V4.0-W26：「Agent 已拒」是一个**口径**，不是叠加的第三层芯片。开启时只
       // 看被拒/被拦的行，其余筛选条件照常生效（用户可以再按档位收窄）。
@@ -827,13 +1450,68 @@ export default function DiscoverPage({
       out.push({ record, index });
     });
     return out;
-  }, [records, tier, status, query, sourceFilter, showRejected]);
+  }, [sessionId, records, tier, status, query, sourceFilter, showRejected]);
 
   const selectable = (record: BibRecordDict) =>
     record.confirmation_status === "confirmed" && Boolean(record.doi);
 
+  /**
+   * V4.3-W34：一行到底勾没勾。
+   *
+   * 会话态按 `row_id` 判断（所以未加载的行也在选择集里），本地态按下标判断。
+   * `allConfirmedSelected` 为真时，未被排除的已确认行全部算选中——这正是
+   * `defaultSelection` 的语义，只是它不再需要把 10,000 行都读进内存。
+   */
+  const isSelected = useCallback((record: BibRecordDict, index: number): boolean => {
+    const rowId = record.row_id;
+    if (sessionId && rowId) {
+      if (allConfirmedSelected) return !excludedRowIds.has(rowId);
+      return includedRowIds.has(rowId);
+    }
+    return selected.has(index);
+  }, [sessionId, allConfirmedSelected, excludedRowIds, includedRowIds, selected]);
+
+  /** 当前选择集的服务端表达：`all_confirmed` / `exclude_row_ids` / `include_row_ids`。 */
+  const currentSelection = useCallback((): SessionSelection => {
+    if (allConfirmedSelected) {
+      return excludedRowIds.size
+        ? { mode: "exclude_row_ids", row_ids: Array.from(excludedRowIds) }
+        : { mode: "all_confirmed" };
+    }
+    return { mode: "include_row_ids", row_ids: Array.from(includedRowIds) };
+  }, [allConfirmedSelected, excludedRowIds, includedRowIds]);
+
+  /** 送进 Stage-2 的条数：会话态用服务端口径，本地态就是勾了几个。 */
+  const selectedCount = useMemo(() => {
+    if (!sessionId) return selected.size;
+    return allConfirmedSelected
+      ? Math.max(0, exportableTotal - excludedRowIds.size)
+      : includedRowIds.size;
+  }, [sessionId, allConfirmedSelected, exportableTotal, excludedRowIds, includedRowIds, selected]);
+
   const toggle = (index: number) => {
     playSound("toggle");
+    const record = records[index];
+    const rowId = sessionId ? record?.row_id : undefined;
+    if (sessionId && rowId) {
+      const currently = isSelected(record, index);
+      if (allConfirmedSelected) {
+        setExcludedRowIds((current) => {
+          const next = new Set(current);
+          if (currently) next.add(rowId);
+          else next.delete(rowId);
+          return next;
+        });
+      } else {
+        setIncludedRowIds((current) => {
+          const next = new Set(current);
+          if (currently) next.delete(rowId);
+          else next.add(rowId);
+          return next;
+        });
+      }
+      return;
+    }
     setSelected((current) => {
       const next = new Set(current);
       if (next.has(index)) next.delete(index);
@@ -843,15 +1521,43 @@ export default function DiscoverPage({
   };
 
   const selectAllConfirmed = () => {
+    playSound("tap");
+    if (sessionId) {
+      // 会话态的「全选已确认」不依赖已加载的行：一条 `all_confirmed` 就够了。
+      setAllConfirmedSelected(true);
+      setExcludedRowIds(new Set());
+      setIncludedRowIds(new Set());
+      return;
+    }
     setSelected(defaultSelection(records));
   };
 
-  /** 人工判定：状态→confirmed、来源→human、档位→B，并顺手勾上（下一步就是入队）。 */
+  /** 人工判定：状态→confirmed、来源→human、档位→B，并顺手勾上（下一步就是入队）。
+   *  V4.3-W34：会话态同步 PATCH 回 `sessions.sqlite3`——刷新页面或送 Stage-2 时
+   *  人工确认绝不丢失。 */
   const confirmRow = (index: number) => {
     setRecords((current) => current.map((record, i) => (i === index
       ? { ...record, confirmation_status: "confirmed", decided_by: "human", tier: "B" }
       : record)));
-    setSelected((current) => new Set(current).add(index));
+    if (sessionId) {
+      const rowId = records[index]?.row_id;
+      if (rowId) {
+        if (allConfirmedSelected) {
+          setExcludedRowIds((current) => {
+            const next = new Set(current);
+            next.delete(rowId);
+            return next;
+          });
+        } else {
+          setIncludedRowIds((current) => new Set(current).add(rowId));
+        }
+      }
+    } else {
+      setSelected((current) => new Set(current).add(index));
+    }
+    void persistRow(index, {
+      confirmation_status: "confirmed", decided_by: "human", tier: "B",
+    });
     setNote(t("已标记为人工确认"));
   };
 
@@ -860,12 +1566,34 @@ export default function DiscoverPage({
     const source = pristine[index];
     if (!source) return;
     setRecords((current) => current.map((record, i) => (i === index ? { ...source } : record)));
-    setSelected((current) => {
-      const next = new Set(current);
-      if (selectable(source)) next.add(index);
-      else next.delete(index);
-      return next;
-    });
+    if (sessionId) {
+      const rowId = source.row_id;
+      if (rowId) {
+        if (allConfirmedSelected) {
+          setExcludedRowIds((current) => {
+            const next = new Set(current);
+            if (selectable(source)) next.delete(rowId);
+            else next.add(rowId);
+            return next;
+          });
+        } else {
+          setIncludedRowIds((current) => {
+            const next = new Set(current);
+            if (selectable(source)) next.add(rowId);
+            else next.delete(rowId);
+            return next;
+          });
+        }
+      }
+    } else {
+      setSelected((current) => {
+        const next = new Set(current);
+        if (selectable(source)) next.add(index);
+        else next.delete(index);
+        return next;
+      });
+    }
+    void persistRow(index, { ...source });
     setLookup(null);
     setDraftDoi(stripDoiPrefix(source.doi ?? ""));
     setNote(t("已撤销人工确认"));
@@ -909,19 +1637,28 @@ export default function DiscoverPage({
         return;
       }
       const meta = payload.metadata;
-      setRecords((current) => current.map((record, i) => {
-        if (i !== index) return record;
-        const patched: BibRecordDict = { ...record, doi: payload.doi };
-        if (meta.title) patched.title = meta.title;
-        if (meta.first_author_family) patched.first_author_family = meta.first_author_family;
-        if (meta.authors.length) patched.authors = meta.authors;
-        if (typeof meta.year === "number") patched.year = meta.year;
-        if (meta.journal) patched.journal = meta.journal;
-        if (meta.volume) patched.volume = meta.volume;
-        if (meta.pages) patched.pages = meta.pages;
-        if (meta.kind) patched.kind = meta.kind;
-        return patched;
-      }));
+      const patched: BibRecordDict = { ...records[index], doi: payload.doi };
+      if (meta.title) patched.title = meta.title;
+      if (meta.first_author_family) patched.first_author_family = meta.first_author_family;
+      if (meta.authors.length) patched.authors = meta.authors;
+      if (typeof meta.year === "number") patched.year = meta.year;
+      if (meta.journal) patched.journal = meta.journal;
+      if (meta.volume) patched.volume = meta.volume;
+      if (meta.pages) patched.pages = meta.pages;
+      if (meta.kind) patched.kind = meta.kind;
+      setRecords((current) => current.map((item, i) => (i === index ? patched : item)));
+      // V4.3-W34：补出来的书目也要落库，否则刷新一次就白查了。
+      void persistRow(index, {
+        doi: payload.doi,
+        title: patched.title,
+        first_author_family: patched.first_author_family,
+        authors: patched.authors,
+        year: patched.year,
+        journal: patched.journal,
+        volume: patched.volume,
+        pages: patched.pages,
+        kind: patched.kind,
+      });
       setNote(t("已按注册接口补全书目"));
     } catch (caught) {
       setLookup(null);
@@ -946,38 +1683,135 @@ export default function DiscoverPage({
         tier: "B",
       };
     }));
-    setSelected((current) => new Set(current).add(index));
+    if (sessionId) {
+      const rowId = records[index]?.row_id;
+      if (rowId) {
+        if (allConfirmedSelected) {
+          setExcludedRowIds((current) => {
+            const next = new Set(current);
+            next.delete(rowId);
+            return next;
+          });
+        } else {
+          setIncludedRowIds((current) => new Set(current).add(rowId));
+        }
+      }
+    } else {
+      setSelected((current) => new Set(current).add(index));
+    }
+    void persistRow(index, {
+      ...(isDoiLike(doi) ? { doi } : {}),
+      confirmation_status: "confirmed",
+      decided_by: "human",
+      tier: "B",
+    });
     setNote(t("已核实并勾选"));
   };
 
-  /** 已勾选条目里的裸 DOI，去重后按行输出：丢进别的工具一次粘完。 */
+  /* ------------------------------------------- V4.3-W33B 虚拟滚动接线 ---- */
+
+  const resultWrapRef = useRef<HTMLDivElement>(null);
+
+  /** 行回调必须引用稳定，否则 `ResultRow` 的 `memo` 等于没写。
+   *  做法：把最新闭包写进 ref，再给子组件一组只创建一次的转发函数。 */
+  const rowActionsRef = useRef<RowActions | null>(null);
+  rowActionsRef.current = {
+    toggle,
+    undoRow,
+    confirmRow,
+    toggleReview,
+    markVerified,
+    lookupRow,
+    copyDoi,
+    setDraftDoi,
+    closeReview: () => setOpenIndex(null),
+  };
+  const rowActions = useMemo<RowActions>(() => ({
+    toggle: (index) => rowActionsRef.current?.toggle(index),
+    undoRow: (index) => rowActionsRef.current?.undoRow(index),
+    confirmRow: (index) => rowActionsRef.current?.confirmRow(index),
+    toggleReview: (index) => rowActionsRef.current?.toggleReview(index),
+    markVerified: (index) => rowActionsRef.current?.markVerified(index),
+    lookupRow: async (index) => {
+      await rowActionsRef.current?.lookupRow(index);
+    },
+    copyDoi: async (doi) => {
+      await rowActionsRef.current?.copyDoi(doi);
+    },
+    setDraftDoi: (value) => rowActionsRef.current?.setDraftDoi(value),
+    closeReview: () => rowActionsRef.current?.closeReview(),
+  }), []);
+
+  /** 只有展开的那一行拿到这个对象，其余行是 `null`——`memo` 的浅比较才能挡住。 */
+  const reviewState = useMemo<RowReviewState>(
+    () => ({ draftDoi, lookupBusy, lookup, note }),
+    [draftDoi, lookupBusy, lookup, note],
+  );
+
+  /** 展开行在 `rows` 里的位置（不是记录下标）：虚拟滚动按位置算高度补偿。 */
+  const openRowPosition = useMemo(
+    () => (openIndex === null ? null : rows.findIndex((row) => row.index === openIndex)),
+    [rows, openIndex],
+  );
+
+  /** 已勾选条目里的裸 DOI，去重后按行输出：丢进别的工具一次粘完。
+   *  V4.3-W34：会话态下这只是**已加载那几页**的 DOI，真正的完整列表由
+   *  `copyPickedDois` 走 `/export-dois` 在服务端算。 */
   const pickedDois = useMemo(() => {
     const out: string[] = [];
     records.forEach((record, index) => {
-      if (!selected.has(index) || !selectable(record)) return;
+      if (!isSelected(record, index) || !selectable(record)) return;
       const doi = stripDoiPrefix(record.doi ?? "");
       if (doi && !out.includes(doi)) out.push(doi);
     });
     return out;
-  }, [records, selected]);
+  }, [records, isSelected]);
 
   const copyPickedDois = async () => {
-    if (!pickedDois.length) return;
     try {
-      await navigator.clipboard.writeText(pickedDois.join("\n"));
-      setNote(t("已复制 {n} 条 DOI", { n: pickedDois.length }));
+      let dois = pickedDois;
+      if (sessionId) {
+        // 会话态：即使只预览了前 500 行，复制出来的也必须是完整的 5,000 条——
+        // 筛选与去重都在库里做，前端一个字节都不多拉。
+        const payload = await api.exportSessionDois(sessionId, currentSelection());
+        dois = payload.dois;
+      }
+      if (!dois.length) return;
+      await navigator.clipboard.writeText(dois.join("\n"));
+      setNote(t("已复制 {n} 条 DOI", { n: dois.length }));
     } catch {
       setNote(t("无法写入剪贴板，请手动选中复制"));
     }
   };
 
   const queue = useCallback(() => {
+    if (sessionId) {
+      // V4.3-W34：零 413 的主通道——只交一个 session_id + selection，
+      // 请求体几百字节，5,000 条也不会超限。
+      const selection = currentSelection();
+      if (selection.mode !== "all_confirmed" && !(selection.row_ids ?? []).length) return;
+      if (!selectedCount) return;
+      const previewRows = records
+        .filter((record, index) => isSelected(record, index) && selectable(record))
+        .map(toPreviewRecord);
+      onQueueSession?.({
+        session_id: sessionId,
+        selection,
+        totalCount: selectedCount,
+        previewRows,
+        sourceName: session?.source_name,
+      });
+      return;
+    }
     const picked = records
       .filter((record, index) => selected.has(index) && selectable(record))
       .map(toQueueRecord);
     if (!picked.length) return;
     onQueue(picked);
-  }, [records, selected, onQueue]);
+  }, [
+    sessionId, currentSelection, selectedCount, records, isSelected,
+    onQueueSession, session, selected, onQueue,
+  ]);
 
   /* --------------------------------------------------------- V3.5-W24 ----
    * 侧栏 Agent 裁决：脚本只写一个批次文件，真正的判断发生在用户看得见的侧栏里，
@@ -1000,30 +1834,56 @@ export default function DiscoverPage({
     [records],
   );
 
+  /**
+   * V4.3-W34：会话态下「还有没有待裁决的」以服务端统计为准。
+   *
+   * 已加载的那一页可能恰好全是已确认，按本地数算按钮就会被误禁用；反过来，服务端
+   * 也不会告诉我们"有多少行还没结论"（`counts` 只分三种状态），所以这里用
+   * `review + not_found` 当上界——真正准确的数由 `adjudicate/prepare` 的 `total` 给。
+   */
+  const adjudicatePool = sessionId
+    ? counts.review + counts.not_found
+    : pendingCount;
+
   const startAdjudication = useCallback(async () => {
-    if (!records.length || adjudicateBusy) return;
-    // `row_id` 是这一轮唯一的对账键。缺了就先补一个（后端对缺省值用同一个公式），
-    // 否则 Agent 提交回来的结论无法安全落回某一行——宁可当场补齐，不做模糊匹配。
-    const staged = records.map((record, index) => (
-      record.row_id
-        ? record
-        : { ...record, row_id: `r${String(index + 1).padStart(4, "0")}` }
-    ));
-    if (staged.some((record, index) => record !== records[index])) setRecords(staged);
-    // V4.0-W26：**只发还没有结论的行**。这是"同一批被拒条目被无限重发"的正面修复：
-    // 游标必须真的前进（378 → 278 → 178 → 78 → 0），否则第二次点击就是在重放。
-    const pending = staged.filter(isUnadjudicated);
-    // 锚点仍然取**全部**已确认标题：它们提供"同一份参考目录里已确认的著作"上下文，
-    // 与被裁决的行是不是同一批无关。
-    const anchors = staged
-      .filter((record) => record.confirmation_status === "confirmed" && record.title)
-      .map((record) => String(record.title));
-    const excludeRowIds = staged
-      .filter((record) => Boolean(record.adjudication_verdict) && record.row_id)
-      .map((record) => String(record.row_id));
-    if (!pending.length) {
-      setAdjudicateNotice(t("没有待裁决条目：全部都有结论了"));
-      return;
+    if (adjudicateBusy) return;
+    let body: Parameters<typeof api.adjudicatePrepare>[0];
+    if (sessionId) {
+      // V4.3-W34：零 413——请求体只有一个 `session_id`（< 1 KiB）。待裁决行、锚点、
+      // 来源名全由服务端从会话库里取，前端不再回传几百 KB 到几 MB 的 records。
+      // 「有没有待裁决条目」也交给服务端回答：本地那几百行算出来的数不准。
+      body = { session_id: sessionId };
+    } else {
+      if (!records.length) return;
+      // `row_id` 是这一轮唯一的对账键。缺了就先补一个（后端对缺省值用同一个公式），
+      // 否则 Agent 提交回来的结论无法安全落回某一行——宁可当场补齐，不做模糊匹配。
+      const staged = records.map((record, index) => (
+        record.row_id
+          ? record
+          : { ...record, row_id: `r${String(index + 1).padStart(4, "0")}` }
+      ));
+      if (staged.some((record, index) => record !== records[index])) setRecords(staged);
+      // V4.0-W26：**只发还没有结论的行**。这是"同一批被拒条目被无限重发"的正面修复：
+      // 游标必须真的前进（378 → 278 → 178 → 78 → 0），否则第二次点击就是在重放。
+      const pending = staged.filter(isUnadjudicated);
+      // 锚点仍然取**全部**已确认标题：它们提供"同一份参考目录里已确认的著作"上下文，
+      // 与被裁决的行是不是同一批无关。
+      const anchors = staged
+        .filter((record) => record.confirmation_status === "confirmed" && record.title)
+        .map((record) => String(record.title));
+      const excludeRowIds = staged
+        .filter((record) => Boolean(record.adjudication_verdict) && record.row_id)
+        .map((record) => String(record.row_id));
+      if (!pending.length) {
+        setAdjudicateNotice(t("没有待裁决条目：全部都有结论了"));
+        return;
+      }
+      body = {
+        records: pending,
+        source_name: result?.source_name ?? "",
+        anchors,
+        exclude_row_ids: excludeRowIds,
+      };
     }
 
     setAdjudicateBusy(true);
@@ -1031,12 +1891,11 @@ export default function DiscoverPage({
     setAdjudication(null);
     setAdjudicateApplied(false);
     try {
-      const payload = await api.adjudicatePrepare({
-        records: pending,
-        source_name: result?.source_name ?? "",
-        anchors,
-        exclude_row_ids: excludeRowIds,
-      });
+      const payload = await api.adjudicatePrepare(body);
+      if (!payload.total) {
+        setAdjudicateNotice(t("没有待裁决条目：全部都有结论了"));
+        return;
+      }
       setAdjudicateBatch(payload.batch_id);
       setAdjudicateNotice(
         t("裁决批次已就绪：{n} 条（择一 {d} / 补 DOI {r}）", {
@@ -1059,7 +1918,7 @@ export default function DiscoverPage({
     } finally {
       setAdjudicateBusy(false);
     }
-  }, [records, result, onSendToTerminal, adjudicateBusy, t]);
+  }, [sessionId, records, result, onSendToTerminal, adjudicateBusy, t]);
 
   /* 2.5 秒一轮：Agent 提交是个外部事件，除了轮询没有别的信号。
      found 一次就停——结果不会原地改写，用户还没点「应用到列表」时更不该再拉。 */
@@ -1101,9 +1960,41 @@ export default function DiscoverPage({
     }
   }, [autoAdjudicate, result, records, startAdjudication]);
 
-  const applyAdjudication = useCallback(() => {
+  const applyAdjudication = useCallback(async () => {
     const decisions = adjudication?.decisions ?? [];
     if (!decisions.length) return;
+    if (sessionId) {
+      // V4.3-W34：会话态不在前端"应用到列表"——结论由服务端原子写回
+      // `sessions.sqlite3`，然后刷新当前可见页与统计。这样刷新页面、或者送 Stage-2
+      // 拿到的都是库里的那份，不依赖一次内存里的 apply。
+      setAdjudicateBusy(true);
+      try {
+        const payload = await api.adjudicateApply(sessionId, adjudicateBatch || undefined);
+        if (!payload.found) {
+          setAdjudicateNotice(t("Agent 还没提交这一批裁决"));
+          return;
+        }
+        setServerCounts(payload.counts);
+        setServerTierCounts(payload.tier_counts);
+        setAdjudicateApplied(true);
+        setAdjudicateNotice(t("已应用 Agent 裁决：确认 {n} 条，其余保留原状态", {
+          n: payload.confirmed ?? 0,
+        }));
+        playSound("success");
+        setAdjudicateBatch("");
+        sessionOffsetRef.current = 0;
+        await loadSessionPage(false);
+        await refreshSession(sessionId);
+      } catch (caught) {
+        setAdjudicateNotice(caught instanceof ApiError
+          ? `${caught.code} ${caught.message}`
+          : t("应用裁决失败"));
+        playSound("warn");
+      } finally {
+        setAdjudicateBusy(false);
+      }
+      return;
+    }
     const byRow = new Map(decisions.map((decision) => [decision.row_id, decision]));
     // 先算清楚"哪几行真的会变成 confirmed"：setState 的 updater 是延迟执行的，
     // 在里面累加计数会在 StrictMode 下重复，也会让提示语永远是 0。
@@ -1155,7 +2046,7 @@ export default function DiscoverPage({
     playSound("success");
     // 这一批的结论已经落回列表：批次文件不再需要轮询，避免下一次解析被旧批次干扰。
     setAdjudicateBatch("");
-  }, [adjudication, records, t]);
+  }, [adjudication, records, t, sessionId, adjudicateBatch, loadSessionPage, refreshSession]);
 
   const dismissAdjudication = useCallback(() => {
     setAdjudication(null);
@@ -2003,6 +2894,19 @@ export default function DiscoverPage({
         {showRejected ? (
           <span className="stat-inline is-warn">{t("只看 Agent 已拒")}</span>
         ) : null}
+        {/* V4.3-W34：还有文件没解析完（上次中途暂停/取消/重启）。续跑是会话独有的
+            能力——上传临时文件的会话 `resumable` 为假，那时按钮不出现。 */}
+        {sessionId && session && session.pending_files > 0 && session.resumable ? (
+          <button
+            className="btn tiny"
+            disabled={sessionBusy || Boolean(taskId)}
+            title={t("接着解析上次没跑完的文件，已完成的条目不会重来")}
+            onClick={() => void resumeSession()}
+          >
+            <Play size={12} />{" "}
+            {t("继续解析剩余文件（{n}）", { n: session.pending_files })}
+          </button>
+        ) : null}
         {result.file_count && result.file_count > 1 ? (
           <span className="stat-inline" title={(result.sources ?? []).join("\n")}>
             {t("{n} 个文件", { n: result.file_count })}
@@ -2046,9 +2950,9 @@ export default function DiscoverPage({
           {adjudicateNotice ? <span className="hint-inline ellip">{adjudicateNotice}</span> : null}
           <button
             className="btn tiny primary"
-            disabled={adjudicateApplied}
+            disabled={adjudicateApplied || adjudicateBusy}
             title={t("把 confirmed 的行写进列表并勾选；拦截与拒绝只留理由，状态不变")}
-            onClick={applyAdjudication}
+            onClick={() => void applyAdjudication()}
           >
             <CheckCheck size={12} /> {adjudicateApplied ? t("已应用") : t("应用到列表")}
           </button>
@@ -2074,7 +2978,7 @@ export default function DiscoverPage({
         </div>
       ) : null}
 
-      <div className="table-wrap">
+      <div className="table-wrap" ref={resultWrapRef}>
         <table className="table">
           <thead>
             <tr>
@@ -2090,224 +2994,28 @@ export default function DiscoverPage({
             </tr>
           </thead>
           <tbody>
-            {rows.map(({ record, index }) => {
-              const canPick = selectable(record);
-              const statusKey = record.confirmation_status as Status;
-              const isOpen = openIndex === index;
-              const canConfirm = Boolean(record.doi) && isDoiLike(record.doi ?? "");
-              return (
-                <Fragment key={`row-${index}`}>
-                  <tr className={`${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`}>
-                    <td className="c-check">
-                      <input
-                        type="checkbox"
-                        checked={canPick && selected.has(index)}
-                        disabled={!canPick}
-                        title={canPick ? "" : t("未确认或无 DOI，不可入队")}
-                        onChange={() => toggle(index)}
-                      />
-                    </td>
-                    <td className="c-num">{index + 1}</td>
-                    <td className="c-tier">
-                      <span className="badge tier">{record.tier ?? "C"}</span>
-                    </td>
-                    <td className="c-status">
-                      <span className={STATUS_CLASS[statusKey] ?? "badge"}>
-                        {t(STATUS_LABEL[statusKey] ?? statusKey)}
-                      </span>
-                    </td>
-                    <td className="mono ellip" title={record.doi ?? ""}>
-                      {record.doi ?? "—"}
-                    </td>
-                    <td className="ellip c-title" title={record.title ?? ""}>
-                      {record.title || record.raw_citation || "—"}
-                      {isAdjudicatedRejected(record) ? (
-                        <span className="badge reject-tag" title={record.adjudication_reason}>
-                          {record.adjudication_verdict === "blocked" ? t("已拦截") : t("已拒")}
-                        </span>
-                      ) : null}
-                    </td>
-                    {showSourceColumn ? (
-                      <td className="c-source">
-                        {(record.sources?.length ?? 0) > 0 ? (
-                          <span
-                            className="badge source-badge"
-                            title={(record.sources ?? []).join("\n")}
-                          >
-                            {(record.sources?.length ?? 0) >= 2
-                              ? `×${record.sources?.length}`
-                              : baseName(record.sources?.[0] ?? "")}
-                          </span>
-                        ) : null}
-                      </td>
-                    ) : null}
-                    <td className="c-year">{record.year ?? ""}</td>
-                    <td className="c-ops">
-                      <div className="row-ops">
-                        {record.decided_by === "human" ? (
-                          <>
-                            <span className="badge ok" title={t("由人工核实确认")}>
-                              {t("已确认")} · {t("人工")}
-                            </span>
-                            <button
-                              className="icon-btn mini"
-                              title={t("撤销人工确认，回到解析结果")}
-                              onClick={() => undoRow(index)}
-                            >
-                              <Undo2 size={12} />
-                            </button>
-                          </>
-                        ) : record.decided_by === "llm" ? (
-                          <>
-                            <span
-                              className="badge ok"
-                              title={record.adjudication_reason
-                                || t("由侧栏 Agent 裁决确认（已过服务端硬门）")}
-                            >
-                              {t("已确认")} · Agent
-                            </span>
-                            <button
-                              className="icon-btn mini"
-                              title={t("撤销 Agent 确认，回到解析结果")}
-                              onClick={() => undoRow(index)}
-                            >
-                              <Undo2 size={12} />
-                            </button>
-                          </>
-                        ) : record.confirmation_status === "review" ? (
-                          <button
-                            className="btn tiny"
-                            disabled={!canConfirm}
-                            title={canConfirm
-                              ? t("人工确认这条 DOI（档位记为 B）")
-                              : t("先补一个合法 DOI 才能确认")}
-                            onClick={() => confirmRow(index)}
-                          >
-                            <ShieldCheck size={12} /> {t("确认")}
-                          </button>
-                        ) : null}
-                        <button
-                          className={`btn tiny subtle${isOpen ? " is-on" : ""}`}
-                          title={t("展开原始引文、改 DOI、联网核对")}
-                          onClick={() => toggleReview(index)}
-                        >
-                          <SearchCheck size={12} /> {t("核对")}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                  {isOpen ? (
-                    <tr className="review-row">
-                      <td colSpan={showSourceColumn ? 9 : 8}>
-                        <div className="review-panel">
-                          <div className="review-block">
-                            <span className="review-label">{t("原始引文")}</span>
-                            <p className="review-raw">
-                              {record.raw_citation || t("（该条目没有留下原始引文）")}
-                            </p>
-                          </div>
-                          {record.adjudication_reason ? (
-                            <div className="review-block">
-                              <span className="review-label">{t("Agent 裁决理由")}</span>
-                              <p className="review-meta">{record.adjudication_reason}</p>
-                            </div>
-                          ) : null}
-                          <div className="review-block">
-                            <span className="review-label">DOI</span>
-                            <div className="toolbar">
-                              <label className="search is-grow">
-                                <Search size={13} />
-                                <input
-                                  className="input bare mono"
-                                  placeholder="10.xxxx/xxxxx"
-                                  value={draftDoi}
-                                  spellCheck={false}
-                                  onChange={(event) => setDraftDoi(event.target.value)}
-                                  onKeyDown={(event) => {
-                                    if (event.key === "Enter") {
-                                      event.preventDefault();
-                                      void lookupRow(index);
-                                    }
-                                  }}
-                                />
-                              </label>
-                              <button
-                                className="btn tiny"
-                                disabled={lookupBusy}
-                                onClick={() => void lookupRow(index)}
-                              >
-                                <RefreshCw size={12} /> {t("联网拉取书目")}
-                              </button>
-                              <button
-                                className="btn tiny subtle"
-                                disabled={!stripDoiPrefix(draftDoi)}
-                                onClick={() => void copyDoi(stripDoiPrefix(draftDoi))}
-                              >
-                                <Copy size={12} /> {t("复制 DOI")}
-                              </button>
-                              <button
-                                className="btn tiny subtle"
-                                disabled={!isDoiLike(draftDoi)}
-                                onClick={() => window.open(
-                                  `https://doi.org/${stripDoiPrefix(draftDoi)}`,
-                                  "_blank",
-                                  "noopener",
-                                )}
-                              >
-                                <ExternalLink size={12} /> doi.org
-                              </button>
-                            </div>
-                          </div>
-                          {lookup?.found ? (
-                            <div className="review-block">
-                              <span className="review-label">{t("注册接口")}</span>
-                              <p className="review-meta">
-                                <strong>{lookup.metadata.title || t("（无标题）")}</strong>
-                                <br />
-                                {[
-                                  lookup.metadata.authors.join(", "),
-                                  lookup.metadata.journal,
-                                  lookup.metadata.year,
-                                  lookup.metadata.volume
-                                    ? `vol. ${lookup.metadata.volume}`
-                                    : "",
-                                  lookup.metadata.pages,
-                                  lookup.metadata.kind,
-                                ].filter(Boolean).join(" · ") || t("（无作者/期刊信息）")}
-                              </p>
-                            </div>
-                          ) : null}
-                          {lookup && !lookup.found ? (
-                            <div className="review-block">
-                              <span className="review-label">{t("注册接口")}</span>
-                              <p className="review-meta">
-                                {lookup.doi} {t("查不到，请核对 DOI 或原始引文后再确认")}
-                              </p>
-                            </div>
-                          ) : null}
-                          <div className="toolbar">
-                            {note ? <span className="hint-inline">{note}</span> : null}
-                            <span className="spacer" />
-                            <button
-                              className="btn tiny subtle"
-                              onClick={() => setOpenIndex(null)}
-                            >
-                              {t("收起")}
-                            </button>
-                            <button
-                              className="btn tiny primary"
-                              onClick={() => markVerified(index)}
-                            >
-                              <ShieldCheck size={12} /> {t("标记为已核实并勾选")}
-                            </button>
-                          </div>
-                        </div>
-                      </td>
-                    </tr>
-                  ) : null}
-                </Fragment>
-              );
-            })}
+            <VirtualRows
+              items={rows}
+              scrollContainerRef={resultWrapRef}
+              colSpan={showSourceColumn ? 9 : 8}
+              rowHeight={36}
+              expandedIndex={openRowPosition}
+              expandedHeight={REVIEW_ROW_HEIGHT}
+              renderRow={({ record, index }) => (
+                <ResultRow
+                  key={`row-${record.row_id ?? index}`}
+                  record={record}
+                  index={index}
+                  isOpen={openIndex === index}
+                  canPick={selectable(record)}
+                  checked={isSelected(record, index)}
+                  showSourceColumn={showSourceColumn}
+                  review={openIndex === index ? reviewState : null}
+                  actions={rowActions}
+                  t={t}
+                />
+              )}
+            />
           </tbody>
         </table>
         {rows.length === 0 ? (
@@ -2320,6 +3028,27 @@ export default function DiscoverPage({
         ) : null}
       </div>
 
+      {/* V4.3-W34：会话态的分页续拉。表里只画了前 500 行，但选择集是
+          「全部已确认」——所以「加载更多」只是为了看得全，不是为了选得全。 */}
+      {sessionId && !showRejected && sessionLoaded < sessionTotal ? (
+        <div className="cmd-bar session-more-bar">
+          <span className="stat-inline">
+            {t("已显示 {shown} / 共 {total} 条", {
+              shown: sessionLoaded,
+              total: sessionTotal,
+            })}
+          </span>
+          <span className="spacer" />
+          <button
+            className="btn tiny"
+            disabled={sessionBusy}
+            onClick={() => void loadSessionPage(true)}
+          >
+            <ChevronDown size={12} /> {t("加载更多")}
+          </button>
+        </div>
+      ) : null}
+
       {result.warnings.length ? (
         <p className="empty-note" title={result.warnings.join("\n")}>
           {result.warnings[0]}
@@ -2329,7 +3058,7 @@ export default function DiscoverPage({
       {/* 紧凑底栏：左边"选了多少"，右边三个动作。 */}
       <div className="cmd-bar result-foot">
         <span className="stat-inline">
-          {t("已选")} <b>{selected.size}</b>
+          {t("已选")} <b>{selectedCount}</b>
         </span>
         <button className="cmd-trigger" onClick={selectAllConfirmed}>
           <CheckCheck size={13} /> {t("全选已确认")}
@@ -2338,17 +3067,17 @@ export default function DiscoverPage({
         <span className="spacer" />
         <button
           className="btn tiny subtle"
-          disabled={!pickedDois.length}
+          disabled={!selectedCount}
           onClick={() => void copyPickedDois()}
         >
           <Copy size={12} /> {t("复制 DOI 列表")}
         </button>
         <button
           className="btn tiny"
-          disabled={adjudicateBusy || !pendingCount}
-          title={pendingCount
+          disabled={adjudicateBusy || !adjudicatePool}
+          title={adjudicatePool
             ? t("把这 {n} 条待核实引文写成裁决批次，并唤起侧栏 Agent（结论仍由服务端复核）", {
-                n: pendingCount,
+                n: adjudicatePool,
               })
             : t("没有待核实条目：全部已确认或未找到之外无需裁决")}
           onClick={() => void startAdjudication()}
@@ -2356,10 +3085,10 @@ export default function DiscoverPage({
           <Bot size={12} />{" "}
           {adjudicateBusy
             ? t("正在写裁决批次…")
-            : t("侧栏 Agent 裁决（{n} 条待核实）", { n: pendingCount })}
+            : t("侧栏 Agent 裁决（{n} 条待核实）", { n: adjudicatePool })}
         </button>
-        <button className="btn primary" disabled={!selected.size} onClick={queue}>
-          <Download size={13} /> {t("送入下载队列 ({n})", { n: selected.size })}
+        <button className="btn primary" disabled={!selectedCount} onClick={queue}>
+          <Download size={13} /> {t("送入下载队列 ({n})", { n: selectedCount })}
         </button>
       </div>
     </div>

@@ -121,6 +121,13 @@ CAMPUS_SKILL_HINT = ("start-campus-chrome.ps1",
                      ".claude/skills/campus-literature-download/SKILL.md",
                      ".agents/skills/campus-literature-download/SKILL.md")
 
+#: aiohttp 默认只收 1 MiB 的请求体（``client_max_size``），而"把一张合并表交给
+#: Stage-2"曾经正是靠一个请求体传全量记录：1600 条约 2 MiB，直接撞成 413。
+#: V4.0 Wave 33A 把主通道换成 ``session_id`` + ``selection``（请求体 < 1 KiB），
+#: 这条 64 MiB 只是给尚未升级的调用方（CLI 脚本、外部集成、旧前端）留的兜底，
+#: 不是鼓励用它传大数据。真正的上限该由业务校验表达，而不是一个 HTTP 层错误。
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety net for legacy callers
+
 _MIME_OVERRIDES = {
     ".js": "text/javascript; charset=utf-8",
     ".mjs": "text/javascript; charset=utf-8",
@@ -313,7 +320,10 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
             config = PortableConfig()
 
     guard = guard or AccessGuard()
-    app = web.Application(middlewares=[make_middleware(guard)])
+    app = web.Application(
+        middlewares=[make_middleware(guard)],
+        client_max_size=MAX_REQUEST_BODY_BYTES,
+    )
     app[GUARD] = guard
     app[PORTABLE_ROOT] = root
     app[WEB_DIR] = Path(web_dir).expanduser().resolve() if web_dir else None

@@ -448,3 +448,33 @@
   background: color-mix(in srgb, var(--lm-fg) 7%, transparent);
 }
 
+/* ------------------------- V4.2-W33B：划选、虚拟滚动占位与回流隔离 ---- */
+
+/* 拖动划选（brush drag-select）进行中：禁止把表格文字拖蓝。`.table` 自己写着
+   `user-select: text`，所以只挂在 `.table-wrap` 上不够，必须连表格一起压掉。 */
+.table-wrap.is-brush-selecting,
+.table-wrap.is-brush-selecting .table {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 虚拟滚动的上下占位行：只贡献高度，不带边框与内边距，也不吃 hover 染色。
+   选择器带上 `.table tbody tr` 是为了压过上面的 `.table tbody td { height: 36px }`。 */
+.table tbody tr.virtual-spacer > td {
+  padding: 0 !important;
+  border: 0 !important;
+  height: 0 !important;
+  background: transparent;
+}
+
+.table tbody tr.virtual-spacer:hover > td {
+  background: transparent;
+}
+
+/* 大表隔离：`.table-wrap` 本身已是 `overflow: auto`，加 layout/style 隔离后
+   表内重排不再外溢到整页——侧栏收放动画期间尤其明显。弹层一律走 portal，
+   不受这里的包含块影响。 */
+.table-wrap {
+  contain: layout style;
+}
+

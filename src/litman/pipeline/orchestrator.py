@@ -71,9 +71,17 @@ MODES = ("two-stage", "unattended")
 # --------------------------------------------------------------------------- #
 # 批量发现（V3.5 Wave 23）
 # --------------------------------------------------------------------------- #
-#: 一次批量发现最多接受的文件数。上限不是性能问题而是**可解释性**问题：
-#: 50 份 PDF 的解析结果已经需要人工过一遍，再多就没人会认真看这条进度条了。
-MAX_BATCH_FILES = 50
+#: 一次批量发现最多接受的文件数（V4.0 Wave 33A：50 → 2000）。
+#: 这条上限现在只防"把整个盘拖进来"这种失控输入，不再充当"人眼看着累"的
+#: 提示线——真正的可承担上限交给了持久化会话：每份文件解析完就落盘，前端用
+#: ``GET /api/discover/sessions/{id}/rows`` 服务端分页翻，不需要一次看完。
+MAX_BATCH_FILES = 2000
+
+#: 后台任务最终返回值里内联多少行。超过这个数，``records`` 只带前 N 条并挂
+#: ``records_truncated`` / ``total_records``；全量行走会话分页接口取回。
+#: 这是"结果不进内存又不出 413"的分界线：1600 条记录约 2 MiB JSON，一次塞进
+#: 任务 result 再经 SSE 推给前端，内存与带宽都要翻好几倍。
+INLINE_RECORDS_LIMIT = 500
 
 #: 批量目录扫描认的扩展名——与 ``DISCOVER_SUFFIXES`` 保持一致，同一份判定。
 BATCH_SUFFIXES = (".pdf", ".txt", ".json")
@@ -217,6 +225,17 @@ def classify_input(path) -> str:
     return "text"
 
 
+def batch_too_many_message(count: int, limit: int = MAX_BATCH_FILES) -> str:
+    """超限时的中文提示：两个数字都在，且给出下一步怎么做。
+
+    旧文案 ``"%d > %d"`` 只在开发日志里读得懂；用户看到的是一个裸不等式，既
+    不知道上限是多少、也不知道该改什么。``E_BATCH_TOO_MANY`` 这个码不变——
+    前端按码分支，按句读。
+    """
+    return "一次最多解析 %d 个文件（当前 %d 个），请分批或按子目录导入" % (
+        int(limit), int(count))
+
+
 def collect_batch_files(folder: Path | str, *, recursive: bool = False,
                         max_files: int = MAX_BATCH_FILES) -> list[Path]:
     """一个文件夹 → 批量发现真正会去读的那串文件（有序、有上限）。
@@ -243,7 +262,8 @@ def collect_batch_files(folder: Path | str, *, recursive: bool = False,
         raise PortableError("E_BATCH_EMPTY", str(base))
     limit = max(1, int(max_files))
     if len(found) > limit:
-        raise PortableError("E_BATCH_TOO_MANY", "%d > %d" % (len(found), limit))
+        raise PortableError("E_BATCH_TOO_MANY",
+                            batch_too_many_message(len(found), limit))
     return found
 
 
@@ -1136,27 +1156,97 @@ def merge_discovery_records(file_batches: list[dict]) -> tuple[list[dict], list[
     return rows, warnings
 
 
+def _file_metas(entries, file_entries_meta) -> list[dict]:
+    """每个输入文件 → ``{"file_index", "name"}``。
+
+    续跑时要沿用**原来的**文件序号：序号决定 ``row:<file_index>:<idx>`` 这类
+    合并键，重排一次就等于把无 DOI 条目的身份换了一遍。``file_entries_meta``
+    就是为这件事存在的，缺省时按 1..N 顺序编号。
+    """
+    metas: list[dict] = []
+    for position, (path, display_name) in enumerate(entries):
+        name = str(display_name or getattr(path, "name", "") or path)
+        meta = {"file_index": position + 1, "name": name}
+        given = None
+        if file_entries_meta is not None and position < len(file_entries_meta):
+            given = file_entries_meta[position]
+        if isinstance(given, dict):
+            if given.get("file_index") is not None:
+                meta["file_index"] = int(given["file_index"])
+            alias = given.get("display_name") or given.get("name")
+            if alias:
+                meta["name"] = str(alias)
+        metas.append(meta)
+    return metas
+
+
+def _persistent_tail(session_store, session_id: str, payload: dict, *,
+                     cancelled: bool, warnings, grobid_used: bool) -> dict:
+    """有会话时收尾：定状态、并以**库里的行**替换内存里那份合并表。
+
+    为什么以库为准：续跑只跑了一部分文件，内存里的 ``merge_discovery_records``
+    会把 ``row_id`` 从 ``r0001`` 重新编号，而库里那批行号是上一次分配的。以库
+    为准，前端选中的 ``r0003`` 续跑后还是同一篇文献。
+    """
+    try:
+        summary = session_store.finalize_session(
+            session_id, status="cancelled" if cancelled else "completed",
+            warnings=warnings, grobid_used=grobid_used)
+        payload["records"] = session_store.all_rows(session_id)
+        payload["counts"] = dict(summary.get("counts") or payload.get("counts") or {})
+        payload["tier_counts"] = dict(summary.get("tier_counts")
+                                      or payload.get("tier_counts") or {})
+        payload["sources"] = list(summary.get("sources") or payload.get("sources") or [])
+        payload["source_name"] = str(summary.get("source_name")
+                                     or payload.get("source_name") or "")
+        payload["warnings"] = list(summary.get("warnings") or [])
+        payload["session_id"] = session_id
+        payload["session_status"] = summary.get("status")
+        payload["pending_files"] = int(summary.get("pending_files") or 0)
+        payload["resumable"] = bool(summary.get("resumable"))
+    except Exception as exc:  # noqa: BLE001 - 收尾坏了也不能丢掉已解析的结果
+        payload.setdefault("warnings", []).append("会话收尾失败：%s" % exc)
+        payload["session_id"] = session_id
+        payload["pending_files"] = 0
+        payload["resumable"] = False
+    payload["total_records"] = len(payload.get("records") or [])
+    return payload
+
+
 def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
                         config: PortableConfig | None = None, use_grobid: bool = True,
                         offline: bool = False, proxy_url: str | None = None,
                         on_progress=None, cancel_event=None, wait_if_paused=None,
-                        discover_fn=None) -> dict:
-    """逐个文件跑发现，再把结果合并成一张表（Wave 23）。
+                        discover_fn=None, session_store=None, session_id: str | None = None,
+                        file_entries_meta: list | None = None) -> dict:
+    """逐个文件跑发现，再把结果合并成一张表（Wave 23 / V4.0 Wave 33A）。
 
-    三条纪律：
+    四条纪律：
 
-    * **顺序执行**。并发解析 50 份 PDF 只会把 GROBID 打爆，也不会让人更早看到
+    * **顺序执行**。并发解析 2000 份 PDF 只会把 GROBID 打爆，也不会让人更早看到
       第一份结果；进度条本来就是一条一条往前走的。
     * **永不传 ``use_llm=True``**。进程内裁决已退役（Wave 24），这一位只是
       为了保持旧调用方签名不变；批量场景一律交给侧栏 Agent 裁决。
     * **单文件失败不终止整批**：记进 ``failed_files`` 与 warnings，接着跑下一个。
+    * **有会话就逐文件落盘**（Wave 33A）：每完成/失败一个文件立刻写进
+      ``DiscoverySessionStore``。这样"跑到第 1700 份崩了"不再是零，前 1699 份
+      的结果已经在库里等着续跑。
 
     ``on_progress`` 收到的是双层进度：``done``/``total`` 是当前文件的引文条数，
-    ``meta`` 里带文件序号、文件名、文件阶段与该文件内的细化计数。
+    ``meta`` 里带文件序号、文件名、文件阶段与该文件内的细化计数（有会话时还有
+    ``session_id``）。
+
+    传了 ``session_store`` + ``session_id`` 时返回值**以库为准**：``records`` 是
+    会话里的全部行（含续跑前那批），并额外带 ``session_id`` / ``pending_files``
+    / ``resumable`` / ``session_status`` / ``total_records``。不传时行为与 Wave 23
+    逐字一致。
     """
     config = config or PortableConfig()
     run_one = discover_fn or run_discovery
-    file_total = len(inputs or [])
+    entries = list(inputs or [])
+    file_total = len(entries)
+    metas = _file_metas(entries, file_entries_meta)
+    persistent = session_store is not None and bool(session_id)
     warnings: list[str] = []
     failed_files: list[dict] = []
     batches: list[dict] = []
@@ -1179,11 +1269,16 @@ def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
             "review": tallies["review"],
             "not_found": tallies["not_found"],
         })
+        if persistent:
+            # 进度里带上会话号：前端拿着它就能立刻开分页查询，不必等任务结束。
+            meta["session_id"] = session_id
         record["meta"] = meta
         _notify(on_progress, record)
 
-    for index, (path, display_name) in enumerate(inputs or [], start=1):
-        name = str(display_name or Path(path).name)
+    for position, (path, display_name) in enumerate(entries):
+        meta = metas[position]
+        index = int(meta["file_index"])
+        name = str(meta["name"] or display_name or Path(path).name)
         if not _wait_turn(wait_if_paused, cancel_event):
             cancelled = True
             break
@@ -1201,23 +1296,42 @@ def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
             detail = "%s: %s" % (type(exc).__name__, exc)
             failed_files.append({"name": name, "error": detail})
             warnings.append("%s: %s" % (name, exc))
+            if persistent:
+                try:
+                    session_store.record_file_error(
+                        session_id, index, display_name=name, error_detail=detail,
+                        warning_text="%s: %s" % (name, exc))
+                except Exception as store_exc:  # noqa: BLE001 - 落盘失败不该终止整批
+                    warnings.append("会话落盘失败（%s）：%s" % (name, store_exc))
             file_progress({"phase": "error", "done": 0, "total": 0, "current_item": name},
                           index=index, name=name, phase="done")
             continue
 
         records = list(getattr(result, "records", []) or [])
+        candidates_list = list(getattr(result, "candidates_list", []) or [])
+        script_notes = list(getattr(result, "script_notes", []) or [])
         batches.append({
             "source_name": name,
             "records": records,
-            "candidates_list": list(getattr(result, "candidates_list", []) or []),
-            "script_notes": list(getattr(result, "script_notes", []) or []),
+            "candidates_list": candidates_list,
+            "script_notes": script_notes,
         })
         completed_files += 1
-        grobid_used = grobid_used or bool(getattr(result, "grobid_used", False))
+        file_grobid = bool(getattr(result, "grobid_used", False))
+        grobid_used = grobid_used or file_grobid
         for record in records:
             status = str(getattr(record, "confirmation_status", "review"))
             tallies[status] = tallies.get(status, 0) + 1
-        warnings.extend(str(item) for item in (getattr(result, "warnings", []) or []))
+        file_warnings = [str(item) for item in (getattr(result, "warnings", []) or [])]
+        warnings.extend(file_warnings)
+        if persistent:
+            try:
+                session_store.record_file_result(
+                    session_id, index, display_name=name, records=records,
+                    candidates_list=candidates_list, script_notes=script_notes,
+                    grobid_used=file_grobid, warnings=file_warnings)
+            except Exception as store_exc:  # noqa: BLE001 - 见上
+                warnings.append("会话落盘失败（%s）：%s" % (name, store_exc))
         file_progress({"phase": "done", "done": len(records), "total": len(records),
                        "current_item": name}, index=index, name=name, phase="done")
         if getattr(result, "cancelled", False):
@@ -1242,7 +1356,7 @@ def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
         tier = str(row.get("tier") or "C")
         tier_counts[tier] = tier_counts.get(tier, 0) + 1
 
-    return {
+    payload = {
         "ok": True,
         "input_kind": "batch",
         "source_name": sources[0] if len(sources) == 1 else "",
@@ -1259,6 +1373,11 @@ def run_discovery_batch(inputs: list[tuple[Path, str]], *, paths,
         "failed_files": failed_files,
         "cancelled": cancelled,
     }
+    if persistent:
+        payload = _persistent_tail(session_store, session_id, payload,
+                                   cancelled=cancelled, warnings=warnings,
+                                   grobid_used=grobid_used)
+    return payload
 
 
 # --------------------------------------------------------------------------- #

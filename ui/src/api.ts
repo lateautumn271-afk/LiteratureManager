@@ -1,7 +1,14 @@
 import type {
+  AdjudicateApplyPayload,
   AdjudicationPreparePayload,
   AdjudicationResultPayload,
   BibRecordDict,
+  DiscoverSessionDetailPayload,
+  DiscoverSessionLatestPayload,
+  DiscoverSessionRowPatchPayload,
+  DiscoverSessionRowsPayload,
+  DiscoverSessionRowsQuery,
+  DiscoverSessionResumePayload,
   DiscoverStartBody,
   DiscoverStartPayload,
   DiscoveryCandidatesPayload,
@@ -9,6 +16,8 @@ import type {
   ImportCandidatesPayload,
   LibraryRemovePayload,
   McpConfigPayload,
+  SessionExportDoisPayload,
+  SessionSelection,
   Stage3DismissPayload,
   TaskControlPayload,
   ZoteroCollectionsPayload,
@@ -234,7 +243,8 @@ export const api = {
    * 服务端也会按 `adjudication_verdict` 自查一遍，两道路径互为兜底。
    */
   adjudicatePrepare: (body: {
-    records: BibRecordDict[];
+    records?: BibRecordDict[];
+    session_id?: string;
     source_name?: string;
     anchors?: string[];
     enrich_abstracts?: boolean;
@@ -260,6 +270,85 @@ export const api = {
       "POST",
       "/api/discover/adjudicate/submit",
       body,
+    ),
+  /* -------------------------------------------------------- V4.3-W34 ---- */
+  /**
+   * 页面重开时"上次那批还在不在"。`found: false` 是正常状态（还没跑过批量）。
+   *
+   * 这是"刷新不丢结果"的唯一入口：会话在 `sessions.sqlite3` 里，浏览器内存
+   * 丢了它也还在。
+   */
+  discoverSessionLatest: () =>
+    request<DiscoverSessionLatestPayload>("GET", "/api/discover/sessions/latest"),
+  discoverSession: (sessionId: string) =>
+    request<DiscoverSessionDetailPayload>(
+      "GET",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}`,
+    ),
+  /**
+   * 服务端筛选 + 搜索 + 分页：大结果的分发口。
+   *
+   * 任务 result 里只内联前 500 条，剩下的（以及筛选后的任意视图）都从这里按需取，
+   * `limit` 上限 1000。
+   */
+  discoverSessionRows: (sessionId: string, query: DiscoverSessionRowsQuery = {}) => {
+    const params = new URLSearchParams();
+    for (const key of [
+      "status", "tier", "source", "q", "adjudication",
+    ] as const) {
+      const value = query[key];
+      if (value) params.set(key, String(value));
+    }
+    if (query.only_with_doi) params.set("only_with_doi", "1");
+    if (query.offset) params.set("offset", String(query.offset));
+    if (query.limit) params.set("limit", String(query.limit));
+    const tail = params.toString();
+    return request<DiscoverSessionRowsPayload>(
+      "GET",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/rows${tail ? `?${tail}` : ""}`,
+    );
+  },
+  /**
+   * 人工确认 / 改行直接落库。
+   *
+   * 以前这一步只活在前端内存里，刷新一次就回到原样；现在 `counts` 由服务端
+   * 当场重算回传，前端不自己算。
+   */
+  patchSessionRow: (sessionId: string, rowId: string, patch: Record<string, unknown>) =>
+    request<DiscoverSessionRowPatchPayload>(
+      "PATCH",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/rows/${encodeURIComponent(rowId)}`,
+      patch,
+    ),
+  /** 只跑剩下的 `pending` 文件：中途暂停/取消/重启之后接着解析。 */
+  resumeSession: (sessionId: string, includeFailed = false) =>
+    request<DiscoverSessionResumePayload>(
+      "POST",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/resume`,
+      { include_failed: includeFailed },
+    ),
+  /**
+   * 去重保序的完整 DOI 列表。
+   *
+   * 大队列里前端只有一张虚拟列表、没有全量记录——这条接口在库里筛、在库里排序，
+   * 只回一列字符串，所以 5,000 条也能一次复制全。
+   */
+  exportSessionDois: (sessionId: string, selection: SessionSelection) =>
+    request<SessionExportDoisPayload>(
+      "POST",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/export-dois`,
+      { selection },
+    ),
+  /**
+   * 裁决结果原子写回会话库。
+   *
+   * `found: false` 是正常状态：Agent 还在读批次。
+   */
+  adjudicateApply: (sessionId: string, batchId?: string) =>
+    request<AdjudicateApplyPayload>(
+      "POST",
+      "/api/discover/adjudicate/apply",
+      batchId ? { session_id: sessionId, batch_id: batchId } : { session_id: sessionId },
     ),
   /* -------------------------------------------------------- V3.6-W25 ---- */
   /**

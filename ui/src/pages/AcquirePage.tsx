@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   Chrome,
@@ -24,11 +24,13 @@ import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu from "../components/PopoverMenu";
+import VirtualRows from "../components/VirtualRows";
 import { playSound } from "../sound";
 import type {
   BibRecordDict,
   LibraryEntry,
   PipelineSnapshot,
+  SessionQueueHandoff,
   Stage3DismissPayload,
   Stage3ExportPayload,
   Stage3ImportPayload,
@@ -39,8 +41,16 @@ import { useT } from "../i18n";
 
 interface Props {
   queue: BibRecordDict[];
+  /** V4.3-W34：会话队列（与 `queue` 互斥，App 保证同一时刻只有一个非空）。 */
+  sessionQueue: SessionQueueHandoff | null;
+  /** 两种队列的合计条数：会话队列用服务端 `totalCount`，不是预览行数。 */
+  queuedCount: number;
   onConsumed: () => void;
   onRemoveQueued: (index: number) => void;
+  /** 会话队列按 `row_id` 移出：App 改的是 `selection`，不是内存数组。 */
+  onRemoveSessionRow: (rowId: string) => void;
+  /** 「加载更多预览」拉回来的行交给 App 统一持有，去重也在那儿做。 */
+  onAppendSessionPreview: (rows: BibRecordDict[]) => void;
   onClearQueue: () => void;
   onSendPrompt: (prompt: string) => Promise<void>;
   onNotice: (text: string) => void;
@@ -129,9 +139,218 @@ const PRESETS: GridPreset[] = [
   },
 ];
 
+/* V4.3-W33B：待下载队列抽成 `React.memo` 子组件 + 虚拟滚动。
+ *
+ * 两个原因必须拆出去：
+ *  1. Stage-2 的 WebSocket 每秒推一次进度，`AcquirePage` 整棵重渲染。队列有
+ *     1,500 条时，那 1,500 行就是每秒一次的全量 diff——而它们一个字节都没变。
+ *     `memo` 之后队列只在 `queue` 引用真的变了才重渲染。
+ *  2. 即使重渲染，也不该真的画 1,500 行。`VirtualRows` 让真实 DOM 恒定在
+ *     二三十行，滚动与列宽对齐全部沿用原生 `<table>`。 */
+interface QueuePreviewProps {
+  queue: BibRecordDict[];
+  doisCount: number;
+  onCopyDois: () => void;
+  onRemoveQueued: (index: number) => void;
+  onClearQueue: () => void;
+}
+
+const QueuePreviewCard = memo(function QueuePreviewCard({
+  queue,
+  doisCount,
+  onCopyDois,
+  onRemoveQueued,
+  onClearQueue,
+}: QueuePreviewProps) {
+  const t = useT();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  /** 带上原始下标：移除按钮要按**队列**下标删，不是按可见行删。 */
+  const rows = useMemo(
+    () => queue.map((record, index) => ({ record, index })),
+    [queue],
+  );
+  return (
+    <div className="queue-preview" data-testid="download-queue">
+      <div className="queue-head">
+        <span className="card-title">{t("待下载队列（{n} 条）", { n: queue.length })}</span>
+        <span className="queue-hint">
+          {t("已就绪，点击上方「开始下载」启动 Stage-2 自动下载")}
+        </span>
+        <span className="spacer" />
+        <button
+          className="btn"
+          disabled={!doisCount}
+          title={t("复制 DOI 列表")}
+          onClick={onCopyDois}
+        >
+          <Copy size={13} /> {t("复制 DOI")}
+        </button>
+        <button className="btn" onClick={onClearQueue}>
+          {t("清空队列")}
+        </button>
+      </div>
+      <div className="table-wrap" ref={wrapRef}>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>DOI</th>
+              <th>{t("标题")}</th>
+              <th className="c-year">{t("年份")}</th>
+              <th className="c-act" aria-label={t("移除")} />
+            </tr>
+          </thead>
+          <tbody>
+            <VirtualRows
+              items={rows}
+              scrollContainerRef={wrapRef}
+              colSpan={4}
+              rowHeight={36}
+              renderRow={({ record, index }) => (
+                <tr key={`${record.doi ?? "row"}-${index}`}>
+                  <td className="mono ellip" title={record.doi ?? ""}>
+                    {record.doi || "—"}
+                  </td>
+                  <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
+                    {record.title || record.raw_citation || "—"}
+                  </td>
+                  <td className="c-year mono">{record.year ?? "—"}</td>
+                  <td className="c-act">
+                    <button
+                      className="queue-remove"
+                      title={t("从队列移除")}
+                      aria-label={t("移除 {target}", { target: record.doi ?? t("该条") })}
+                      onClick={() => onRemoveQueued(index)}
+                    >
+                      ×
+                    </button>
+                  </td>
+                </tr>
+              )}
+            />
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+});
+
+/* V4.3-W34：会话队列预览。
+ *
+ * 与 `QueuePreviewCard` **并存而不是替换**——手动队列的每一个字面契约
+ * （`onClick={() => onRemoveQueued(index)}`、`t("待下载队列（{n} 条）", { n: queue.length })`、
+ * `() => queue.map((record, index) => ({ record, index }))`）都被旧测试按字符串钉死，
+ * 改它等于改历史。这一张只多做两件事：
+ *  1. 移除按 `row_id` 而不是下标——前端数组只是预览，服务端选择集才是真相；
+ *  2. 预览没拉全时给出「已预览 {shown} / 共 {total} 条 · 加载更多预览」。 */
+interface SessionQueuePreviewProps {
+  handoff: SessionQueueHandoff;
+  onCopyDois: () => void;
+  onRemoveRow: (rowId: string) => void;
+  onClearQueue: () => void;
+  onLoadMore: () => void;
+  loadingMore: boolean;
+  /** 服务端还有没有可预览的行：拉到底之后按钮就该老实停住，而不是点了没反应。 */
+  canLoadMore: boolean;
+}
+
+const SessionQueuePreviewCard = memo(function SessionQueuePreviewCard({
+  handoff,
+  onCopyDois,
+  onRemoveRow,
+  onClearQueue,
+  onLoadMore,
+  loadingMore,
+  canLoadMore,
+}: SessionQueuePreviewProps) {
+  const t = useT();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const rows = handoff.previewRows;
+  const shown = rows.length;
+  const hasMore = handoff.totalCount > shown;
+  return (
+    <div className="queue-preview" data-testid="download-queue">
+      <div className="queue-head">
+        <span className="card-title">{t("待下载队列（{n} 条）", { n: handoff.totalCount })}</span>
+        <span className="queue-hint">
+          {t("已就绪，点击上方「开始下载」启动 Stage-2 自动下载")}
+        </span>
+        <span className="spacer" />
+        <button
+          className="btn"
+          disabled={!handoff.totalCount}
+          title={t("复制 DOI 列表")}
+          onClick={onCopyDois}
+        >
+          <Copy size={13} /> {t("复制 DOI")}
+        </button>
+        <button className="btn" onClick={onClearQueue}>
+          {t("清空队列")}
+        </button>
+      </div>
+      <div className="table-wrap" ref={wrapRef}>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>DOI</th>
+              <th>{t("标题")}</th>
+              <th className="c-year">{t("年份")}</th>
+              <th className="c-act" aria-label={t("移除")} />
+            </tr>
+          </thead>
+          <tbody>
+            <VirtualRows
+              items={rows}
+              scrollContainerRef={wrapRef}
+              colSpan={4}
+              rowHeight={36}
+              renderRow={(record) => (
+                <tr key={String(record.row_id ?? record.doi ?? "row")}>
+                  <td className="mono ellip" title={record.doi ?? ""}>
+                    {record.doi || "—"}
+                  </td>
+                  <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
+                    {record.title || record.raw_citation || "—"}
+                  </td>
+                  <td className="c-year mono">{record.year ?? "—"}</td>
+                  <td className="c-act">
+                    <button
+                      className="queue-remove"
+                      title={t("从队列移除")}
+                      aria-label={t("移除 {target}", { target: record.doi ?? t("该条") })}
+                      onClick={() => onRemoveRow(String(record.row_id ?? ""))}
+                    >
+                      ×
+                    </button>
+                  </td>
+                </tr>
+              )}
+            />
+          </tbody>
+        </table>
+      </div>
+      {hasMore ? (
+        <div className="cmd-bar">
+          <span className="hint-inline">
+            {t("已预览 {shown} / 共 {total} 条", { shown, total: handoff.totalCount })}
+          </span>
+          <span className="spacer" />
+          <button
+            className="btn tiny"
+            disabled={loadingMore || !canLoadMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? t("处理中…") : t("加载更多预览")}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
 export default function AcquirePage(props: Props) {
   const t = useT();
-  const { queue, onConsumed, onRemoveQueued, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh,
+  const { queue, sessionQueue, queuedCount, onConsumed, onRemoveQueued, onRemoveSessionRow,
+    onAppendSessionPreview, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh,
     libraryCount, onOpenLibrary, onOpenHelp } = props;
 
   /** 预设只存中文键，渲染时过 t()。 */
@@ -166,11 +385,23 @@ export default function AcquirePage(props: Props) {
   }, [queue]);
 
   const copyQueueDois = async () => {
-    if (!queueDois.length) return;
     try {
-      await navigator.clipboard.writeText(queueDois.join("\n"));
+      /* V4.3-W34：会话队列的 DOI 由服务端在库里筛、在库里去重排序后整列返回——
+       * 前端只有一张虚拟列表、没有全量记录，靠内存数组复制会漏掉没预览到的行。 */
+      let dois: string[];
+      if (sessionQueue) {
+        const payload = await api.exportSessionDois(
+          sessionQueue.session_id,
+          sessionQueue.selection,
+        );
+        dois = payload.dois ?? [];
+      } else {
+        dois = queueDois;
+      }
+      if (!dois.length) return;
+      await navigator.clipboard.writeText(dois.join("\n"));
       playSound("tap");
-      onNotice(t("已复制 {n} 条 DOI", { n: queueDois.length }));
+      onNotice(t("已复制 {n} 条 DOI", { n: dois.length }));
     } catch {
       playSound("warn");
       onNotice(t("无法写入剪贴板，请手动选中复制"));
@@ -185,6 +416,17 @@ export default function AcquirePage(props: Props) {
   const [allowSinglePage, setAllowSinglePage] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  /* V4.3-W34：会话队列的「加载更多预览」。
+   *
+   * 游标按**服务端已消费行数**推进，而不是按 `previewRows.length`：追加回来的行
+   * 还要过一遍选择集过滤（`exclude_row_ids` 的行不能进预览），过滤后数组长度会
+   * 小于服务端这一页的行数，拿它当 offset 会原地打转、永远拉不到下一段。 */
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewMore, setPreviewMore] = useState(true);
+  const previewCursor = useRef<{ sessionId: string; offset: number }>({
+    sessionId: "",
+    offset: 0,
+  });
   const [oneStep, setOneStep] = useState(0);
   const [publisherFilter, setPublisherFilter] = useState("");
   /* V3.6-W25: 待补齐清单是要能「收尾」的。选中的是 `job_item_id`（稳定行 id），
@@ -290,8 +532,46 @@ export default function AcquirePage(props: Props) {
     };
   }, [loadLibraries, loadStage3, onOverviewRefresh]);
 
+  /* V4.3-W34：按需把预览往后翻一页。
+   *
+   * 口径与 `export-dois` 一致——「已确认且有 DOI」，因为 Stage-2 只对这一类有意义。
+   * 追加回来的行交给 App 统一持有：去重与选择集过滤都在那一层做，这里不碰数组。 */
+  const loadMorePreview = useCallback(async () => {
+    if (!sessionQueue || previewBusy) return;
+    if (previewCursor.current.sessionId !== sessionQueue.session_id) {
+      previewCursor.current = {
+        sessionId: sessionQueue.session_id,
+        offset: sessionQueue.previewRows.length,
+      };
+      setPreviewMore(true);
+    }
+    const cursor = previewCursor.current;
+    setPreviewBusy(true);
+    try {
+      const page = await api.discoverSessionRows(sessionQueue.session_id, {
+        status: "confirmed",
+        only_with_doi: true,
+        offset: cursor.offset,
+        limit: 1000,
+      });
+      cursor.offset += page.rows.length;
+      setPreviewMore(cursor.offset < page.total);
+      onAppendSessionPreview(page.rows);
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("读取预览失败"));
+    } finally {
+      setPreviewBusy(false);
+    }
+  }, [sessionQueue, previewBusy, onAppendSessionPreview, t]);
+
+  /** 换了一批会话就把"还能不能翻页"复位，否则上一批拉到底的状态会误禁用这一批。 */
+  useEffect(() => {
+    setPreviewMore(true);
+  }, [sessionQueue?.session_id]);
+
   const start = useCallback(async () => {
-    if (!queue.length) {
+    if (!queuedCount) {
       setError(t("队列为空：先到「发现与导入」勾选已确认条目"));
       return;
     }
@@ -302,11 +582,23 @@ export default function AcquirePage(props: Props) {
     setBusy("start");
     setError("");
     try {
-      await api.post("/api/pipeline/start", {
-        library_id: libraryId,
-        records: queue,
-        allow_network: true,
-      });
+      if (sessionQueue) {
+        /* V4.3-W34：零 413 的主通道。请求体只有 `session_id + selection`（几百字节
+         * 到几 KB），完整记录由 Stage-2 按选择集从 `sessions.sqlite3` 里取——
+         * 1,590 条也好、10,000 条也好，都不会撞上请求体大小上限。 */
+        await api.post("/api/pipeline/start", {
+          library_id: libraryId,
+          session_id: sessionQueue.session_id,
+          selection: sessionQueue.selection,
+          allow_network: true,
+        });
+      } else {
+        await api.post("/api/pipeline/start", {
+          library_id: libraryId,
+          records: queue,
+          allow_network: true,
+        });
+      }
       playSound("tap");
       onConsumed();
       await loadStatus();
@@ -316,7 +608,7 @@ export default function AcquirePage(props: Props) {
     } finally {
       setBusy("");
     }
-  }, [queue, libraryId, onConsumed, loadStatus]);
+  }, [queue, sessionQueue, queuedCount, libraryId, onConsumed, loadStatus]);
 
   const stop = useCallback(async () => {
     setBusy("stop");
@@ -816,14 +1108,14 @@ export default function AcquirePage(props: Props) {
               </option>
             ))}
           </select>
-          <span className={`badge${queue.length ? " accent" : ""}`}>
-            {queue.length ? t("{n} 条待下载", { n: queue.length }) : t("无待下载")}
+          <span className={`badge${sessionQueue ? " accent" : queue.length ? " accent" : ""}`}>
+            {queuedCount ? t("{n} 条待下载", { n: queuedCount }) : t("无待下载")}
           </span>
           <span className="spacer" />
           {error ? <span className="cmd-meta is-warn ellip" title={error}>{error}</span> : null}
           <button
             className="btn primary"
-            disabled={running || busy === "start" || !queue.length}
+            disabled={running || busy === "start" || !queuedCount}
             onClick={() => void start()}
           >
             <Play size={13} /> {t("开始下载")}
@@ -874,62 +1166,24 @@ export default function AcquirePage(props: Props) {
           <span className="muted mono">{percent}%</span>
         </div>
 
-        {queue.length ? (
-          <div className="queue-preview" data-testid="download-queue">
-            <div className="queue-head">
-              <span className="card-title">{t("待下载队列（{queue.length} 条）")}</span>
-              <span className="queue-hint">
-                {t("已就绪，点击上方「开始下载」启动 Stage-2 自动下载")}
-              </span>
-              <span className="spacer" />
-              <button
-                className="btn"
-                disabled={!queueDois.length}
-                title={t("复制 DOI 列表")}
-                onClick={() => void copyQueueDois()}
-              >
-                <Copy size={13} /> {t("复制 DOI")}
-              </button>
-              <button className="btn" onClick={() => onClearQueue()}>
-                {t("清空队列")}
-              </button>
-            </div>
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>DOI</th>
-                    <th>{t("标题")}</th>
-                    <th className="c-year">{t("年份")}</th>
-                    <th className="c-act" aria-label={t("移除")} />
-                  </tr>
-                </thead>
-                <tbody>
-                  {queue.map((record, index) => (
-                    <tr key={`${record.doi ?? "row"}-${index}`}>
-                      <td className="mono ellip" title={record.doi ?? ""}>
-                        {record.doi || "—"}
-                      </td>
-                      <td className="ellip c-title" title={record.title ?? record.raw_citation ?? ""}>
-                        {record.title || record.raw_citation || "—"}
-                      </td>
-                      <td className="c-year mono">{record.year ?? "—"}</td>
-                      <td className="c-act">
-                        <button
-                          className="queue-remove"
-                          title={t("从队列移除")}
-                          aria-label={t("移除 {target}", { target: record.doi ?? t("该条") })}
-                          onClick={() => onRemoveQueued(index)}
-                        >
-                          ×
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+        {sessionQueue ? (
+          <SessionQueuePreviewCard
+            handoff={sessionQueue}
+            onCopyDois={() => void copyQueueDois()}
+            onRemoveRow={onRemoveSessionRow}
+            onClearQueue={onClearQueue}
+            onLoadMore={() => void loadMorePreview()}
+            loadingMore={previewBusy}
+            canLoadMore={previewMore}
+          />
+        ) : queue.length ? (
+          <QueuePreviewCard
+            queue={queue}
+            doisCount={queueDois.length}
+            onCopyDois={() => void copyQueueDois()}
+            onRemoveQueued={onRemoveQueued}
+            onClearQueue={onClearQueue}
+          />
         ) : null}
 
         <div className="progress">

@@ -69,8 +69,11 @@ interface Props {
   onSendToDiscover: (paths: string[]) => void;
 }
 
-/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出部分在这里就截断并如实告知。 */
-const MAX_BATCH_FILES = 50;
+/** 与后端 `MAX_BATCH_FILES` 同一个上限：超出部分在这里就截断并如实告知。
+ *  V4.3-W34：后端 Wave 33A 已把上限提到 2000，这个「送去批量解析」的闸门跟着提。
+ *  **注意** Zotero 实时直推的 50 篇上限与 OpenAlex「50 条/批」是另外两件事，
+ *  它们不是这个常量，也不该被这个改动波及。 */
+const MAX_BATCH_FILES = 2000;
 
 /** 「已入库」多选快照：跨页、跨搜索都要留得住的东西。 */
 interface SelectedWork {
@@ -326,6 +329,34 @@ export default function LibraryPage({
   /** Shift 连选的锚点：最后被单击/Ctrl 点过的那一行。 */
   const anchorWorkRef = useRef<number | null>(null);
   const anchorFileRef = useRef<string | null>(null);
+  /* V4.3-W33B：拖动划选（brush drag-select）。
+   *
+   * 复选框列按下左键即进入一次"划选会话"：起始行若未选 → 本次是批量勾选，
+   * 已选 → 批量取消。指针每进入一行就把「起始行 → 当前行」这条**连续区间**
+   * 整体刷成目标状态——鼠标拖得再快、跳过中间几行也不会漏选。
+   *
+   * `origin` 是按下那一刻本页各行的原始勾选态：区间收缩回去时，区间外的行
+   * 必须退回原值，否则橡皮筋拉过去再拉回来会留下一串脏勾选。
+   *
+   * `suppressNextClickRef` 解决一个必然发生的双重触发：拖动松手后浏览器仍然
+   * 会补一个 `click`，而那个 click 落在起始行上——不抑制的话它会把刚刷好的
+   * 起始行又反选回去。 */
+  const brushRef = useRef<{
+    kind: "works" | "browse";
+    targetChecked: boolean;
+    startKey: number | string;
+    moved: boolean;
+    origin: Map<number | string, boolean>;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+  /** 只有它为真时 `.table-wrap` 才挂 `.is-brush-selecting`（禁掉拖蓝）。 */
+  const [brushKind, setBrushKind] = useState<"works" | "browse" | null>(null);
+  /** 吞掉划选结束后浏览器补的那一次 click。返回真表示"这次 click 已经处理"。 */
+  const consumeSuppressedClick = useCallback(() => {
+    if (!suppressNextClickRef.current) return false;
+    suppressNextClickRef.current = false;
+    return true;
+  }, []);
   /** Zotero 面板的作用域：非空时只导出/直推这些 work_id，空表示整库。 */
   const [zoteroScope, setZoteroScope] = useState<number[] | null>(null);
   const [probe, setProbe] = useState<AdoptProbe | null>(null);
@@ -1154,6 +1185,52 @@ export default function LibraryPage({
     [snapshotOfFile],
   );
 
+  /* V4.3-W33B：区间连选抽成**一个**函数。
+   *
+   * 以前复选框的 `onClick` 只 `stopPropagation()`，勾选走的是无修饰键的
+   * `toggleWork`——于是 Shift+Click 点在复选框本体上时，区间连选整条链被绕过去，
+   * 只有点到 `<td>` 里复选框外侧的 padding 才生效。现在行本体与复选框都走下面
+   * 这两个 `…Range`，锚点也共享同一个 ref：交替点复选框与行本体完全连贯。 */
+  const selectWorkRange = useCallback(
+    (fromKey: number, toKey: number, targetChecked: boolean, additive: boolean) => {
+      const rows = data?.items ?? [];
+      const from = rows.findIndex((row) => row.work_id === fromKey);
+      const to = rows.findIndex((row) => row.work_id === toKey);
+      if (from < 0 || to < 0) return false;
+      const [low, high] = from <= to ? [from, to] : [to, from];
+      setPickedWorks((current) => {
+        const next = additive ? new Map(current) : new Map();
+        rows.slice(low, high + 1).forEach((row) => {
+          if (targetChecked) next.set(row.work_id, snapshotOf(row));
+          else next.delete(row.work_id);
+        });
+        return next;
+      });
+      return true;
+    },
+    [data?.items, snapshotOf],
+  );
+
+  const selectFileRange = useCallback(
+    (fromKey: string, toKey: string, targetChecked: boolean, additive: boolean) => {
+      const rows = browse?.files ?? [];
+      const from = rows.findIndex((row) => row.rel_path === fromKey);
+      const to = rows.findIndex((row) => row.rel_path === toKey);
+      if (from < 0 || to < 0) return false;
+      const [low, high] = from <= to ? [from, to] : [to, from];
+      setPickedFiles((current) => {
+        const next = additive ? new Map(current) : new Map();
+        rows.slice(low, high + 1).forEach((row) => {
+          if (targetChecked) next.set(row.rel_path, snapshotOfFile(row));
+          else next.delete(row.rel_path);
+        });
+        return next;
+      });
+      return true;
+    },
+    [browse?.files, snapshotOfFile],
+  );
+
   /**
    * 行点击：三种修饰键，一套与资源管理器一致的手感。
    *
@@ -1166,20 +1243,13 @@ export default function LibraryPage({
    */
   const handleWorkClick = useCallback(
     (event: ReactMouseEvent, item: LibraryWork) => {
+      if (consumeSuppressedClick()) return;
       setSelectedId(item.work_id);
       const additive = event.ctrlKey || event.metaKey;
       if (event.shiftKey) {
-        const rows = data?.items ?? [];
         const anchor = anchorWorkRef.current ?? item.work_id;
-        const from = rows.findIndex((row) => row.work_id === anchor);
-        const to = rows.findIndex((row) => row.work_id === item.work_id);
-        if (from >= 0 && to >= 0) {
-          const [low, high] = from <= to ? [from, to] : [to, from];
-          setPickedWorks((current) => {
-            const next = additive ? new Map(current) : new Map();
-            rows.slice(low, high + 1).forEach((row) => next.set(row.work_id, snapshotOf(row)));
-            return next;
-          });
+        if (selectWorkRange(anchor, item.work_id, true, additive)) {
+          anchorWorkRef.current = item.work_id;
           return;
         }
       }
@@ -1203,27 +1273,42 @@ export default function LibraryPage({
       }
       if (!multiSelect) {
         clearSelection();
-        anchorWorkRef.current = item.work_id;
       }
+      // V4.3-W33B：复选框模式下点行本体也要维护锚点，否则「点行 → Shift 点复选框」
+      // 就没有起点可连。
+      anchorWorkRef.current = item.work_id;
     },
-    [data?.items, multiSelect, clearSelection, selectedId, snapshotOf],
+    [data?.items, multiSelect, clearSelection, selectedId, snapshotOf, selectWorkRange,
+      consumeSuppressedClick],
+  );
+
+  /** 复选框点击：与行本体**同一套**区间连选，只是入口不同。 */
+  const handleWorkCheckClick = useCallback(
+    (event: ReactMouseEvent, item: LibraryWork) => {
+      event.stopPropagation();
+      if (consumeSuppressedClick()) return;
+      if (event.shiftKey) {
+        const anchor = anchorWorkRef.current ?? item.work_id;
+        const target = !pickedWorks.has(item.work_id);
+        if (selectWorkRange(anchor, item.work_id, target, true)) {
+          playSound("toggle");
+          anchorWorkRef.current = item.work_id;
+          return;
+        }
+      }
+      toggleWork(item);
+    },
+    [consumeSuppressedClick, pickedWorks, selectWorkRange, toggleWork],
   );
 
   const handleFileClick = useCallback(
     (event: ReactMouseEvent, file: BrowseFile) => {
+      if (consumeSuppressedClick()) return;
       const additive = event.ctrlKey || event.metaKey;
       if (event.shiftKey) {
-        const rows = browse?.files ?? [];
         const anchor = anchorFileRef.current ?? file.rel_path;
-        const from = rows.findIndex((row) => row.rel_path === anchor);
-        const to = rows.findIndex((row) => row.rel_path === file.rel_path);
-        if (from >= 0 && to >= 0) {
-          const [low, high] = from <= to ? [from, to] : [to, from];
-          setPickedFiles((current) => {
-            const next = additive ? new Map(current) : new Map();
-            rows.slice(low, high + 1).forEach((row) => next.set(row.rel_path, snapshotOfFile(row)));
-            return next;
-          });
+        if (selectFileRange(anchor, file.rel_path, true, additive)) {
+          anchorFileRef.current = file.rel_path;
           return;
         }
       }
@@ -1234,11 +1319,147 @@ export default function LibraryPage({
       // 普通模式下的单击沿用既有行为：直接打开这个 PDF。
       void openFile(file.rel_path);
     },
-    [browse?.files, multiSelect, openFile, snapshotOfFile, toggleFile],
+    [multiSelect, openFile, selectFileRange, toggleFile, consumeSuppressedClick],
   );
 
-  /** 本页（当前可见行）全选/取消全选：复选框模式的表头也走这一条。 */
-  const pageWorkIds = useMemo(
+  const handleFileCheckClick = useCallback(
+    (event: ReactMouseEvent, file: BrowseFile) => {
+      event.stopPropagation();
+      if (consumeSuppressedClick()) return;
+      if (event.shiftKey) {
+        const anchor = anchorFileRef.current ?? file.rel_path;
+        const target = !pickedFiles.has(file.rel_path);
+        if (selectFileRange(anchor, file.rel_path, target, true)) {
+          playSound("toggle");
+          anchorFileRef.current = file.rel_path;
+          return;
+        }
+      }
+      toggleFile(file);
+    },
+    [consumeSuppressedClick, pickedFiles, selectFileRange, toggleFile],
+  );
+
+  /* ------------------------------------------------ V4.3-W33B 拖动划选 ---- */
+
+  /** 划选会话结束：摘掉 `.is-brush-selecting`，并决定要不要吞掉紧随其后的 click。 */
+  const endBrush = useCallback((cancelled: boolean) => {
+    const session = brushRef.current;
+    if (!session) return;
+    brushRef.current = null;
+    setBrushKind(null);
+    // 只有真的拖动过才吞 click：纯单击必须保持丝滑的单击体验，否则按下就开
+    // 会话、松手就吞一次 click，单击反而失灵。`pointercancel` 不补 click，
+    // 吞了就会吃掉下一次真实点击。
+    if (session?.moved && !cancelled) {
+      suppressNextClickRef.current = true;
+      // 拖到别的行松手时，`click` 落在 `<tbody>` 上——没有任何处理器会消费这个
+      // 标志，它就会吃掉**下一次**真实点击。所以本次 click 冒泡到 window 之后
+      // 无条件清掉（React 的委托监听在 root 上，比 window 冒泡先跑）。
+      window.addEventListener(
+        "click",
+        () => {
+          suppressNextClickRef.current = false;
+        },
+        { once: true },
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    // 常驻监听而不是"开会话时才挂"：`beginBrush` 里的 setState 要等下一次渲染
+    // 才生效，一次快速点击的 pointerup 完全可能跑在 effect 之前——那时会话就
+    // 永远收不了尾，`.is-brush-selecting` 会一直挂着。
+    const finish = () => endBrush(false);
+    const abort = () => endBrush(true);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", abort);
+    return () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", abort);
+    };
+  }, [endBrush]);
+
+  /** 在复选框列按下左键：开一次划选会话，本轮的目标状态由起始行决定。 */
+  const beginBrush = useCallback(
+    (kind: "works" | "browse", key: number | string, currentChecked: boolean) => {
+      // 上一次手势若没补 click（松手在窗口外），标志会残留到这次——新的一次按下
+      // 必须把它清掉，否则这次的真实点击会被误吞。
+      suppressNextClickRef.current = false;
+      const origin = new Map<number | string, boolean>();
+      if (kind === "works") {
+        (data?.items ?? []).forEach((row) => origin.set(row.work_id, pickedWorks.has(row.work_id)));
+      } else {
+        (browse?.files ?? []).forEach((file) =>
+          origin.set(file.rel_path, pickedFiles.has(file.rel_path)));
+      }
+      brushRef.current = {
+        kind,
+        targetChecked: !currentChecked,
+        startKey: key,
+        moved: false,
+        origin,
+      };
+      setBrushKind(kind);
+    },
+    [data?.items, browse?.files, pickedWorks, pickedFiles],
+  );
+
+  /** 指针进入另一行：把「起始行 → 当前行」整段刷成目标状态，区间外退回原值。 */
+  const brushEnter = useCallback(
+    (kind: "works" | "browse", key: number | string) => {
+      const session = brushRef.current;
+      if (!session || session.kind !== kind) return;
+      if (!session.moved && session.startKey === key) return;
+      if (!session.moved) {
+        // 拖动划选只在起始行播一次：逐行播会变成一串噪音。
+        session.moved = true;
+        playSound("toggle");
+      }
+      if (kind === "works") {
+        const rows = data?.items ?? [];
+        const from = rows.findIndex((row) => row.work_id === session.startKey);
+        const to = rows.findIndex((row) => row.work_id === key);
+        if (from < 0 || to < 0) return;
+        const [low, high] = from <= to ? [from, to] : [to, from];
+        setPickedWorks((current) => {
+          const next = new Map(current);
+          rows.forEach((row, index) => {
+            const inside = index >= low && index <= high;
+            const want = inside
+              ? session.targetChecked
+              : Boolean(session.origin.get(row.work_id));
+            if (want) next.set(row.work_id, snapshotOf(row));
+            else next.delete(row.work_id);
+          });
+          return next;
+        });
+        anchorWorkRef.current = Number(key);
+      } else {
+        const rows = browse?.files ?? [];
+        const from = rows.findIndex((row) => row.rel_path === session.startKey);
+        const to = rows.findIndex((row) => row.rel_path === key);
+        if (from < 0 || to < 0) return;
+        const [low, high] = from <= to ? [from, to] : [to, from];
+        setPickedFiles((current) => {
+          const next = new Map(current);
+          rows.forEach((row, index) => {
+            const inside = index >= low && index <= high;
+            const want = inside
+              ? session.targetChecked
+              : Boolean(session.origin.get(row.rel_path));
+            if (want) next.set(row.rel_path, snapshotOfFile(row));
+            else next.delete(row.rel_path);
+          });
+          return next;
+        });
+        anchorFileRef.current = String(key);
+      }
+    },
+    [data?.items, browse?.files, snapshotOf, snapshotOfFile],
+  );
+
+  /** 本页（当前可见行）全选/取消全选：复选框模式的表头也走这一条。 */  const pageWorkIds = useMemo(
     () => (data?.items ?? []).map((item) => item.work_id),
     [data?.items],
   );
@@ -1527,6 +1748,49 @@ export default function LibraryPage({
     </div>
   ) : null;
 
+  /* V4.3-W33B：「多选 / 全选本页」搬进两张列表卡的 `.card-head`。
+   *
+   * 原来它们住在顶部命令条——但它们的作用域是**这一张表**，不是整页。放在
+   * 命令条里，用户要先在顶上找开关，再回到下面的表里看效果；放在卡片头上，
+   * 控件与它控制的东西在同一个视觉组里。两个视图共用同一份 JSX，语义完全一致。 */
+  const multiSelectControls = (
+    <>
+      <button
+        className={`cmd-trigger${multiSelect ? " is-open" : ""}`}
+        title={
+          multiSelect
+            ? t("退出多选并清空已选")
+            : t("多选：显示勾选框，可批量复制路径 / 送去解析 / 导入 Zotero")
+        }
+        onClick={() => {
+          if (multiSelect) exitMultiSelect();
+          else {
+            playSound("toggle");
+            setMultiSelect(true);
+          }
+        }}
+      >
+        {multiSelect ? t("退出多选") : t("多选")}
+      </button>
+      {multiSelect ? (
+        <button
+          className="cmd-trigger"
+          disabled={mode === "works" ? !pageWorkIds.length : !(browse?.files ?? []).length}
+          title={t("只勾选当前这一页可见的行")}
+          onClick={() => (mode === "works" ? togglePageWorks() : togglePageFiles())}
+        >
+          {mode === "works"
+            ? allPageSelected
+              ? t("取消全选本页")
+              : t("全选本页")
+            : allFilesSelected
+              ? t("取消全选本页")
+              : t("全选本页")}
+        </button>
+      ) : null}
+    </>
+  );
+
   /** 空状态里的按钮：把登记表单打开并直接聚焦到名称，少点一次。 */
   const focusRegister = () => {
     setRegister(true);
@@ -1745,40 +2009,6 @@ export default function LibraryPage({
                 onChange={(event) => setQuery(event.target.value)}
               />
             </label>
-          ) : null}
-          {/* V3.6-W25：两个视图共用同一组多选开关，语义完全一致。 */}
-          <button
-            className={`cmd-trigger${multiSelect ? " is-open" : ""}`}
-            title={
-              multiSelect
-                ? t("退出多选并清空已选")
-                : t("多选：显示勾选框，可批量复制路径 / 送去解析 / 导入 Zotero")
-            }
-            onClick={() => {
-              if (multiSelect) exitMultiSelect();
-              else {
-                playSound("toggle");
-                setMultiSelect(true);
-              }
-            }}
-          >
-            {multiSelect ? t("退出多选") : t("多选")}
-          </button>
-          {multiSelect ? (
-            <button
-              className="cmd-trigger"
-              disabled={mode === "works" ? !pageWorkIds.length : !(browse?.files ?? []).length}
-              title={t("只勾选当前这一页可见的行")}
-              onClick={() => (mode === "works" ? togglePageWorks() : togglePageFiles())}
-            >
-              {mode === "works"
-                ? allPageSelected
-                  ? t("取消全选本页")
-                  : t("全选本页")
-                : allFilesSelected
-                  ? t("取消全选本页")
-                  : t("全选本页")}
-            </button>
           ) : null}
           <span className="spacer" />
           {error ? (
@@ -2167,10 +2397,13 @@ export default function LibraryPage({
             <span className="card-title">{t("文献")}</span>
             <span className="badge">{data?.total ?? 0}</span>
             <span className="spacer" />
+            {multiSelectControls}
             {planBusy ? <span className="hint-inline">{t("生成中")}</span> : null}
           </div>
           {batchBar}
-          <div className="table-wrap tall">
+          <div
+            className={`table-wrap tall${brushKind === "works" ? " is-brush-selecting" : ""}`}
+          >
             <table className="table">
               <thead>
                 <tr>
@@ -2210,6 +2443,7 @@ export default function LibraryPage({
                       key={item.work_id}
                       className={`is-clickable${item.work_id === selectedId ? " is-selected" : ""}`}
                       onClick={(event) => handleWorkClick(event, item)}
+                      onPointerEnter={() => brushEnter("works", item.work_id)}
                       onContextMenu={(event) => {
                         setSelectedId(item.work_id);
                         // 右键一条已在批量选择里的行 → 先给批量动作，再给单行动作。
@@ -2228,15 +2462,27 @@ export default function LibraryPage({
                       }}
                     >
                       {multiSelect ? (
-                        <td className="c-check">
+                        <td
+                          className="c-check"
+                          onPointerDown={(event) => {
+                            if (event.button !== 0 || event.shiftKey) return;
+                            beginBrush("works", item.work_id, checked);
+                          }}
+                        >
                           <input
                             type="checkbox"
                             className="row-check"
                             checked={checked}
                             aria-label={t("选中 {target}", { target: item.title ?? item.doi ?? item.work_id })}
                             title={t("选中这一条")}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={() => toggleWork(item)}
+                            onClick={(event) => handleWorkCheckClick(event, item)}
+                            onChange={() => {}}
+                            onKeyDown={(event) => {
+                              if (event.key === " " || event.key === "Enter") {
+                                event.preventDefault();
+                                toggleWork(item);
+                              }
+                            }}
                           />
                         </td>
                       ) : null}
@@ -2654,6 +2900,7 @@ export default function LibraryPage({
           <div className="card-head">
             <span className="card-title">{t("目录")}</span>
             <span className="spacer" />
+            {multiSelectControls}
             {browseBusy ? <span className="hint-inline">{t("读取中")}</span> : null}
             <span className="badge">{browse?.dirs.length ?? 0} {t("文件夹")}</span>
             <span className="badge">{browse?.files.length ?? 0} PDF</span>
@@ -2682,7 +2929,9 @@ export default function LibraryPage({
           </div>
 
           {batchBar}
-          <div className="table-wrap tall">
+          <div
+            className={`table-wrap tall${brushKind === "browse" ? " is-brush-selecting" : ""}`}
+          >
             <table className="table">
               <thead>
                 <tr>
@@ -2749,6 +2998,7 @@ export default function LibraryPage({
                       key={file.rel_path}
                       className={`is-clickable${checked ? " is-selected" : ""}`}
                       onClick={(event) => handleFileClick(event, file)}
+                      onPointerEnter={() => brushEnter("browse", file.rel_path)}
                       onContextMenu={(event) => {
                         const single = browseFileMenu(file.name, file.rel_path);
                         const items =
@@ -2761,15 +3011,27 @@ export default function LibraryPage({
                       onDoubleClick={() => void openDir(dirname(file.rel_path))}
                     >
                       {multiSelect ? (
-                        <td className="c-check">
+                        <td
+                          className="c-check"
+                          onPointerDown={(event) => {
+                            if (event.button !== 0 || event.shiftKey) return;
+                            beginBrush("browse", file.rel_path, checked);
+                          }}
+                        >
                           <input
                             type="checkbox"
                             className="row-check"
                             checked={checked}
                             aria-label={t("选中 {target}", { target: file.name })}
                             title={t("选中这一条")}
-                            onClick={(event) => event.stopPropagation()}
-                            onChange={() => toggleFile(file)}
+                            onClick={(event) => handleFileCheckClick(event, file)}
+                            onChange={() => {}}
+                            onKeyDown={(event) => {
+                              if (event.key === " " || event.key === "Enter") {
+                                event.preventDefault();
+                                toggleFile(file);
+                              }
+                            }}
                           />
                         </td>
                       ) : null}

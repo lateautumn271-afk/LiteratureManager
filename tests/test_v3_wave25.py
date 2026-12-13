@@ -931,7 +931,16 @@ class LibraryPageBatchContract(unittest.TestCase):
         for needle in ("批量复制路径", "送去「发现与导入」批量解析",
                        "批量复制 DOI", "批量导入到 Zotero", "清空已选"):
             self.assertIn(needle, self.page)
-        self.assertIn("MAX_BATCH_FILES = 50", self.page)
+        # V4.3-W34 更新：这一条原本断言 `MAX_BATCH_FILES = 50`。**为什么过时了**——
+        # Wave 33A 已把后端 `orchestrator.MAX_BATCH_FILES` 从 50 提到 2000
+        # （见 `tests/test_v3_wave23.py` 与 `tests/test_v4_wave33a_discovery_sessions.py`
+        # 的同名断言），前端这个闸门的作用是"与后端同一个上限"，后端抬了它就该抬，
+        # 否则旧的前端墙会比后端更早把用户挡住。断言保护的意图（批量交接有一条
+        # 显式的条数闸门）没有变，只是数值跟着后端走。
+        self.assertIn("MAX_BATCH_FILES = 2000", self.page)
+        # Zotero 实时直推的 50 篇上限与 OpenAlex「50 条/批」是另外两件事，必须原样保留。
+        self.assertIn("实时直推一次最多 50 篇", self.page)
+        self.assertIn("OpenAlex 50 条/批", self.page)
 
     def test_zotero_scope_is_applied_to_both_paths(self) -> None:
         self.assertIn("zoteroScope", self.page)

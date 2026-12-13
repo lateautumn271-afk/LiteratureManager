@@ -552,7 +552,7 @@ export const EN: Record<string, string> = {
   "归档 {imported} 篇，全部通过": "Archived {imported}, all passed",
   "当前": "Current",
   "影响": "Impact",
-  "待下载队列（{queue.length} 条）": "Download queue ({queue.length})",
+  "待下载队列（{n} 条）": "Download queue ({n} items)",
   "总计": "Total",
   "打开目录": "Open folder",
   "扫描": "scanned",
@@ -1272,5 +1272,21 @@ export const EN: Record<string, string> = {
   "Chrome 已就绪": "Chrome is ready",
   "启动 Chrome、导出未完成清单并送入侧栏 Agent，一次做完三步":
     "Launch Chrome, export the unfinished list and hand it to the sidebar Agent — three steps in one go",
+  /* V4.3-W34：持久化发现会话流。 */
+  "继续解析剩余文件（{n}）": "Resume the remaining files ({n})",
+  "接着解析上次没跑完的文件，已完成的条目不会重来":
+    "Picks up the files that did not finish last time; already-parsed records are not redone",
+  "继续解析剩余 {n} 个文件": "Resume the remaining {n} files",
+  "已显示 {shown} / 共 {total} 条": "Showing {shown} of {total}",
+  "加载更多": "Load more",
+  "已恢复上次会话：{n} 条": "Restored the last session: {n} records",
+  "读取会话失败": "Failed to read the session",
+  "写回会话失败": "Failed to write back to the session",
+  "续跑失败": "Failed to resume",
+  "Agent 还没提交这一批裁决": "The Agent has not submitted this batch yet",
+  "应用裁决失败": "Failed to apply the adjudication",
+  "已预览 {shown} / 共 {total} 条": "Previewing {shown} of {total}",
+  "加载更多预览": "Load more previews",
+  "读取预览失败": "Failed to read the preview",
 };
 

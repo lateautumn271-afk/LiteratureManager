@@ -281,14 +281,25 @@ class CollectBatchFilesTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "E_BATCH_PATH")
 
     def test_cap_is_reported_with_both_numbers(self):
+        """超限文案在 Wave 33A 改了措辞，但仍是"两个数字 + 同一个错误码"。
+
+        旧断言钉的是 ``"4 > 3"`` 这个裸不等式：用户看到它只知道"多了"，不知道
+        上限是什么、下一步该做什么。Wave 33A 把 detail 换成中文整句
+        （``MAX_BATCH_FILES`` 也从 50 提到 2000），所以这条断言跟着改；
+        ``E_BATCH_TOO_MANY`` 与"数字必须都在"这两点一个字没松。
+        """
         for index in range(4):
             (self.root / ("p%d.txt" % index)).write_text("x", encoding="utf-8")
         with self.assertRaises(PortableError) as caught:
             collect_batch_files(self.root, max_files=3)
         self.assertEqual(caught.exception.code, "E_BATCH_TOO_MANY")
-        self.assertEqual(caught.exception.detail, "4 > 3")
+        self.assertIn("3", caught.exception.detail)
+        self.assertIn("4", caught.exception.detail)
+        self.assertIn("一次最多解析", caught.exception.detail)
         self.assertEqual(len(collect_batch_files(self.root, max_files=4)), 4)
-        self.assertEqual(MAX_BATCH_FILES, 50)
+        # V4.0 Wave 33A：上限从 50 提到 2000——每份文件解析完就落盘，前端按会话
+        # 分页翻，不再需要"一眼看完"这种人为的规模闸门。
+        self.assertEqual(MAX_BATCH_FILES, 2000)
 
 
 # --------------------------------------------------------------------------- #
@@ -723,15 +734,23 @@ class DiscoverStartApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await response.json())["error"], "E_DISCOVER_PATH")
 
     async def test_too_many_uploaded_files_are_rejected(self):
+        """超限拒收的语义没变，但测试用一个小上限，不再真传 ``MAX_BATCH_FILES+1``。
+
+        Wave 33A 把上限提到 2000 之后，"真传 2001 份"会在磁盘上写 2000 个临时文件
+        只为触发一次 400——那不是这条用例要证明的事（它要证明的是"第 N+1 份被拒、
+        且一份都不留在暂存目录"）。所以把上限临时压到 3，语义逐字保留。
+        """
         form = FormData()
-        for index in range(MAX_BATCH_FILES + 1):
+        for index in range(4):
             form.add_field("file", b"10.1/x\n", filename="f%d.txt" % index,
                            content_type="text/plain")
-        async with self.session.post(self.base + "/api/discover/start", data=form,
-                                     headers=self.headers()) as response:
-            body = await response.json()
-            self.assertEqual(response.status, 400)
-            self.assertEqual(body["error"], "E_BATCH_TOO_MANY")
+        with mock.patch("litman.pipeline.orchestrator.MAX_BATCH_FILES", 3):
+            async with self.session.post(self.base + "/api/discover/start", data=form,
+                                         headers=self.headers()) as response:
+                body = await response.json()
+                self.assertEqual(response.status, 400)
+                self.assertEqual(body["error"], "E_BATCH_TOO_MANY")
+                self.assertIn("一次最多解析 3 个文件", body["detail"])
         self.assertEqual(self.staging(), [], "a rejected batch leaves nothing behind")
 
     async def test_text_payload_is_staged_then_removed(self):

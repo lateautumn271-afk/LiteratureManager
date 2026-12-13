@@ -24,6 +24,7 @@ import type {
   Health,
   NavId,
   Overview,
+  SessionQueueHandoff,
   SettingsSection,
   Stage3Attention,
   ThemesPayload,
@@ -91,6 +92,19 @@ export default function App() {
   /** 窄窗口 + 终端坞展开时的**自动**折叠：终端一关就还原。 */
   const [autoCollapsed, setAutoCollapsed] = useState(false);
   const collapsed = userCollapsed || autoCollapsed;
+  /** V4.2-W33B：收放过渡的 220ms 瞬态标记，见 `shell.css` 的 `.nav.is-toggling`。 */
+  const [navToggling, setNavToggling] = useState(false);
+  const navMountedRef = useRef(false);
+  useEffect(() => {
+    // 首帧不触发：只有真正的收放切换才值得短暂牺牲毛玻璃。
+    if (!navMountedRef.current) {
+      navMountedRef.current = true;
+      return;
+    }
+    setNavToggling(true);
+    const timer = window.setTimeout(() => setNavToggling(false), 220);
+    return () => window.clearTimeout(timer);
+  }, [collapsed]);
   const [themes, setThemes] = useState<ThemesPayload | null>(null);
   const [settings, setSettings] = useState<UiSettings | null>(null);
   const [health, setHealth] = useState<Health | null>(null);
@@ -103,6 +117,80 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [queue, setQueue] = useState<BibRecordDict[]>([]);
+  /**
+   * V4.3-W34：会话队列——与 `queue` 互斥。
+   *
+   * 它只带一个 `session_id + selection`（几百字节），完整数据留在服务端
+   * `sessions.sqlite3` 里；`previewRows` 纯粹给下载页画首屏预览。
+   * 两者互斥的原因：Stage-2 一次只跑一批，混着送等于让用户以为两批会一起跑。
+   */
+  const [sessionQueue, setSessionQueue] = useState<SessionQueueHandoff | null>(null);
+  /** 两种队列的合计口径：会话队列用它自己的 `totalCount`，不是预览行数。 */
+  const queuedCount = sessionQueue ? sessionQueue.totalCount : queue.length;
+
+  /** 从会话队列里移出一行：改的是 `selection`，不是内存里的数组。 */
+  const removeSessionRow = useCallback((rowId: string) => {
+    setSessionQueue((current) => {
+      if (!current || !rowId) return current;
+      const rowIds = new Set(current.selection.row_ids ?? []);
+      let mode = current.selection.mode;
+      if (mode === "include_row_ids") {
+        rowIds.delete(rowId);
+        // 显式点名的集合空了就等于什么都不选，直接清空整个会话队列。
+        if (!rowIds.size) return null;
+      } else if (mode === "all_confirmed") {
+        // 「全部已确认」排除一行要换成 `exclude_row_ids`，服务端不认"从全部里删一个"。
+        mode = "exclude_row_ids";
+        rowIds.add(rowId);
+      } else {
+        rowIds.add(rowId);
+      }
+      const totalCount = Math.max(0, current.totalCount - 1);
+      if (!totalCount) return null;
+      return {
+        ...current,
+        selection: { mode, row_ids: Array.from(rowIds) },
+        totalCount,
+        previewRows: current.previewRows.filter((row) => row.row_id !== rowId),
+      };
+    });
+  }, []);
+
+  /**
+   * 「加载更多预览」拉回来的行。
+   *
+   * 服务端只能按「已确认且有 DOI」翻页，它不知道前端这份选择集排除了谁，所以两件事
+   * 必须在这一层做：
+   *  1. 去重按 `row_id`——用户可能在预览已经翻过几页之后才改选择集，单纯 `concat`
+   *     会出现同一行画两遍、而移除按钮只删掉其中一份的错位；
+   *  2. 按 `selection` 过滤——`exclude_row_ids` 里的行不该出现在"我要下载什么"的
+   *     预览里，`include_row_ids` 时则只认点过名的那几行。
+   */
+  const appendSessionPreview = useCallback((rows: BibRecordDict[]) => {
+    if (!rows.length) return;
+    setSessionQueue((current) => {
+      if (!current) return current;
+      const picked = new Set(current.selection.row_ids ?? []);
+      const mode = current.selection.mode;
+      const seen = new Set(current.previewRows.map((row) => String(row.row_id ?? "")));
+      const extra = rows.filter((row) => {
+        const id = String(row.row_id ?? "");
+        if (!id || seen.has(id)) return false;
+        if (mode === "include_row_ids" && !picked.has(id)) return false;
+        if (mode === "exclude_row_ids" && picked.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      if (!extra.length) return current;
+      return { ...current, previewRows: [...current.previewRows, ...extra] };
+    });
+  }, []);
+
+  /** 手动入队与送会话队列共用一个出口：来一方就清另一方。 */
+  const clearQueues = useCallback(() => {
+    setQueue([]);
+    setSessionQueue(null);
+  }, []);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [fatal, setFatal] = useState("");
@@ -444,9 +532,16 @@ export default function App() {
           handoff={discoverHandoff}
           onHandoffConsumed={() => setDiscoverHandoff(null)}
           onQueue={(records) => {
+            setSessionQueue(null);
             setQueue(records);
             setNav("download");
             setStatus(t("已入队 {n} 条", { n: records.length }));
+          }}
+          onQueueSession={(handoff) => {
+            setQueue([]);
+            setSessionQueue(handoff);
+            setNav("download");
+            setStatus(t("已入队 {n} 条", { n: handoff.totalCount }));
           }}
           onOpenQueue={() => setNav("download")}
         />
@@ -454,14 +549,18 @@ export default function App() {
       <div className="pane" hidden={nav !== "download"}>
         <AcquirePage
           queue={queue}
+          sessionQueue={sessionQueue}
+          queuedCount={queuedCount}
           libraryCount={overview?.libraries ?? 0}
           onOpenLibrary={() => setNav("library")}
           onOpenHelp={openHelp}
-          onConsumed={() => setQueue([])}
+          onConsumed={clearQueues}
           onRemoveQueued={(index) =>
             setQueue((current) => current.filter((_, position) => position !== index))
           }
-          onClearQueue={() => setQueue([])}
+          onRemoveSessionRow={removeSessionRow}
+          onAppendSessionPreview={appendSessionPreview}
+          onClearQueue={clearQueues}
           onSendPrompt={sendPromptToTerminal}
           onNotice={setStatus}
           onOverviewRefresh={refreshOverview}
@@ -494,7 +593,7 @@ export default function App() {
     <I18nProvider language={settings?.ui_language ?? "auto"}>
       <LayoutRegistryProvider>
       <div className="app">
-        <aside className={`nav${collapsed ? " is-collapsed" : ""}`}>
+        <aside className={`nav${collapsed ? " is-collapsed" : ""}${navToggling ? " is-toggling" : ""}`}>
           <div className="nav-head">
             <button
               type="button"

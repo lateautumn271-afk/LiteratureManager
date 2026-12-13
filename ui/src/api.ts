@@ -22,12 +22,17 @@ import type {
   ImportCandidatesPayload,
   LibraryRemovePayload,
   McpConfigPayload,
+  MigrateExecuteBody,
+  MigratePlan,
+  MigratePlanBody,
+  MigrateResult,
   PipelineCheckpointAction,
   PipelineCheckpointPayload,
   SessionExportDoisPayload,
   SessionSelection,
   Stage3DismissPayload,
   TaskControlPayload,
+  UiSettings,
   ZoteroCollectionsPayload,
   ZoteroExportPayload,
   ZoteroImportMissingPayload,
@@ -50,12 +55,34 @@ export class ApiError extends Error {
   status: number;
   /** V4.4-W37B：409 `E_CNKI_NEED_HUMAN` 带回的暂停原因（login / captcha / …）。 */
   pauseReason: string;
+  /**
+   * V4.3.1-W43B：错误响应的**完整** JSON 体。
+   *
+   * 之前只留 `code` / `detail` / `pause_reason`，其余字段一律丢在 `request()` 里。
+   * 下载器连接测试的 `secret_env_configured` / `secret_env_present` 就是这样被
+   * 丢掉的——而界面要靠这两个布尔区分"没填变量名 / 填了没读到 / 读到了被拒"
+   * 三种排查路径。带原始体不引入任何新请求，只是别再把证据扔了。
+   */
+  payload: Record<string, unknown>;
 
-  constructor(code: string, message: string, status: number, pauseReason = "") {
+  constructor(
+    code: string,
+    message: string,
+    status: number,
+    pauseReason = "",
+    payload: Record<string, unknown> = {},
+  ) {
     super(message);
     this.code = code;
     this.status = status;
     this.pauseReason = pauseReason;
+    this.payload = payload;
+  }
+
+  /** 读一个布尔字段；缺失或类型不对时回 `undefined`（而不是假装是 false）。 */
+  flag(name: string): boolean | undefined {
+    const value = this.payload[name];
+    return typeof value === "boolean" ? value : undefined;
   }
 }
 
@@ -84,6 +111,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       String(record.detail ?? record.error ?? `HTTP ${response.status}`),
       response.status,
       String(record.pause_reason ?? ""),
+      record,
     );
   }
   return payload as T;
@@ -111,6 +139,7 @@ async function uploadForm<T>(path: string, form: FormData): Promise<T> {
       String(record.detail ?? record.error ?? `HTTP ${response.status}`),
       response.status,
       String(record.pause_reason ?? ""),
+      record,
     );
   }
   return payload as T;
@@ -426,6 +455,8 @@ export const api = {
     } = {},
   ) => request<CnkiStage3Status>("POST", "/api/stage3/cnki/start", body),
   resumeStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/resume", {}),
+  /** V4.3.1-W42A：用户主动暂停，落 `PAUSED`（与"等你过验证码"分开）。 */
+  pauseStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/pause", {}),
   stopStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}),
   getStage3CnkiStatus: () => request<CnkiStage3Status>("GET", "/api/stage3/cnki/status"),
 };
@@ -484,6 +515,42 @@ export function testDownloader(id: string): Promise<DownloaderTestResult> {
     `/api/downloaders/${encodeURIComponent(id)}/test`,
     {},
   );
+}
+
+/* ---------------------------------------------------------- V4.3.1-W43B ----
+ * 跨库迁移（ADR-0003）与布局持久化。
+ *
+ * 迁移必须走"先 plan 再 execute"：plan 是只读的，一个文件都不动；execute 的
+ * `approved` 是字面量 `true`，服务端在读计划文件之前就把门关死了。 */
+
+/** 只读算计划：`work_keys` 与 `job_id` 至少给一个，否则服务端回 `E_PLAN_EMPTY`。 */
+export function planLibraryMigrate(body: MigratePlanBody): Promise<MigratePlan> {
+  return request<MigratePlan>("POST", "/api/library/migrate/plan", body);
+}
+
+/** 审批之后才真正搬文件；`plan_sha256` 让服务端能发现计划被手改过。 */
+export function executeLibraryMigrate(body: MigrateExecuteBody): Promise<MigrateResult> {
+  return request<MigrateResult>("POST", "/api/library/migrate/execute", body);
+}
+
+/** `GET /api/settings/ui` 的读视图。 */
+export function getUiSettings(): Promise<{ ok: boolean; settings: UiSettings }> {
+  return request<{ ok: boolean; settings: UiSettings }>("GET", "/api/settings/ui");
+}
+
+/**
+ * 局部写 UI 设置：只发一个键，**绝不整份覆盖**。
+ *
+ * 布局与终端尺寸是按页面/按面板分别存的，谁后写谁覆盖别人的话，两个面板同时
+ * 拖一下就会互相吃掉。所以每个写入点只 PATCH 自己那一个键。
+ */
+export function patchUiSetting<K extends keyof UiSettings>(
+  key: K,
+  value: UiSettings[K],
+): Promise<{ ok: boolean; settings: UiSettings }> {
+  return request<{ ok: boolean; settings: UiSettings }>("PATCH", "/api/settings/ui", {
+    [key]: value,
+  });
 }
 
 export function wsUrl(path: string): string {

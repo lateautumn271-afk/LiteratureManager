@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, LayoutGrid, RotateCcw } from "lucide-react";
+import { loadUiState, peekUiState, savePageLayout } from "../lib/uiState";
 import { useT } from "../i18n";
 
 /**
@@ -123,6 +124,13 @@ export function sanitizeLayout(
 
 function readLayout(page: string, modules: GridModule[], presets: GridPreset[]): PageLayout {
   const fallback = layoutFromPreset(modules, presets[0]);
+  /* V4.3.1-W43B：服务端布局优先——桌面端每次启动换随机端口，localStorage 认不出
+     同一个 origin，只有 settings.json 里的这份跨重启有效。 */
+  const remote = peekUiState()?.pageLayouts?.[page];
+  if (remote) {
+    const sanitized = sanitizeLayout(remote, modules, presets);
+    if (sanitized) return sanitized;
+  }
   try {
     const raw = localStorage.getItem(storageKey(page));
     if (!raw) return fallback;
@@ -172,6 +180,19 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
     setLayout(readLayout(page, modules, presets));
   }, [page]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  /* V4.3.1-W43B：挂载时把服务端布局取回来（一次请求，多组件共享）。取回之前界面
+     已经按 localStorage 画好了，取回之后只覆盖同一页那一格，不会让用户看到闪烁。 */
+  useEffect(() => {
+    let alive = true;
+    void loadUiState().then(() => {
+      if (!alive) return;
+      setLayout(readLayout(page, modules, presets));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [page]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // 预设一变就通知页面：藏起工具条后，勾选态只能由页面持有。
   useEffect(() => {
     onPresetChange?.(layout.preset);
@@ -194,6 +215,8 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
       } catch {
         /* a full quota must not break the page */
       }
+      /* V4.3.1-W43B：同步写服务端（内部防抖 350ms，且只合并本页这一格）。 */
+      savePageLayout(page, next);
     },
     [page],
   );

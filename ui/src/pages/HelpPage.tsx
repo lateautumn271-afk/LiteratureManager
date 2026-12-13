@@ -774,6 +774,15 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
             <li>{t("外部落盘之后仍然要过完整的 SHA-256 与 PDF 验真才会归档。")}</li>
             <li>{t("设置里只保存环境变量名；密钥类字段一律被服务端拒绝写入。")}</li>
           </ul>
+          <h4 className="help-h4">{t("浏览器拓展：装不装，怎么装")}</h4>
+          <p className="help-p">
+            {t("Stage-2 通过本机 JSON-RPC / CLI 直连 Motrix、Ghost Downloader 或 IDM，无需在浏览器安装任何拓展；Stage-3 使用的校园网 Chrome（:9333）请勿安装下载器接管拓展，否则浏览器下载会被外部下载器截走，无法落入 staging_browser/ 完成自动校验归档。")}
+          </p>
+          <ul className="help-ul">
+            <li>{t("Stage-2（下载与补齐）：程序自己发请求、自己在本机落盘，所以完全不依赖浏览器，也不需要任何拓展。")}</li>
+            <li>{t("Stage-3（校园网 / 知网）：由带调试端口 :9333 的 Chrome 负责下载，必须让浏览器把文件落到 staging_browser/，程序才能自动校验归档。")}</li>
+            <li>{t("装了「接管浏览器下载」的拓展，文件会被外部下载器截走，Stage-3 就再也等不到落盘——请在校园网那个 Chrome 里关掉或卸载它。")}</li>
+          </ul>
         </div>
       </section>
 

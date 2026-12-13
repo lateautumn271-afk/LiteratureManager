@@ -6,6 +6,7 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Check, ChevronDown, Plus, SquareTerminal, X } from "lucide-react";
 import { api, wsUrl } from "../api";
+import { loadUiState, peekUiState, saveTerminalSize } from "../lib/uiState";
 import type { AgentsPayload, TerminalSession } from "../types";
 import { useT } from "../i18n";
 
@@ -56,7 +57,14 @@ const SIZE_KEYS: Record<Dock, string> = {
 
 const DEFAULT_SIZE: Record<Dock, number> = { bottom: 260, right: 440 };
 
+/** `ui_terminal_sizes` 里的槽位名。 */
+const SIZE_SLOTS: Record<Dock, string> = { bottom: "size.bottom", right: "size.right" };
+
 function loadSize(dock: Dock): number {
+  /* V4.3.1-W43B：服务端尺寸优先（跨重启、跨随机端口），localStorage 只作兜底。 */
+  const remote = peekUiState()?.terminalSizes?.[SIZE_SLOTS[dock]];
+  const fromRemote = Number(remote);
+  if (Number.isFinite(fromRemote) && fromRemote > 100) return fromRemote;
   const stored = Number(localStorage.getItem(SIZE_KEYS[dock]));
   return Number.isFinite(stored) && stored > 100 ? stored : DEFAULT_SIZE[dock];
 }
@@ -174,7 +182,22 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
   useEffect(() => {
     localStorage.setItem(SIZE_KEYS.bottom, String(Math.round(sizes.bottom)));
     localStorage.setItem(SIZE_KEYS.right, String(Math.round(sizes.right)));
+    /* V4.3.1-W43B：同步写服务端（内部防抖 350ms，只合并自己这两个槽位）。 */
+    saveTerminalSize(SIZE_SLOTS.bottom, Math.round(sizes.bottom));
+    saveTerminalSize(SIZE_SLOTS.right, Math.round(sizes.right));
   }, [sizes]);
+
+  /* 挂载时把服务端尺寸取回来；取回之前用 localStorage 的值，取回之后覆盖。 */
+  useEffect(() => {
+    let alive = true;
+    void loadUiState().then(() => {
+      if (!alive) return;
+      setSizes({ bottom: loadSize("bottom"), right: loadSize("right") });
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const createSession = useCallback(
     async (target: string): Promise<Tab | null> => {

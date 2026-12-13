@@ -29,10 +29,12 @@ import CollapsibleBar from "../components/CollapsibleBar";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../components/ContextMenu";
 import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
+import MigrateLibraryModal from "../components/MigrateLibraryModal";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import { PlanInspector } from "../components/PlanInspector";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { TaskProgressBar, formatDuration } from "../components/TaskProgressBar";
+import useMultiSelect from "../hooks/useMultiSelect";
 import { playSound } from "../sound";
 import { followTask } from "../tasks";
 import type {
@@ -82,6 +84,13 @@ interface SelectedWork {
   title: string | null;
   /** 本地 PDF 的绝对路径；这篇文献没有任何文件时为 null。 */
   abs_path: string | null;
+  /**
+   * V4.3.1-W43B：跨库迁移要用的 `work_key`。
+   *
+   * 服务端的 `get_work_by_key` 认 DOI，也认 `fp:`/`cnki:` 这类带命名空间的标识；
+   * 所以这里优先用真 DOI，没有就退回指纹——否则中文文献永远迁不动。
+   */
+  work_key?: string;
 }
 
 /** 「目录浏览」多选快照：一个 PDF 文件。 */
@@ -326,6 +335,8 @@ export default function LibraryPage({
   );
   const [pickedFiles, setPickedFiles] = useState<Map<string, SelectedPdf>>(() => new Map());
   const [multiSelect, setMultiSelect] = useState(false);
+  /** V4.3.1-W43B：跨库迁移弹窗（ADR-0003：先预览计划，再审批执行）。 */
+  const [migrateOpen, setMigrateOpen] = useState(false);
   /** Shift 连选的锚点：最后被单击/Ctrl 点过的那一行。 */
   const anchorWorkRef = useRef<number | null>(null);
   const anchorFileRef = useRef<string | null>(null);
@@ -351,6 +362,37 @@ export default function LibraryPage({
   const suppressNextClickRef = useRef(false);
   /** 只有它为真时 `.table-wrap` 才挂 `.is-brush-selecting`（禁掉拖蓝）。 */
   const [brushKind, setBrushKind] = useState<"works" | "browse" | null>(null);
+
+  /* V4.3.1-W43B（Q5）：划选的**收尾与文本抑制**交给全域统一的 `useMultiSelect`。
+   *
+   * 这一页的 brush 是 V4.3-W33B 落地的完整实现——区间回退（`origin`）与
+   * `suppressNextClickRef` 都在，语义比 Hook 更细，所以选择集**不由** Hook 接管。
+   * 但它缺两条：窗口 `blur` 时会话收不了尾（`.is-brush-selecting` 会一直挂着），
+   * 以及 body 级 `user-select: none`（拖过标题会顺手选中一片汉字）。Hook 的
+   * `beginBrushGuard` / `stopBrush` 正好补这两条，且不碰选择集。
+   *
+   * `visibleIds` 只是给 Hook 算区间用；这里不调 `handleItemPointerEnter`，
+   * 所以传当前可见行的键即可。 */
+  const workRowKeys = useMemo(
+    () => (data?.items ?? []).map((item) => String(item.work_id)),
+    [data?.items],
+  );
+  const fileRowKeys = useMemo(
+    () => (browse?.files ?? []).map((file) => file.rel_path),
+    [browse?.files],
+  );
+  const workBrushGuard = useMultiSelect({ visibleIds: workRowKeys });
+  const fileBrushGuard = useMultiSelect({ visibleIds: fileRowKeys });
+  /** `endBrush` 的依赖是空数组（Wave 33B 契约），所以守卫的开关走 ref 转发。 */
+  const guardStopRef = useRef(() => {});
+  const guardStartRef = useRef((_kind: "works" | "browse") => {});
+  guardStopRef.current = () => {
+    workBrushGuard.stopBrush();
+    fileBrushGuard.stopBrush();
+  };
+  guardStartRef.current = (kind) => {
+    (kind === "works" ? workBrushGuard : fileBrushGuard).beginBrushGuard();
+  };
   /** 吞掉划选结束后浏览器补的那一次 click。返回真表示"这次 click 已经处理"。 */
   const consumeSuppressedClick = useCallback(() => {
     if (!suppressNextClickRef.current) return false;
@@ -1123,6 +1165,7 @@ export default function LibraryPage({
         doi: item.doi ?? null,
         title: item.title ?? null,
         abs_path: absolute || (fallback ? fullPath(fallback.rel_path) : null),
+        work_key: String(item.doi ?? "").trim() || String(item.fingerprint ?? "").trim() || "",
       };
     },
     [fullPath],
@@ -1152,6 +1195,11 @@ export default function LibraryPage({
   }, [clearSelection]);
 
   const pickedWorkList = useMemo(() => Array.from(pickedWorks.values()), [pickedWorks]);
+  /** V4.3.1-W43B：可迁移的 `work_key`（DOI 优先，退回 `fp:` 指纹）。 */
+  const migrateKeys = useMemo(
+    () => pickedWorkList.map((work) => String(work.work_key ?? "").trim()).filter(Boolean),
+    [pickedWorkList],
+  );
   const pickedFileList = useMemo(() => Array.from(pickedFiles.values()), [pickedFiles]);
   const selectedCount = mode === "works" ? pickedWorkList.length : pickedFileList.length;
   /** 批量操作栏的门槛：显式勾选模式下 1 条即可，普通模式要 2 条以上才算"批量"。 */
@@ -1348,6 +1396,8 @@ export default function LibraryPage({
     if (!session) return;
     brushRef.current = null;
     setBrushKind(null);
+    // V4.3.1-W43B：body 的 `user-select: none` 与 Hook 侧的守卫一并收掉。
+    guardStopRef.current();
     // 只有真的拖动过才吞 click：纯单击必须保持丝滑的单击体验，否则按下就开
     // 会话、松手就吞一次 click，单击反而失灵。`pointercancel` 不补 click，
     // 吞了就会吃掉下一次真实点击。
@@ -1372,11 +1422,17 @@ export default function LibraryPage({
     // 永远收不了尾，`.is-brush-selecting` 会一直挂着。
     const finish = () => endBrush(false);
     const abort = () => endBrush(true);
+    // V4.3.1-W43B：窗口失焦也要收尾——拖到窗口外切走时既没有 pointerup 也没有
+    // pointercancel，不收尾的话 `.is-brush-selecting` 与 body 的 `user-select: none`
+    // 会一直挂着。
+    const blurred = () => endBrush(true);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", abort);
+    window.addEventListener("blur", blurred);
     return () => {
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", abort);
+      window.removeEventListener("blur", blurred);
     };
   }, [endBrush]);
 
@@ -1401,6 +1457,8 @@ export default function LibraryPage({
         origin,
       };
       setBrushKind(kind);
+      // V4.3.1-W43B：压住 body 的 `user-select`，否则拖过标题会顺手选中一片汉字。
+      guardStartRef.current(kind);
     },
     [data?.items, browse?.files, pickedWorks, pickedFiles],
   );
@@ -1737,6 +1795,21 @@ export default function LibraryPage({
               onClick={() => openZoteroForSelection()}
             >
               <Zap size={12} /> {t("批量导入到 Zotero")}
+            </button>
+            {/* V4.3.1-W43B：迁错库的事后补救。走 ADR-0003——先看计划，再审批执行。 */}
+            <button
+              className="btn tiny"
+              disabled={!migrateKeys.length}
+              title={
+                migrateKeys.length
+                  ? t("把所选的 {n} 篇文献迁到另一个文献库（先预览计划，确认后再执行）", {
+                      n: migrateKeys.length,
+                    })
+                  : t("所选文献没有可用于迁移的标识（DOI 或指纹）")
+              }
+              onClick={() => setMigrateOpen(true)}
+            >
+              <FolderTree size={12} /> {t("迁移到其他库")}
             </button>
           </>
         ) : null}
@@ -3197,6 +3270,24 @@ export default function LibraryPage({
             document.body,
           )
         : null}
+
+      {/* V4.3.1-W43B：跨库迁移弹窗（先 plan 再 execute，approved 必须显式 true）。 */}
+      {migrateOpen ? (
+        <MigrateLibraryModal
+          libraries={libraries}
+          workKeys={migrateKeys}
+          currentLibraryId={libId}
+          onClose={() => setMigrateOpen(false)}
+          onNotice={onNotice}
+          onDone={() => {
+            setMigrateOpen(false);
+            clearSelection();
+            void loadLibraries();
+            void loadWorks();
+            onChanged();
+          }}
+        />
+      ) : null}
 
       <ContextMenu menu={menu} onClose={closeMenu} />
     </div>

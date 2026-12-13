@@ -8,6 +8,7 @@ import {
   FileDown,
   Hammer,
   ListX,
+  Pause,
   Pin,
   Play,
   RefreshCw,
@@ -23,6 +24,7 @@ import { ContextMenu, copyText, useContextMenu, type MenuItem } from "../compone
 import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
+import MigrateLibraryModal from "../components/MigrateLibraryModal";
 import PopoverMenu from "../components/PopoverMenu";
 import VirtualRows from "../components/VirtualRows";
 import { playSound } from "../sound";
@@ -41,6 +43,7 @@ import type {
   Stage3ResumePayload,
 } from "../types";
 import { useT } from "../i18n";
+import useMultiSelect from "../hooks/useMultiSelect";
 import { CNKI_PAUSE_LABEL, identifierBadge, isCnkiCandidateItem, isRealDoi, recordDegreeLabel, recordIdentifierBadge } from "../lib/workKey";
 
 interface Props {
@@ -62,6 +65,14 @@ interface Props {
   libraryCount: number;
   onOpenLibrary: () => void;
   onOpenHelp: (anchor: string) => void;
+  /**
+   * V4.3.1-W43B：**下载目标文献库**由 App 统一持有。
+   *
+   * 「发现与导入」的「送入下载队列」与本页的「开始下载」都要用到它，两页各存一份
+   * 必然漂移。默认是空串 `""`——绝不默默选中第一个库，那正是"下错库"的根因。
+   */
+  targetLibraryId: string;
+  onTargetLibraryChange: (id: string) => void;
 }
 
 const COUNT_LABELS: Array<[string, string]> = [
@@ -126,6 +137,39 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 const EXTERNAL_CHANNEL_PREFIX = "external:";
+
+/**
+ * V4.3.1-W43B：`snapshot()["current_step"]` → 一句人话。
+ *
+ * 原来只有"RUNNING / PAUSED_NEED_HUMAN"两个状态，用户看到的永远是"在跑"，却不知道
+ * 卡在定位详情页、等渲染、还是等 PDF 落盘。服务端把步骤拆成了 11 个值，界面照着显示
+ * 就行；不在表里的值原样回退裸串（新增步骤时界面不会变空白）。
+ */
+const CNKI_STEP_LABEL: Record<string, string> = {
+  idle: "空闲",
+  locating: "正在定位详情页",
+  waiting_render: "等待页面渲染",
+  clicking_pdf: "点击下载 PDF",
+  waiting_download: "等待 PDF 落盘",
+  archiving: "正在校验归档",
+  waiting_interval: "礼貌等待下一篇",
+  paused: "已暂停",
+  paused_need_human: "等待人工处理验证码/登录",
+  stopped: "已停止",
+  done: "已结束",
+};
+
+/** `items[].status_key` → 徽章文案。 */
+const CNKI_ITEM_LABEL: Record<string, string> = {
+  pending: "待处理",
+  running: "处理中",
+  archived: "已归档",
+  failed: "失败",
+  skipped: "已跳过",
+  paused: "已暂停，可继续",
+  paused_need_human: "需人工处理",
+  stopped: "已停止",
+};
 
 /**
  * 一条尝试的下载通道。
@@ -415,7 +459,9 @@ export default function AcquirePage(props: Props) {
   const t = useT();
   const { queue, sessionQueue, queuedCount, onConsumed, onRemoveQueued, onRemoveSessionRow,
     onAppendSessionPreview, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh,
-    libraryCount, onOpenLibrary, onOpenHelp } = props;
+    libraryCount, onOpenLibrary, onOpenHelp, targetLibraryId, onTargetLibraryChange } = props;
+  const libraryId = targetLibraryId;
+  const setLibraryId = onTargetLibraryChange;
 
   /** 预设只存中文键，渲染时过 t()。 */
   const presets = PRESETS.map((preset) => ({
@@ -473,7 +519,8 @@ export default function AcquirePage(props: Props) {
     }
   };
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
-  const [libraryId, setLibraryId] = useState("");
+  /** V4.3.1-W43B：未选目标库时的引导闸门。记住用户刚才点的是哪个动作，选完直接续跑。 */
+  const [libraryGate, setLibraryGate] = useState<"" | "start" | "import">("");
   const [snapshot, setSnapshot] = useState<PipelineSnapshot | null>(null);
   const [stage3, setStage3] = useState<Stage3Payload | null>(null);
   const [exported, setExported] = useState<Stage3ExportPayload | null>(null);
@@ -495,8 +542,9 @@ export default function AcquirePage(props: Props) {
   const [oneStep, setOneStep] = useState(0);
   const [publisherFilter, setPublisherFilter] = useState("");
   /* V3.6-W25: 待补齐清单是要能「收尾」的。选中的是 `job_item_id`（稳定行 id），
-     不是数组下标——移除一行之后下标全会错位。 */
-  const [dismissSelected, setDismissSelected] = useState<Set<number>>(new Set());
+     不是数组下标——移除一行之后下标全会错位。
+     V4.3.1-W43B：选择本身交给全域统一的 `useMultiSelect`（Shift 区间 + 刷选），
+     见 `selectableIds` 下方。 */
   const [dismissBusy, setDismissBusy] = useState(false);
   /* 「清空未完成」的两步确认状态只活在这个组件里：不用 `window.confirm`，因为
      它在打包后的 WebView 里会阻塞渲染线程，弹窗背后的页面看起来像死机。 */
@@ -508,6 +556,8 @@ export default function AcquirePage(props: Props) {
      所以只在挂载与"这一轮不再跑了"时拉一次——每次进度推送都拉等于白烧一个往返。 */
   const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint | null>(null);
   const [checkpointBusy, setCheckpointBusy] = useState("");
+  /** V4.3.1-W43B：迁错库的事后补救——按本批 `job_id` 生成迁移计划。 */
+  const [migrateJobId, setMigrateJobId] = useState<number | null>(null);
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
@@ -518,7 +568,8 @@ export default function AcquirePage(props: Props) {
         "/api/libraries",
       );
       setLibraries(payload.libraries);
-      setLibraryId((current) => current || payload.libraries[0]?.id || "");
+      /* V4.3.1-W43B：这里**不再**自动选中第一个库。目标库是"这次要下到哪儿"的
+         决定，默认替用户选一个就等于替他决定了——而选错的后果是整批文献落到别的库。 */
     } catch {
       /* a Stage-2 run owns the DB; the websocket still shows progress */
     }
@@ -621,6 +672,18 @@ export default function AcquirePage(props: Props) {
     void loadCheckpoint();
   }, [running, snapshot?.state, loadCheckpoint]);
 
+  /**
+   * V4.3.1-W43B：这一批跑完就把目标库清空。
+   *
+   * 下一批通常是另一件事——沿用上一批的库正是"下错库"最常见的路径。清空之后
+   * 下拉框显示占位文案，用户必须自己再选一次，代价是一次点击。
+   */
+  useEffect(() => {
+    if (snapshot?.state !== "DONE") return;
+    onTargetLibraryChange("");
+    setLibraryGate("");
+  }, [snapshot?.state, onTargetLibraryChange]);
+
   /* V4.3-W34：按需把预览往后翻一页。
    *
    * 口径与 `export-dois` 一致——「已确认且有 DOI」，因为 Stage-2 只对这一类有意义。
@@ -662,15 +725,23 @@ export default function AcquirePage(props: Props) {
     setPreviewMore(true);
   }, [sessionQueue?.session_id]);
 
-  const start = useCallback(async () => {
+  /**
+   * `override` 是给「引导闸门」用的：用户刚在闸门里点了某个库，此刻 state 还没
+   * 重新渲染，直接读 `libraryId` 拿到的还是空串——那就又会被拦一次。
+   */
+  const start = useCallback(async (override?: string) => {
     if (!queuedCount) {
       setError(t("队列为空：先到「发现与导入」勾选已确认条目"));
       return;
     }
-    if (!libraryId) {
-      setError(t("请选择目标库"));
+    const target = override ?? libraryId;
+    if (!target) {
+      /* 不直接报错完事：打开引导闸门，选好库之后一键续跑。 */
+      setLibraryGate("start");
+      setError("");
       return;
     }
+    setLibraryGate("");
     setBusy("start");
     setError("");
     try {
@@ -679,14 +750,14 @@ export default function AcquirePage(props: Props) {
          * 到几 KB），完整记录由 Stage-2 按选择集从 `sessions.sqlite3` 里取——
          * 1,590 条也好、10,000 条也好，都不会撞上请求体大小上限。 */
         await api.post("/api/pipeline/start", {
-          library_id: libraryId,
+          library_id: target,
           session_id: sessionQueue.session_id,
           selection: sessionQueue.selection,
           allow_network: true,
         });
       } else {
         await api.post("/api/pipeline/start", {
-          library_id: libraryId,
+          library_id: target,
           records: queue,
           allow_network: true,
         });
@@ -700,7 +771,7 @@ export default function AcquirePage(props: Props) {
     } finally {
       setBusy("");
     }
-  }, [queue, sessionQueue, queuedCount, libraryId, onConsumed, loadStatus]);
+  }, [queue, sessionQueue, queuedCount, libraryId, onConsumed, loadStatus, t]);
 
   const stop = useCallback(async () => {
     setBusy("stop");
@@ -840,16 +911,19 @@ export default function AcquirePage(props: Props) {
 
   /** 人工在 Chrome 里过完验证码/登录后，只要一句话就能让模型接着跑。
       这里不点 Chrome、不碰验证码——自动化到"再发一句提示词"为止。 */
-  const runImport = useCallback(async () => {
-    if (!libraryId) {
-      setError(t("请选择目标库"));
+  const runImport = useCallback(async (override?: string) => {
+    const target = override ?? libraryId;
+    if (!target) {
+      setLibraryGate("import");
+      setError("");
       return;
     }
+    setLibraryGate("");
     setBusy("import");
     setError("");
     try {
       const payload = await api.post<Stage3ImportPayload>("/api/stage3/import", {
-        library_id: libraryId,
+        library_id: target,
         move_processed: true,
         allow_single_page: allowSinglePage,
       });
@@ -926,6 +1000,8 @@ export default function AcquirePage(props: Props) {
    * 单标签页串行 + 随机间隔的确定性通道，外文出版商与异常兜底仍然交给侧栏 Agent。 */
   const [cnki, setCnki] = useState<CnkiStage3Status | null>(null);
   const [cnkiBusy, setCnkiBusy] = useState(false);
+  /** 逐条结果/诊断明细的展开态：有失败时自动展开——用户此刻最想知道的就是"为什么没下下来"。 */
+  const [cnkiDiagOpen, setCnkiDiagOpen] = useState(false);
 
   const startStage3Cnki = useCallback(async () => {
     if (cnkiBusy) return;
@@ -944,6 +1020,21 @@ export default function AcquirePage(props: Props) {
       setCnkiBusy(false);
     }
   }, [cnkiBusy, stage3?.job_id, stage3?.library_id, t]);
+
+  /** V4.3.1-W42A：用户主动暂停（落 `PAUSED`），与"等你去过验证码"分开。 */
+  const pauseStage3Cnki = useCallback(async () => {
+    if (cnkiBusy) return;
+    setCnkiBusy(true);
+    try {
+      setCnki(await api.pauseStage3Cnki());
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("暂停知网批量下载失败"));
+    } finally {
+      setCnkiBusy(false);
+    }
+  }, [cnkiBusy, t]);
 
   const resumeStage3Cnki = useCallback(async () => {
     if (cnkiBusy) return;
@@ -975,9 +1066,37 @@ export default function AcquirePage(props: Props) {
 
   const cnkiState = cnki?.state ?? "IDLE";
 
+  /**
+   * V4.3.1-W43B：**挂载即同步**。
+   *
+   * 之前只有用户在这台机器上手动点过「知网批量下 PDF（CDP）」，页面才知道任务存在；
+   * 切到别的页再回来（组件卸载重挂）控制入口就消失了，而后台任务还在跑。
+   * 所以挂载时无条件问一次状态——有没有任务都问，没任务时它就是 `IDLE`。
+   */
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const next = await api.getStage3CnkiStatus();
+        if (alive) setCnki(next);
+      } catch {
+        /* 读不到就当没有任务：控制面板不出现，比显示一个假进度安全 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /** 有失败就自动展开逐条明细：用户此刻只想知道"为什么没下下来"。 */
+  useEffect(() => {
+    if ((cnki?.failed ?? 0) > 0) setCnkiDiagOpen(true);
+  }, [cnki?.failed]);
+
   /** 运行/暂停态每 1.5 秒问一次：暂停要等用户在 Chrome 里做完验证。 */
   useEffect(() => {
-    if (cnkiState !== "RUNNING" && cnkiState !== "PAUSED_NEED_HUMAN") return;
+    if (cnkiState !== "RUNNING" && cnkiState !== "PAUSED_NEED_HUMAN"
+      && cnkiState !== "PAUSED") return;
     let alive = true;
     const timer = window.setInterval(() => {
       void (async () => {
@@ -1012,6 +1131,25 @@ export default function AcquirePage(props: Props) {
   );
   const publisherGroups = stage3?.publisher_groups ?? [];
   const attention = stage3?.attention ?? null;
+  /* V4.3.1-W43B：知网控制面板的派生量。
+     按钮可用性**严格**跟随后端的 `can_pause` / `can_resume` / `can_stop`——前端不自己
+     推断状态机，否则"服务端说不能停、界面还能点"这种矛盾迟早出现。 */
+  const cnkiCount = cnkiCandidates.length;
+  const cnkiItems = cnki?.items ?? [];
+  const cnkiTotal = cnki?.total ?? 0;
+  const cnkiDone = cnki?.completed ?? 0;
+  const cnkiPercent = cnkiTotal > 0
+    ? Math.min(100, Math.round((cnkiDone / cnkiTotal) * 100))
+    : 0;
+  const cnkiStep = cnki?.current_step ?? "";
+  const cnkiStepText = cnkiStep ? t(CNKI_STEP_LABEL[cnkiStep] ?? cnkiStep) : "";
+  const cnkiCanPause = cnki?.can_pause === true;
+  const cnkiCanResume = cnki?.can_resume === true;
+  const cnkiCanStop = cnki?.can_stop === true;
+  const cnkiRunning = cnkiState === "RUNNING";
+  const cnkiFailedItems = cnkiItems.filter(
+    (item) => item.status_key === "failed" || item.status_key === "paused_need_human",
+  );
   /* V4.1-W29：主 CTA 的归属只看一个数——staging 里有没有已经落盘的 PDF。
      有就该归档，没有就该去补齐。放在这里而不是 JSX 里，是为了让它和上面几个
      派生值同处一屏，读者一眼看得见"这个按钮为什么是实心的"。 */
@@ -1059,6 +1197,23 @@ export default function AcquirePage(props: Props) {
         .filter((id): id is number => typeof id === "number" && Number.isFinite(id)),
     [visibleItems],
   );
+  /* V4.3.1-W43B（Q5）：Stage-3 待补齐清单的多选统一走 `useMultiSelect`。
+     Hook 用字符串 id（跨页通用），这里再转回数字——`job_item_id` 必须是数字才能
+     发给 `dismiss`。 */
+  const selectableKeys = useMemo(() => selectableIds.map((id) => String(id)), [selectableIds]);
+  const stage3Select = useMultiSelect({ visibleIds: selectableKeys });
+  const dismissSelected = useMemo(
+    () => new Set(Array.from(stage3Select.selected, (key) => Number(key))),
+    [stage3Select.selected],
+  );
+  const setDismissSelected = useCallback(
+    (updater: Set<number> | ((current: Set<number>) => Set<number>)) => {
+      const current = new Set(Array.from(stage3Select.selected, (key) => Number(key)));
+      const next = typeof updater === "function" ? updater(current) : updater;
+      stage3Select.setSelected(new Set(Array.from(next, (id) => String(id))));
+    },
+    [stage3Select],
+  );
   const selectedVisible = useMemo(
     () => selectableIds.filter((id) => dismissSelected.has(id)),
     [selectableIds, dismissSelected],
@@ -1077,15 +1232,10 @@ export default function AcquirePage(props: Props) {
     });
   }, [selectableIds]);
 
-  const toggleDismissOne = useCallback((id: number) => {
+  const toggleDismissOne = useCallback((id: number, event?: { shiftKey: boolean }) => {
     setConfirmClear(false);
-    setDismissSelected((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+    stage3Select.handleItemClick(String(id), { shiftKey: Boolean(event?.shiftKey) });
+  }, [stage3Select]);
 
   const toggleDismissAll = useCallback(() => {
     setConfirmClear(false);
@@ -1312,12 +1462,16 @@ export default function AcquirePage(props: Props) {
         ) : null}
         <div className="cmd-bar">
           <select
-            className="input select"
+            className={`input select${libraryId ? "" : " is-empty"}`}
             value={libraryId}
-            onChange={(event) => setLibraryId(event.target.value)}
+            onChange={(event) => {
+              setLibraryId(event.target.value);
+              if (event.target.value) setLibraryGate("");
+            }}
             title={t("目标库")}
           >
-            {libraries.length === 0 ? <option value="">{t("（无库）")}</option> : null}
+            {/* V4.3.1-W43B：占位项永远存在——目标库默认是空的，绝不默默选中第一个。 */}
+            <option value="">{t("请选择目标文献库…")}</option>
             {libraries.map((library) => (
               <option key={library.id} value={library.id}>
                 {library.name}
@@ -1348,6 +1502,37 @@ export default function AcquirePage(props: Props) {
             <RefreshCw size={13} /> {t("刷新")}
           </button>
         </div>
+
+        {/* V4.3.1-W43B：未选目标库时的引导闸门。
+            提交被拦下之后不丢上下文：选好库直接续跑刚才那个动作。 */}
+        {libraryGate ? (
+          <div className="library-gate" role="alert">
+            <span className="badge warn">{t("先选目标文献库")}</span>
+            <span>
+              {libraryGate === "start"
+                ? t("这批文献要下到哪个库？选好之后直接开始下载。")
+                : t("这批 PDF 要归档到哪个库？选好之后直接批量校验归档。")}
+            </span>
+            <span className="spacer" />
+            {libraries.map((library) => (
+              <button
+                key={library.id}
+                className="btn tiny"
+                onClick={() => {
+                  setLibraryId(library.id);
+                  setLibraryGate("");
+                  if (libraryGate === "start") void start(library.id);
+                  else void runImport(library.id);
+                }}
+              >
+                {library.name}
+              </button>
+            ))}
+            <button className="btn tiny subtle" onClick={() => setLibraryGate("")}>
+              {t("取消")}
+            </button>
+          </div>
+        ) : null}
       </div>
             ),
           },
@@ -1511,6 +1696,22 @@ export default function AcquirePage(props: Props) {
           </div>
         ) : null}
 
+        {/* V4.3.1-W43B：这一批有归档产出时，给"迁错库了"一个正式出口。
+            仍然走 ADR-0003：先看只读计划，再由用户审批执行。 */}
+        {!running && (snapshot?.job_id ?? null) !== null && (counts.archived_new ?? 0) > 0 ? (
+          <div className="field-row">
+            <button
+              className="btn tiny"
+              onClick={() => setMigrateJobId(snapshot?.job_id ?? null)}
+            >
+              {t("迁错库了？迁移本批文献")}
+            </button>
+            <span className="hint-inline">
+              {t("本批已归档 {n} 篇：先看迁移预览，确认后再执行", { n: counts.archived_new ?? 0 })}
+            </span>
+          </div>
+        ) : null}
+
         {items.length ? (
           <div className="table-wrap stage2-results">
             <table className="table">
@@ -1636,7 +1837,7 @@ export default function AcquirePage(props: Props) {
             node: (
       <div className="card">
         <div className="card-head">
-          <span className="card-title">{t("Stage-3 校园网补齐")}</span>
+          <span className="card-title">{t("Stage-3 浏览器补齐（校园网 / 知网）")}</span>
           <span className="stat-inline is-dotted is-warn">
             <span className="dot warn" aria-hidden />
             <b>{stage3?.unresolved_count ?? 0}</b> {t("未完成")}
@@ -1707,70 +1908,70 @@ export default function AcquirePage(props: Props) {
         {/* V4.4-W37B：知网确定性批量下 PDF（CDP）。只有存在知网候选或任务在跑时
             才出现；与「一键校园网补齐」互补——一条走确定性通道，一条走侧栏 Agent。
             这里**不**用 `.btn.primary`：Single-Primary-CTA 规定这一块同一时刻只能有
-            一个实心主按钮，归属仍由 staging 里的 PDF 数决定。 */}
+            一个实心主按钮，归属仍由 staging 里的 PDF 数决定。
+
+            V4.3.1-W43B：按钮本身已经提升到下面的主操作栏（带角标、永远可见），
+            这里只留**运行态控制面板**——进度、当前步骤、暂停/继续/停止与逐条诊断。 */}
         {cnkiCandidates.length > 0 || cnkiState !== "IDLE" ? (
           <div className="cnki-panel">
             <div className="cmd-bar cnki-bar">
               <span className="badge accent">{t("知网批量下 PDF（CDP）")}</span>
-              {cnkiState === "IDLE" ? (
-                <span className="hint-inline">
-                  {t("待补齐里有 {n} 条知网候选", { n: cnkiCandidates.length })}
-                </span>
-              ) : (
-                <span className="hint-inline ellip" title={cnki?.current_item?.title ?? ""}>
-                  {t("已归档 {ok} · 仅 CAJ {caj} · 待核实 {review} · 失败 {bad} / 共 {total}", {
-                    ok: cnki?.archived ?? 0,
-                    caj: cnki?.caj_only ?? 0,
-                    review: cnki?.need_review ?? 0,
-                    bad: cnki?.failed ?? 0,
-                    total: cnki?.total ?? 0,
-                  })}
-                </span>
-              )}
+              <span className="hint-inline">
+                {t("已归档 {ok} · 仅 CAJ {caj} · 待核实 {review} · 失败 {bad} / 共 {total}", {
+                  ok: cnki?.archived ?? 0,
+                  caj: cnki?.caj_only ?? 0,
+                  review: cnki?.need_review ?? 0,
+                  bad: cnki?.failed ?? 0,
+                  total: cnkiTotal,
+                })}
+              </span>
+              <span className="spacer" />
+              <span className="muted mono">{cnkiDone}/{cnkiTotal} · {cnkiPercent}%</span>
+            </div>
+            <div
+              className="cnki-progress"
+              role="progressbar"
+              aria-valuenow={cnkiDone}
+              aria-valuemin={0}
+              aria-valuemax={cnkiTotal}
+            >
+              <span
+                className="cnki-progress-fill"
+                style={{ width: `${cnkiPercent}%` }}
+              />
+            </div>
+            <div className="cmd-bar cnki-bar">
+              {cnkiStepText ? (
+                <span className="hint-inline">{cnkiStepText}</span>
+              ) : null}
               {cnki?.current_item?.title ? (
                 <span className="hint-inline ellip" title={cnki.current_item.title}>
                   {cnki.current_item.title}
                 </span>
               ) : null}
               <span className="spacer" />
-              {cnkiState === "IDLE" || cnkiState === "DONE" || cnkiState === "STOPPED"
-                || cnkiState === "ERROR" ? (
-                <button
-                  className="btn"
-                  disabled={cnkiBusy}
-                  title={t("单标签页串行、随机间隔地逐条下载并归档；遇到登录/验证码会停下来等你")}
-                  onClick={() => void startStage3Cnki()}
-                >
-                  <Download size={13} /> {t("知网批量下 PDF（CDP）")}
-                </button>
-              ) : (
-                <button
-                  className="btn subtle"
-                  disabled={cnkiBusy}
-                  onClick={() => void stopStage3Cnki()}
-                >
-                  <Square size={13} /> {t("停止")}
-                </button>
-              )}
-            </div>
-            {cnkiState === "RUNNING" || cnkiState === "PAUSED_NEED_HUMAN" ? (
-              <div
-                className="cnki-progress"
-                role="progressbar"
-                aria-valuenow={cnki?.completed ?? 0}
-                aria-valuemin={0}
-                aria-valuemax={cnki?.total ?? 0}
+              <button
+                className="btn tiny"
+                disabled={cnkiBusy || !cnkiCanPause}
+                onClick={() => void pauseStage3Cnki()}
               >
-                <span
-                  className="cnki-progress-fill"
-                  style={{
-                    width: `${Math.min(100, Math.round(
-                      ((cnki?.completed ?? 0) / Math.max(1, cnki?.total ?? 0)) * 100,
-                    ))}%`,
-                  }}
-                />
-              </div>
-            ) : null}
+                <Pause size={12} /> {t("暂停")}
+              </button>
+              <button
+                className="btn tiny"
+                disabled={cnkiBusy || !cnkiCanResume}
+                onClick={() => void resumeStage3Cnki()}
+              >
+                <Play size={12} /> {t("继续")}
+              </button>
+              <button
+                className="btn tiny subtle"
+                disabled={cnkiBusy || !cnkiCanStop}
+                onClick={() => void stopStage3Cnki()}
+              >
+                <Square size={12} /> {t("停止")}
+              </button>
+            </div>
             {cnkiState === "PAUSED_NEED_HUMAN" ? (
               <div className="cnki-pause">
                 <strong>
@@ -1786,17 +1987,74 @@ export default function AcquirePage(props: Props) {
                 </button>
                 <button
                   className="btn tiny"
-                  disabled={cnkiBusy}
+                  disabled={cnkiBusy || !cnkiCanResume}
                   onClick={() => void resumeStage3Cnki()}
                 >
                   <Play size={12} /> {t("继续")}
                 </button>
               </div>
             ) : null}
+            {cnkiState === "PAUSED" ? (
+              <div className="cnki-pause">
+                <strong>{t("已暂停，可继续")}</strong>
+                <span className="hint-inline">
+                  {t("是你自己按的暂停：点「继续」从当前这一条接着跑")}
+                </span>
+              </div>
+            ) : null}
             {cnki?.error ? (
               <span className="hint-inline is-warn" title={cnki.error.detail}>
                 {cnki.error.code}
               </span>
+            ) : null}
+            {/* 逐条结果/诊断：默认折叠，有失败时自动展开。 */}
+            {cnkiItems.length ? (
+              <div className="cnki-diag">
+                <button
+                  className="btn tiny subtle"
+                  onClick={() => {
+                    playSound("expand");
+                    setCnkiDiagOpen((open) => !open);
+                  }}
+                >
+                  {cnkiDiagOpen
+                    ? t("收起逐条结果")
+                    : t("展开逐条结果（{n} 条）", { n: cnkiItems.length })}
+                  {cnkiFailedItems.length
+                    ? ` · ${t("其中 {n} 条需要看原因", { n: cnkiFailedItems.length })}`
+                    : ""}
+                </button>
+                {cnkiDiagOpen ? (
+                  <ul className="cnki-diag-list">
+                    {cnkiItems.map((item, index) => (
+                      <li key={`${item.item_id ?? item.job_item_id ?? index}`}>
+                        <span
+                          className={`badge${item.status_key === "archived" ? " ok"
+                            : item.status_key === "failed" ? " warn" : ""}`}
+                        >
+                          {t(CNKI_ITEM_LABEL[item.status_key ?? ""] ?? item.status)}
+                        </span>
+                        <span className="cnki-diag-title ellip" title={item.title}>
+                          {item.title || "—"}
+                        </span>
+                        {item.error_code ? (
+                          <span className="mono cnki-diag-code" title={item.error_code}>
+                            {item.error_code}
+                          </span>
+                        ) : null}
+                        {item.detail ? (
+                          <span className="hint-inline">{item.detail}</span>
+                        ) : null}
+                        {item.pdf_path ? (
+                          <span className="mono ellip" title={item.pdf_path}>
+                            {item.pdf_path}
+                          </span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : null}
@@ -1816,6 +2074,23 @@ export default function AcquirePage(props: Props) {
             onClick={() => void runImport()}
           >
             <Hammer size={13} /> {t("批量校验归档")}
+          </button>
+          {/* V4.3.1-W43B（Q6）：知网入口**提升**到主操作栏，紧邻另外两个动作。
+              有候选时带角标并高亮；没有候选也留在明面上（置灰 + 提示），用户不必
+              再去猜"知网那条链藏在哪"。仍不用写死的 `.btn.primary`：这一块的实心
+              主按钮归属由 staging 里的 PDF 数决定。 */}
+          <button
+            className={`btn${cnkiCount > 0 ? " is-cnki-ready" : ""}`}
+            disabled={cnkiBusy || cnkiCount === 0 || cnkiRunning}
+            title={
+              cnkiCount > 0
+                ? t("单标签页串行、随机间隔地逐条下载并归档；遇到登录/验证码会停下来等你")
+                : t("待补齐清单里没有知网候选；等知网条目进了待补齐清单，这个按钮就会亮起来")
+            }
+            onClick={() => void startStage3Cnki()}
+          >
+            <Download size={13} /> {t("知网批量下 PDF（CDP）")}
+            {cnkiCount > 0 ? <span className="chip-n">{cnkiCount}</span> : null}
           </button>
           {selectedVisible.length > 0 ? (
             <button
@@ -2101,6 +2376,11 @@ export default function AcquirePage(props: Props) {
                     <tr
                       key={`${item.job_item_id}-${index}`}
                       className={checked ? "is-selected" : undefined}
+                      onPointerEnter={() => {
+                        if (typeof rowId === "number") {
+                          stage3Select.handleItemPointerEnter(String(rowId));
+                        }
+                      }}
                       onContextMenu={(event) =>
                         openMenu(
                           event,
@@ -2119,8 +2399,21 @@ export default function AcquirePage(props: Props) {
                           aria-label={t("选中 {target}", {
                             target: item.doi ?? item.title ?? t("该条"),
                           })}
-                          onChange={() => {
-                            if (typeof rowId === "number") toggleDismissOne(rowId);
+                          /* V4.3.1-W43B：鼠标交给 pointer 事件（刷选从这里起手），
+                             `onChange` 只接键盘——否则点一下会翻转两次。 */
+                          onPointerDown={(event) => {
+                            if (typeof rowId === "number") {
+                              setConfirmClear(false);
+                              stage3Select.handleCheckPointerDown(String(rowId), event);
+                            }
+                          }}
+                          onChange={(event) => {
+                            if (typeof rowId !== "number") return;
+                            if (event.nativeEvent instanceof MouseEvent
+                              && event.nativeEvent.detail > 0) return;
+                            toggleDismissOne(rowId, {
+                              shiftKey: (event.nativeEvent as MouseEvent).shiftKey === true,
+                            });
                           }}
                         />
                       </td>
@@ -2185,6 +2478,21 @@ export default function AcquirePage(props: Props) {
           },
         ]}
       />
+      {/* V4.3.1-W43B：迁错库的事后补救（按本批 job_id 生成只读计划，再审批执行）。 */}
+      {migrateJobId !== null ? (
+        <MigrateLibraryModal
+          libraries={libraries}
+          jobId={migrateJobId}
+          onClose={() => setMigrateJobId(null)}
+          onNotice={onNotice}
+          onDone={() => {
+            setMigrateJobId(null);
+            void loadLibraries();
+            void loadStage3();
+            onOverviewRefresh();
+          }}
+        />
+      ) : null}
       {/* 右键菜单走 portal，放在页面根节点上：卡片被拖成任意尺寸都不会裁掉它。 */}
       <ContextMenu menu={menu} onClose={closeMenu} />
     </div>

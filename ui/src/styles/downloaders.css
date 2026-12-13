@@ -126,6 +126,49 @@
   line-height: 1.5;
 }
 
+/* V4.3.1-W43B：连接测试的鉴权诊断块。挂在 `.dl-row` 之下，与该行同宽。 */
+.dl-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 4px;
+  padding: 4px var(--lm-space-2) 4px calc(var(--lm-space-2) + 2px);
+  border-left: 2px solid var(--lm-danger-fg);
+  background: var(--lm-danger-bg);
+}
+
+.dl-diag-line {
+  font-size: var(--lm-text-meta);
+  line-height: 1.5;
+  color: var(--lm-ink-2);
+}
+
+/* 浏览器拓展边界：醒目但不抢主操作。 */
+.dl-ext-note {
+  margin-top: var(--lm-space-2);
+  line-height: 1.6;
+}
+
+/* V4.3.1-W43B（Q3）：未选目标文献库时的引导闸门。
+   它是"拦下提交"的地方，所以用 warn 语义色而不是 danger——这不是错误，是缺一步。 */
+.library-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: var(--lm-space-2);
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--lm-warn-fg);
+  background: var(--lm-warn-bg);
+  border: 1px solid color-mix(in srgb, var(--lm-warn-fg) 28%, transparent);
+}
+
+/* 目标库还是空的时候，下拉框自己就该看起来"没选"。 */
+.input.select.is-empty {
+  color: var(--lm-ink-3);
+}
+
 /* ------------------------------------------------------------ L2 门控 ---- */
 
 .l2-gate {

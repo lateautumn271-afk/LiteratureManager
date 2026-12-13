@@ -79,6 +79,15 @@ export interface UiSettings {
   default_downloader_id?: string;
   external_downloader_min_mb?: number;
   downloaders?: DownloaderEntry[];
+  /**
+   * V4.3.1-W42A：页面布局与终端尺寸的**服务端**持久化。
+   *
+   * 之前布局只写 `localStorage`，而桌面端每次启动都换随机端口，浏览器把
+   * origin 当成新的——所以重启就丢。改成写 `settings.json` 后跨重启 100% 保持。
+   * 形状由前端自己定（服务端只做 `normalize_ui_state` 的字典校验）。
+   */
+  ui_page_layouts?: Record<string, unknown>;
+  ui_terminal_sizes?: Record<string, unknown>;
 }
 
 /** `GET /api/grobid/status` —— 本机 GROBID 的实时状态（只读，不含任何路径隐私）。 */
@@ -1538,6 +1547,8 @@ export interface AdjudicateApplyPayload {
 export type CnkiRunState =
   | "IDLE"
   | "RUNNING"
+  /** V4.3.1-W42A：**用户自己按的**暂停，与"等你去过验证码"是两件事。 */
+  | "PAUSED"
   | "PAUSED_NEED_HUMAN"
   | "DONE"
   | "STOPPED"
@@ -1583,9 +1594,21 @@ export interface CnkiStage3ItemResult {
   status: string;
   error_code: string | null;
   archived_rel_path: string | null;
+  /** V4.3.1-W42A：小写状态枚举，界面据此挑徽章与文案。 */
+  status_key?: string;
+  /** `job_item_id` 的别名（任务书里的名字，指向同一个值）。 */
+  item_id?: number | null;
+  /** `archived_rel_path` 的别名（任务书里的名字，指向同一个值）。 */
+  pdf_path?: string | null;
+  /** 失败原因的可读说明（服务端有就带，没有就空）。 */
+  detail?: string | null;
 }
 
-/** 能力 C：Stage-3 确定性批量下 PDF 的长任务状态。 */
+/**
+ * 能力 C：Stage-3 确定性批量下 PDF 的长任务状态。
+ *
+ * Wave 42A 只在**末尾追加**新键，老键一个都没改名——前端按老键读也不会坏。
+ */
 export interface CnkiStage3Status {
   ok: boolean;
   state: CnkiRunState;
@@ -1607,6 +1630,12 @@ export interface CnkiStage3Status {
   delay_max: number;
   items: CnkiStage3ItemResult[];
   error: { code: string; detail: string } | null;
+  /* ------------------------------ V4.3.1-W42A 追加 ---------------------- */
+  /** 实时步骤：界面据此显示"第几篇卡在哪一步"。 */
+  current_step?: string;
+  can_pause?: boolean;
+  can_resume?: boolean;
+  can_stop?: boolean;
 }
 
 /* ------------------------------------------------------- V4.3-W40B ------ */
@@ -1685,4 +1714,92 @@ export interface DownloaderTestResult {
   elapsed_ms?: number;
   error?: string;
   detail?: string;
+  /**
+   * V4.3.1-W43B：`aria2_rpc` 专用的两个**布尔**探针。
+   *
+   * 服务端只回布尔、绝不回密钥值。两者组合出三种不同的排查路径：
+   * 未配置变量名 / 配了但环境里没读到 / 读到了但被 Motrix 拒绝。
+   */
+  secret_env_configured?: boolean;
+  secret_env_present?: boolean;
+}
+
+/* ------------------------------------------------------- V4.3.1-W43B ----
+ * 跨库迁移（ADR-0003 审批门）。计划阶段是**纯只读**的：服务端一个文件都不动，
+ * 只把"要搬什么、搬到哪、哪些跳过"算清楚；执行阶段必须带 `approved: true`。 */
+
+export interface MigratePlanFile {
+  file_id: number;
+  src_path: string;
+  dst_path: string;
+  rel_path: string;
+  dst_rel: string;
+  action_type: "move" | "skip";
+  reason: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface MigratePlanAction {
+  work_key: string;
+  work_id: number | null;
+  title: string;
+  source_library_id: string;
+  target_library_id: string;
+  action_type: "move" | "skip";
+  reason: string;
+  files: MigratePlanFile[];
+}
+
+export interface MigratePlanWarning {
+  work_key: string;
+  code: string;
+  detail: string;
+}
+
+/** `POST /api/library/migrate/plan` 的响应（`ok` 由服务端补上）。 */
+export interface MigratePlan {
+  ok: boolean;
+  plan_id: string;
+  kind: "migrate";
+  created_at: number;
+  target_library_id: string;
+  target_library_name: string;
+  target_root: string;
+  library_roots?: Record<string, string>;
+  total_works: number;
+  movable_works: number;
+  skipped_works: number;
+  total_files: number;
+  total_bytes: number;
+  actions: MigratePlanAction[];
+  warnings: MigratePlanWarning[];
+  plan_sha256: string;
+}
+
+/** `POST /api/library/migrate/execute` 的响应。 */
+export interface MigrateResult {
+  ok: boolean;
+  plan_id: string;
+  target_library_id: string;
+  target_library_name: string;
+  migrated_works: number;
+  migrated_files: number;
+  skipped_works: number;
+  failed: number;
+  errors: unknown[];
+}
+
+/** 迁移计划请求：`work_keys` 与 `job_id` 至少给一个。 */
+export interface MigratePlanBody {
+  target_library_id: string;
+  work_keys?: string[];
+  job_id?: number;
+}
+
+/** 迁移执行请求：`approved` 必须是字面量 `true`，服务端在最前面就把门关死。 */
+export interface MigrateExecuteBody {
+  plan_id: string;
+  approved: true;
+  plan_sha256?: string;
 }

@@ -32,6 +32,7 @@ import ModuleGrid, { type GridHandle, type GridPreset } from "../components/Modu
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { formatDuration } from "../components/TaskProgressBar";
 import VirtualRows from "../components/VirtualRows";
+import useMultiSelect from "../hooks/useMultiSelect";
 import { playSound } from "../sound";
 import type {
   AdjudicationResultPayload,
@@ -94,6 +95,14 @@ interface Props {
    */
   handoff?: { id: number; paths: string[] } | null;
   onHandoffConsumed?: () => void;
+  /**
+   * V4.3.1-W43B：下载目标文献库（由 App 统一持有，默认空串）。
+   *
+   * 「送入下载队列」之前必须选好——队列只是"要下哪些"，目标库才是"下到哪儿"。
+   * 没选就不许提交，界面上直接给出选库入口。
+   */
+  targetLibraryId?: string;
+  onTargetLibraryChange?: (id: string) => void;
 }
 
 type Status = "confirmed" | "review" | "not_found";
@@ -290,6 +299,12 @@ function toPreviewRecord(record: BibRecordDict): BibRecordDict {
  * 最新闭包）——否则每次渲染都是新函数，`memo` 等于没写。 */
 interface RowActions {
   toggle: (index: number) => void;
+  /** V4.3.1-W43B（Q5）：刷选起手——复选框上按下左键。 */
+  checkPointerDown: (index: number, event: { button: number; shiftKey: boolean }) => void;
+  /** 刷选途经：指针进入另一行。 */
+  itemPointerEnter: (index: number) => void;
+  /** 行内非按钮区域的 Shift+点击：按锚点区间连选。 */
+  rowShiftClick: (index: number, event: { shiftKey: boolean }) => void;
   undoRow: (index: number) => void;
   confirmRow: (index: number) => void;
   toggleReview: (index: number) => void;
@@ -342,14 +357,39 @@ const ResultRow = memo(function ResultRow({
   const lookup = review?.lookup ?? null;
   return (
     <Fragment>
-      <tr className={`${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`}>
+      <tr
+        className={`${canPick ? "" : "is-muted"}${isOpen ? " is-open" : ""}`}
+        onPointerEnter={() => {
+          if (canPick) actions.itemPointerEnter(index);
+        }}
+        onClick={(event) => {
+          /* V4.3.1-W43B（Q5）：行内**非按钮**区域按住 Shift 点击＝按锚点区间连选。
+             点在按钮 / 输入框 / 链接上不算——那些是"确认""撤销""复制 DOI"，
+             顺手把一串行勾上不是用户想要的。 */
+          if (!canPick || !event.shiftKey) return;
+          const target = event.target as HTMLElement | null;
+          if (target?.closest("button, a, input, select, textarea, label")) return;
+          actions.rowShiftClick(index, { shiftKey: true });
+        }}
+      >
         <td className="c-check">
           <input
             type="checkbox"
             checked={canPick && checked}
             disabled={!canPick}
             title={canPick ? "" : t("未确认或缺少可识别书目信息，不可入队")}
-            onChange={() => actions.toggle(index)}
+            /* V4.3.1-W43B：鼠标交给 pointer 事件（刷选从这里起手），`onChange`
+               只接键盘——否则点一下会翻转两次。 */
+            onPointerDown={(event) => {
+              if (canPick) actions.checkPointerDown(index, event);
+            }}
+            onChange={(event) => {
+              if (!canPick) return;
+              if (event.nativeEvent instanceof MouseEvent && event.nativeEvent.detail > 0) return;
+              actions.rowShiftClick(index, {
+                shiftKey: (event.nativeEvent as MouseEvent).shiftKey === true,
+              });
+            }}
           />
         </td>
         <td className="c-num">{index + 1}</td>
@@ -594,6 +634,8 @@ export default function DiscoverPage({
   onSendToTerminal,
   handoff = null,
   onHandoffConsumed,
+  targetLibraryId = "",
+  onTargetLibraryChange,
 }: Props) {
   const t = useT();
   const [text, setText] = useState("");
@@ -610,6 +652,9 @@ export default function DiscoverPage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<DiscoverPayload | null>(null);
+  /* V4.3.1-W43B：未选目标库时的引导闸门。库列表复用下面 Zotero 那块已经拉好的
+     `libraries`（同一份 `/api/libraries`），这里不再多发一个请求。 */
+  const [libraryGate, setLibraryGate] = useState(false);
 
   /* 长任务：task_id 非空 = 正在跑；快照来自 SSE，暂停/继续/中止都靠它渲染。 */
   const [taskId, setTaskId] = useState("");
@@ -1700,36 +1745,79 @@ export default function DiscoverPage({
       : includedRowIds.size;
   }, [sessionId, allConfirmedSelected, exportableTotal, excludedRowIds, includedRowIds, selected]);
 
-  const toggle = (index: number) => {
-    playSound("toggle");
+  /** 把一行设成"勾上 / 不勾"——不配音，音效由调用方按一次手势决定。 */
+  const setRowChecked = (index: number, want: boolean) => {
     const record = records[index];
     const rowId = sessionId ? record?.row_id : undefined;
     if (sessionId && rowId) {
-      const currently = isSelected(record, index);
       if (allConfirmedSelected) {
         setExcludedRowIds((current) => {
           const next = new Set(current);
-          if (currently) next.add(rowId);
-          else next.delete(rowId);
+          if (want) next.delete(rowId);
+          else next.add(rowId);
           return next;
         });
       } else {
         setIncludedRowIds((current) => {
           const next = new Set(current);
-          if (currently) next.delete(rowId);
-          else next.add(rowId);
+          if (want) next.add(rowId);
+          else next.delete(rowId);
           return next;
         });
       }
       return;
     }
     setSelected((current) => {
+      if (want === current.has(index)) return current;
       const next = new Set(current);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
+      if (want) next.add(index);
+      else next.delete(index);
       return next;
     });
   };
+
+  const toggle = (index: number) => {
+    playSound("toggle");
+    setRowChecked(index, !isSelected(records[index], index));
+  };
+
+  /* V4.3.1-W43B（Q5）：结果行的多选统一走 `useMultiSelect`——**受控模式**。
+   *
+   * Hook 只负责锚点、区间连选与刷选收尾；状态仍由本页持有：本地态是
+   * `Set<number>` 下标，会话态是 `excludedRowIds` / `includedRowIds` 两套
+   * `row_id` 集合，三者都经 `isSelected()` 归一，Hook 不需要知道它们的存在。
+   *
+   * `visibleIds` 只收**可选**的行：不可入队的行（未确认 / 缺书目信息）复选框是
+   * 灰的，区间连选与刷选都不该顺手把它们带上。 */
+  const selectableRowKeys = useMemo(
+    () => rows.filter((row) => selectable(row.record)).map((row) => String(row.index)),
+    [rows],
+  );
+  const selectedRowKeys = useMemo(() => {
+    const out = new Set<string>();
+    rows.forEach(({ record, index }) => {
+      if (selectable(record) && isSelected(record, index)) out.add(String(index));
+    });
+    return out;
+  }, [rows, isSelected]);
+  const applyRowSelection = (next: Set<string>) => {
+    /* 逐行**幂等**落地，而不是只写"变了的行"：连续两个 pointer 事件可能落在
+       同一次渲染之前，第二个 `next` 是基于旧状态算的——只补差集会把前一个
+       事件刚做的改动冲掉。`setRowChecked` 自己会在状态已对时直接返回。 */
+    let changed = false;
+    rows.forEach(({ record, index }) => {
+      if (!selectable(record)) return;
+      const want = next.has(String(index));
+      if (want !== isSelected(record, index)) changed = true;
+      setRowChecked(index, want);
+    });
+    // 一次手势只响一次：刷选逐行经过时不能变成一串噪音。
+    if (changed) playSound("toggle");
+  };
+  const rowSelect = useMultiSelect({
+    visibleIds: selectableRowKeys,
+    controlled: { selected: selectedRowKeys, onChange: applyRowSelection },
+  });
 
   const selectAllConfirmed = () => {
     playSound("tap");
@@ -1928,6 +2016,10 @@ export default function DiscoverPage({
   const rowActionsRef = useRef<RowActions | null>(null);
   rowActionsRef.current = {
     toggle,
+    checkPointerDown: (index, event) =>
+      rowSelect.handleCheckPointerDown(String(index), event),
+    itemPointerEnter: (index) => rowSelect.handleItemPointerEnter(String(index)),
+    rowShiftClick: (index, event) => rowSelect.handleItemClick(String(index), event),
     undoRow,
     confirmRow,
     toggleReview,
@@ -1939,6 +2031,9 @@ export default function DiscoverPage({
   };
   const rowActions = useMemo<RowActions>(() => ({
     toggle: (index) => rowActionsRef.current?.toggle(index),
+    checkPointerDown: (index, event) => rowActionsRef.current?.checkPointerDown(index, event),
+    itemPointerEnter: (index) => rowActionsRef.current?.itemPointerEnter(index),
+    rowShiftClick: (index, event) => rowActionsRef.current?.rowShiftClick(index, event),
     undoRow: (index) => rowActionsRef.current?.undoRow(index),
     confirmRow: (index) => rowActionsRef.current?.confirmRow(index),
     toggleReview: (index) => rowActionsRef.current?.toggleReview(index),
@@ -1995,7 +2090,15 @@ export default function DiscoverPage({
     }
   };
 
-  const queue = useCallback(() => {
+  const queue = useCallback((override?: string) => {
+    const target = override ?? targetLibraryId;
+    if (!target) {
+      /* V4.3.1-W43B：没选目标库就不许提交——但也不把用户的选择丢掉：
+         闸门里点一个库就直接续跑刚才这次入队。 */
+      setLibraryGate(true);
+      return;
+    }
+    setLibraryGate(false);
     if (sessionId) {
       // V4.3-W34：零 413 的主通道——只交一个 session_id + selection，
       // 请求体几百字节，5,000 条也不会超限。
@@ -2021,7 +2124,7 @@ export default function DiscoverPage({
     onQueue(picked);
   }, [
     sessionId, currentSelection, selectedCount, records, isSelected,
-    onQueueSession, session, selected, onQueue,
+    onQueueSession, session, selected, onQueue, targetLibraryId,
   ]);
 
   /* --------------------------------------------------------- V3.5-W24 ----
@@ -3369,10 +3472,35 @@ export default function DiscoverPage({
             ? t("正在写裁决批次…")
             : t("侧栏 Agent 裁决（{n} 条待核实）", { n: adjudicatePool })}
         </button>
-        <button className="btn primary" disabled={!selectedCount} onClick={queue}>
+        <button className="btn primary" disabled={!selectedCount} onClick={() => queue()}>
           <Download size={13} /> {t("送入下载队列 ({n})", { n: selectedCount })}
         </button>
       </div>
+
+      {/* V4.3.1-W43B：目标文献库闸门。选完直接续跑，不用来回切页。 */}
+      {libraryGate ? (
+        <div className="library-gate" role="alert">
+          <span className="badge warn">{t("先选目标文献库")}</span>
+          <span>{t("这批文献要下到哪个库？选好之后直接送入下载队列。")}</span>
+          <span className="spacer" />
+          {libraries.map((library) => (
+            <button
+              key={library.id}
+              className="btn tiny"
+              onClick={() => {
+                onTargetLibraryChange?.(library.id);
+                setLibraryGate(false);
+                queue(library.id);
+              }}
+            >
+              {library.name}
+            </button>
+          ))}
+          <button className="btn tiny subtle" onClick={() => setLibraryGate(false)}>
+            {t("取消")}
+          </button>
+        </div>
+      ) : null}
     </div>
   ) : (
     <div className="card">

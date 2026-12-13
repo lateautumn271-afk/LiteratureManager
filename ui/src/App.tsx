@@ -9,6 +9,7 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { api } from "./api";
+import { loadUiState, saveTerminalSize } from "./lib/uiState";
 import type { TerminalHandle } from "./components/TerminalDock";
 import { LayoutMenu, LayoutRegistryProvider } from "./components/LayoutRegistry";
 import AcquirePage from "./pages/AcquirePage";
@@ -114,6 +115,8 @@ export default function App() {
   // Mounted on the first open and kept mounted afterwards: closing the dock must
   // not tear down live PTY tabs, only hide them.
   const [dockMounted, setDockMounted] = useState(false);
+  /** V4.3.1-W43B：服务端 UI 状态读回来之前不写回去，否则会把"上次是展开"覆盖成 false。 */
+  const uiStateReady = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [queue, setQueue] = useState<BibRecordDict[]>([]);
@@ -127,6 +130,13 @@ export default function App() {
   const [sessionQueue, setSessionQueue] = useState<SessionQueueHandoff | null>(null);
   /** 两种队列的合计口径：会话队列用它自己的 `totalCount`，不是预览行数。 */
   const queuedCount = sessionQueue ? sessionQueue.totalCount : queue.length;
+  /**
+   * V4.3.1-W43B：**下载目标文献库**的唯一持有者。
+   *
+   * 默认空串——不默默选中第一个库。两页（发现与导入 / 下载与补齐）共用它，
+   * 任何一页都不许自己再存一份；Stage-2 跑完时由下载页清空。
+   */
+  const [downloadLibraryId, setDownloadLibraryId] = useState("");
 
   /** 从会话队列里移出一行：改的是 `selection`，不是内存里的数组。 */
   const removeSessionRow = useCallback((rowId: string) => {
@@ -470,6 +480,29 @@ export default function App() {
     if (termOpen) setDockMounted(true);
   }, [termOpen]);
 
+  /* V4.3.1-W43B（Q4）：终端展开态跨重启保持。
+     读回来之前不写（`uiStateReady`），否则第一次渲染的 `false` 会把"上次是展开"
+     覆盖掉——那正是"重启就丢"的另一个入口。 */
+  useEffect(() => {
+    let alive = true;
+    void loadUiState().then((state) => {
+      if (!alive) return;
+      uiStateReady.current = true;
+      if (state.terminalSizes?.open === true) {
+        setTermOpen(true);
+        setDockMounted(true);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!uiStateReady.current) return;
+    saveTerminalSize("open", termOpen);
+  }, [termOpen]);
+
   const refreshOverview = useCallback(() => {
     void loadOverview();
   }, [loadOverview]);
@@ -544,6 +577,8 @@ export default function App() {
             setStatus(t("已入队 {n} 条", { n: handoff.totalCount }));
           }}
           onOpenQueue={() => setNav("download")}
+          targetLibraryId={downloadLibraryId}
+          onTargetLibraryChange={setDownloadLibraryId}
         />
       </div>
       <div className="pane" hidden={nav !== "download"}>
@@ -564,6 +599,8 @@ export default function App() {
           onSendPrompt={sendPromptToTerminal}
           onNotice={setStatus}
           onOverviewRefresh={refreshOverview}
+          targetLibraryId={downloadLibraryId}
+          onTargetLibraryChange={setDownloadLibraryId}
         />
       </div>
       <div className="pane" hidden={nav !== "library"}>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Download, Pencil, PlugZap, RefreshCw, Save, Trash2 } from "lucide-react";
 import {
   api,
@@ -50,6 +50,37 @@ const EMPTY_FORM: FormState = {
   args: "",
 };
 
+interface ProbeState {
+  ok: boolean;
+  text: string;
+  /** 后端给的中文 `detail`（已脱敏，绝不含密钥值）。 */
+  detail?: string;
+  /** `E_DOWNLOADER_AUTH` 的排查分支：三选一。 */
+  authHint?: string;
+}
+
+/**
+ * V4.3.1-W43B：鉴权失败的三条排查路径。
+ *
+ * 后端的 `detail` 已经是一句完整的中文引导；这里再补一句"该动哪里"，因为
+ * `detail` 说的是"出了什么事"，用户真正需要的是"下一步点哪里"。分支靠
+ * `secret_env_configured` / `secret_env_present` 两个布尔判定——服务端只回布尔，
+ * 密钥值永远不出现在响应里。
+ */
+function authGuidance(
+  t: (text: string) => string,
+  configured: boolean | undefined,
+  present: boolean | undefined,
+): string {
+  if (configured === false) {
+    return t("排查：点这一行的「编辑」，在「RPC 密钥所在的环境变量名」里填入变量名（如 MOTRIX_RPC_SECRET）后保存。");
+  }
+  if (present === false) {
+    return t("排查：变量名填了但系统里读不到该变量。请在系统/用户环境变量中新建它并点击确定，然后重启本程序。");
+  }
+  return t("排查：密钥被 Motrix 拒绝。请核对两处密钥一致并保存重启 Motrix（下载器设置里的 RPC 密钥要与环境变量中的值相同）。");
+}
+
 function toForm(entry: DownloaderEntry): FormState {
   return {
     id: entry.id,
@@ -80,7 +111,7 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
-  const [tests, setTests] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [tests, setTests] = useState<Record<string, ProbeState>>({});
 
   const load = useCallback(async () => {
     try {
@@ -218,10 +249,24 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
         }));
       } catch (caught) {
         /* 失败也是 HTTP 400：这里读的是 ApiError，不是返回值里的 ok。 */
-        const text = caught instanceof ApiError
-          ? `${t("测试失败")} · ${caught.code}`
-          : t("测试失败");
-        setTests((current) => ({ ...current, [id]: { ok: false, text } }));
+        if (caught instanceof ApiError) {
+          const isAuth = caught.code === "E_DOWNLOADER_AUTH";
+          setTests((current) => ({
+            ...current,
+            [id]: {
+              ok: false,
+              text: `${t("测试失败")} · ${caught.code}`,
+              /* 后端给的 `detail` 已是脱敏的中文引导，原样显示。 */
+              detail: caught.message,
+              authHint: isAuth
+                ? authGuidance(t, caught.flag("secret_env_configured"),
+                  caught.flag("secret_env_present"))
+                : "",
+            },
+          }));
+        } else {
+          setTests((current) => ({ ...current, [id]: { ok: false, text: t("测试失败") } }));
+        }
       } finally {
         setBusy("");
       }
@@ -230,7 +275,15 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
   );
 
   const downloaders = useMemo(() => view?.downloaders ?? [], [view]);
-  const enabled = view?.enabled ?? false;
+  /**
+   * 启停态的**唯一**来源。
+   *
+   * 之前顶部开关读 `/api/settings/ui` 的草稿，底部摘要读 `/api/downloaders` 的
+   * `enabled`——两路数据，于是"顶部已开启、底部写未启用"这种自相矛盾会出现。
+   * 现在两处都读同一个派生值；开关有未保存改动时，摘要会明说"未保存"。
+   */
+  const enabled = value("external_downloader_enabled") === true;
+  const enabledUnsaved = "external_downloader_enabled" in draft;
 
   return (
     <div className="card downloaders-card">
@@ -325,21 +378,19 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
         <span className="field-label">{t("启用外部下载器")}</span>
         <div className="field-row">
           <button
-            className={`switch${value("external_downloader_enabled") === true ? " is-on" : ""}`}
+            className={`switch${enabled ? " is-on" : ""}`}
             role="switch"
-            aria-checked={value("external_downloader_enabled") === true}
-            onClick={() =>
-              set(
-                "external_downloader_enabled",
-                value("external_downloader_enabled") !== true,
-              )
-            }
+            aria-checked={enabled}
+            onClick={() => set("external_downloader_enabled", !enabled)}
           >
             <span className="knob" />
           </button>
           <span className="hint-inline">
-            {value("external_downloader_enabled") === true ? t("已开启") : t("已关闭")}
+            {enabled ? t("已开启") : t("已关闭")}
           </span>
+          {enabledUnsaved ? (
+            <span className="hint-inline err">{t("未保存")}</span>
+          ) : null}
           <span className="spacer" />
           <span className="field-label">{t("委托的最小体积（MB）")}</span>
           <input
@@ -362,7 +413,8 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
         {downloaders.map((entry) => {
           const probeNote = tests[entry.id];
           return (
-            <div key={entry.id} className={`dl-row${entry.is_default ? " is-default" : ""}`}>
+            <Fragment key={entry.id}>
+            <div className={`dl-row${entry.is_default ? " is-default" : ""}`}>
               <span className="dl-name">{entry.name}</span>
               <span className="badge mono">{entry.kind}</span>
               {entry.builtin ? <span className="badge">{t("内置预设")}</span> : null}
@@ -416,6 +468,17 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
                 </button>
               )}
             </div>
+            {probeNote && (probeNote.detail || probeNote.authHint) ? (
+              <div className="dl-diag">
+                {probeNote.detail ? (
+                  <span className="dl-diag-line">{probeNote.detail}</span>
+                ) : null}
+                {probeNote.authHint ? (
+                  <span className="dl-diag-line">{probeNote.authHint}</span>
+                ) : null}
+              </div>
+            ) : null}
+            </Fragment>
           );
         })}
       </div>
@@ -531,11 +594,23 @@ export default function DownloadersCard({ onNotice, onOpenHelp }: Props) {
           <button className="btn" onClick={() => setForm({ ...EMPTY_FORM })}>
             {t("新增自定义下载器")}
           </button>
-          <span className="hint-inline">
-            {enabled ? t("外部下载器已启用") : t("外部下载器未启用")}
-          </span>
         </div>
       )}
+
+      {/* 启停摘要与顶部开关同源（`enabled`），不再读 `/api/downloaders` 的另一路。 */}
+      <div className="field-row">
+        <span className={`hint-inline${enabled ? "" : " err"}`}>
+          {enabled ? t("外部下载器已启用") : t("外部下载器未启用")}
+        </span>
+        {enabledUnsaved ? (
+          <span className="hint-inline err">{t("改动尚未保存，点「保存加速设置」后生效")}</span>
+        ) : null}
+      </div>
+
+      {/* V4.3.1-W43B：浏览器拓展的边界，说清楚才不会两边互相打架。 */}
+      <p className="field-hint is-warn dl-ext-note">
+        {t("Stage-2 通过本机 JSON-RPC / CLI 直连 Motrix、Ghost Downloader 或 IDM，无需在浏览器安装任何拓展；Stage-3 使用的校园网 Chrome（:9333）请勿安装下载器接管拓展，否则浏览器下载会被外部下载器截走，无法落入 staging_browser/ 完成自动校验归档。")}
+      </p>
     </div>
   );
 }

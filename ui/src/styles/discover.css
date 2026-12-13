@@ -322,6 +322,55 @@
   white-space: nowrap;
 }
 
+/* V4.3.1-W43B：逐条结果/诊断明细。默认折叠，展开后是一条安静的清单——
+   状态徽章 + 标题 + 失败码 + 原因，不与主操作争注意力。 */
+.cnki-diag {
+  margin-top: 6px;
+}
+
+.cnki-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: 6px;
+  background: var(--lm-surface-elevated);
+  box-shadow: inset 0 1px 0 var(--lm-rim);
+}
+
+.cnki-diag-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cnki-diag-title {
+  min-width: 0;
+  max-width: 360px;
+  font-size: var(--lm-text-body);
+  color: var(--lm-ink-1);
+}
+
+.cnki-diag-code {
+  font-size: var(--lm-text-mono);
+  color: var(--lm-ink-3);
+}
+
+/* Q6：主操作栏里的知网入口有候选时高亮——它是"现在就能做的事"，不是摆设。 */
+.btn.is-cnki-ready {
+  box-shadow: inset 0 0 0 1px var(--lm-accent);
+}
+
+.btn.is-cnki-ready .chip-n {
+  margin-left: 4px;
+}
+
 .hint-inline.is-warn,
 .field-hint.is-warn {
   color: var(--lm-warn-fg);

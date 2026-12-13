@@ -1792,6 +1792,92 @@ def _status_safe(bridge: Stage3Bridge) -> dict:
                 "chrome_profile_dir": ""}
 
 
+def _cnki_stage3(bridge: Stage3Bridge):
+    """惰性挂一个知网 Stage-3 管理器在 bridge 上；注入的东西优先。"""
+    from litman.acquisition.cnki_cdp import CnkiStage3Manager
+
+    current = getattr(bridge, "cnki_stage3", None)
+    if isinstance(current, CnkiStage3Manager):
+        return current
+    created = CnkiStage3Manager(
+        bridge.root, config=_config_for(bridge.root),
+        cdp_factory=getattr(bridge, "cnki_cdp_factory", None),
+        sleep_fn=getattr(bridge, "cnki_sleep_fn", None),
+        validator_backend=getattr(bridge, "cnki_validator_backend", None))
+    try:
+        bridge.cnki_stage3 = created
+    except AttributeError:  # pragma: no cover - 被注入的假 bridge
+        pass
+    return created
+
+
+def _cnki_failure(exc) -> web.Response:
+    """知网 Stage-3 的错误映射：要人处理是 409，忙也是 409，其余 400。"""
+    code = getattr(exc, "code", "") or "E_CNKI_STAGE3"
+    detail = getattr(exc, "detail", "") or str(exc)
+    if code == "E_CNKI_NEED_HUMAN":
+        return _json({"ok": False, "error": code,
+                      "pause_reason": getattr(exc, "pause_reason", "") or "login",
+                      "detail": detail}, 409)
+    if code in ("E_CNKI_STAGE3_BUSY", "E_CNKI_NOT_PAUSED", "E_DB_LOCKED"):
+        return _json({"ok": False, "error": code, "detail": detail}, 409)
+    if code == "E_CNKI_NO_CANDIDATES":
+        return _json({"ok": False, "error": code, "detail": detail}, 400)
+    return _json({"ok": False, "error": code, "detail": detail}, 400)
+
+
+async def _cnki_stage3_start(request: web.Request) -> web.Response:
+    """``POST /api/stage3/cnki/start`` —— 串行下 PDF 并归档（能力 C）。"""
+    bridge: Stage3Bridge = request.app[STAGE3]
+    try:
+        payload = await _read_json(request)
+    except BridgeInputError as exc:
+        return _json({"ok": False, "error": exc.code}, 400)
+    params: dict = {}
+    for key in ("job_id", "library_id"):
+        if payload.get(key) not in (None, ""):
+            params[key] = payload[key]
+    ids = payload.get("job_item_ids")
+    if isinstance(ids, list):
+        params["job_item_ids"] = [item for item in ids if str(item or "").strip()]
+    for key in ("delay_min", "delay_max"):
+        value = payload.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            params[key] = float(value)
+        except (TypeError, ValueError):
+            continue
+    manager = _cnki_stage3(bridge)
+    try:
+        snapshot = await manager.start(**params)
+    except Exception as exc:  # noqa: BLE001 - 稳定码由 _cnki_failure 归一
+        return _cnki_failure(exc)
+    return _json({"ok": True, "status": snapshot})
+
+
+async def _cnki_stage3_resume(request: web.Request) -> web.Response:
+    bridge: Stage3Bridge = request.app[STAGE3]
+    manager = _cnki_stage3(bridge)
+    try:
+        snapshot = await manager.resume()
+    except Exception as exc:  # noqa: BLE001
+        return _cnki_failure(exc)
+    return _json({"ok": True, "status": snapshot})
+
+
+async def _cnki_stage3_stop(request: web.Request) -> web.Response:
+    bridge: Stage3Bridge = request.app[STAGE3]
+    manager = _cnki_stage3(bridge)
+    return _json({"ok": True, "status": await manager.stop()})
+
+
+async def _cnki_stage3_status(request: web.Request) -> web.Response:
+    bridge: Stage3Bridge = request.app[STAGE3]
+    manager = _cnki_stage3(bridge)
+    return _json(dict(manager.snapshot()))
+
+
 def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     app[STAGE3] = bridge
     router = app.router
@@ -1806,3 +1892,10 @@ def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     router.add_get("/api/stage3/attention", bridge.attention_get)
     router.add_post("/api/stage3/attention/clear", bridge.attention_clear)
     router.add_post("/api/terminal/sessions/{sid}/input", bridge.terminal_input)
+    # V4.0-W37A：知网确定性批量下 PDF。全部是 POST + 一个 GET 状态，
+    # 由 ``CnkiStage3Manager`` 单实例串行执行；重复启动 409。
+    router.add_post("/api/stage3/cnki/start", _cnki_stage3_start)
+    router.add_post("/api/stage3/cnki/resume", _cnki_stage3_resume)
+    router.add_post("/api/stage3/cnki/stop", _cnki_stage3_stop)
+    router.add_get("/api/stage3/cnki/status", _cnki_stage3_status)
+

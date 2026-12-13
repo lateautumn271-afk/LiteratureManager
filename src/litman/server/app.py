@@ -43,7 +43,7 @@ from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipel
 from .pty_manager import TerminalError, TerminalManager
 from .review_sources_api import add_routes as add_review_source_routes
 from .skill_sync import list_bundled_skills
-from .stage3_bridge import Stage3Bridge, add_routes as add_stage3_routes
+from .stage3_bridge import STAGE3, Stage3Bridge, add_routes as add_stage3_routes
 from .zotero_api import ZOTERO, add_routes as add_zotero_routes  # noqa: E402
 from .task_runner import TaskRunner, add_routes as add_task_routes
 from .themes import (
@@ -79,6 +79,10 @@ UI_SETTING_KEYS = (
     # V3.3 Wave 17：Zotero 的两个手动覆盖（空 = 自动探测；只读，永不写 Zotero）。
     "zotero_exe_path",
     "zotero_data_dir",
+    # V4.0 Wave 37A：知网 CDP 的礼貌间隔（秒）。两个键一起验：单看合法、互相矛盾
+    # （5 / 3）的配置会让 random.uniform 在批次跑到一半时抛错。
+    "cnki_delay_min",
+    "cnki_delay_max",
 )
 
 GUARD = web.AppKey("guard", AccessGuard)
@@ -289,7 +293,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
                grobid_starter=None,
                zotero_service=None,
                folder_picker=None,
-               prefers_dark: bool | None = None) -> web.Application:
+               prefers_dark: bool | None = None,
+               cnki_cdp_factory=None,
+               cnki_sleep_fn=None) -> web.Application:
     """Build the application. The caller binds it (see :func:`start_server`).
 
     ``pipeline_manager`` / ``stage3_bridge`` exist so tests can inject a fake
@@ -310,6 +316,12 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     native folder chooser. Left at ``None`` the platform default is used, which
     is a *real* dialog on Windows; every unit test injects a fake so the suite
     stays offline and never waits on a human.
+
+    ``cnki_cdp_factory`` / ``cnki_sleep_fn`` (Wave 37A) are the same idea for the
+    CNKI CDP engine: the factory is ``Callable[[int], CdpClient]`` and the sleep
+    function replaces ``asyncio.sleep``. With both injected the whole
+    capture/enrich/Stage-3 chain runs against a mock CDP endpoint in a test, in
+    real time and in-process — no Chrome, no waiting.
     """
     root = Path(portable_root).expanduser().resolve()
     paths = init_portable_root(root)
@@ -346,6 +358,17 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     app[TERMINALS] = terminals
     pipeline = pipeline_manager or PipelineManager(root, config=config)
     bridge = stage3_bridge or Stage3Bridge(root, terminal_manager=terminals)
+    # V4.0 Wave 37A：知网 CDP 的两个后台管理器在多处被惰性创建（路由那边也会兜底），
+    # 这里先把注入的两个钩子挂上去——它们只是属性，不建连接、不起任务。
+    for holder in (pipeline, bridge):
+        for name, value in (("cnki_cdp_factory", cnki_cdp_factory),
+                            ("cnki_sleep_fn", cnki_sleep_fn)):
+            if value is not None and not hasattr(holder, name):
+                try:
+                    setattr(holder, name, value)
+                except AttributeError:  # pragma: no cover - 冻结的假对象
+                    pass
+
     # The bridge watches terminal output for [LM_ATTENTION] markers; wiring it
     # here keeps the PTY layer free of any Stage-3 knowledge.
     observer = getattr(bridge, "observe_terminal_output", None)
@@ -399,6 +422,14 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
         app[CONFIG] = next_config
         terminals.config = next_config
         pipeline.config = next_config
+        # V4.0 Wave 37A：知网节流间隔是可在设置页改的，改完必须立刻生效。
+        for holder in (pipeline, bridge):
+            setter = getattr(getattr(holder, "cnki_enrich", None), "set_config", None)
+            if callable(setter):
+                setter(next_config)
+            setter = getattr(getattr(holder, "cnki_stage3", None), "set_config", None)
+            if callable(setter):
+                setter(next_config)
         # A changed override must invalidate Zotero's cached detection immediately.
         if hasattr(app[ZOTERO], "set_config"):
             app[ZOTERO].set_config(next_config)
@@ -422,6 +453,18 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
         thread = _app.get(DB_INTEGRITY_THREAD)
         if isinstance(thread, threading.Thread) and thread.is_alive():
             thread.join(INTEGRITY_JOIN_SECONDS)
+        # V4.0 Wave 37A：知网 CDP 后台任务是本进程里唯一会长期持有 WebSocket 的
+        # 东西。不清掉它，一次关窗就会在退出时留下一串 "Unclosed client session"
+        # / "Unclosed connector" 的 ResourceWarning——而且要等 GC 才收。
+        for holder in (_app[PIPELINE], _app.get(STAGE3)):
+            for name in ("cnki_enrich", "cnki_stage3"):
+                manager = getattr(holder, name, None)
+                closer = getattr(manager, "aclose", None)
+                if callable(closer):
+                    try:
+                        await closer()
+                    except Exception:  # noqa: BLE001 - 关停阶段不追究
+                        pass
         await asyncio.to_thread(_app[PIPELINE].shutdown)
 
     app.on_cleanup.append(_cleanup)
@@ -1194,7 +1237,9 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                        stage3_bridge: Stage3Bridge | None = None,
                        opener=None, env_refresher=None,
                        folder_picker=None,
-                       prefers_dark: bool | None = None) -> ServerHandle:
+                       prefers_dark: bool | None = None,
+                       cnki_cdp_factory=None,
+                       cnki_sleep_fn=None) -> ServerHandle:
     """Bind ``127.0.0.1:<port>`` (``port=0`` → random free port) and return a handle."""
     guard = AccessGuard(token)
     app = create_app(portable_root, web_dir, guard=guard, config=config,
@@ -1202,7 +1247,9 @@ async def start_server(portable_root: Path | str, web_dir: Path | str | None = N
                      pipeline_manager=pipeline_manager, stage3_bridge=stage3_bridge,
                      opener=opener, env_refresher=env_refresher,
                      folder_picker=folder_picker,
-                     prefers_dark=prefers_dark)
+                     prefers_dark=prefers_dark,
+                     cnki_cdp_factory=cnki_cdp_factory,
+                     cnki_sleep_fn=cnki_sleep_fn)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", port)

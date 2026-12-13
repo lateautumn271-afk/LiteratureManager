@@ -11,6 +11,7 @@ Design rules:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -109,6 +110,17 @@ DEFAULT_GROBID_AUTO_START = False
 _GROBID_LOOPBACK_HOSTS = frozenset(
     {"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
 _HTTP_SCHEME = re.compile(r"^https?://", re.I)
+
+#: 知网确定性 CDP 引擎的礼貌间隔（V4.0 Wave 37A）。
+#:
+#: 两个数字是**节流**，不是性能参数：知网对连续翻页有频率风控，一旦触发就只能
+#: 请人来过验证码。所以默认值刻意偏保守（3–6 秒），下限 2 秒是硬地板——比这更快
+#: 的节奏不值得为它冒整批被拦的风险；上限 60 秒则防止手滑写成 600 秒让一个 40 条
+#: 的批次跑一下午。
+DEFAULT_CNKI_DELAY_MIN = 3.0
+DEFAULT_CNKI_DELAY_MAX = 6.0
+CNKI_DELAY_FLOOR = 2.0
+CNKI_DELAY_CEILING = 60.0
 
 
 def normalize_source_names(values) -> list:
@@ -441,6 +453,45 @@ def normalize_chrome_port(value) -> int:
     return port
 
 
+def normalize_cnki_delay(value, name: str = "cnki_delay_min") -> float:
+    """知网节流间隔：必须是 [2, 60] 秒内的有限数。
+
+    拒绝 ``bool`` 是刻意的：``float(True) == 1.0`` 会让一个手滑写进去的
+    ``true`` 变成"比地板还低"的节奏，而这种错误在配置文件里肉眼极难发现。
+    ``NaN`` / ``inf`` 同样拒绝——``json`` 能装下它们，节流逻辑装不下。
+    """
+    if isinstance(value, bool):
+        raise PortableError("E_CONFIG_CNKI_DELAY",
+                            "%s must be a number of seconds, not a boolean" % name)
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_CNKI_DELAY",
+                            "%s must be a number of seconds" % name) from None
+    if not math.isfinite(seconds):
+        raise PortableError("E_CONFIG_CNKI_DELAY",
+                            "%s must be a finite number of seconds" % name)
+    if not CNKI_DELAY_FLOOR <= seconds <= CNKI_DELAY_CEILING:
+        raise PortableError(
+            "E_CONFIG_CNKI_DELAY",
+            "%s must be %.1f..%.1f seconds" % (name, CNKI_DELAY_FLOOR, CNKI_DELAY_CEILING))
+    return round(seconds, 3)
+
+
+def normalize_cnki_delay_pair(minimum, maximum) -> tuple:
+    """``(min, max)`` 一起验：两边各自合法、且 ``max >= min``。
+
+    两条单独看都合法却互相矛盾的配置（5.0 / 3.0）会让 ``random.uniform`` 抛
+    ``ValueError``——那是在批次跑到一半时才炸的错误，必须在保存那一刻拦下。
+    """
+    low = normalize_cnki_delay(minimum, "cnki_delay_min")
+    high = normalize_cnki_delay(maximum, "cnki_delay_max")
+    if high < low:
+        raise PortableError("E_CONFIG_CNKI_DELAY",
+                            "cnki_delay_max must be >= cnki_delay_min")
+    return low, high
+
+
 def normalize_grobid_base(value) -> str:
     """GROBID 服务地址：空值取默认，非回环一律拒绝（PDF 正文不出本机）。"""
     text = str(value or "").strip()
@@ -751,6 +802,10 @@ class PortableConfig:
     # 因此旧 settings.json 缺这两个键时行为与以前完全一致（只读、不写 Zotero）。
     zotero_exe_path: str = ""
     zotero_data_dir: str = ""
+    # V4.0 Wave 37A：知网确定性 CDP 引擎的礼貌间隔（秒）。旧 settings.json 缺这
+    # 两个键时取默认 3–6 秒，行为与"没有这个配置项"时完全一致。
+    cnki_delay_min: float = DEFAULT_CNKI_DELAY_MIN
+    cnki_delay_max: float = DEFAULT_CNKI_DELAY_MAX
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -796,6 +851,10 @@ class PortableConfig:
         self.grobid_launch_cmd = str(self.grobid_launch_cmd or "").strip()
         self.grobid_auto_start = _truthy_bool(self.grobid_auto_start,
                                               DEFAULT_GROBID_AUTO_START)
+        # 显式构造 / 显式保存走严格版：越界的节流值是配置错误，不能悄悄改成合规值
+        # 让人以为"我设的 1 秒生效了"。
+        self.cnki_delay_min, self.cnki_delay_max = normalize_cnki_delay_pair(
+            self.cnki_delay_min, self.cnki_delay_max)
 
     def _normalize_default_agent(self) -> str:
         wanted = str(self.default_agent_id or "").strip().casefold()
@@ -860,12 +919,15 @@ class PortableConfig:
             "grobid_auto_start": bool(self.grobid_auto_start),
             "zotero_exe_path": self.zotero_exe_path,
             "zotero_data_dir": self.zotero_data_dir,
+            "cnki_delay_min": self.cnki_delay_min,
+            "cnki_delay_max": self.cnki_delay_max,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "PortableConfig":
         if not isinstance(data, dict):
             raise PortableError("E_CONFIG_SHAPE", "settings must be a JSON object")
+        cnki_low, cnki_high = _safe_cnki_delays(data)
         return cls(
             temp_max_bytes=int(data.get("temp_max_bytes", 100 * MB)),
             temp_max_age_days=int(data.get("temp_max_age_days", 7)),
@@ -912,6 +974,10 @@ class PortableConfig:
             # Wave 17：旧配置没有这两个键 → 空字符串 → 自动探测，零迁移成本。
             zotero_exe_path=str(data.get("zotero_exe_path") or ""),
             zotero_data_dir=str(data.get("zotero_data_dir") or ""),
+            # Wave 37A：旧配置没有这两个键 → 默认 3–6 秒。读配置一律走 safe 版本，
+            # 手改坏的节流值不该让整个程序起不来（校验留给显式保存）。
+            cnki_delay_min=cnki_low,
+            cnki_delay_max=cnki_high,
         )
 
 
@@ -978,6 +1044,24 @@ def _safe_ui_motion(value) -> str:
         return normalize_ui_motion(value)
     except PortableError:
         return UI_MOTION_DEFAULT
+
+
+def _safe_cnki_delays(data: dict) -> tuple:
+    """读配置专用：坏值回退默认，``max < min`` 就地交换而不是拒绝启动。
+
+    交换而不是"整对丢弃"是有意的：用户把 2 秒 / 8 秒写反了，交换后仍是他的意图
+    （一个 2–8 秒的区间）；整对丢弃会把他明确设过的节奏悄悄改回 3–6 秒。
+    """
+    low = _safe_cnki_delay(data.get("cnki_delay_min"), DEFAULT_CNKI_DELAY_MIN)
+    high = _safe_cnki_delay(data.get("cnki_delay_max"), DEFAULT_CNKI_DELAY_MAX)
+    return (low, high) if high >= low else (high, low)
+
+
+def _safe_cnki_delay(value, fallback: float) -> float:
+    try:
+        return normalize_cnki_delay(value)
+    except PortableError:
+        return fallback
 
 
 def find_sensitive(data, path="") -> list:

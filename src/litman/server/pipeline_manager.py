@@ -33,6 +33,11 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 from litman.discovery.bib_record import BibRecord
+from litman.acquisition.cnki_cdp import (
+    CnkiEnrichManager,
+    CnkiError,
+    capture_cnki_tab,
+)
 from litman.portable import PortableConfig, PortableError, init_portable_root
 from litman.pipeline.discovery_store import (
     DEFAULT_QUERY_LIMIT,
@@ -1687,6 +1692,192 @@ async def _import_candidates(request: web.Request) -> web.Response:
     return _json(result)
 
 
+# --------------------------------------------------------------------------- #
+# V4.0 Wave 37A：知网确定性 CDP（抓取 / 补查）
+# --------------------------------------------------------------------------- #
+#
+# 三条路由约束：
+# * 全部**只在用户显式点击时**跑，没有任何定时或自动触发；
+# * 一遇到验证码 / 登录墙 / 限流就 409 ``E_CNKI_NEED_HUMAN`` 停下，绝不尝试通过；
+# * 补查是串行单标签页的一个后台任务，第二个请求 409 ``E_CNKI_ENRICH_BUSY``。
+
+
+def _cnki_enrich(manager: PipelineManager) -> CnkiEnrichManager:
+    """惰性挂一个补查管理器在 PipelineManager 上（与 session_store 同一种缓存法）。"""
+    current = getattr(manager, "cnki_enrich", None)
+    if isinstance(current, CnkiEnrichManager):
+        return current
+    created = CnkiEnrichManager(
+        manager.root, config=getattr(manager, "config", None),
+        cdp_factory=getattr(manager, "cnki_cdp_factory", None),
+        sleep_fn=getattr(manager, "cnki_sleep_fn", None))
+    try:
+        manager.cnki_enrich = created
+    except AttributeError:  # pragma: no cover - 被注入的假 manager
+        pass
+    return created
+
+
+def _cnki_error_response(exc: CnkiError) -> web.Response:
+    """知网错误 → HTTP。``E_CNKI_NEED_HUMAN`` 是 409（要人来处理，不是坏请求）。"""
+    code = exc.code
+    if code == "E_CNKI_NEED_HUMAN":
+        return _json({"ok": False, "error": code,
+                      "pause_reason": getattr(exc, "pause_reason", "") or "login",
+                      "detail": exc.detail}, 409)
+    if code in ("E_CNKI_ENRICH_BUSY", "E_DB_LOCKED"):
+        return _json({"ok": False, "error": code, "detail": exc.detail}, 409)
+    if code == "E_CNKI_NOT_PAUSED":
+        return _json({"ok": False, "error": code, "detail": exc.detail}, 409)
+    if code == "E_CNKI_SESSION_NOT_FOUND":
+        return _json({"ok": False, "error": code, "detail": exc.detail}, 404)
+    return _json({"ok": False, "error": code, "detail": exc.detail}, 400)
+
+
+async def _cnki_capture(request: web.Request) -> web.Response:
+    """``POST /api/discover/cnki/capture`` —— 读当前 Chrome 上的知网页（能力 A）。
+
+    这不是"去知网抓数据"：它只是把用户**已经**在校园网里打开的那一页读成书目
+    记录。所以没有任何检索词入参——检索是人做的，机器只负责抄。
+    """
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": "request body"}, 400)
+    raw_pages = payload.get("max_pages", 1)
+    if isinstance(raw_pages, bool) or not isinstance(raw_pages, (int, float, str)):
+        return _json({"ok": False, "error": "E_CNKI_MAX_PAGES",
+                      "detail": "max_pages 必须是 1..10"}, 400)
+    try:
+        max_pages = int(raw_pages)
+    except (TypeError, ValueError):
+        return _json({"ok": False, "error": "E_CNKI_MAX_PAGES",
+                      "detail": "max_pages 必须是 1..10"}, 400)
+    if not 1 <= max_pages <= 10:
+        return _json({"ok": False, "error": "E_CNKI_MAX_PAGES",
+                      "detail": "max_pages 必须是 1..10"}, 400)
+    port = payload.get("port")
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, (int, str)):
+            return _json({"ok": False, "error": "E_CNKI_PORT"}, 400)
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return _json({"ok": False, "error": "E_CNKI_PORT"}, 400)
+        if not 1 <= port <= 65535:
+            return _json({"ok": False, "error": "E_CNKI_PORT"}, 400)
+
+    store = _session_store(manager)
+    try:
+        captured = await capture_cnki_tab(
+            manager.root, config=getattr(manager, "config", None),
+            max_pages=max_pages, port=port,
+            cdp_factory=getattr(manager, "cnki_cdp_factory", None),
+            sleep_fn=getattr(manager, "cnki_sleep_fn", None))
+    except CnkiError as exc:
+        return _cnki_error_response(exc)
+    except Exception as exc:  # noqa: BLE001 - CDP 层的意外也必须有稳定码
+        return _json({"ok": False, "error": getattr(exc, "code", "E_CNKI_CAPTURE"),
+                      "detail": getattr(exc, "detail", "") or str(exc)}, 400)
+
+    records = captured["records"]
+    source_name = "Chrome :%d 知网抓取" % int(captured["port"])
+    session_id = store.create_session(
+        [], input_kind="cnki_cdp", source_name=source_name, resumable=False,
+        options={"max_pages": max_pages, "page_url": captured["page_url"],
+                 "page_title": captured["page_title"]})
+
+    def _write() -> dict:
+        store.record_file_result(session_id, 1, display_name=source_name,
+                                 records=records, warnings=captured["warnings"])
+        return store.finalize_session(session_id)
+
+    try:
+        session = await asyncio.to_thread(_write)
+    except DiscoverySessionError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    return _json({"ok": True, "session_id": session_id, "session": session,
+                  "captured_count": len(records),
+                  "pages_captured": int(captured["pages_captured"]),
+                  "page_url": captured["page_url"],
+                  "page_title": captured["page_title"]})
+
+
+def _cnki_delay_payload(payload: dict) -> dict:
+    """只挑出 ``row_ids`` / ``delay_min`` / ``delay_max``，其余一律忽略。"""
+    out: dict = {}
+    row_ids = payload.get("row_ids")
+    if isinstance(row_ids, list):
+        out["row_ids"] = [str(item) for item in row_ids if str(item or "").strip()]
+    for key in ("delay_min", "delay_max"):
+        value = payload.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            out[key] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+async def _cnki_enrich_start(request: web.Request) -> web.Response:
+    """``POST /api/discover/sessions/{session_id}/enrich-cnki`` —— 按需补查（能力 B）。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    try:
+        payload = await _read_json(request)
+    except PipelineInputError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": "request body"}, 400)
+    enrich = _cnki_enrich(manager)
+    try:
+        snapshot = await enrich.start(request.match_info["session_id"],
+                                      **_cnki_delay_payload(payload))
+    except CnkiError as exc:
+        return _cnki_error_response(exc)
+    return _json({"ok": True, "status": snapshot})
+
+
+async def _cnki_enrich_resume(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    enrich = _cnki_enrich(manager)
+    try:
+        snapshot = await enrich.resume()
+    except CnkiError as exc:
+        return _cnki_error_response(exc)
+    return _json({"ok": True, "status": snapshot})
+
+
+async def _cnki_enrich_stop(request: web.Request) -> web.Response:
+    manager: PipelineManager = request.app[PIPELINE]
+    enrich = _cnki_enrich(manager)
+    return _json({"ok": True, "status": await enrich.stop()})
+
+
+def _idle_enrich(session_id: str = "") -> dict:
+    return {"ok": True, "state": "IDLE", "run_id": "", "session_id": session_id,
+            "total": 0, "completed": 0, "enriched": 0, "skipped": 0, "failed": 0,
+            "current_index": 0, "current_row_id": "", "current_title": "",
+            "pause_reason": "", "pause_detail": "", "delay_min": 0.0, "delay_max": 0.0,
+            "notes": [], "error": ""}
+
+
+async def _cnki_enrich_status(request: web.Request) -> web.Response:
+    """``GET .../enrich-cnki/status`` —— 只报会话匹配的那一次任务。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    session_id = request.match_info["session_id"]
+    enrich = _cnki_enrich(manager)
+    snapshot = enrich.snapshot()
+    if snapshot.get("session_id") and snapshot["session_id"] != session_id:
+        return _json(_idle_enrich(session_id))
+    return _json(dict(snapshot, session_id=session_id))
+
+
+async def _cnki_enrich_global_status(_request: web.Request) -> web.Response:
+    """``GET /api/discover/cnki/enrich/status`` —— 全局那一个后台任务的状态。"""
+    manager: PipelineManager = _request.app[PIPELINE]
+    return _json(dict(_cnki_enrich(manager).snapshot()))
+
+
 def add_routes(app: web.Application, manager: PipelineManager,
                guard: AccessGuard) -> None:
     """Mount the Stage-1/2 endpoints. ``guard`` is only needed by the websocket."""
@@ -1707,6 +1898,20 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router.add_post("/api/discover/sessions/{session_id}/resume", _session_resume)
     router.add_post("/api/discover/sessions/{session_id}/export-dois",
                     _session_export_dois)
+    # V4.0-W37A：知网 CDP。静态段 ``cnki`` 必须排在 ``{session_id}`` 之前——
+    # aiohttp 按注册顺序匹配，否则 ``/api/discover/cnki/capture`` 会被当成
+    # "会话号 cnki 的 capture 子路径"，永远落到 404。
+    router.add_post("/api/discover/cnki/capture", _cnki_capture)
+    router.add_get("/api/discover/cnki/enrich/status", _cnki_enrich_global_status)
+    router.add_post("/api/discover/sessions/{session_id}/enrich-cnki",
+                    _cnki_enrich_start)
+    router.add_post("/api/discover/sessions/{session_id}/enrich-cnki/resume",
+                    _cnki_enrich_resume)
+    router.add_post("/api/discover/sessions/{session_id}/enrich-cnki/stop",
+                    _cnki_enrich_stop)
+    router.add_get("/api/discover/sessions/{session_id}/enrich-cnki/status",
+                   _cnki_enrich_status)
+
     # V3.5-W24：侧栏 Agent 裁决 —— 写批次 / 读结果 / 校验并落盘。
     router.add_post("/api/discover/adjudicate/prepare", _adjudicate_prepare)
     router.add_get("/api/discover/adjudicate/result", _adjudicate_result)

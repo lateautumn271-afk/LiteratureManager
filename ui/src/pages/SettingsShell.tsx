@@ -272,6 +272,15 @@ export default function SettingsShell(props: Props) {
   };
 
   const dirty = Object.keys(draft).length > 0;
+  /* V4.4-W37B：知网间隔的本地校验——服务端也会拦（E_CONFIG_CNKI_DELAY），
+     但让用户在输入时就知道"2–60 秒且 max ≥ min"，比等一次 400 好。 */
+  const cnkiDelayMin = Number(value("cnki_delay_min") || 3);
+  const cnkiDelayMax = Number(value("cnki_delay_max") || 6);
+  const cnkiDelayInvalid = !(
+    cnkiDelayMin >= 2 && cnkiDelayMin <= 60
+    && cnkiDelayMax >= 2 && cnkiDelayMax <= 60
+    && cnkiDelayMax >= cnkiDelayMin
+  );
   /* V4.0-W26：音量是唯一一个"0 也合法"的数值偏好，所以不能写 `|| 0.35`——
      那会把用户拖到 0% 的选择悄悄改回 35%。 */
   const rawVolume = value("ui_sound_volume");
@@ -492,6 +501,34 @@ export default function SettingsShell(props: Props) {
                     />
                     <span className="field-hint">1024 – 65535 · {t("仅本机")}</span>
                   </label>
+
+                  <div className="field">
+                    <span className="field-label">{t("知网 CDP 防风控间隔（秒）")}</span>
+                    <div className="field-row">
+                      <input
+                        className="input number"
+                        inputMode="decimal"
+                        value={String(value("cnki_delay_min") || 3)}
+                        onChange={(event) =>
+                          set("cnki_delay_min", Number(event.target.value))
+                        }
+                      />
+                      <span className="hint-inline">–</span>
+                      <input
+                        className="input number"
+                        inputMode="decimal"
+                        value={String(value("cnki_delay_max") || 6)}
+                        onChange={(event) =>
+                          set("cnki_delay_max", Number(event.target.value))
+                        }
+                      />
+                    </div>
+                    <span className={`field-hint${cnkiDelayInvalid ? " is-warn" : ""}`}>
+                      {cnkiDelayInvalid
+                        ? t("间隔必须在 2–60 秒之间，且最大值不小于最小值")
+                        : t("单标签页串行随机等待，降低知网频次风控")}
+                    </span>
+                  </div>
 
                   <div className="field">
                     <span className="field-label">{t("Stage-3 桌面提醒")}</span>

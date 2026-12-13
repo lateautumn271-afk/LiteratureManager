@@ -36,6 +36,8 @@ import { playSound } from "../sound";
 import type {
   AdjudicationResultPayload,
   BibRecordDict,
+  CnkiCaptureResult,
+  CnkiEnrichStatus,
   DiscoverPayload,
   DiscoverSessionRowsQuery,
   DiscoverTaskSnapshot,
@@ -54,7 +56,9 @@ import type {
 } from "../types";
 import { useT } from "../i18n";
 import {
+  CNKI_PAUSE_LABEL,
   hasBibliographicCore,
+  hasCjk,
   isQueueableRecord,
   recordDegreeLabel,
   recordIdentifierBadge,
@@ -737,6 +741,17 @@ export default function DiscoverPage({
   const [lookup, setLookup] = useState<LookupPayload | null>(null);
   const [note, setNote] = useState("");
 
+  /* -------------------------------------------------------- V4.4-W37B ----
+   * 知网 Chrome :9333 确定性 CDP。能力 A 读用户**已经打开**的那一页；能力 B
+   * 按需补查元数据。两者都不检索——检索是人做的，机器只负责抄。 */
+  const [cnkiPages, setCnkiPages] = useState(1);
+  const [cnkiBusy, setCnkiBusy] = useState(false);
+  const [cnkiNotice, setCnkiNotice] = useState("");
+  /** 409 `E_CNKI_NEED_HUMAN`：不是失败，是"该你上一步了"。 */
+  const [cnkiNeedHuman, setCnkiNeedHuman] = useState<{ reason: string; detail: string } | null>(null);
+  const [enrich, setEnrich] = useState<CnkiEnrichStatus | null>(null);
+  const [enrichBusy, setEnrichBusy] = useState(false);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const probeGrobid = useCallback(async (): Promise<GrobidStatus | null> => {
@@ -1002,6 +1017,140 @@ export default function DiscoverPage({
         : t("写回会话失败"));
     }
   }, [sessionId, records, t]);
+
+  /* -------------------------------------------------------- V4.4-W37B ----
+   * 知网 CDP：能力 A（读当前标签页）与能力 B（按需补查元数据）。
+   * 两条路都不检索、不绕过人机验证——遇到登录/验证码就停下来等用户。 */
+
+  /** 能力 A：读当前知网标签页，并把它**接管**为当前会话（与文件解析同一条路）。 */
+  const captureCnki = useCallback(async () => {
+    if (cnkiBusy) return;
+    setCnkiBusy(true);
+    setCnkiNeedHuman(null);
+    setCnkiNotice("");
+    try {
+      const payload: CnkiCaptureResult = await api.captureCnkiTab({ max_pages: cnkiPages });
+      const summary = payload.session;
+      setSession(summary);
+      setResult(payloadOfSession(summary));
+      setSessionId(payload.session_id);
+      setAllConfirmedSelected(true);
+      setExcludedRowIds(new Set());
+      setIncludedRowIds(new Set());
+      setFailures([]);
+      setInputCollapsed(true);
+      setRunTone("ok");
+      setRunNotice(t("已从知网页面读取 {n} 条", { n: payload.captured_count }));
+      setCnkiNotice(t("读取 {n} 页 · {title}", {
+        n: payload.pages_captured,
+        title: payload.page_title || payload.page_url,
+      }));
+      playSound("success");
+    } catch (caught) {
+      playSound("warn");
+      if (caught instanceof ApiError && caught.status === 409) {
+        setCnkiNeedHuman({ reason: caught.pauseReason || "login", detail: caught.message });
+      } else {
+        setCnkiNotice(caught instanceof ApiError
+          ? `${caught.code} ${caught.message}`
+          : t("读取知网页面失败"));
+      }
+    } finally {
+      setCnkiBusy(false);
+    }
+  }, [cnkiBusy, cnkiPages, payloadOfSession, t]);
+
+  /** 把校园网 Chrome 切回前台：验证/登录只能在用户自己的浏览器里做。 */
+  const focusChrome = useCallback(async () => {
+    try {
+      await api.post("/api/stage3/focus-chrome", {});
+      playSound("tap");
+    } catch {
+      playSound("warn");
+    }
+  }, []);
+
+  const startCnkiEnrich = useCallback(async () => {
+    if (!sessionId || enrichBusy) return;
+    setEnrichBusy(true);
+    try {
+      setEnrich(await api.startCnkiEnrich(sessionId, {}));
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setNote(caught instanceof ApiError
+        ? `${caught.code} ${caught.message}`
+        : t("补查知网元数据失败"));
+    } finally {
+      setEnrichBusy(false);
+    }
+  }, [sessionId, enrichBusy, t]);
+
+  const resumeCnkiEnrich = useCallback(async () => {
+    if (!sessionId || enrichBusy) return;
+    setEnrichBusy(true);
+    try {
+      setEnrich(await api.resumeCnkiEnrich(sessionId));
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setNote(caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("继续补查失败"));
+    } finally {
+      setEnrichBusy(false);
+    }
+  }, [sessionId, enrichBusy, t]);
+
+  const stopCnkiEnrich = useCallback(async () => {
+    if (!sessionId || enrichBusy) return;
+    setEnrichBusy(true);
+    try {
+      setEnrich(await api.stopCnkiEnrich(sessionId));
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setNote(caught instanceof ApiError ? `${caught.code} ${caught.message}` : t("停止补查失败"));
+    } finally {
+      setEnrichBusy(false);
+    }
+  }, [sessionId, enrichBusy, t]);
+
+  const enrichState = enrich?.state ?? "IDLE";
+
+  /** 运行中每 1.5 秒问一次；暂停态也问——用户做完验证后服务端不一定自己醒。 */
+  useEffect(() => {
+    if (!sessionId) return;
+    if (enrichState !== "RUNNING" && enrichState !== "PAUSED_NEED_HUMAN") return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const next = await api.getCnkiEnrichStatus(sessionId);
+          if (alive) setEnrich(next);
+        } catch {
+          /* 轮询失败不打扰用户：下一次再问 */
+        }
+      })();
+    }, 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, enrichState]);
+
+  /** 跑完就重读会话：补出来的题名/作者/年份必须立刻出现在表里。 */
+  useEffect(() => {
+    if (!sessionId) return;
+    if (enrichState !== "DONE" && enrichState !== "STOPPED") return;
+    sessionOffsetRef.current = 0;
+    void loadSessionPage(false);
+    void refreshSession(sessionId);
+  }, [sessionId, enrichState]);
+
+  /** 结果里有没有中文行——「补查知网元数据」只在有中文行时才出现。 */
+  const hasChineseRows = useMemo(
+    () => records.some((record) => hasCjk(record.title) || Boolean(record.external_ids?.cnki)),
+    [records],
+  );
 
   /**
    * V4.3-W34：刷新页面后自动恢复上次会话。
@@ -3040,6 +3189,77 @@ export default function DiscoverPage({
         </div>
       ) : null}
 
+      {/* V4.4-W37B：按需补查知网元数据。只在会话里有中文行（或任务正在跑）时出现；
+          暂停态要**说人话**——"该你上一步了"，而不是甩一个错误码。 */}
+      {sessionId && (hasChineseRows || pendingCount > 0 || enrichState !== "IDLE") ? (
+        <div className="cmd-bar cnki-bar">
+          <SearchCheck size={13} className="muted" />
+          {enrichState === "PAUSED_NEED_HUMAN" ? (
+            <span className="badge warn cnki-pause" title={enrich?.pause_detail ?? ""}>
+              {t("需要人工处理：{reason}", {
+                reason: t(CNKI_PAUSE_LABEL[enrich?.pause_reason ?? ""] ?? "登录"),
+              })}
+            </span>
+          ) : null}
+          {enrichState === "RUNNING" || enrichState === "PAUSED_NEED_HUMAN" ? (
+            <span className="hint-inline ellip" title={enrich?.current_title ?? ""}>
+              {t("补查 {done} / {total} · 已补齐 {ok}", {
+                done: enrich?.completed ?? 0,
+                total: enrich?.total ?? 0,
+                ok: enrich?.enriched ?? 0,
+              })}
+            </span>
+          ) : null}
+          {enrichState === "PAUSED_NEED_HUMAN" ? (
+            <span className="hint-inline">{t("请在 Chrome 完成验证后点击继续")}</span>
+          ) : null}
+          {enrich?.error ? (
+            <span className="hint-inline is-warn" title={enrich.error.detail}>
+              {enrich.error.code}
+            </span>
+          ) : null}
+          <span className="spacer" />
+          {enrichState === "PAUSED_NEED_HUMAN" ? (
+            <>
+              <button className="btn tiny" onClick={() => void focusChrome()}>
+                <ExternalLink size={12} /> {t("切回 Chrome")}
+              </button>
+              <button
+                className="btn tiny primary"
+                disabled={enrichBusy}
+                onClick={() => void resumeCnkiEnrich()}
+              >
+                <Play size={12} /> {t("继续")}
+              </button>
+              <button
+                className="btn tiny subtle"
+                disabled={enrichBusy}
+                onClick={() => void stopCnkiEnrich()}
+              >
+                <Square size={12} /> {t("停止")}
+              </button>
+            </>
+          ) : enrichState === "RUNNING" ? (
+            <button
+              className="btn tiny subtle"
+              disabled={enrichBusy}
+              onClick={() => void stopCnkiEnrich()}
+            >
+              <Square size={12} /> {t("停止")}
+            </button>
+          ) : (
+            <button
+              className="btn tiny"
+              disabled={enrichBusy}
+              title={t("逐条到知网补齐题名 / 作者 / 年份 / 学位信息（单标签页串行，带随机间隔）")}
+              onClick={() => void startCnkiEnrich()}
+            >
+              <SearchCheck size={12} /> {t("补查知网元数据")}
+            </button>
+          )}
+        </div>
+      ) : null}
+
       <div className="table-wrap" ref={resultWrapRef}>
         <table className="table">
           <thead>
@@ -3214,6 +3434,7 @@ export default function DiscoverPage({
             minH: 2,
             autoHeight: true,
             node: (
+              <>
               <CollapsibleBar
                 title={t("从 Zotero 扫描缺 PDF")}
                 summary={
@@ -3392,6 +3613,61 @@ export default function DiscoverPage({
                   </div>
                 </div>
               </CollapsibleBar>
+
+              {/* V4.4-W37B：知网 CDP 读取条。与 Zotero 条同级、默认折叠、风格一致——
+                  它是**读取**用户已经打开的那一页，不是又一个爬虫入口。 */}
+              <CollapsibleBar
+                title={t("从浏览器知网页面读取（Chrome :9333）")}
+                summary={cnkiNotice || t("只读你已经打开的那一页 · 不检索、不绕过人机验证")}
+                badge={cnkiNeedHuman ? t("需人工") : undefined}
+              >
+                <div className="card">
+                  <div className="card-head">
+                    <span className="card-title">{t("读取范围")}</span>
+                    <span className="spacer" />
+                    <span className="hint-inline">
+                      {t("只读当前标签页：登录与验证码仍由你在 Chrome 里完成")}
+                    </span>
+                  </div>
+                  <div className="toolbar">
+                    <span className="field-label">{t("页数")}</span>
+                    <input
+                      className="input number"
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={cnkiPages}
+                      onChange={(event) => setCnkiPages(
+                        Math.min(10, Math.max(1, Number(event.target.value) || 1)),
+                      )}
+                    />
+                    <span className="spacer" />
+                    <button
+                      className="btn primary"
+                      disabled={cnkiBusy}
+                      onClick={() => void captureCnki()}
+                    >
+                      <SearchCheck size={13} /> {cnkiBusy ? t("处理中…") : t("读取当前知网页")}
+                    </button>
+                  </div>
+                  {cnkiNeedHuman ? (
+                    <div className="cnki-pause">
+                      <strong>
+                        {t("需要人工处理：{reason}", {
+                          reason: t(CNKI_PAUSE_LABEL[cnkiNeedHuman.reason] ?? "登录"),
+                        })}
+                      </strong>
+                      <span className="hint-inline">
+                        {cnkiNeedHuman.detail || t("请在校园网 Chrome 完成登录或验证后重试")}
+                      </span>
+                      <button className="btn tiny" onClick={() => void focusChrome()}>
+                        <ExternalLink size={12} /> {t("切回 Chrome")}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </CollapsibleBar>
+              </>
             ),
           },
           {

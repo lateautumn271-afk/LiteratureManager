@@ -38,6 +38,9 @@ export interface UiSettings {
   campus_lit_dir: string;
   campus_chrome_port: number;
   ui_stage3_notifications: boolean;
+  /** V4.4-W37B：知网 CDP 防风控间隔（秒），默认 3–6，越界服务端回 E_CONFIG_CNKI_DELAY。 */
+  cnki_delay_min?: number;
+  cnki_delay_max?: number;
   ui_language: "auto" | "zh-CN" | "en";
   /** V3.1 Wave 10：外观工作台。三色覆盖由前端派生其余令牌。 */
   ui_contrast: "default" | "high";
@@ -1498,3 +1501,84 @@ export interface AdjudicateApplyPayload {
   result: AdjudicationResultPayload;
 }
 
+
+/* ------------------------------------------------------------ V4.4-W37B ----
+ * 知网（CNKI）Chrome :9333 确定性 CDP 链路的三种载荷。
+ *
+ * 能力 A 只读用户**已经**在校园网里打开的那一页；能力 B / C 是长任务，
+ * 所以都有 `state` 与 `pause_reason`——`PAUSED_NEED_HUMAN` 不是失败，是
+ * "该你上一步了"（登录 / 验证码 / 限流 / 无权限）。 */
+
+export type CnkiRunState =
+  | "IDLE"
+  | "RUNNING"
+  | "PAUSED_NEED_HUMAN"
+  | "DONE"
+  | "STOPPED"
+  | "ERROR";
+
+/** `POST /api/discover/cnki/capture`。 */
+export interface CnkiCaptureResult {
+  ok: boolean;
+  session_id: string;
+  session: DiscoverySessionSummary;
+  captured_count: number;
+  pages_captured: number;
+  page_url: string;
+  page_title: string;
+}
+
+/** 能力 B：按需补查知网元数据的长任务状态。 */
+export interface CnkiEnrichStatus {
+  ok: boolean;
+  state: CnkiRunState;
+  run_id: string;
+  session_id: string;
+  total: number;
+  completed: number;
+  enriched: number;
+  skipped: number;
+  failed: number;
+  current_index: number;
+  current_row_id: string;
+  current_title: string;
+  pause_reason: string;
+  pause_detail: string;
+  delay_min: number;
+  delay_max: number;
+  notes: string[];
+  error: { code: string; detail: string } | null;
+}
+
+export interface CnkiStage3ItemResult {
+  job_item_id: number;
+  work_key: string;
+  title: string;
+  status: string;
+  error_code: string | null;
+  archived_rel_path: string | null;
+}
+
+/** 能力 C：Stage-3 确定性批量下 PDF 的长任务状态。 */
+export interface CnkiStage3Status {
+  ok: boolean;
+  state: CnkiRunState;
+  run_id: string;
+  job_id: number | null;
+  library_id: string | null;
+  total: number;
+  completed: number;
+  archived: number;
+  caj_only: number;
+  need_review: number;
+  failed: number;
+  skipped: number;
+  current_index: number;
+  current_item: { job_item_id: number; work_key: string; title: string } | null;
+  pause_reason: string;
+  pause_detail: string;
+  delay_min: number;
+  delay_max: number;
+  items: CnkiStage3ItemResult[];
+  error: { code: string; detail: string } | null;
+}

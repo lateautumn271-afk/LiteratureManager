@@ -276,3 +276,63 @@
   background: transparent;
   border: 1px dashed color-mix(in srgb, var(--lm-fg) 18%, transparent);
 }
+
+/* V4.4-W37B：知网 CDP 面板。
+   压缩成三件：一条命令条（进度/动作）、一条 3px 进度、一块"该你上一步了"的提示。
+   颜色全部从主题令牌派生——不为任何一个主题写死。 */
+.cnki-bar {
+  gap: 8px;
+}
+
+.cnki-panel {
+  margin-bottom: 10px;
+}
+
+.cnki-progress {
+  position: relative;
+  height: 3px;
+  margin: 6px 0 8px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--lm-fg) 10%, transparent);
+  overflow: hidden;
+}
+
+.cnki-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--lm-accent);
+  transition: width var(--lm-dur-mid) var(--lm-ease-out);
+}
+
+/* 暂停不是失败：它需要用户回 Chrome 完成登录/验证。用 warn 语义色，不用 danger。 */
+.cnki-pause {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-top: 6px;
+  border-radius: 6px;
+  color: var(--lm-warn-fg);
+  background: var(--lm-warn-bg);
+  border: 1px solid color-mix(in srgb, var(--lm-warn-fg) 28%, transparent);
+}
+
+.badge.caj-only {
+  white-space: nowrap;
+}
+
+.hint-inline.is-warn,
+.field-hint.is-warn {
+  color: var(--lm-warn-fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cnki-progress-fill {
+    transition: none;
+  }
+}
+
+:root[data-motion="reduced"] .cnki-progress-fill {
+  transition: none;
+}

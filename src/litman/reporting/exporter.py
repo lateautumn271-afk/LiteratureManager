@@ -128,10 +128,23 @@ def suggested_staging_filename(doi: str) -> str:
 #: External-id key → the publisher hint it implies. A Chinese work may carry no
 #: DOI and no landing URL at all, and the Stage-3 prompt groups by publisher, so
 #: the id itself has to be able to say "this one is CNKI".
+#:
+#: 两套键名并存是**故意的**：``BibRecord.external_ids``（Wave 35A 起）用平台名
+#: ``cnki`` / ``wanfang`` / ``cqvip`` / …，而 ``works.external_ids_json`` 的列键是
+#: ``cnki_id`` / ``wanfang_id`` / ``vip_id`` / …。同一个号在两条路径上叫两个名字，
+#: 出口桥两边都得认，否则"题录导入的中文条目"和"库里已有的中文条目"会被分到
+#: 两个出版商组里去。
 EXTERNAL_ID_PUBLISHER = (
+    ("cnki", "cnki"),
     ("cnki_id", "cnki"),
+    ("wanfang", "wanfang"),
     ("wanfang_id", "wanfang"),
+    ("cqvip", "vip"),
     ("vip_id", "vip"),
+    ("ncpssd", "ncpssd"),
+    ("ncpssd_id", "ncpssd"),
+    ("pubscholar", "pubscholar"),
+    ("pubscholar_id", "pubscholar"),
     ("cstr", "chinaxiv"),
 )
 

@@ -1308,5 +1308,51 @@ export const EN: Record<string, string> = {
   "指纹": "Fingerprint",
   "这一条没有 DOI（中文文献常用 CNKI / 万方标识）":
     "This one has no DOI (Chinese works usually carry a CNKI / Wanfang ID)",
+  /* V4.4-W37B：知网 Chrome :9333 确定性 CDP（读取 / 补查 / Stage-3 批量下 PDF）。 */
+  "从浏览器知网页面读取（Chrome :9333）": "Read from the CNKI tab in Chrome (:9333)",
+  "只读你已经打开的那一页 · 不检索、不绕过人机验证":
+    "Read-only on the page you already opened · no searching, no bypassing human checks",
+  "读取范围": "Read scope",
+  "只读当前标签页：登录与验证码仍由你在 Chrome 里完成":
+    "Reads the current tab only; login and captchas stay in your Chrome",
+  "页数": "Pages",
+  "读取当前知网页": "Read the current CNKI page",
+  "读取知网页面失败": "Failed to read the CNKI page",
+  "读取 {n} 页 · {title}": "Read {n} page(s) · {title}",
+  "已从知网页面读取 {n} 条": "Read {n} records from the CNKI page",
+  "请在校园网 Chrome 完成登录或验证后重试":
+    "Finish the login or verification in your campus Chrome, then try again",
+  "补查知网元数据": "Fill in CNKI metadata",
+  "逐条到知网补齐题名 / 作者 / 年份 / 学位信息（单标签页串行，带随机间隔）":
+    "Fills in title / author / year / degree from CNKI, one by one (single tab, random delay)",
+  "补查知网元数据失败": "Failed to start the CNKI metadata fill-in",
+  "继续补查失败": "Failed to resume the fill-in",
+  "停止补查失败": "Failed to stop the fill-in",
+  "补查 {done} / {total} · 已补齐 {ok}": "Filling in {done} / {total} · {ok} completed",
+  "需要人工处理：{reason}": "Human action needed: {reason}",
+  "请在 Chrome 完成验证后点击继续":
+    "Finish the verification in Chrome, then click Continue",
+  "切回 Chrome": "Switch to Chrome",
+  "知网批量下 PDF（CDP）": "Batch-download CNKI PDFs (CDP)",
+  "单标签页串行、随机间隔地逐条下载并归档；遇到登录/验证码会停下来等你":
+    "Downloads and archives one by one on a single tab with random delays; it stops for login or captcha",
+  "待补齐里有 {n} 条知网候选": "{n} CNKI candidates in the unfinished list",
+  "已归档 {ok} · 仅 CAJ {caj} · 待核实 {review} · 失败 {bad} / 共 {total}":
+    "archived {ok} · CAJ-only {caj} · to review {review} · failed {bad} / {total}",
+  "启动知网批量下载失败": "Failed to start the CNKI batch download",
+  "继续知网批量下载失败": "Failed to resume the CNKI batch download",
+  "停止知网批量下载失败": "Failed to stop the CNKI batch download",
+  "仅 CAJ（需人工）": "CAJ only (manual)",
+  "知网只提供 CAJ 格式：需要人工下载后回到页面归档":
+    "CNKI only offers CAJ for this one: download it by hand, then archive it here",
+  "知网 CDP 防风控间隔（秒）": "CNKI CDP anti-throttling delay (seconds)",
+  "单标签页串行随机等待，降低知网频次风控":
+    "Serial random waits on a single tab to lower CNKI rate-limit risk",
+  "间隔必须在 2–60 秒之间，且最大值不小于最小值":
+    "The delay must be 2–60 seconds, and the maximum must not be below the minimum",
+  "停止": "Stop",
+  "人机验证": "Captcha",
+  "登录": "Login",
+  "频次限制": "Rate limit",
+  "无访问权限": "No access",
 };
-

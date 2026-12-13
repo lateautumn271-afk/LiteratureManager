@@ -3,6 +3,9 @@ import type {
   AdjudicationPreparePayload,
   AdjudicationResultPayload,
   BibRecordDict,
+  CnkiCaptureResult,
+  CnkiEnrichStatus,
+  CnkiStage3Status,
   DiscoverSessionDetailPayload,
   DiscoverSessionLatestPayload,
   DiscoverSessionRowPatchPayload,
@@ -40,11 +43,14 @@ export function getToken(): string {
 export class ApiError extends Error {
   code: string;
   status: number;
+  /** V4.4-W37B：409 `E_CNKI_NEED_HUMAN` 带回的暂停原因（login / captcha / …）。 */
+  pauseReason: string;
 
-  constructor(code: string, message: string, status: number) {
+  constructor(code: string, message: string, status: number, pauseReason = "") {
     super(message);
     this.code = code;
     this.status = status;
+    this.pauseReason = pauseReason;
   }
 }
 
@@ -72,6 +78,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       String(record.error ?? "E_HTTP"),
       String(record.detail ?? record.error ?? `HTTP ${response.status}`),
       response.status,
+      String(record.pause_reason ?? ""),
     );
   }
   return payload as T;
@@ -98,6 +105,7 @@ async function uploadForm<T>(path: string, form: FormData): Promise<T> {
       String(record.error ?? "E_HTTP"),
       String(record.detail ?? record.error ?? `HTTP ${response.status}`),
       response.status,
+      String(record.pause_reason ?? ""),
     );
   }
   return payload as T;
@@ -368,6 +376,53 @@ export const api = {
     dois?: string[];
     dismiss_all?: boolean;
   }) => request<Stage3DismissPayload>("POST", "/api/stage3/unresolved/dismiss", body),
+  /* -------------------------------------------------------- V4.4-W37B ----
+   * 知网 Chrome :9333 确定性 CDP。三条链路都**不检索**：读的是用户已经打开的
+   * 那一页，下的是已经入队的条目。`PAUSED_NEED_HUMAN` 走 409，`pauseReason`
+   * 由 `ApiError` 带回来，界面据此提示"该你上一步了"。 */
+  /** 能力 A：把当前知网标签页读成一个发现会话。 */
+  captureCnkiTab: (body: { max_pages?: number; port?: number } = {}) =>
+    request<CnkiCaptureResult>("POST", "/api/discover/cnki/capture", body),
+  /** 能力 B：按需补查知网元数据（`row_ids` 省略即整会话）。 */
+  startCnkiEnrich: (
+    sessionId: string,
+    body: { row_ids?: string[]; delay_min?: number; delay_max?: number } = {},
+  ) =>
+    request<CnkiEnrichStatus>(
+      "POST",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki`,
+      body,
+    ),
+  resumeCnkiEnrich: (sessionId: string) =>
+    request<CnkiEnrichStatus>(
+      "POST",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/resume`,
+      {},
+    ),
+  stopCnkiEnrich: (sessionId: string) =>
+    request<CnkiEnrichStatus>(
+      "POST",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/stop`,
+      {},
+    ),
+  getCnkiEnrichStatus: (sessionId: string) =>
+    request<CnkiEnrichStatus>(
+      "GET",
+      `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/status`,
+    ),
+  /** 能力 C：Stage-3 串行下 PDF 并归档（`job_item_ids` 省略即整批知网候选）。 */
+  startStage3Cnki: (
+    body: {
+      job_id?: number;
+      library_id?: string;
+      job_item_ids?: number[];
+      delay_min?: number;
+      delay_max?: number;
+    } = {},
+  ) => request<CnkiStage3Status>("POST", "/api/stage3/cnki/start", body),
+  resumeStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/resume", {}),
+  stopStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}),
+  getStage3CnkiStatus: () => request<CnkiStage3Status>("GET", "/api/stage3/cnki/status"),
 };
 
 export function wsUrl(path: string): string {

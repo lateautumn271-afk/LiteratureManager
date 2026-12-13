@@ -28,6 +28,7 @@ import VirtualRows from "../components/VirtualRows";
 import { playSound } from "../sound";
 import type {
   BibRecordDict,
+  CnkiStage3Status,
   LibraryEntry,
   PipelineSnapshot,
   SessionQueueHandoff,
@@ -38,7 +39,7 @@ import type {
   Stage3ResumePayload,
 } from "../types";
 import { useT } from "../i18n";
-import { identifierBadge, isRealDoi, recordDegreeLabel, recordIdentifierBadge } from "../lib/workKey";
+import { CNKI_PAUSE_LABEL, identifierBadge, isCnkiCandidateItem, isRealDoi, recordDegreeLabel, recordIdentifierBadge } from "../lib/workKey";
 
 interface Props {
   queue: BibRecordDict[];
@@ -110,6 +111,8 @@ const ERROR_LABEL: Record<string, string> = {
   TIMEOUT: "请求超时",
   INVALID_PDF: "PDF 校验失败",
   NEED_REVIEW: "已下载待核实",
+  /** V4.4-W37B：知网只给 CAJ——不是网络失败，是"这篇得人工下"。 */
+  CAJ_ONLY: "仅 CAJ（需人工）",
 };
 
 /** 一次尝试算成功还是失败：`error_type` 为空即视为成功。 */
@@ -832,10 +835,95 @@ export default function AcquirePage(props: Props) {
     }
   }, [onSendPrompt, onNotice, clearAttention]);
 
+  /* -------------------------------------------------------- V4.4-W37B ----
+   * Stage-3 知网确定性批量下 PDF（CDP）。与「一键校园网补齐」**互补**：知网走
+   * 单标签页串行 + 随机间隔的确定性通道，外文出版商与异常兜底仍然交给侧栏 Agent。 */
+  const [cnki, setCnki] = useState<CnkiStage3Status | null>(null);
+  const [cnkiBusy, setCnkiBusy] = useState(false);
+
+  const startStage3Cnki = useCallback(async () => {
+    if (cnkiBusy) return;
+    setCnkiBusy(true);
+    setError("");
+    try {
+      setCnki(await api.startStage3Cnki({
+        job_id: stage3?.job_id ?? undefined,
+        library_id: stage3?.library_id ?? undefined,
+      }));
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("启动知网批量下载失败"));
+    } finally {
+      setCnkiBusy(false);
+    }
+  }, [cnkiBusy, stage3?.job_id, stage3?.library_id, t]);
+
+  const resumeStage3Cnki = useCallback(async () => {
+    if (cnkiBusy) return;
+    setCnkiBusy(true);
+    try {
+      setCnki(await api.resumeStage3Cnki());
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("继续知网批量下载失败"));
+    } finally {
+      setCnkiBusy(false);
+    }
+  }, [cnkiBusy, t]);
+
+  const stopStage3Cnki = useCallback(async () => {
+    if (cnkiBusy) return;
+    setCnkiBusy(true);
+    try {
+      setCnki(await api.stopStage3Cnki());
+      playSound("tap");
+    } catch (caught) {
+      playSound("warn");
+      setError(caught instanceof Error ? caught.message : t("停止知网批量下载失败"));
+    } finally {
+      setCnkiBusy(false);
+    }
+  }, [cnkiBusy, t]);
+
+  const cnkiState = cnki?.state ?? "IDLE";
+
+  /** 运行/暂停态每 1.5 秒问一次：暂停要等用户在 Chrome 里做完验证。 */
+  useEffect(() => {
+    if (cnkiState !== "RUNNING" && cnkiState !== "PAUSED_NEED_HUMAN") return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const next = await api.getStage3CnkiStatus();
+          if (alive) setCnki(next);
+        } catch {
+          /* 轮询失败不打扰用户 */
+        }
+      })();
+    }, 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [cnkiState]);
+
+  /** 跑完就重读未完成清单：已归档的立刻消失，CAJ_ONLY 立刻更新。 */
+  useEffect(() => {
+    if (cnkiState !== "DONE" && cnkiState !== "STOPPED") return;
+    void loadStage3();
+  }, [cnkiState, loadStage3]);
+
   const percent = snapshot?.progress.percent ?? 0;
   const counts = snapshot?.counts ?? {};
   const items = useMemo(() => (snapshot?.items ?? []).slice(-80).reverse(), [snapshot]);
   const stage3Items = stage3?.items ?? [];
+  /** V4.4-W37B：待补齐清单里的知网候选——有它们（或任务正在跑）才给知网按钮。 */
+  const cnkiCandidates = useMemo(
+    () => stage3Items.filter((item) => isCnkiCandidateItem(item)),
+    [stage3Items],
+  );
   const publisherGroups = stage3?.publisher_groups ?? [];
   const attention = stage3?.attention ?? null;
   /* V4.1-W29：主 CTA 的归属只看一个数——staging 里有没有已经落盘的 PDF。
@@ -1446,6 +1534,103 @@ export default function AcquirePage(props: Props) {
             「批量校验归档」都是 `.btn.primary`，并排两个填充色块等于告诉用户
             "这两个一样重要"，于是两个都不重要。谁是主 CTA 由暂存区决定：已经
             有 PDF 落进 staging 时，下一步显然是归档；还没有时，下一步是去补齐。 */}
+        {/* V4.4-W37B：知网确定性批量下 PDF（CDP）。只有存在知网候选或任务在跑时
+            才出现；与「一键校园网补齐」互补——一条走确定性通道，一条走侧栏 Agent。
+            这里**不**用 `.btn.primary`：Single-Primary-CTA 规定这一块同一时刻只能有
+            一个实心主按钮，归属仍由 staging 里的 PDF 数决定。 */}
+        {cnkiCandidates.length > 0 || cnkiState !== "IDLE" ? (
+          <div className="cnki-panel">
+            <div className="cmd-bar cnki-bar">
+              <span className="badge accent">{t("知网批量下 PDF（CDP）")}</span>
+              {cnkiState === "IDLE" ? (
+                <span className="hint-inline">
+                  {t("待补齐里有 {n} 条知网候选", { n: cnkiCandidates.length })}
+                </span>
+              ) : (
+                <span className="hint-inline ellip" title={cnki?.current_item?.title ?? ""}>
+                  {t("已归档 {ok} · 仅 CAJ {caj} · 待核实 {review} · 失败 {bad} / 共 {total}", {
+                    ok: cnki?.archived ?? 0,
+                    caj: cnki?.caj_only ?? 0,
+                    review: cnki?.need_review ?? 0,
+                    bad: cnki?.failed ?? 0,
+                    total: cnki?.total ?? 0,
+                  })}
+                </span>
+              )}
+              {cnki?.current_item?.title ? (
+                <span className="hint-inline ellip" title={cnki.current_item.title}>
+                  {cnki.current_item.title}
+                </span>
+              ) : null}
+              <span className="spacer" />
+              {cnkiState === "IDLE" || cnkiState === "DONE" || cnkiState === "STOPPED"
+                || cnkiState === "ERROR" ? (
+                <button
+                  className="btn"
+                  disabled={cnkiBusy}
+                  title={t("单标签页串行、随机间隔地逐条下载并归档；遇到登录/验证码会停下来等你")}
+                  onClick={() => void startStage3Cnki()}
+                >
+                  <Download size={13} /> {t("知网批量下 PDF（CDP）")}
+                </button>
+              ) : (
+                <button
+                  className="btn subtle"
+                  disabled={cnkiBusy}
+                  onClick={() => void stopStage3Cnki()}
+                >
+                  <Square size={13} /> {t("停止")}
+                </button>
+              )}
+            </div>
+            {cnkiState === "RUNNING" || cnkiState === "PAUSED_NEED_HUMAN" ? (
+              <div
+                className="cnki-progress"
+                role="progressbar"
+                aria-valuenow={cnki?.completed ?? 0}
+                aria-valuemin={0}
+                aria-valuemax={cnki?.total ?? 0}
+              >
+                <span
+                  className="cnki-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.round(
+                      ((cnki?.completed ?? 0) / Math.max(1, cnki?.total ?? 0)) * 100,
+                    ))}%`,
+                  }}
+                />
+              </div>
+            ) : null}
+            {cnkiState === "PAUSED_NEED_HUMAN" ? (
+              <div className="cnki-pause">
+                <strong>
+                  {t("需要人工处理：{reason}", {
+                    reason: t(CNKI_PAUSE_LABEL[cnki?.pause_reason ?? ""] ?? "登录"),
+                  })}
+                </strong>
+                <span className="hint-inline">
+                  {cnki?.pause_detail || t("请在 Chrome 完成验证后点击继续")}
+                </span>
+                <button className="btn tiny" onClick={() => void focusChrome()}>
+                  <Pin size={12} /> {t("切回 Chrome")}
+                </button>
+                <button
+                  className="btn tiny"
+                  disabled={cnkiBusy}
+                  onClick={() => void resumeStage3Cnki()}
+                >
+                  <Play size={12} /> {t("继续")}
+                </button>
+              </div>
+            ) : null}
+            {cnki?.error ? (
+              <span className="hint-inline is-warn" title={cnki.error.detail}>
+                {cnki.error.code}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="cmd-bar stage3-actions">
           <button
             className={`btn${stagingPdfCount === 0 ? " primary" : ""}`}
@@ -1776,7 +1961,14 @@ export default function AcquirePage(props: Props) {
                         <span className="badge">{item.publisher_hint ?? "unknown"}</span>
                       </td>
                       <td className="c-status mono ellip" title={item.error_code ?? ""}>
-                        {item.error_code ?? "—"}
+                        {item.error_code === "CAJ_ONLY" ? (
+                          <span
+                            className="badge warn caj-only"
+                            title={t("知网只提供 CAJ 格式：需要人工下载后回到页面归档")}
+                          >
+                            {t("仅 CAJ（需人工）")}
+                          </span>
+                        ) : (item.error_code ?? "—")}
                       </td>
                       <td className="ellip c-title" title={item.title ?? ""}>{item.title || "—"}</td>
                       <td className="mono ellip" title={item.suggested_filename ?? ""}>

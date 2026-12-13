@@ -128,3 +128,42 @@ export function recordDegreeLabel(
   const degree = String(record.degree ?? "").trim();
   return degree || say("学位论文");
 }
+
+/* -------------------------------------------------------- V4.4-W37B ---- */
+
+/** 文本里有没有中日韩统一表意文字（判断"这是不是一条中文文献"的最省事口径）。 */
+export function hasCjk(text: string | null | undefined): boolean {
+  return /[\u3400-\u9fff]/.test(String(text ?? ""));
+}
+
+/**
+ * Stage-3 待补齐条目是不是知网 CDP 候选。
+ *
+ * 四条路任一成立即可：出版商提示是 `cnki` / 身份键是 `cnki:…` / 错误码是
+ * `CAJ_ONLY`（后端只在知网条目上写它）/ 题名是中文。中文题名这条是兜底：
+ * 出版商提示缺失时，宁可多问一句，也不要把中文条目漏在确定性通道之外。
+ */
+export function isCnkiCandidateItem(item: {
+  publisher_hint?: string | null;
+  work_key?: string | null;
+  error_code?: string | null;
+  title?: string | null;
+  external_ids?: Record<string, string> | null;
+} | null | undefined): boolean {
+  if (!item) return false;
+  if (String(item.publisher_hint ?? "").trim().toLowerCase() === "cnki") return true;
+  if (String(item.work_key ?? "").trim().toLowerCase().startsWith("cnki:")) return true;
+  if (String(item.error_code ?? "").trim().toUpperCase() === "CAJ_ONLY") return true;
+  if (item.external_ids && Object.keys(item.external_ids).some((key) => key.toLowerCase() === "cnki")) {
+    return true;
+  }
+  return hasCjk(item.title);
+}
+
+/** `pause_reason` → 人话。界面上不许把 "rate_limit" 直接甩给用户。 */
+export const CNKI_PAUSE_LABEL: Record<string, string> = {
+  captcha: "人机验证",
+  login: "登录",
+  rate_limit: "频次限制",
+  paywall_no_access: "无访问权限",
+};

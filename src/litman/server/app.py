@@ -100,6 +100,10 @@ UI_SETTING_KEYS = (
     "default_downloader_id",
     "external_downloader_min_mb",
     "downloaders",
+    # V4.3.1 Wave 42A：界面布局与终端尺寸。桌面端随机端口让 Origin 每次都变，
+    # localStorage 因此保不住；这两份状态只能跟着 settings.json 走。
+    "ui_page_layouts",
+    "ui_terminal_sizes",
 )
 
 #: 设置接口里唯一"非持久化键"：``temp_max_mb`` 是 ``temp_max_bytes`` 的整数 MiB 视图。

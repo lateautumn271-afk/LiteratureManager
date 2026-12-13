@@ -114,6 +114,10 @@ from .library_plan_api import (
     _apply_start,
     _apply_task,
     _apply_with,
+    # Wave 42A：跨库迁移（ADR-0003 审批门）也落在这个切片里，门面照样导出。
+    _migrate_execute,
+    _migrate_failure,
+    _migrate_plan,
     _plan,
     _plan_error_status,
     _plan_open,

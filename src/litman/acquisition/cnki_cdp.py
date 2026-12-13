@@ -85,12 +85,44 @@ ENRICH_STAGING_NAME = "cnki_cdp"
 #: 状态机（两个 Manager 共用）。``PAUSED_NEED_HUMAN`` 是唯一"能接着跑"的停法。
 STATE_IDLE = "IDLE"
 STATE_RUNNING = "RUNNING"
+#: V4.3.1 Wave 42A：用户主动暂停。与 ``PAUSED_NEED_HUMAN`` 分开，因为两者对用户的
+#: 含义完全不同——一个是"我在等你处理验证码"，一个是"是我自己按的暂停"。
+STATE_USER_PAUSED = "PAUSED"
 STATE_PAUSED = "PAUSED_NEED_HUMAN"
 STATE_DONE = "DONE"
 STATE_STOPPED = "STOPPED"
 STATE_ERROR = "ERROR"
 
-BUSY_STATES = (STATE_RUNNING, STATE_PAUSED)
+#: "占着任务、可以继续"的三个状态。用户暂停也算占着：否则同一时刻会有两个任务
+#: 抢同一个标签页。
+BUSY_STATES = (STATE_RUNNING, STATE_PAUSED, STATE_USER_PAUSED)
+
+#: ``snapshot()["current_step"]`` 的取值。前端据此显示"第几篇卡在哪一步"，
+#: 而不是只看到一个笼统的 RUNNING。
+STEP_IDLE = "idle"
+STEP_LOCATING = "locating"
+STEP_WAITING_RENDER = "waiting_render"
+STEP_CLICKING_PDF = "clicking_pdf"
+STEP_WAITING_DOWNLOAD = "waiting_download"
+STEP_ARCHIVING = "archiving"
+STEP_WAITING_INTERVAL = "waiting_interval"
+STEP_PAUSED = "paused"
+STEP_PAUSED_NEED_HUMAN = "paused_need_human"
+STEP_STOPPED = "stopped"
+STEP_DONE = "done"
+
+#: 异步渲染等待：0.25 秒看一次、最多 15 秒。知网的检索结果与详情按钮都是 XHR
+#: 渲染的，``Page.loadEventFired`` 一到不代表 DOM 已经有内容——这正是旧实现
+#: "页面在跳、一篇也没下"的根因。
+RENDER_POLL = 0.25
+RENDER_TIMEOUT = 15.0
+
+#: 单条 PDF 的落盘等待上限。仍然由 :meth:`_wait_for_pdf` 切成 0.25 秒一片，
+#: 所以"点了停止要等 45 秒"这件事不会再发生。
+PDF_TIMEOUT = 45.0
+
+#: 秒断粒度。任何等待都不许一次睡超过它。
+INTERRUPT_SLICE = 0.1
 
 
 class CnkiError(RuntimeError):
@@ -1102,6 +1134,12 @@ class _CnkiTaskBase:
         self.completed = 0
         self._task: asyncio.Task | None = None
         self._stop_requested = False
+        # V4.3.1 Wave 42A：秒级中断。所有"等一会儿"的地方都走
+        # ``_interruptible_sleep``，它把长等待切成 ``INTERRUPT_SLICE`` 的片，每片
+        # 之前先看这两个标志。用户点"停止"到状态落 STOPPED 因此不超过 0.1 秒，
+        # 而不是等一个 45 秒的下载超时。
+        self._user_paused = False
+        self._step = STEP_IDLE
 
     # -- helpers -----------------------------------------------------------
 
@@ -1117,6 +1155,61 @@ class _CnkiTaskBase:
 
     def _sleep_fn(self):
         return self._sleep or asyncio.sleep
+
+    # -- 秒级中断 ----------------------------------------------------------
+
+    def _should_abort(self) -> str:
+        """``""`` / ``"stop"`` / ``"pause"``：每个等待点都要问一次的问题。"""
+        if self._stop_requested:
+            return "stop"
+        if self._user_paused:
+            return "pause"
+        return ""
+
+    async def _interruptible_sleep(self, seconds: float) -> str:
+        """切成 ``INTERRUPT_SLICE`` 的小片睡，任一片之前发现 stop/pause 就立刻返回。
+
+        返回 ``""`` 表示睡满了；否则返回 ``"stop"`` / ``"pause"``，调用方据此收尾。
+        这条路径是"点了停止要马上停"的全部秘密：45 秒的下载超时也是由它切成
+        0.1 秒一片的，所以最坏延迟是 0.1 秒而不是 45 秒。
+        """
+        remaining = max(0.0, float(seconds or 0.0))
+        sleep = self._sleep_fn()
+        while remaining > 0:
+            state = self._should_abort()
+            if state:
+                return state
+            slice_ = min(INTERRUPT_SLICE, remaining)
+            await sleep(slice_)
+            remaining -= slice_
+        return self._should_abort()
+
+    def _set_step(self, step: str) -> None:
+        self._step = step
+
+    def _current_step(self) -> str:
+        """状态优先于步骤：PAUSED/STOPPED/DONE 时不该再显示"正在下载"。"""
+        if self.state == STATE_STOPPED:
+            return STEP_STOPPED
+        if self.state == STATE_DONE:
+            return STEP_DONE
+        if self.state == STATE_USER_PAUSED:
+            return STEP_PAUSED
+        if self.state == STATE_PAUSED:
+            return STEP_PAUSED_NEED_HUMAN
+        if self.state == STATE_IDLE:
+            return STEP_IDLE
+        return self._step or STEP_IDLE
+
+    async def pause(self) -> dict:
+        """用户主动暂停：立刻落 ``PAUSED``，后台协程在下一个检查点退出。"""
+        if self.state != STATE_RUNNING:
+            raise CnkiError("E_CNKI_NOT_RUNNING", "只有运行中的任务可以暂停")
+        self._user_paused = True
+        self.state = STATE_USER_PAUSED
+        self.pause_reason = "user_paused"
+        self.pause_detail = ""
+        return self.snapshot()
 
     def _factory(self):
         return self._cdp_factory or (lambda number: CdpClient(number))
@@ -1138,6 +1231,8 @@ class _CnkiTaskBase:
         self.pause_reason = ""
         self.pause_detail = ""
         self._stop_requested = False
+        self._user_paused = False
+        self._step = STEP_IDLE
         self.delay_min, self.delay_max = _resolve_delays(self.config, delay_min, delay_max)
         self.run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
 
@@ -1170,15 +1265,32 @@ class _CnkiTaskBase:
         self.pause_detail = ""
         return self.snapshot()
 
+    async def _reap_task(self) -> None:
+        """把上一轮协程收干净，再起新的一轮。
+
+        ``pause()`` 只落状态、让协程自己在下一个检查点退出；如果用户暂停后立刻点
+        "继续"，旧协程可能还挂在某个 ``await`` 上。两轮同时跑会双写 ``_results``，
+        所以 resume 之前先把旧协程取消并等它真正结束，再重置状态起新一轮。
+        """
+        task, self._task = self._task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - 收尾时不追究
+            pass
+
     def _pause(self, block: tuple, detail_extra: str = "") -> None:
         self.state = STATE_PAUSED
         self.pause_reason = block[0]
         self.pause_detail = (block[1] + (" " + detail_extra if detail_extra else "")).strip()
+        self._step = STEP_PAUSED_NEED_HUMAN
 
     def _finish(self) -> None:
         if self._stop_requested:
             self.state = STATE_STOPPED
-        elif self.state != STATE_PAUSED:
+        elif self.state not in (STATE_PAUSED, STATE_USER_PAUSED):
             self.state = STATE_DONE
 
     # -- snapshot ----------------------------------------------------------
@@ -1290,12 +1402,16 @@ class CnkiEnrichManager(_CnkiTaskBase):
         return self.snapshot()
 
     async def resume(self) -> dict:
-        if self.state != STATE_PAUSED:
+        # 两种暂停都能继续：用户按的（PAUSED）与等人处理验证码的（PAUSED_NEED_HUMAN）。
+        if self.state not in (STATE_PAUSED, STATE_USER_PAUSED):
             raise CnkiError("E_CNKI_NOT_PAUSED", "只有暂停中的任务可以继续")
+        await self._reap_task()
         self.pause_reason = ""
         self.pause_detail = ""
+        self._user_paused = False
         self.state = STATE_RUNNING
         self._stop_requested = False
+        self._step = STEP_IDLE
         self._spawn(self._run())
         await asyncio.sleep(0)
         return self.snapshot()
@@ -1537,12 +1653,16 @@ class CnkiStage3Manager(_CnkiTaskBase):
         return self.snapshot()
 
     async def resume(self) -> dict:
-        if self.state != STATE_PAUSED:
+        # 两种暂停都能继续：用户按的（PAUSED）与等人处理验证码的（PAUSED_NEED_HUMAN）。
+        if self.state not in (STATE_PAUSED, STATE_USER_PAUSED):
             raise CnkiError("E_CNKI_NOT_PAUSED", "只有暂停中的任务可以继续")
+        await self._reap_task()
         self.pause_reason = ""
         self.pause_detail = ""
+        self._user_paused = False
         self.state = STATE_RUNNING
         self._stop_requested = False
+        self._step = STEP_IDLE
         self._spawn(self._run())
         await asyncio.sleep(0)
         return self.snapshot()
@@ -1563,15 +1683,28 @@ class CnkiStage3Manager(_CnkiTaskBase):
                 while self._index < len(self._items):
                     if self._stop_requested:
                         break
+                    if self._user_paused:
+                        return  # pause() 已经把状态落成 PAUSED，这里只需退出协程
                     item = self._items[self._index]
                     self.current_item = _item_view(item)
                     outcome = await self._process(session, item)
-                    if outcome == "paused":
+                    if outcome in ("paused", "stopped"):
+                        # 两种中止都不该被 _finish() 改写成 DONE：暂停保持 PAUSED，
+                        # 停止保持 STOPPED（stop() 已经落好了，这里只是兜底）。
+                        if outcome == "stopped" and self.state not in (
+                                STATE_STOPPED, STATE_PAUSED, STATE_USER_PAUSED):
+                            self.state = STATE_STOPPED
                         return
                     self.completed += 1
                     self._index += 1
                     if self._index < len(self._items):
-                        await self._sleep_fn()(random.uniform(self.delay_min, self.delay_max))
+                        self._set_step(STEP_WAITING_INTERVAL)
+                        stopped = await self._interruptible_sleep(
+                            random.uniform(self.delay_min, self.delay_max))
+                        if stopped == "stop":
+                            break
+                        if stopped == "pause":
+                            return
             self._finish()
         except CnkiError as exc:
             if exc.code == "E_CNKI_NEED_HUMAN":
@@ -1604,23 +1737,31 @@ class CnkiStage3Manager(_CnkiTaskBase):
             url = ""
         if not url:
             match = await self._locate(session, item)
-            if isinstance(match, str) and match == "paused":
-                entry["status"] = "PAUSED"
-                return "paused"
+            if isinstance(match, str):
+                # ``_locate`` 只可能回两种中止态串：用户按的暂停与秒断的停止。
+                if match in ("paused", "stopped"):
+                    entry["status"] = "PAUSED" if match == "paused" else "STOPPED"
+                    return match
             if not match:
                 return self._land(entry, "FAILED", "E_CNKI_NO_DETAIL_URL")
             url = _text(match.get("url"))
+        # 详情页的 ``#pdfDown`` 也是 XHR 渲染的：``loadEventFired`` 一到就读按钮
+        # 只会拿到空对象，然后一路被判成 E_CNKI_NO_PDF_BUTTON。
+        self._set_step(STEP_WAITING_RENDER)
         await session.navigate(url, timeout=30.0)
-        block = await _block_or_none(session)
-        if block:
+        payload, why = await self._wait_for_render(session, "detail")
+        if why in ("pause", "stop"):
+            entry["status"] = "PAUSED" if why == "pause" else "STOPPED"
+            return "paused" if why == "pause" else "stopped"
+        if why == "need_human":
+            block = _overlay_block(payload)
             self._pause(block, "第 %d 条（%s）" % (self._index + 1, title))
             entry["status"] = "PAUSED"
             entry["error_code"] = block[0]
             return "paused"
-
-        buttons = await session.eval_js(JS_DOWNLOAD_BUTTONS, await_promise=False)
-        if not isinstance(buttons, dict):
-            buttons = {}
+        if why == "timeout":
+            return self._land(entry, "FAILED", "E_CNKI_NO_PDF_BUTTON")
+        buttons = payload if isinstance(payload, dict) else {}
         pdf_button = buttons.get("pdf") if isinstance(buttons.get("pdf"), dict) else None
         caj_button = buttons.get("caj") if isinstance(buttons.get("caj"), dict) else None
         if not pdf_button and caj_button:
@@ -1630,6 +1771,7 @@ class CnkiStage3Manager(_CnkiTaskBase):
         if not pdf_button:
             return self._land(entry, "FAILED", "E_CNKI_NO_PDF_BUTTON")
 
+        self._set_step(STEP_CLICKING_PDF)
         directory = (self._run_dir or self.staging_root()) / (
             "item_%03d" % (self._index + 1))
         directory.mkdir(parents=True, exist_ok=True)
@@ -1643,11 +1785,20 @@ class CnkiStage3Manager(_CnkiTaskBase):
             entry["status"] = "PAUSED"
             entry["error_code"] = block[0]
             return "paused"
-        pdf = await session.wait_for_new_pdf(directory, before, timeout=45.0)
+        self._set_step(STEP_WAITING_DOWNLOAD)
+        pdf, why = await self._wait_for_pdf(session, directory, before, title)
+        if why in ("pause", "stop"):
+            entry["status"] = "PAUSED" if why == "pause" else "STOPPED"
+            return "paused" if why == "pause" else "stopped"
+        if why == "need_human":
+            entry["status"] = "PAUSED"
+            entry["error_code"] = self.pause_reason or "E_CNKI_NEED_HUMAN"
+            return "paused"
         if pdf is None:
             return self._land(entry, "FAILED", "E_CNKI_DOWNLOAD_TIMEOUT")
         _rename_download(pdf, _text(item.get("suggested_filename")))
 
+        self._set_step(STEP_ARCHIVING)
         outcome = await asyncio.to_thread(self._archive, directory, item)
         if outcome.get("status") == "ARCHIVED":
             self.archived += 1
@@ -1659,16 +1810,85 @@ class CnkiStage3Manager(_CnkiTaskBase):
         self.failed += 1
         return self._land(entry, "FAILED", _text(outcome.get("error_code")) or "E_ARCHIVE")
 
+    async def _wait_for_render(self, session, kind: str, *,
+                               timeout: float | None = None) -> tuple:
+        """轮询 ``JS_PAGE_DIAGNOSTIC`` 直到 DOM 真的渲染出来（最长 15 秒）。
+
+        返回 ``(payload, why)``：``why == ""`` 表示可以继续；``"pause"`` / ``"stop"``
+        是用户操作；``"need_human"`` 是页面弹了可见的验证码/登录框；``"timeout"``
+        是 15 秒还没内容。用**轮数**而不是墙钟判超时——注入假 sleep 的测试因此也能
+        正常收敛，而不会被真实的 ``monotonic()`` 拖住。
+        """
+        limit = max(1, int(round((timeout or RENDER_TIMEOUT) / RENDER_POLL)))
+        payload: dict = {}
+        for _tick in range(limit + 1):
+            state = self._should_abort()
+            if state:
+                return payload, state
+            diag = await session.eval_js(JS_PAGE_DIAGNOSTIC, await_promise=False)
+            diag = diag if isinstance(diag, dict) else {}
+            if diag.get("has_visible_overlay"):
+                return diag, "need_human"
+            if kind == "search":
+                if diag.get("has_result_rows") or int(diag.get("result_row_count") or 0) > 0:
+                    return diag, ""
+                text = _text(diag.get("visible_text"))
+                # 明确"零结果"也要立刻收敛：白等 15 秒不会让结果变出来。
+                if "没有找到" in text or "无检索结果" in text or "0 条" in text:
+                    return diag, ""
+                # 诊断块一问三不知（老页面、选择器被改）时退回直接数行：多问一次
+                # JS 很便宜，因为一个判据失灵就白等满 15 秒才是真的贵。
+                rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
+                if isinstance(rows, list) and rows:
+                    return diag, ""
+            else:
+                buttons = await session.eval_js(JS_DOWNLOAD_BUTTONS, await_promise=False)
+                if isinstance(buttons, dict) and (buttons.get("pdf") or buttons.get("caj")):
+                    return buttons, ""
+            state = await self._interruptible_sleep(RENDER_POLL)
+            if state:
+                return payload, state
+        return payload, "timeout"
+
+    async def _wait_for_pdf(self, session, directory: Path, before, title: str = "") -> tuple:
+        """分片等 PDF 落盘：每 0.25 秒看一次文件、一次页面有没有弹验证码。
+
+        返回 ``(pdf_path_or_None, why)``；``why`` 的取值同 :meth:`_wait_for_render`，
+        另有 ``"timeout"``。``Browser.setDownloadBehavior`` 已经把整个浏览器实例的
+        下载接管到 ``directory``，所以新标签页 / 重定向触发的下载也落在同一个目录，
+        这里的目录扫描对两者一视同仁。
+        """
+        limit = max(1, int(round(PDF_TIMEOUT / RENDER_POLL)))
+        for _tick in range(limit):
+            state = self._should_abort()
+            if state:
+                return None, state
+            block = await _block_or_none(session)
+            if block:
+                self._pause(block, "第 %d 条（%s）" % (self._index + 1, title))
+                return None, "need_human"
+            pdf = await session.wait_for_new_pdf(directory, before, timeout=RENDER_POLL)
+            if pdf is not None:
+                return pdf, ""
+        return None, "timeout"
+
     async def _locate(self, session, item: dict):
         """没有知网详情页时，按题名+作者在知网检索定位；返回匹配行或 ``None``。"""
         title = _text(item.get("title"))
         if not title:
             return None
+        self._set_step(STEP_LOCATING)
         await session.navigate(cnki_search_url(title), timeout=30.0)
-        block = await _block_or_none(session)
-        if block:
-            self._pause(block, "第 %d 条（%s）" % (self._index + 1, title))
+        payload, why = await self._wait_for_render(session, "search")
+        if why in ("pause", "stop"):
+            return "paused" if why == "pause" else "stopped"
+        if why == "need_human":
+            self._pause(_overlay_block(payload),
+                        "第 %d 条（%s）" % (self._index + 1, title))
             return "paused"
+        if why == "timeout":
+            raise CnkiError("E_CNKI_RENDER_TIMEOUT",
+                            "知网检索页 %.0f 秒内没有渲染出结果列表" % RENDER_TIMEOUT)
         rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
         match = pick_cnki_match(title, item.get("first_author_family"), rows)
         return match or None
@@ -1744,9 +1964,62 @@ class CnkiStage3Manager(_CnkiTaskBase):
             "pause_detail": self.pause_detail,
             "delay_min": self.delay_min,
             "delay_max": self.delay_max,
-            "items": [dict(entry) for entry in self._results],
+            # Wave 42A：只在末尾追加，既有字段一个都没改名——前端按老键读也不会坏。
+            "current_step": self._current_step(),
+            "can_pause": self.state == STATE_RUNNING,
+            "can_resume": self.state in (STATE_PAUSED, STATE_USER_PAUSED),
+            "can_stop": self.state in (STATE_RUNNING, STATE_PAUSED, STATE_USER_PAUSED),
+            "items": [_item_result_view(entry,
+                                        user_paused=self.state == STATE_USER_PAUSED)
+                      for entry in self._results],
             "error": self.error,
         }
+
+
+#: ``status``（大写，既有）→ ``status_key``（小写，Wave 42A 给前端的状态枚举）。
+_STATUS_KEYS = {
+    "PENDING": "pending",
+    "RUNNING": "running",
+    "ARCHIVED": "archived",
+    "FAILED": "failed",
+    "SKIPPED": "skipped",
+    "CAJ_ONLY": "skipped",
+    "NEED_REVIEW": "failed",
+    "PAUSED": "paused_need_human",
+    "PAUSED_NEED_HUMAN": "paused_need_human",
+    "STOPPED": "stopped",
+}
+
+
+def _item_result_view(entry: dict, *, user_paused: bool = False) -> dict:
+    """逐条结果视图：老键原样保留，另加三个前端要用的别名。
+
+    ``PAUSED`` 这个 ``status`` 同时被"用户按了暂停"与"页面要人处理"两条路径写，
+    所以 ``status_key`` 需要外面告诉它到底是哪一种——前端要靠这个决定是显示
+    "已暂停，可继续"还是"请回 Chrome 处理验证码"。
+    """
+    view = dict(entry)
+    status = _text(entry.get("status")).upper()
+    if user_paused and status == "PAUSED":
+        view["status_key"] = "paused"
+    else:
+        view["status_key"] = _STATUS_KEYS.get(status, "pending")
+    view["item_id"] = entry.get("job_item_id")
+    # ``archived_rel_path`` 是老名字，``pdf_path`` 是任务书里的名字，指向同一个值。
+    view["pdf_path"] = _text(entry.get("archived_rel_path")) or None
+    return view
+
+
+def _overlay_block(diag) -> tuple:
+    """把 ``JS_PAGE_DIAGNOSTIC`` 的遮罩信息折成 ``_pause`` 要的 ``(reason, detail)``。
+
+    遮罩只说明"有人机验证/登录框"，我们**绝不去点它**——只把状态切成
+    ``PAUSED_NEED_HUMAN`` 并提示用户切回 Chrome 手动处理。
+    """
+    data = diag if isinstance(diag, dict) else {}
+    reason = _text(data.get("overlay_kind")) or "need_human"
+    text = _text(data.get("overlay_text"))[:200]
+    return (reason, text or "页面出现了人机验证或登录弹窗，请在 Chrome 里处理后继续")
 
 
 def _item_view(item: dict) -> dict:

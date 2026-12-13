@@ -1752,6 +1752,27 @@ class Database:
             active.execute("UPDATE files SET rel_path = ? WHERE id = ?", (new_rel, row["id"]))
         return True
 
+    def move_file_to_library(self, file_id: int, library_id: str, rel_path: str,
+                             *, conn=None) -> bool:
+        """把一条 ``files`` 记录整体搬到另一个库（跨库迁移的唯一写入口）。
+
+        ``library_id`` 与 ``rel_path`` 必须一起改：``files`` 上有
+        ``UNIQUE(library_id, rel_path)``，分两步改会在中间态撞唯一约束。
+        冲突（``IntegrityError``）故意让它抛出去——那是计划阶段的避碰没算干净，
+        执行阶段应当整批回滚，而不是猜一个"差不多"的名字顶上。
+        """
+        own = conn is None
+        ctx = self.tx() if own else _nullctx(conn)
+        with ctx as active:
+            row = active.execute(
+                "SELECT id FROM files WHERE id = ?", (int(file_id),)).fetchone()
+            if row is None:
+                return False
+            active.execute(
+                "UPDATE files SET library_id = ?, rel_path = ? WHERE id = ?",
+                (library_id, rel_path, int(file_id)))
+        return True
+
     def delete_file_record(self, library_id: str, rel_path: str, *, conn=None) -> None:
         own = conn is None
         ctx = self.tx() if own else _nullctx(conn)

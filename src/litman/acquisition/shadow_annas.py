@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 from dataclasses import dataclass, field
 
+from ..env_lookup import read_env_var
 from .shadow_scihub import (
     ErrorKind,
     MirrorPool,
@@ -116,10 +117,16 @@ class AnnasResolveResult:
 
 
 def secret_key_from_env(environ=None) -> str:
-    """读 ``ANNAS_ARCHIVE_SECRET_KEY``；空 = 走无 key 的慢速路径。"""
-    env = os.environ if environ is None else environ
+    """读 ``ANNAS_ARCHIVE_SECRET_KEY``；空 = 走无 key 的慢速路径。
+
+    没注入 ``environ`` 时走 :func:`litman.env_lookup.read_env_var`：Windows 上
+    它会回退到注册表，于是"刚在用户环境变量里加了 key、没重启 litman"也能生效。
+    注入 ``environ`` 的调用方（测试）仍然只读那份字典，绝不偷看宿主环境。
+    """
+    if environ is None:
+        return read_env_var(ANNAS_SECRET_KEY_ENV)
     try:
-        return str(env.get(ANNAS_SECRET_KEY_ENV) or "").strip()
+        return str(environ.get(ANNAS_SECRET_KEY_ENV) or "").strip()
     except Exception:  # noqa: BLE001 - 注入的假 environ
         return ""
 

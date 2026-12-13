@@ -135,6 +135,14 @@ UI_SOUND_DEFAULT = True
 UI_SOUND_VOLUME_DEFAULT = 0.35
 UI_MOTION_MODES = ("full", "reduced")
 UI_MOTION_DEFAULT = "full"
+
+# ── V4.3.1 Wave 42A：界面状态（布局 / 终端尺寸）的落盘上限 ────────────────
+# 桌面端每次启动随机绑端口 → 浏览器 Origin 变化 → localStorage 被清空，布局永远
+# 重置。所以布局必须跟着 settings.json 走。但它进的是**用户可手改的明文配置**，
+# 必须设硬上限：否则一个 20 MB 的 payload 就能让每次启动都卡在解析 JSON 上。
+UI_STATE_MAX_KEYS = 32
+UI_STATE_MAX_BYTES = 32 * 1024
+UI_STATE_MAX_DEPTH = 6
 #: 只有这三个令牌允许被用户覆盖；其余令牌一律由前端按亮度/对比度**派生**，
 #: 免得一个手滑的 ``--lm-shadow`` 让整个界面失去层次。
 UI_THEME_OVERRIDE_KEYS = ("--lm-bg", "--lm-fg", "--lm-accent")
@@ -1252,6 +1260,11 @@ class PortableConfig:
     ui_font_family: str = UI_FONT_FAMILY_DEFAULT
     ui_font_size: int = UI_FONT_SIZE_DEFAULT
     ui_theme_overrides: dict = field(default_factory=dict)
+    # V4.3.1 Wave 42A：界面布局与终端尺寸。桌面端每次启动随机绑端口，浏览器 Origin
+    # 随之变化，localStorage 被清空——布局只能跟着 settings.json 走才不会每次重置。
+    # 两份都过严格净化（键数 / 体积 / 深度 / 敏感键名），坏值回退空字典。
+    ui_page_layouts: dict = field(default_factory=dict)
+    ui_terminal_sizes: dict = field(default_factory=dict)
     # V4.0 Wave 26：动效与微交互音效。旧 settings.json 缺这三个键时取默认值，
     # 因此升级后界面与升级前完全一致（音效开、动效完整）。
     ui_sound_enabled: bool = UI_SOUND_DEFAULT
@@ -1318,6 +1331,12 @@ class PortableConfig:
         self.ui_sound_enabled = normalize_ui_sound_enabled(self.ui_sound_enabled)
         self.ui_sound_volume = normalize_ui_sound_volume(self.ui_sound_volume)
         self.ui_motion = normalize_ui_motion(self.ui_motion)
+        self.ui_page_layouts = normalize_ui_state(
+            self.ui_page_layouts, code="E_CONFIG_UI_PAGE_LAYOUTS",
+            name="ui_page_layouts")
+        self.ui_terminal_sizes = normalize_ui_state(
+            self.ui_terminal_sizes, code="E_CONFIG_UI_TERMINAL_SIZES",
+            name="ui_terminal_sizes")
         for name in ("codebuddy_cli_path", "codebuddy_config_dir", "campus_lit_dir",
                      "zotero_exe_path", "zotero_data_dir"):
             setattr(self, name, str(getattr(self, name) or "").strip())
@@ -1423,6 +1442,9 @@ class PortableConfig:
             "ui_font_family": self.ui_font_family,
             "ui_font_size": self.ui_font_size,
             "ui_theme_overrides": dict(self.ui_theme_overrides),
+            # Wave 42A：布局与终端尺寸跟着 settings.json 走，见 UI_STATE_MAX_* 的注释。
+            "ui_page_layouts": dict(self.ui_page_layouts),
+            "ui_terminal_sizes": dict(self.ui_terminal_sizes),
             "ui_sound_enabled": bool(self.ui_sound_enabled),
             "ui_sound_volume": self.ui_sound_volume,
             "ui_motion": self.ui_motion,
@@ -1482,6 +1504,14 @@ class PortableConfig:
             ui_font_size=_safe_ui_font_size(data.get("ui_font_size", UI_FONT_SIZE_DEFAULT)),
             # 手改坏的三色覆盖直接丢弃整份，绝不因为一个错键就打不开界面。
             ui_theme_overrides=_safe_ui_theme_overrides(data.get("ui_theme_overrides")),
+            # Wave 42A：旧 settings.json 没有这两个键 → 空字典，零迁移成本；
+            # 手改坏的（超限 / 敏感键 / 非对象）也只回退空字典，不阻塞启动。
+            ui_page_layouts=_safe_ui_state(
+                data.get("ui_page_layouts"), "E_CONFIG_UI_PAGE_LAYOUTS",
+                "ui_page_layouts"),
+            ui_terminal_sizes=_safe_ui_state(
+                data.get("ui_terminal_sizes"), "E_CONFIG_UI_TERMINAL_SIZES",
+                "ui_terminal_sizes"),
             # V4.0 Wave 26：三个装饰性偏好。读配置时一律走 safe 版本——手改坏的
             # 音量或动效名不该让程序起不来。
             ui_sound_enabled=_safe_ui_sound_enabled(
@@ -1522,6 +1552,61 @@ class PortableConfig:
                 EXTERNAL_DOWNLOADER_MIN_MB_MIN, EXTERNAL_DOWNLOADER_MIN_MB_MAX),
             downloaders=_safe_downloaders(data.get("downloaders")),
         )
+
+
+def _ui_state_depth(value, depth: int = 0) -> int:
+    """最深的嵌套层数；一旦超过上限就立刻返回，避免被超深结构拖成栈溢出。"""
+    if depth > UI_STATE_MAX_DEPTH:
+        return depth
+    if isinstance(value, dict):
+        found = [_ui_state_depth(item, depth + 1) for item in value.values()]
+        return max(found) if found else depth
+    if isinstance(value, list):
+        found = [_ui_state_depth(item, depth + 1) for item in value]
+        return max(found) if found else depth
+    return depth
+
+
+def normalize_ui_state(value, *, code: str, name: str) -> dict:
+    """界面状态（页面布局 / 终端尺寸）的严格净化器。
+
+    它挡的不是"攻击"，是"某天一个前端 bug 往 settings.json 里写了 5 MB 布局状态，
+    之后每次启动都卡在解析 JSON 上"。四条上限：顶级键数、序列化体积、嵌套深度、
+    以及任何看起来像密钥的键名——界面状态里没有任何理由出现 token/secret。
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise PortableError(code, "%s must be a JSON object" % name)
+    if len(value) > UI_STATE_MAX_KEYS:
+        raise PortableError(code, "%s has more than %d keys" % (name, UI_STATE_MAX_KEYS))
+    for key in value:
+        if not isinstance(key, str):
+            raise PortableError(code, "%s keys must be strings" % name)
+        if SENSITIVE_KEY.search(key):
+            raise PortableError("E_SECRET_FIELD",
+                                "%s.%s looks like a credential" % (name, key))
+    if _ui_state_depth(value) > UI_STATE_MAX_DEPTH:
+        raise PortableError(code, "%s is nested deeper than %d"
+                            % (name, UI_STATE_MAX_DEPTH))
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise PortableError(code, "%s is not JSON-serialisable (%s)"
+                            % (name, type(exc).__name__)) from None
+    if len(encoded.encode("utf-8")) > UI_STATE_MAX_BYTES:
+        raise PortableError(code, "%s exceeds %d bytes" % (name, UI_STATE_MAX_BYTES))
+    # 重新解析一遍：既做一次深拷贝，也顺手把 tuple 之类折成真正的 JSON 形态，
+    # 保证落盘与内存里的值完全一致。
+    return json.loads(encoded)
+
+
+def _safe_ui_state(value, code: str, name: str) -> dict:
+    """读配置专用：坏值一律回退空字典，绝不让手改坏的 settings.json 卡住启动。"""
+    try:
+        return normalize_ui_state(value, code=code, name=name)
+    except PortableError:
+        return {}
 
 
 def _safe_ui_language(value) -> str:

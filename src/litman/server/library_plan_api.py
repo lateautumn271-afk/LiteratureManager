@@ -19,6 +19,7 @@ from aiohttp import web
 
 from ..archive import PlanError, apply_plan, plan_dedup, plan_organize
 from ..archive import planner as planner_mod
+from ..migration import cross_library as migration
 from ..db import DatabaseError
 from ..portable import init_portable_root
 from . import db_access
@@ -290,6 +291,75 @@ async def _apply_start(request: web.Request) -> web.Response:
                   "plan_sha256": plan_sha}, 202)
 
 
+# 错误码 → HTTP 状态。迁移是"可能动用户文件"的动作，语义要精确：找不到目标库是
+# 404，审批/入参/计划本身的问题一律 400。
+_MIGRATE_NOT_FOUND = frozenset({"E_LIBRARY_MISSING", "E_PLAN_MISSING"})
+
+
+def _migrate_failure(exc) -> web.Response:
+    status = 404 if exc.code in _MIGRATE_NOT_FOUND else 400
+    body = {"ok": False, "error": exc.code, "detail": exc.detail}
+    body.update(exc.extra)
+    return _json(body, status)
+
+
+async def _migrate_plan(request: web.Request) -> web.Response:
+    """``POST /api/library/migrate/plan``：只读算计划，一个文件都不动。"""
+    root_key: Path = request.app[ROOT]
+    payload = await _read_json(request)
+    target = str(payload.get("target_library_id") or "").strip()
+    work_keys = payload.get("work_keys")
+    job_id = payload.get("job_id")
+    if work_keys is not None and not isinstance(work_keys, list):
+        return _json({"ok": False, "error": "E_WORK_KEYS_SHAPE",
+                      "detail": "work_keys must be a list"}, 400)
+    paths = init_portable_root(root_key)
+
+    def _run() -> dict:
+        with db_access.short_db(root_key) as database:
+            return migration.plan_migration(
+                database, paths, target_library_id=target,
+                work_keys=work_keys, job_id=job_id)
+
+    try:
+        plan = await asyncio.to_thread(_run)
+    except migration.CrossLibraryError as exc:
+        return _migrate_failure(exc)
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    return _json(dict(plan, ok=True))
+
+
+async def _migrate_execute(request: web.Request) -> web.Response:
+    """``POST /api/library/migrate/execute``：ADR-0003 审批门之后的真实搬移。"""
+    root_key: Path = request.app[ROOT]
+    payload = await _read_json(request)
+    # 审批门放在最前面：没有明确 true 就一个字节都不动，也不去读计划文件。
+    if payload.get("approved") is not True:
+        return _json({"ok": False, "error": "E_APPROVAL_REQUIRED",
+                      "detail": "迁移文件必须显式审批：请传 approved=true"}, 400)
+    plan_id = str(payload.get("plan_id") or "").strip()
+    if not plan_id:
+        return _json({"ok": False, "error": "E_PLAN_MISSING",
+                      "detail": "plan_id is required"}, 400)
+    plan_sha = payload.get("plan_sha256")
+    paths = init_portable_root(root_key)
+
+    def _run() -> dict:
+        with db_access.short_db(root_key) as database:
+            return migration.execute_migration(
+                database, paths, plan_id=plan_id, approved=True,
+                plan_sha256=str(plan_sha) if plan_sha else None)
+
+    try:
+        result = await asyncio.to_thread(_run)
+    except migration.CrossLibraryError as exc:
+        return _migrate_failure(exc)
+    except DatabaseError as exc:
+        return _db_failure(exc)
+    return _json(result)
+
+
 def _plan_open_payload(root_key: Path, name: str, opener: Callable[[str], None]) -> tuple:
     """Resolve one plan file inside ``temp/ui_plans`` and hand it to the OS.
 
@@ -339,3 +409,7 @@ def add_routes(app: web.Application) -> None:
     router.add_post("/api/libraries/{lib_id}/plan/start", _plan_start)
     router.add_post("/api/libraries/{lib_id}/apply", _apply)
     router.add_post("/api/libraries/{lib_id}/apply/start", _apply_start)
+    # Wave 42A：跨库迁移。用 /api/library/（单数）与既有的 /api/libraries/{id} 区分开，
+    # 它不是"某一库内部"的操作，而是"把文献从 A 库搬到 B 库"。
+    router.add_post("/api/library/migrate/plan", _migrate_plan)
+    router.add_post("/api/library/migrate/execute", _migrate_execute)

@@ -1819,7 +1819,8 @@ def _cnki_failure(exc) -> web.Response:
         return _json({"ok": False, "error": code,
                       "pause_reason": getattr(exc, "pause_reason", "") or "login",
                       "detail": detail}, 409)
-    if code in ("E_CNKI_STAGE3_BUSY", "E_CNKI_NOT_PAUSED", "E_DB_LOCKED"):
+    if code in ("E_CNKI_STAGE3_BUSY", "E_CNKI_NOT_PAUSED", "E_CNKI_NOT_RUNNING",
+                "E_DB_LOCKED"):
         return _json({"ok": False, "error": code, "detail": detail}, 409)
     if code == "E_CNKI_NO_CANDIDATES":
         return _json({"ok": False, "error": code, "detail": detail}, 400)
@@ -1866,6 +1867,21 @@ async def _cnki_stage3_resume(request: web.Request) -> web.Response:
     return _json({"ok": True, "status": snapshot})
 
 
+async def _cnki_stage3_pause(request: web.Request) -> web.Response:
+    """``POST /api/stage3/cnki/pause`` —— 用户主动暂停，落 ``PAUSED``。
+
+    与 ``PAUSED_NEED_HUMAN`` 的区别只在语义：那个在等用户去浏览器里过验证码/登录，
+    这个纯粹是用户想歇一会儿。``resume`` 两种都收，所以前端不必分辨。
+    """
+    bridge: Stage3Bridge = request.app[STAGE3]
+    manager = _cnki_stage3(bridge)
+    try:
+        snapshot = await manager.pause()
+    except Exception as exc:  # noqa: BLE001
+        return _cnki_failure(exc)
+    return _json({"ok": True, "status": snapshot})
+
+
 async def _cnki_stage3_stop(request: web.Request) -> web.Response:
     bridge: Stage3Bridge = request.app[STAGE3]
     manager = _cnki_stage3(bridge)
@@ -1895,6 +1911,7 @@ def add_routes(app: web.Application, bridge: Stage3Bridge) -> None:
     # V4.0-W37A：知网确定性批量下 PDF。全部是 POST + 一个 GET 状态，
     # 由 ``CnkiStage3Manager`` 单实例串行执行；重复启动 409。
     router.add_post("/api/stage3/cnki/start", _cnki_stage3_start)
+    router.add_post("/api/stage3/cnki/pause", _cnki_stage3_pause)
     router.add_post("/api/stage3/cnki/resume", _cnki_stage3_resume)
     router.add_post("/api/stage3/cnki/stop", _cnki_stage3_stop)
     router.add_get("/api/stage3/cnki/status", _cnki_stage3_status)

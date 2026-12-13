@@ -133,6 +133,12 @@ class LibraryApiSplitTests(unittest.TestCase):
             ("POST", "/api/libraries/{lib_id}/plan/start"),
             ("POST", "/api/libraries/{lib_id}/apply"),
             ("POST", "/api/libraries/{lib_id}/apply/start"),
+            # V4.3.1 Wave 42A：跨库迁移两条新路由。这条断言原本钉的是"V3 切片
+            # 前后路由表逐字一致"，它过时的地方只在于"表里多不多东西"——多出来
+            # 的正是 42A 有意新增的迁移入口（`/api/library/` 单数，与
+            # `/api/libraries/{id}` 的"某库内部操作"刻意区分），不是回归。
+            ("POST", "/api/library/migrate/plan"),
+            ("POST", "/api/library/migrate/execute"),
         })
 
     def test_the_twin_start_routes_are_declared_after_their_base_route(self):

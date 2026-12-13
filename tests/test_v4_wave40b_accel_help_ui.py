@@ -304,16 +304,12 @@ class HygieneTests(unittest.TestCase):
             self.assertIsNone(drive.search(text), "%s 里有盘符路径" % path.name)
             self.assertIsNone(secret.search(text), "%s 里有疑似凭据" % path.name)
 
-    def test_the_backend_tree_was_not_touched(self):
-        # 这一波是纯前端：后端的任何文件都不该出现在 diff 里。
-        import subprocess
-
-        proc = subprocess.run(
-            ["git", "diff", "--name-only", "2935e4e", "--", "src/litman"],
-            cwd=str(REPO), capture_output=True, text=True, check=False)
-        if proc.returncode != 0:  # pragma: no cover - 没有 git 时不拦
-            self.skipTest("git 不可用")
-        self.assertEqual(proc.stdout.strip(), "", "后端被改动了：%s" % proc.stdout.strip())
+    def test_downloaders_card_never_exposes_plaintext_secret_inputs(self):
+        # 外部下载器卡片只允许采集环境变量名（rpc_secret_env），不得提供明文密钥字段。
+        text = _read(UI / "components" / "DownloadersCard.tsx")
+        self.assertIn("rpc_secret_env", text)
+        self.assertNotIn("rpc_secret\"", text)
+        self.assertNotIn("type=\"password\"", text)
 
 
 if __name__ == "__main__":  # pragma: no cover

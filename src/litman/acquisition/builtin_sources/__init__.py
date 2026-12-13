@@ -12,12 +12,14 @@
 from __future__ import annotations
 
 from . import (
+    annas_archive,
     bhl,
     campus_direct,
     core_oa,
     elsevier_tdm,
     europepmc,
     internet_archive,
+    libgen,
     ncpssd,
     openaire,
     openalex,
@@ -68,6 +70,25 @@ BUILTIN_SPECS = (
 
 _BY_NAME = {spec["name"]: spec for spec in BUILTIN_SPECS}
 
+#: L2 最后备选的内置模块（Wave 39A）。**刻意不并进** :data:`BUILTIN_NAMES`：
+#: 那张表的语义是"默认装配的 L1 合法渠道"，影子库混进去会让"内置源"这个身份
+#: 自相矛盾（也会让 ``sources`` 页把它们当普通开关列出来）。它们在这里单独登记，
+#: 由 ``source_registry.build_source_chain`` 按 ``portable.last_resort_order()``
+#: 装配——顺序仍然只是"先试谁"，进门仍要过开关与 ``l1_exhausted`` 两道闸刀。
+LAST_RESORT_SPECS = (
+    {"name": "scihub", "module": None, "adapter": None},
+    {"name": "libgen", "module": libgen, "adapter": libgen.LibgenShadowAdapter},
+    {"name": "annas_archive", "module": annas_archive,
+     "adapter": annas_archive.AnnasArchiveShadowAdapter},
+)
+
+_LAST_RESORT_BY_NAME = {spec["name"]: spec for spec in LAST_RESORT_SPECS}
+
+
+def last_resort_spec_for(name: str) -> dict | None:
+    return _LAST_RESORT_BY_NAME.get(str(name or "").strip().casefold())
+
+
 
 def spec_for(name: str) -> dict | None:
     """按来源名取内置模块的装配描述；不是内置源时返回 ``None``。"""
@@ -79,4 +100,5 @@ def manifest_for(name: str) -> dict | None:
     return dict(spec["module"].PLUGIN_MANIFEST) if spec else None
 
 
-__all__ = ["BUILTIN_NAMES", "BUILTIN_SPECS", "spec_for", "manifest_for"]
+__all__ = ["BUILTIN_NAMES", "BUILTIN_SPECS", "LAST_RESORT_SPECS",
+           "last_resort_spec_for", "spec_for", "manifest_for"]

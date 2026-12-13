@@ -33,6 +33,7 @@ from ..portable import (
     SHADOW_FALLBACK_RISK_NOTICE,
     PortableConfig,
     PortableError,
+    last_resort_order,
     normalize_source_names,
     save_config,
 )
@@ -411,33 +412,60 @@ def _custom_entry(path: Path, config: PortableConfig, order_index: int) -> dict:
     }
 
 
-def list_sources(paths, config: PortableConfig) -> list:
-    """列出全部来源：scihub（L2 最后备选）→ 7 个内置 → 自定义模块。"""
-    l2_enabled = bool(config.enable_shadow_library_fallback)
-    entries = [{
-        "name": "scihub",
-        "display_name": "Sci-Hub（L2 最后备选）",
+def _last_resort_entry(name: str, config: PortableConfig, order_index: int) -> dict:
+    """L2 源的列表行（Wave 39A：三个，不再是 scihub 一个）。
+
+    ``enabled`` 是"当下真的会尝试"的合成结论：总开关打开 **且** 这个名字不在
+    ``disabled_sources`` 里。界面上的拨动因此永远对得上实际行为。
+    """
+    global_on = bool(config.enable_shadow_library_fallback)
+    disabled = {str(item).strip().casefold()
+                for item in (getattr(config, "disabled_sources", []) or [])}
+    effective = global_on and name not in disabled
+    if name == "scihub":
+        display_name = "Sci-Hub（L2 最后备选）"
+        description = ("影子库：默认关闭；经风险告知确认手动开启、且 L1 合法渠道全部失败"
+                       "并留痕后，才作为最后备选尝试镜像解析下载。不绕过验证码，不开放给 MCP。")
+        optional_env = ["SCIHUB_MIRRORS"]
+    else:
+        manifest = builtin_sources.manifest_for(name) or {}
+        display_name = manifest.get("display_name") or name
+        description = manifest.get("description") or ""
+        optional_env = list(manifest.get("optional_env") or [])
+    return {
+        "name": name,
+        "display_name": display_name,
         "version": "",
-        "description": (
-            "影子库：默认关闭；经风险告知确认手动开启、且 L1 合法渠道全部失败并留痕后，"
-            "才作为最后备选尝试镜像解析下载。不绕过验证码，不开放给 MCP。"),
+        "description": description,
         "kind": "last_resort",
-        "enabled": l2_enabled,
-        "effective_enabled": l2_enabled,
+        "enabled": effective,
+        "effective_enabled": effective,
         "last_resort": True,
         "required_env": [],
-        "optional_env": ["SCIHUB_MIRRORS"],
+        "optional_env": optional_env,
         "missing_env": [],
-        "order_index": 0,
+        "order_index": order_index,
         "file_path": "",
         "load_error": "",
         "needs_validation": False,
-    }]
-    for index, spec in enumerate(builtin_sources.BUILTIN_SPECS, start=1):
+    }
+
+
+def list_sources(paths, config: PortableConfig) -> list:
+    """列出全部来源：3 个 L2 最后备选 → 14 个内置 → 自定义模块。
+
+    L2 的顺序仍由 :func:`litman.portable.last_resort_order` 决定，所以有
+    ``ANNAS_ARCHIVE_SECRET_KEY`` 时第二行会是 Anna's Archive 而不是 LibGen。
+    """
+    wanted = [spec["name"] for spec in builtin_sources.LAST_RESORT_SPECS]
+    entries = [_last_resort_entry(name, config, index)
+               for index, name in enumerate(last_resort_order(names=wanted))]
+    start = len(entries)
+    for index, spec in enumerate(builtin_sources.BUILTIN_SPECS, start=start):
         entries.append(_builtin_entry(spec, config, index))
 
     directory = _plugin_dir(paths)
-    custom_index = 1 + len(builtin_sources.BUILTIN_SPECS)
+    custom_index = start + len(builtin_sources.BUILTIN_SPECS)
     if directory.is_dir():
         for path in sorted(directory.glob("*.py")):
             entries.append(_custom_entry(path, config, custom_index))
@@ -503,32 +531,42 @@ def set_source_enabled(paths, config: PortableConfig, name: str,
                         "detail": "缺少来源名"}
 
     if key in LAST_RESORT_SOURCES:
-        # 影子库唯一的开关是 config.enable_shadow_library_fallback（不是第二条名单）。
-        # 打开它必须先经过风险告知：没有 acknowledge_risk 就拒绝，并把告知原样带回。
+        # 影子库唯一的"总"开关是 config.enable_shadow_library_fallback（不是第二条
+        # 名单）；打开它必须先经过风险告知：没有 acknowledge_risk 就拒绝，并把告知
+        # 原样带回。Wave 39A：三个 L2 源还各自可以被 ``disabled_sources`` 单独停用，
+        # 但它只能"关"，不能绕过总开关把某一个重新"开"起来——开启必须走这里的告知。
         new_config = _clone(config)
         if enabled:
-            if config.enable_shadow_library_fallback:
-                return config, {"ok": True, "name": key, "enabled": True,
-                                "effective_enabled": True, "last_resort": True,
-                                "shadow_fallback": True,
-                                "detail": "开关已经是打开的（ADR-0005）"}
-            if not acknowledge_risk:
-                return config, {"ok": False, "error": "E_SHADOW_RISK_ACK_REQUIRED",
-                                "name": key, "detail": L1_CHANNEL_ORDER,
-                                "risk_notice": SHADOW_FALLBACK_RISK_NOTICE}
-            new_config.enable_shadow_library_fallback = True
+            if not config.enable_shadow_library_fallback:
+                if not acknowledge_risk:
+                    return config, {"ok": False, "error": "E_SHADOW_RISK_ACK_REQUIRED",
+                                    "name": key, "detail": L1_CHANNEL_ORDER,
+                                    "risk_notice": SHADOW_FALLBACK_RISK_NOTICE}
+                new_config.enable_shadow_library_fallback = True
+            # 重新开启某一个 L2 源 => 把它从停用名单里摘出来，其余源保持原状。
+            new_config.disabled_sources = [n for n in new_config.disabled_sources
+                                           if n != key]
         else:
-            new_config.enable_shadow_library_fallback = False
+            new_config.disabled_sources = normalize_source_names(
+                list(new_config.disabled_sources) + [key])
+            if key == "scihub":
+                # ``scihub`` 是 ADR-0005 里被点名的那一个，也是 CLI/界面历史上唯一的
+                # 那个开关：停用它仍然等价于"关掉影子库兜底"。另外两个只做逐源停用
+                # ——这既是向后兼容，也是最保守的默认。
+                new_config.enable_shadow_library_fallback = False
         try:
             new_config.validate()
             save_config(paths, new_config)
         except PortableError as exc:
             return config, {"ok": False, "error": exc.code, "name": key,
                             "detail": exc.detail}
-        _log(paths, "INFO", "shadow_fallback_toggled", "enabled=%s" % bool(enabled))
+        _log(paths, "INFO", "shadow_fallback_toggled",
+             "name=%s enabled=%s" % (key, bool(enabled)))
+        effective = bool(new_config.enable_shadow_library_fallback) and \
+            key not in set(new_config.disabled_sources)
         return new_config, {"ok": True, "name": key, "enabled": bool(enabled),
-                            "effective_enabled": bool(enabled), "last_resort": True,
-                            "shadow_fallback": bool(enabled),
+                            "effective_enabled": effective, "last_resort": True,
+                            "shadow_fallback": bool(new_config.enable_shadow_library_fallback),
                             "risk_notice": (SHADOW_FALLBACK_RISK_NOTICE if enabled else "")}
 
     new_config = _clone(config)
@@ -616,23 +654,59 @@ def remove_custom_source(paths, config: PortableConfig, name: str) -> tuple:
                         "path": str(path)}
 
 
+def _last_resort_adapters(transport, config: PortableConfig) -> list:
+    """按 ``portable.last_resort_order()`` 装配 L2 适配器（Wave 39A）。
+
+    三道门控在这里落成三个 ``enabled`` 布尔值：
+
+    * 总开关 ``enable_shadow_library_fallback``（默认关 → 三个全关）；
+    * ``disabled_sources`` 里的逐个开关（任一个可独立停用）；
+    * 内核里那条 ``l1_exhausted``（不在装配期，在每次 fetch 时）。
+
+    顺序只由 :func:`litman.portable.last_resort_order` 决定：默认
+    ``scihub → libgen → annas_archive``；``ANNAS_ARCHIVE_SECRET_KEY`` 非空时
+    Anna's Archive 提到 LibGen 之前（有 key 的 Fast Download API 比页面解析更稳）。
+    """
+    global_enabled = bool(getattr(config, "enable_shadow_library_fallback", False))
+    disabled = {str(name).strip().casefold()
+                for name in (getattr(config, "disabled_sources", []) or [])}
+    wanted = [spec["name"] for spec in builtin_sources.LAST_RESORT_SPECS]
+    adapters: list = []
+    for name in last_resort_order(names=wanted):
+        enabled = global_enabled and name not in disabled
+        if name == "scihub":
+            from .shadow_scihub import mirrors_from_env
+
+            adapters.append(LastResortShadowAdapter(
+                enabled=enabled, transport=transport, mirrors=mirrors_from_env()))
+            continue
+        spec = builtin_sources.last_resort_spec_for(name)
+        if not spec or spec["adapter"] is None:
+            continue
+        try:
+            adapter = spec["adapter"](enabled=enabled, transport=transport)
+        except Exception as exc:  # noqa: BLE001 - 单个 L2 装配失败不拖垮整链
+            _log(None, "WARN", "last_resort_build_failed",
+                 "name=%s error=%s" % (name, type(exc).__name__))
+            continue
+        adapters.append(adapter)
+    return adapters
+
+
 # --------------------------------------------------------------------------- #
 # 6. 装配下载链
 # --------------------------------------------------------------------------- #
 def build_source_chain(paths, config: PortableConfig, *,
                        proxy_url: str | None = None) -> SourceChain:
-    """按配置装配：scihub（L2 最后备选）+ 内置源 + 已启用的自定义源。
+    """按配置装配：L2 最后备选 + 内置 L1 源 + 已启用的自定义源。
 
-    L2 适配器与 L1 共用同一个 ``transport``（默认 TLS 校验级别），但它的
-    ``enabled`` 只由 ``enable_shadow_library_fallback`` 决定，且即使开启也还要
-    调用方传 ``l1_exhausted=True`` 才会真的解析镜像。
+    L2 适配器与 L1 共用同一个 ``transport``（默认 TLS 校验级别），但它们的
+    ``enabled`` 只由 ``enable_shadow_library_fallback``（外加逐源
+    ``disabled_sources``）决定，且即使开启也还要调用方传 ``l1_exhausted=True``
+    才会真的解析镜像。
     """
-    from .shadow_scihub import mirrors_from_env
-
     transport = HttpTransport(proxy_url=proxy_url or config.proxy_url)
-    adapters = [LastResortShadowAdapter(
-        enabled=bool(config.enable_shadow_library_fallback),
-        transport=transport, mirrors=mirrors_from_env())]
+    adapters = _last_resort_adapters(transport, config)
 
     for spec in builtin_sources.BUILTIN_SPECS:
         manifest = parse_manifest(spec["module"].PLUGIN_MANIFEST, builtin=True)

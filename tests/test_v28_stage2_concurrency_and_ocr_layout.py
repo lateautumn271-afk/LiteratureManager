@@ -16,6 +16,7 @@
 """
 
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -236,6 +237,26 @@ class _Chain:
         return list(self.mapping.get(doi.casefold(), ())), []
 
 
+#: Wave 39A 起「同域名严格串行」是硬契约，所以"跨条目并发"只能用**不同主机名**来
+#: 证明。这些名字在 DNS 里不存在，:func:`_resolve_loopback_aliases` 把它们直接指回
+#: 127.0.0.1——离线、无解析延迟，也不会像 ``localhost`` 那样先撞 ``::1``。
+_LOOPBACK_ALIAS_SUFFIX = ".litman.test"
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def _resolve_loopback_aliases(host, *args, **kwargs):
+    if isinstance(host, str) and host.endswith(_LOOPBACK_ALIAS_SUFFIX):
+        return _real_getaddrinfo("127.0.0.1", *args, **kwargs)
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+def _alias_bases(server_base, count):
+    """把同一个本地服务暴露成 ``count`` 个不同主机名的 base URL。"""
+    port = server_base.rsplit(":", 1)[-1]
+    return ["http://host%d%s:%s" % (index, _LOOPBACK_ALIAS_SUFFIX, port)
+            for index in range(count)]
+
+
 class _SyncChain(_Chain):
     """不带 allow_prefetch：既有同步路径（自定义链必须走这里）。"""
 
@@ -316,8 +337,14 @@ class ParallelStage2Tests(unittest.TestCase):
         return chain_cls(mapping)
 
     def test_records_download_concurrently_and_keep_input_order(self):
-        with _PdfServerCtx(self.bodies, delay=0.35) as server:
-            mapping = {record.doi: [Candidate("fake", server.base + "/p%d.pdf" % index,
+        with _PdfServerCtx(self.bodies, delay=0.35) as server, \
+                mock.patch("socket.getaddrinfo", _resolve_loopback_aliases):
+            # Wave 39A 起「同域名严格串行」：三条都打到 127.0.0.1 时并发重叠既不
+            # 可能也不该出现（那是礼貌间隔得以成立的前提）。所以要验证 stage-2 的
+            # 跨条目并发，URL 的主机名必须真的互不相同——三个别名指回同一个本地
+            # 服务，三个工作线程因此能同时在外面飞。
+            bases = _alias_bases(server.base, len(self.records))
+            mapping = {record.doi: [Candidate("fake", bases[index] + "/p%d.pdf" % index,
                                               doi=record.doi, note="oa_pdf")]
                        for index, record in enumerate(self.records)}
             chain = _Chain(mapping)
@@ -330,9 +357,9 @@ class ParallelStage2Tests(unittest.TestCase):
         self.assertEqual(result.stage, "COMPLETED")
         self.assertEqual(result.counts["archived_new"], 3, result.items)
         self.assertGreaterEqual(server.cfg["max_inflight"], 2,
-                                "3 条记录必须出现真实并发重叠")
+                                "三个不同主机名必须出现真实并发重叠")
         self.assertGreaterEqual(elapsed, 0.35)
-        self.assertLess(elapsed, 0.35 * 3, "串行会 >= 1.05s，并发必须明显更快")
+        self.assertLess(elapsed, 0.35 * 3, "全串行会 >= 1.05s，跨主机并发必须明显更快")
         self.assertEqual([item["doi"] for item in result.items],
                          [record.doi for record in self.records],
                          "输出顺序必须与 records 严格一致")
@@ -442,10 +469,16 @@ class ParallelStage2Tests(unittest.TestCase):
                 created.append(self)
 
         delay = 0.8
-        with _PdfServerCtx(bodies, delays={"/slow0.pdf": delay}) as server:
-            mapping = {record.doi: [Candidate("fake", server.base + "/slow%d.pdf" % index,
-                                              doi=record.doi, note="oa_pdf")]
-                       for index, record in enumerate(records)}
+        with _PdfServerCtx(bodies, delays={"/slow0.pdf": delay}) as server, \
+                mock.patch("socket.getaddrinfo", _resolve_loopback_aliases):
+            # 慢条目占住自己那把 host lock（Wave 39A：同域名严格串行）；其余五条各
+            # 用一个不同主机名指回同一个本地服务，于是它们既进得了池、又不会被慢
+            # 条目挡住。这里要看的是"后台条目有没有及时发出去"，不是"同域能不能并发"。
+            bases = _alias_bases(server.base, len(records))
+            mapping = {}
+            for index, record in enumerate(records):
+                mapping[record.doi] = [Candidate("fake", bases[index] + "/slow%d.pdf" % index,
+                                                 doi=record.doi, note="oa_pdf")]
             with mock.patch.object(orchestrator, "StreamDownloader", _Tracking):
                 result = orchestrator.execute_bib_records(
                     self.db, self.paths, self.config, "lib-a", records,

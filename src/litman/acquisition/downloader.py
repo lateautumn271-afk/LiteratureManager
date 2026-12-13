@@ -18,16 +18,23 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..keepalive import SENSITIVE_REDIRECT_HEADERS, KeepAliveError, KeepAlivePool
-from ..portable import LAST_RESORT_SOURCES, PortableConfig
+from ..portable import (LAST_RESORT_SOURCES, PROTECTED_DOWNLOAD_SOURCES,
+                        PortableConfig, effective_downloaders)
+from .external_downloaders import ExternalDownloadError, delegate_to_external
 from .shadow_scihub import BROWSER_UA
 from .sources import USER_AGENT, sanitize_url
 from .temp_workspace import TempBudgetExceeded, TempWorkspace
 
 CHUNK = 64 * 1024
 OP_PREFIX = "j%d-i%d-"
+#: 下载通道的三种取值（写进 ``source_attempts`` 的 ``detail``，供前端展示）。
+#: ``external:<id>`` 由外部下载器驱动，其余两种都是内置下载器。
+CHANNEL_SINGLE = "builtin_single"
+CHANNEL_SEGMENTED = "builtin_segmented"
 # OpenAlex 官方全文托管：只对这个域名附加 Bearer 鉴权头（绝不发给第三方站点）。
 OPENALEX_CONTENT_HOSTS = ("content.openalex.org",)
 # 与 builtin_sources.openalex 里的常量同名同义；这里独立写一份，避免下载器为了
@@ -84,6 +91,59 @@ def _host_of(url: str) -> str:
 def _host_tuple(value, default) -> tuple:
     hosts = default if value is None else value
     return tuple(str(host).strip().casefold() for host in hosts or () if str(host).strip())
+
+
+def _bounded(value, low: int, high: int) -> int:
+    """把注入的数值收敛到合法区间；坏值退回下限（配置层已经在写入时严格校验）。"""
+    if isinstance(value, bool):
+        return low
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return low
+    return max(low, min(high, number))
+
+
+def _accept_ranges(value) -> bool:
+    """服务端是否声明 ``Accept-Ranges: bytes``（大小写与多余空格都容忍）。"""
+    text = str(value or "").strip().casefold()
+    return text == "bytes" or text.startswith("bytes")
+
+
+_CONTENT_RANGE_TOTAL = re.compile(r"/\s*(\d+)\s*$")
+
+
+def _content_range_total(value):
+    """``Content-Range: bytes 0-0/12345`` → ``12345``；``*`` 或畸形值返回 ``None``。"""
+    match = _CONTENT_RANGE_TOTAL.search(str(value or ""))
+    if not match:
+        return None
+    try:
+        total = int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    return total if total > 0 else None
+
+
+def _split_range(total: int, segments: int) -> list:
+    """把 ``[0, total)`` 均匀切成不超过 ``segments`` 段，返回 ``[(start, end)]`` 闭区间。
+
+    最后一段吸收余数：``total=10, segments=4`` → 3 段，每段 3 字节 + 1 字节余数
+    落在末段，绝不出现"长度为 0 的段"（那会换来一个必然失败的空请求）。
+    """
+    count = max(1, min(int(segments), max(1, int(total))))
+    while count > 1 and total // count < 1:
+        count -= 1
+    size, remainder = divmod(int(total), count)
+    parts: list = []
+    cursor = 0
+    for index in range(count):
+        length = size + (remainder if index == count - 1 else 0)
+        if length <= 0:
+            break
+        parts.append((cursor, cursor + length - 1))
+        cursor += length
+    return parts
 
 
 def _is_shadow_source(source) -> bool:
@@ -182,13 +242,17 @@ class DownloadOutcome:
     resumed: bool = False
     reason: str = ""
     http_status: int | None = None
+    #: 这次字节到底由谁搬进来的（Wave 39A）。默认值就是既有单流通道，因此所有
+    #: 旧调用方的构造函数式调用逐字节不变。
+    channel: str = CHANNEL_SINGLE
 
 
 class StreamDownloader:
     def __init__(self, workspace: TempWorkspace, db, config: PortableConfig, *,
                  transport=None, sleep=time.sleep,
                  openalex_content_hosts=None, wiley_tdm_hosts=None,
-                 elsevier_tdm_hosts=None, host_min_intervals=None) -> None:
+                 elsevier_tdm_hosts=None, host_min_intervals=None,
+                 segments=None, segment_min_mb=None, external_entry=None) -> None:
         self.workspace = workspace
         self.db = db
         self.config = config
@@ -233,6 +297,40 @@ class StreamDownloader:
         # PDF 流同样吃冷 TLS 握手的亏（每条候选 8–9s）。transport 已注入时由它自己
         # 负责连接复用，这里不再叠一层池。
         self._keepalive = KeepAlivePool(proxy_url=self.proxy_url) if transport is None else None
+        # ── Wave 39A 第一层：同域串行 + 跨域并发 ────────────────────────────
+        # 一个域名一把可重入锁：``_attempt`` 里 force_full 重试会再进一次，用普通
+        # Lock 会自锁死。锁的粒度是"这条 URL 的整个传输过程"，所以同一域名的两条
+        # 下载严格串行——既有的礼貌间隔（Wiley 10s / Elsevier 0.25s …）因此不需要
+        # 重算，跨域名则完全并行。
+        self._host_locks: dict = {}
+        self._host_locks_guard = threading.Lock()
+        # ── Wave 39A 第二层：大文件分片 ──────────────────────────────────────
+        # 显式参数优先（测试要能钉死 4 段），否则取配置；1 = 关闭。
+        self.segments = _bounded(getattr(config, "download_segments", 1) if segments is None
+                                 else segments, 1, 8)
+        self.segment_min_mb = _bounded(
+            getattr(config, "download_segment_min_mb", 4)
+            if segment_min_mb is None else segment_min_mb, 1, 100)
+        # ── Wave 39A：外部下载器 ────────────────────────────────────────────
+        # ``external_entry`` 可注入（测试里给一个假驱动），否则在真正要用的时候
+        # 按配置解析一次并缓存。
+        self._external_entry = external_entry
+        self._external_resolved = False
+
+    def close(self) -> None:
+        """释放 keep-alive 池里的空闲连接（可重复调用，永不抛）。
+
+        池是"跨条目复用"的设计，所以下载器活着期间连接就该留着；但进程要退出、
+        或调用方确定不再复用时，必须有个明确的收口——否则这些 socket 只能等到
+        解释器 GC，进程级别的 ``-W error::ResourceWarning`` 会报一堆悬挂连接。
+        """
+        pool = self._keepalive
+        self._keepalive = None
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:  # noqa: BLE001 - 收口不许抛
+                pass
 
     # -- control -----------------------------------------------------------
 
@@ -275,22 +373,28 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi, source=source, referer=referer)
+                outcome, external_failure = self._transfer(
+                    slot, url, doi=doi, source=source, referer=referer)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 self._abort(op_id)
                 self._record(item_id, source, url, None, code="TEMP_BUDGET_EXCEEDED")
                 raise
+            if external_failure is not None:
+                self._record(item_id, source, url, None, code=external_failure.code,
+                             channel=external_failure.channel)
             if outcome.ok:
                 self.workspace.release(slot)
                 self.db.commit_file_operation(op_id, status="COMMITTED")
-                self._record(item_id, source, url, outcome.http_status, code="CANDIDATES")
+                self._record(item_id, source, url, outcome.http_status, code="CANDIDATES",
+                             channel=outcome.channel)
                 self.db.update_item_stage(item_id, "DOWNLOADED", state="DOWNLOADED")
                 return outcome
             last_code = outcome.code
             last_reason = outcome.reason
             last_status = outcome.http_status
-            self._record(item_id, source, url, outcome.http_status, code=outcome.code)
+            self._record(item_id, source, url, outcome.http_status, code=outcome.code,
+                         channel=outcome.channel)
             if outcome.code in RESUMABLE_INTERRUPTIONS:
                 # Keep the PREPARED intent so a later resume() can pick it up.
                 return outcome
@@ -339,14 +443,20 @@ class StreamDownloader:
         while attempt < max_attempts:
             attempt += 1
             try:
-                outcome = self._attempt(slot, url, doi=doi, source=source, referer=referer)
+                outcome, external_failure = self._transfer(
+                    slot, url, doi=doi, source=source, referer=referer)
             except TempBudgetExceeded:
                 self.workspace.discard(slot)
                 attempts.append({"source": source, "url": sanitize_url(url),
                                  "http_status": None, "code": "TEMP_BUDGET_EXCEEDED"})
                 raise
-            attempts.append({"source": source, "url": sanitize_url(url),
-                             "http_status": outcome.http_status, "code": outcome.code})
+            if external_failure is not None:
+                attempts.append({"source": source, "url": sanitize_url(url),
+                                 "http_status": None, "code": external_failure.code,
+                                 "channel": external_failure.channel,
+                                 "detail": "channel=%s %s" % (external_failure.channel,
+                                                              external_failure.reason)})
+            attempts.append(self._attempt_row(source, url, outcome))
             if outcome.ok:
                 self.workspace.release(slot)
                 return outcome, attempts
@@ -448,6 +558,300 @@ class StreamDownloader:
         if wait > 0:
             self.sleep(wait)
 
+    # -- Wave 39A: per-host serialisation --------------------------------
+    def _host_lock(self, url: str):
+        """取该域名的那把可重入锁（同一个域名全局只有一个）。
+
+        锁的粒度是"一次完整传输"：同一域名的两条下载因此严格串行，域名之间则
+        完全并行。这不是性能妥协——它是"礼貌间隔仍然成立"的**前提**：两条并发
+        请求同时命中 ``_throttle``，各自预约到的时刻仍然是串行化的，但传输本身
+        会重叠，礼貌间隔等于白设。
+        """
+        host = _host_of(url) or "-"
+        with self._host_locks_guard:
+            lock = self._host_locks.get(host)
+            if lock is None:
+                lock = threading.RLock()
+                self._host_locks[host] = lock
+            return lock
+
+    # -- Wave 39A: external downloader delegation -------------------------
+    def external_entry(self):
+        """当前生效的外部下载器条目；不可用/未配置/关闭时返回 ``None``。
+
+        解析一次就缓存：``effective_downloaders`` 会做一次 IDM 安装位置探测（两次
+        ``os.path.isfile``），每条候选都跑一遍毫无意义。
+        """
+        if self._external_resolved:
+            return self._external_entry
+        self._external_resolved = True
+        if not bool(getattr(self.config, "external_downloader_enabled", False)):
+            self._external_entry = None
+            return None
+        wanted = str(getattr(self.config, "default_downloader_id", "") or "").casefold()
+        for entry in effective_downloaders(self.config):
+            if entry.get("id") != wanted:
+                continue
+            if not entry.get("enabled", True):
+                self._external_entry = None
+                return None
+            if entry.get("kind") == "cli" and not entry.get("resolved_executable"):
+                self._external_entry = None
+                return None
+            self._external_entry = entry
+            return self._external_entry
+        self._external_entry = None
+        return None
+
+    def _external_allowed(self, url: str, source: str) -> bool:
+        """这条候选能不能交给外部进程。
+
+        五条拒绝，任一命中就留在内置下载器：
+
+        * 外部下载器没开 / 没解析出可用条目；
+        * 来源是受保护 TDM 或 L2 影子库（它们要凭证或浏览器头，外部进程给不了）；
+        * 目标域会拿到鉴权头（Key / Token / Cookie 一律不出本进程）；
+        * 不是 http(s) 直链；
+        * 服务端公布的体积低于 ``external_downloader_min_mb``（>0 时）。
+        """
+        entry = self.external_entry()
+        if entry is None:
+            return False
+        name = str(source or "").strip().casefold()
+        if name in {str(item).casefold() for item in PROTECTED_DOWNLOAD_SOURCES}:
+            return False
+        if _is_shadow_source(name):
+            return False
+        if self._host_auth_headers(url):
+            return False
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return False
+        if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
+            return False
+        if parts.username is not None or parts.password is not None:
+            # ``https://user:pw@host/...`` 里的凭证会被原样写进外部进程的命令行
+            # （cli 驱动）或 RPC 参数（aria2），那等于把口令交给第三方程序。
+            return False
+        return True
+
+    def _try_external(self, slot, url: str, *, source: str, referer=None):
+        """尝试把这条直链交给外部下载器；``None`` 表示"回退内置下载器"。
+
+        返回 ``DownloadOutcome`` 时，文件已经在 ``slot.path`` 上、SHA-256 已经算好，
+        与内置通道的产物**完全同形**——后续 ``pdf_tech`` / ``identity`` /
+        ``archive_verified`` 一个字都不用改。
+        """
+        if not self._external_allowed(url, source):
+            return None
+        entry = self.external_entry()
+        min_mb = int(getattr(self.config, "external_downloader_min_mb", 0) or 0)
+        if min_mb > 0:
+            # 体积无从判断就不委托：宁可走内置（一定能下），也不赌。
+            hint = self._size_hint(url, self._request_headers(url, source, referer))
+            if hint is None or hint < min_mb * 1024 * 1024:
+                return None
+        channel = "external:%s" % (entry.get("id") or "unknown")
+        try:
+            result = delegate_to_external(entry, url=url, dest=slot.path,
+                                          sleep=self.sleep)
+        except ExternalDownloadError as exc:  # pragma: no cover - delegate 已收束
+            return DownloadOutcome(False, exc.code, reason=exc.detail, channel=channel)
+        if not result.ok:
+            return DownloadOutcome(False, result.code or "E_DOWNLOADER_ERROR",
+                                   reason=result.detail, channel=channel)
+        try:
+            body = Path(slot.path).read_bytes()
+        except OSError as exc:
+            return DownloadOutcome(False, "TRANSFER_INTERRUPTED",
+                                   reason=type(exc).__name__, channel=channel)
+        if not body:
+            return DownloadOutcome(False, "E_DOWNLOADER_EMPTY",
+                                   reason="external produced an empty file", channel=channel)
+        if _looks_like_html(body[:PEEK_LIMIT]):
+            # 外部进程可能把风控页当文件存下来了。一个字节都不留。
+            return DownloadOutcome(False, "HTML_NOT_PDF", reason="html body", channel=channel)
+        meta = slot.meta
+        meta.update({"bytes_written": len(body), "active": True, "channel": channel})
+        slot.save_meta()
+        return DownloadOutcome(True, "DOWNLOADED", path=str(slot.path),
+                               sha256=hashlib.sha256(body).hexdigest(),
+                               bytes_written=len(body), resumed=False,
+                               http_status=None, reason="EXTERNAL", channel=channel)
+
+    def _size_hint(self, url: str, headers: dict):
+        """``Content-Length`` 探测（只对 ``external_downloader_min_mb > 0`` 用）。
+
+        ``Range: bytes=0-0`` 是最便宜的一次探测：支持分片的服务端回 206 +
+        ``Content-Range``，不支持的很可能直接回 200 全量——后者立刻关掉响应，
+        连一个字节都不读。**探测失败一律返回 ``None``**，绝不因此判下载失败。
+        """
+        probe = dict(headers or {})
+        probe["Range"] = "bytes=0-0"
+        try:
+            response = self._open(url, probe)
+        except Exception:  # noqa: BLE001 - 探测失败只是"不知道体积"
+            return None
+        with response:
+            status = getattr(response, "status", 200)
+            if status == 206:
+                return _content_range_total(response.headers.get("Content-Range"))
+            if status == 200:
+                try:
+                    length = int(response.headers.get("Content-Length") or -1)
+                except (TypeError, ValueError):
+                    return None
+                return length if length > 0 else None
+        return None
+
+    def _transfer(self, slot, url: str, *, doi: str, source: str = "",
+                  referer=None) -> tuple:
+        """一次"下载这条候选"的完整动作，返回 ``(outcome, external_failure)``。
+
+        三件事按固定顺序发生：
+
+        1. 拿该域名的串行锁（同域严格串行，跨域并行）；
+        2. 条件具备时先交给外部下载器；失败就把失败本身带回给调用方记账，
+           **然后**照常走内置通道——外部失败绝不影响这条文献能不能拿到；
+        3. 内置通道（含分片与单流）。
+        """
+        external_failure = None
+        with self._host_lock(url):
+            if not self._stopped and not self._paused:
+                external = self._try_external(slot, url, source=source, referer=referer)
+                if external is not None:
+                    if external.ok:
+                        return external, None
+                    external_failure = external
+            return self._attempt(slot, url, doi=doi, source=source,
+                                 referer=referer), external_failure
+
+    # -- Wave 39A: segmented transfer -------------------------------------
+    def _segmented_eligible(self, url: str, status: int, headers, total: int) -> bool:
+        """分片该不该上：段数 > 1、体积够大、服务端声明支持、且该域不限速。"""
+        if self.segments <= 1 or status != 200:
+            return False
+        if total < self.segment_min_mb * 1024 * 1024:
+            return False
+        if not _accept_ranges(headers.get("Accept-Ranges")):
+            return False
+        # 有礼貌间隔的域（Wiley 10s / Elsevier 0.25s / 校园直连 1.5s）不切段：
+        # 4 段并发会让"每 10 秒一篇"变成 40 秒，而且对着付费 API 开 4 条连接
+        # 本身就是失礼。
+        return self._host_min_intervals.get(_host_of(url), 0.0) <= 0
+
+    def _segmented(self, slot, url: str, headers: dict, total: int,
+                   etag, last_modified) -> DownloadOutcome | None:
+        """多线程 ``Range`` 拉取 → 逐段校验长度 → 顺序合并 → 完整 SHA-256。
+
+        ``None`` 表示"这次分片没成，请回退单流"：任何一个分段异常（200 而不是
+        206、416/5xx、长度不符、超时）都走这条路。分片是加速，不是唯一通道——
+        一条本来能下成功的文献绝不该因为分片失败而失败。
+        """
+        dest = Path(slot.path)
+        parts = _split_range(total, self.segments)
+        segment_paths = [dest.with_name("%s.seg%d" % (dest.name, index))
+                         for index in range(len(parts))]
+        try:
+            # 分段落盘的总量就是 total，先整体过一遍配额：等到写了 3/4 才发现装不下，
+            # 那 3/4 已经占着 temp/ 了。
+            self.workspace.check_growth(0, total)
+        except TempBudgetExceeded:
+            raise
+        digest = hashlib.sha256()
+        try:
+            self._fetch_segments(url, headers, parts, segment_paths)
+            with open(dest, "wb") as out:
+                for index, path in enumerate(segment_paths):
+                    expected = parts[index][1] - parts[index][0] + 1
+                    written = 0
+                    with open(path, "rb") as stream:
+                        for chunk in iter(lambda: stream.read(CHUNK), b""):
+                            out.write(chunk)
+                            digest.update(chunk)
+                            written += len(chunk)
+                    if written != expected:
+                        return None
+            meta = slot.meta
+            meta.update({"etag": etag, "last_modified": last_modified, "active": True,
+                         "bytes_written": total})
+            slot.save_meta()
+            return DownloadOutcome(True, "DOWNLOADED", path=str(dest),
+                                   sha256=digest.hexdigest(), bytes_written=total,
+                                   resumed=False, http_status=206, reason="SEGMENTED",
+                                   channel=CHANNEL_SEGMENTED)
+        except TempBudgetExceeded:
+            raise
+        except Exception:  # noqa: BLE001 - 分片失败一律回退单流
+            return None
+        finally:
+            # 分段文件绝不留到下一轮：它们在 temp/ 里既不叫 .part 也不带 meta，
+            # 留着就是纯垃圾，而 temp/ 是全局配额。
+            for path in segment_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    def _fetch_segments(self, url: str, headers: dict, parts: list,
+                        segment_paths: list) -> None:
+        """并发拉取每一段；任何一段失败就把异常抛出去（由 ``_segmented`` 收）。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _one(index: int) -> None:
+            start, end = parts[index]
+            probe = dict(headers or {})
+            probe.pop("Range", None)
+            probe.pop("If-Range", None)
+            probe["Range"] = "bytes=%d-%d" % (start, end)
+            expected = end - start + 1
+            # transport 已经注入时不额外开连接池；否则分片本身就是要并发，直接
+            # 用 urlopen（KeepAlivePool 的池是"复用"而不是"并发份额"）。
+            response = self._open(url, probe)
+            with response:
+                status = getattr(response, "status", 200)
+                if status != 206:
+                    raise DownloadError("E_SEGMENT_NOT_PARTIAL", "HTTP %s" % status)
+                written = 0
+                with open(segment_paths[index], "wb") as out:
+                    while True:
+                        chunk = response.read(CHUNK)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        written += len(chunk)
+                if written != expected:
+                    raise DownloadError("E_SEGMENT_SHORT",
+                                        "%d of %d bytes" % (written, expected))
+
+        with ThreadPoolExecutor(max_workers=max(1, len(parts))) as pool:
+            futures = [pool.submit(_one, index) for index in range(len(parts))]
+            for future in futures:
+                future.result()
+
+    def _request_headers(self, url: str, source, referer=None) -> dict:
+        """这次请求该带的头：UA / Accept / （L2 专用）Referer / 域隔离鉴权头。
+
+        抽成独立方法是为了让 ``_try_external`` 的体积探测与 ``_attempt`` 用**同一份**
+        头：两条路对同一个 URL 的前提必须一致，否则"探测说 5 MB、下载却拿到风控页"
+        这种错位会很难查。
+        """
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
+        # L2 影子库镜像才换浏览器 UA + Referer：L1 的请求头逐字节不变。
+        # 这里只动这两个头；鉴权头仍由 ``_host_auth_headers`` 按目标域隔离，
+        # 所以 Sci-Hub 永远拿不到任何 L1 的 API Key / Token。
+        if _is_shadow_source(source):
+            headers["User-Agent"] = BROWSER_UA
+            # 来源站优先：镜像常把 PDF 托管在另一个域（sci-hub.vg → sci.bban.top），
+            # 那个域只放行"来自镜像"的 Referer。没有可信来源站才退回同源。
+            referer_header = _clean_referer(referer) or _same_origin_referer(url)
+            if referer_header:
+                headers["Referer"] = referer_header
+        # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
+        headers.update(self._host_auth_headers(url))
+        return headers
+
     def _opener_for(self, headers):
         """urllib 回退路径：带凭证的请求改用挂了 ``_SafeRedirectHandler`` 的 opener。
 
@@ -492,19 +896,7 @@ class StreamDownloader:
                  source: str = "", referer: str | None = None) -> DownloadOutcome:
         existing = slot.size if slot.path.exists() else 0
         meta = slot.meta
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,*/*"}
-        # L2 影子库镜像才换浏览器 UA + Referer：L1 的请求头逐字节不变。
-        # 这里只动这两个头；鉴权头仍由 ``_host_auth_headers`` 按目标域隔离，
-        # 所以 Sci-Hub 永远拿不到任何 L1 的 API Key / Token。
-        if _is_shadow_source(source or (meta or {}).get("source")):
-            headers["User-Agent"] = BROWSER_UA
-            # 来源站优先：镜像常把 PDF 托管在另一个域（sci-hub.vg → sci.bban.top），
-            # 那个域只放行"来自镜像"的 Referer。没有可信来源站才退回同源。
-            referer_header = _clean_referer(referer) or _same_origin_referer(url)
-            if referer_header:
-                headers["Referer"] = referer_header
-        # 域隔离鉴权：Elsevier 的 Accept 会覆盖上面那个宽松值（必须精确）。
-        headers.update(self._host_auth_headers(url))
+        headers = self._request_headers(url, source or (meta or {}).get("source"), referer)
         # 已 ``release()`` 的槽位（``active == False``）是校验失败的现场：文件已经是
         # 完整 PDF，路径还写在 ``state["worst"]["detail"]`` 里等人工复核。对它发
         # ``Range: bytes=<完整长度>-`` 只会换来 ``HTTP 416``（Range 起点越过文件末尾），
@@ -542,6 +934,24 @@ class StreamDownloader:
                                        reason=content_type[:80])
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")
+
+            # ── Wave 39A 第二层：大文件分片 ────────────────────────────────
+            # 只有"全新下载 + 服务端声明 Accept-Ranges + 体积够大 + 该域不限速"
+            # 四条同时成立才切段。探测用的就是这一次响应头，**不额外发 HEAD**：
+            # 不支持 HEAD 的服务器（405/501）因此根本没有机会把下载搞失败。
+            try:
+                declared_total = int(response.headers.get("Content-Length") or -1)
+            except (TypeError, ValueError):
+                declared_total = -1
+            if (not resumable and declared_total > 0
+                    and self._segmented_eligible(url, status, response.headers,
+                                                 declared_total)):
+                # 直接 return 会关掉这条响应（``with`` 块退出），我们已经知道
+                # 该拿多少字节，没必要先把整份单流读完再丢弃。
+                segmented = self._segmented(slot, url, headers, declared_total,
+                                            etag, last_modified)
+                if segmented is not None:
+                    return segmented
 
             resumed = False
             if status == 206 and resumable:
@@ -636,11 +1046,35 @@ class StreamDownloader:
                                http_status=status)
 
     def _record(self, item_id: int, source: str, url: str, status: int | None, *,
-                code: str) -> None:
+                code: str, channel: str = CHANNEL_SINGLE) -> None:
+        """写一条脱敏遥测；下载通道只在**不是**默认单流时才进 ``detail``。
+
+        默认单流的行与 Wave 38A 逐字节相同——既有断言因此一条都不用改；只有
+        "分片"和"外部下载器"这两种新通道才多出一个 ``channel=`` 字段，这正是
+        前端要显示"这份 PDF 是谁搬进来的"所需要的。
+        """
+        detail = "" if channel in ("", CHANNEL_SINGLE) else "channel=%s" % channel
         try:
-            self.db.record_source_attempt(item_id, source, sanitize_url(url), status, code)
+            self.db.record_source_attempt(item_id, source, sanitize_url(url), status, code,
+                                          detail=detail)
+        except TypeError:  # 旧签名（测试替身/外部集成）不含 detail
+            try:
+                self.db.record_source_attempt(item_id, source, sanitize_url(url),
+                                              status, code)
+            except Exception:  # noqa: BLE001 - telemetry must not break the transfer
+                pass
         except Exception:  # noqa: BLE001 - telemetry must not break the transfer
             pass
+
+    @staticmethod
+    def _attempt_row(source: str, url: str, outcome: "DownloadOutcome") -> dict:
+        """``download_isolated`` 的一条遥测行；默认单流不带 ``channel``。"""
+        row = {"source": source, "url": sanitize_url(url),
+               "http_status": outcome.http_status, "code": outcome.code}
+        if outcome.channel not in ("", CHANNEL_SINGLE):
+            row["channel"] = outcome.channel
+            row["detail"] = "channel=%s" % outcome.channel
+        return row
 
 
     # -- M5B: controlled batch execution (A-16) ----------------------------

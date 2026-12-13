@@ -46,7 +46,11 @@ from litman.db import Database  # noqa: E402
 from litman.discovery import BibRecord, doi_storage  # noqa: E402
 from litman.discovery import pdf_grobid  # noqa: E402
 from litman.pipeline import execute_bib_records  # noqa: E402
-from litman.portable import PortableConfig, init_portable_root  # noqa: E402
+from litman.portable import (  # noqa: E402
+    LAST_RESORT_SOURCES,
+    PortableConfig,
+    init_portable_root,
+)
 
 try:  # 复用 v2.3.1 的本地服务夹具，避免再造一套
     from tests.test_v231_openalex_content_and_landing import (
@@ -853,13 +857,17 @@ class TlsAndVendorContractTests(unittest.TestCase):
         paths = init_portable_root(Path(tmp.name) / "portable")
         chain = build_source_chain(paths, PortableConfig())
         adapter = chain.order[-1]
-        self.assertEqual(adapter.name, "scihub")
+        # Wave 39A：L2 变成三个源，链尾不再固定是 scihub；这里钉的契约是
+        # "链尾恒为某个 L2 源、且默认关闭"。scihub 自己的接线在下面单独校验。
+        self.assertIn(adapter.name, LAST_RESORT_SOURCES)
         self.assertFalse(adapter.enabled)
         self.assertIsNotNone(adapter.transport)
         self.assertFalse(chain.has_enabled_last_resort)
         enabled = build_source_chain(paths, PortableConfig(enable_shadow_library_fallback=True))
         self.assertTrue(enabled.has_enabled_last_resort)
-        self.assertEqual(enabled.order[-1].name, "scihub", "L2 恒排链尾")
+        self.assertIn(enabled.order[-1].name, LAST_RESORT_SOURCES, "L2 恒排链尾")
+        sci = next(a for a in enabled.order if a.name == "scihub")
+        self.assertTrue(sci.enabled, "scihub 也必须被同一次开关打开")
 
 
 if __name__ == "__main__":  # pragma: no cover

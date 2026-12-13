@@ -821,6 +821,10 @@ def _l1_only_config(config: PortableConfig) -> PortableConfig:
     clone.enabled_custom_sources = [name for name in clone.enabled_custom_sources
                                     if name not in LAST_RESORT_SOURCES]
     clone.enable_shadow_library_fallback = False
+    # Wave 39A：外部下载器同样不进自动化入口。MCP 是无人值守的——一次调用就可能
+    # 在用户屏幕上拉起 IDM 的下载框，或者把一个 URL 交给本机别的进程。这不是
+    # "更快"能换来的东西，所以与影子库一起压回关闭。
+    clone.external_downloader_enabled = False
     try:
         clone.validate()
     except Exception:  # noqa: BLE001 - 校验失败也不能让开关复活

@@ -336,20 +336,41 @@ class LastResortShadowAdapter:
 
     def _shared(self) -> tuple:
         """返回 ``(pool, limiter)``；首次调用时才构造，之后进程内共享。"""
-        from .shadow_scihub import MirrorPool, RateLimiter, mirrors_from_env
+        from .shadow_scihub import MirrorPool, RateLimiter
 
         if self._pool is None:
-            self._pool = MirrorPool(self.mirrors or mirrors_from_env())
+            self._pool = MirrorPool(self.mirrors or self._mirrors_from_env())
         if self._limiter is None:
             self._limiter = RateLimiter(sleep=self.sleep)
         return self._pool, self._limiter
+
+    def _mirrors_from_env(self) -> list:
+        """该 L2 源的默认镜像池（子类换内核时一并换这里）。"""
+        from .shadow_scihub import mirrors_from_env
+
+        return mirrors_from_env()
+
+    def _resolve(self, doi: str, isbn: str = ""):
+        """调内核拿解析结果；``libgen`` / ``annas_archive`` 子类覆盖这一处。
+
+        返回对象只需要四个字段：``ok`` / ``reason`` / ``candidates`` / ``mirror``
+        ——三种内核的结果 dataclass 都同形，所以 fetch 的那套映射逻辑只写一遍。
+        """
+        from .shadow_scihub import resolve_scihub_candidates
+
+        pool, limiter = self._shared()
+        return resolve_scihub_candidates(
+            doi, transport=self.transport, pool=pool, limiter=limiter,
+            mirrors=self.mirrors, max_mirrors=self.max_mirrors, retries=self.retries,
+            sleep=self.sleep)
 
     @property
     def pool(self):
         """共享镜像池（诊断/测试用；未使用过 L2 时不创建）。"""
         return self._pool
 
-    def fetch(self, *, doi: str = "", l1_exhausted: bool = False, **kwargs) -> SourceResult:
+    def fetch(self, *, doi: str = "", isbn: str = "", l1_exhausted: bool = False,
+              **kwargs) -> SourceResult:
         if not self.enabled:
             return SourceResult(self.name, "SKIPPED_DISABLED", [],
                                 "L2 last resort: 开关未开启（enable_shadow_library_fallback）",
@@ -359,22 +380,20 @@ class LastResortShadowAdapter:
                 self.name, "NO_CANDIDATE", [],
                 "L2 last resort: requires L1 exhaustion before fetching", skipped=True)
         doi = str(doi or "").strip()
-        if not doi or self.transport is None:
+        isbn = str(isbn or "").strip()
+        if not doi and not isbn:
+            return SourceResult(self.name, "NO_CANDIDATE", [],
+                                "L2 last resort: 缺少 DOI 或传输层", skipped=True)
+        if self.transport is None:
             return SourceResult(self.name, "NO_CANDIDATE", [],
                                 "L2 last resort: 缺少 DOI 或传输层", skipped=True)
 
-        from .shadow_scihub import resolve_scihub_candidates
-
-        pool, limiter = self._shared()
-        resolved = resolve_scihub_candidates(
-            doi, transport=self.transport, pool=pool, limiter=limiter,
-            mirrors=self.mirrors, max_mirrors=self.max_mirrors, retries=self.retries,
-            sleep=self.sleep)
+        resolved = self._resolve(doi, isbn)
         if resolved.ok:
             # 落地页所在的镜像域就是 PDF 直链唯一认的 Referer（实测：跨主机的
             # PDF 主机只放行"来自镜像"的请求）。只取源站根地址，不带路径/查询。
             referer = referer_origin(resolved.mirror) or None
-            rows = [Candidate(self.name, sanitize_url(url), doi=doi, note="l2_mirror",
+            rows = [Candidate(self.name, sanitize_url(url), doi=doi or None, note="l2_mirror",
                               referer=referer)
                     for url in resolved.candidates if url]
             deduped, seen = [], set()

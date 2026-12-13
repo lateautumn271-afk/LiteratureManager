@@ -26,12 +26,16 @@ from litman import __version__
 from litman.db.database import DB_FILENAME
 from litman.portable import (
     BUILTIN_AGENT_PRESETS,
+    BUILTIN_DOWNLOADER_PRESETS,
     PortableConfig,
     PortableError,
     effective_agents,
+    effective_downloaders,
+    find_downloader,
     init_portable_root,
     load_config,
     normalize_agent_entry,
+    normalize_downloader_entry,
     normalize_temp_max_mb,
     save_config,
     temp_max_mb,
@@ -85,6 +89,17 @@ UI_SETTING_KEYS = (
     # （5 / 3）的配置会让 random.uniform 在批次跑到一半时抛错。
     "cnki_delay_min",
     "cnki_delay_max",
+    # V4.3 Wave 39A：内置双层下载加速（跨主机并发 / 单文件分片 / 分片最小体积）。
+    "download_concurrency",
+    "download_segments",
+    "download_segment_min_mb",
+    # V4.3 Wave 39A：外部下载器总开关、默认条目、委托体积下限。``downloaders``
+    # 本体也在这里——但**写入口只有一个**：``/api/downloaders`` 系列与这里都走
+    # ``PortableConfig.validate()`` 的同一条规范化，所以不存在两套校验。
+    "external_downloader_enabled",
+    "default_downloader_id",
+    "external_downloader_min_mb",
+    "downloaders",
 )
 
 #: 设置接口里唯一"非持久化键"：``temp_max_mb`` 是 ``temp_max_bytes`` 的整数 MiB 视图。
@@ -406,6 +421,13 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     r.add_post("/api/agents", _agents_upsert)
     r.add_post("/api/agents/default", _agents_default)
     r.add_delete("/api/agents/{agent_id}", _agents_delete)
+    # V4.3 Wave 39A: the external downloader registry. ``/api/downloaders/default``
+    # is declared before the parameterised routes for the same reason as agents.
+    r.add_get("/api/downloaders", _downloaders_list)
+    r.add_post("/api/downloaders", _downloaders_upsert)
+    r.add_post("/api/downloaders/default", _downloaders_default)
+    r.add_post("/api/downloaders/{downloader_id}/test", _downloaders_test)
+    r.add_delete("/api/downloaders/{downloader_id}", _downloaders_delete)
     # V3.1 Wave 8: GROBID 的状态与静默启动。两者都会阻塞（探测 1.5s、起进程
     # 可能几百毫秒），所以handler 内部一律 to_thread。
     r.add_get("/api/grobid/status", _grobid_status)
@@ -1085,6 +1107,121 @@ async def _agents_default(request: web.Request) -> web.Response:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
     request.app[SYNC_CONFIG](config)
     return _json(_agents_view(config, request))
+
+
+def _downloaders_view(config: PortableConfig, request: web.Request) -> dict:
+    """``GET /api/downloaders`` 的读视图：注册表 + 每个条目的本机探测状态。"""
+    return {
+        "ok": True,
+        "enabled": bool(config.external_downloader_enabled),
+        "default_id": config.default_downloader_id,
+        "min_mb": config.external_downloader_min_mb,
+        "downloaders": effective_downloaders(config),
+    }
+
+
+async def _downloaders_list(request: web.Request) -> web.Response:
+    _, config = _agents_state(request)
+    return _json(_downloaders_view(config, request))
+
+
+async def _downloaders_upsert(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    raw = payload.get("downloader") if isinstance(payload.get("downloader"), dict) else payload
+    try:
+        entry = normalize_downloader_entry(raw)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+
+    paths, config = _agents_state(request)
+    previous = [item.get("id") for item in config.downloaders]
+    merged = {item.get("id"): dict(item) for item in config.downloaders}
+    merged[entry["id"]] = entry
+    ordered: list = []
+    for preset in BUILTIN_DOWNLOADER_PRESETS:
+        if preset["id"] in merged:
+            ordered.append(merged.pop(preset["id"]))
+    for downloader_id in previous:
+        if downloader_id in merged:
+            ordered.append(merged.pop(downloader_id))
+    ordered.extend(merged.values())
+    config.downloaders = ordered
+    if payload.get("make_default") is True:
+        config.default_downloader_id = entry["id"]
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json(_downloaders_view(config, request), 201)
+
+
+async def _downloaders_delete(request: web.Request) -> web.Response:
+    downloader_id = str(request.match_info["downloader_id"] or "").strip().casefold()
+    paths, config = _agents_state(request)
+    if any(preset["id"] == downloader_id for preset in BUILTIN_DOWNLOADER_PRESETS):
+        # 内置预设"删不掉"：删掉它只会让它退回出厂值，列表里还剩一份。这个 409 是
+        # 诚实的回答——想停用它就改 enabled，想恢复默认就 PATCH 空值。
+        return _json({"ok": False, "error": "E_DOWNLOADER_BUILTIN",
+                      "detail": "%s is a built-in preset and cannot be removed"
+                                % downloader_id}, 409)
+    remaining = [dict(item) for item in config.downloaders if item.get("id") != downloader_id]
+    if len(remaining) == len(config.downloaders):
+        return _json({"ok": False, "error": "E_DOWNLOADER_UNKNOWN",
+                      "detail": downloader_id}, 404)
+    config.downloaders = remaining
+    if config.default_downloader_id == downloader_id:
+        config.default_downloader_id = "motrix"
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json({"ok": True, "removed": True,
+                  **_downloaders_view(config, request)})
+
+
+async def _downloaders_default(request: web.Request) -> web.Response:
+    payload = await _read_json(request)
+    downloader_id = str(payload.get("id") or "").strip().casefold()
+    paths, config = _agents_state(request)
+    known = {item["id"]: item for item in effective_downloaders(config)}
+    if downloader_id not in known:
+        return _json({"ok": False, "error": "E_DOWNLOADER_UNKNOWN",
+                      "detail": downloader_id}, 404)
+    if not known[downloader_id].get("enabled", True):
+        return _json({"ok": False, "error": "E_DOWNLOADER_DISABLED",
+                      "detail": downloader_id}, 400)
+    config.default_downloader_id = downloader_id
+    try:
+        config.validate()
+        save_config(paths, config)
+    except PortableError as exc:
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
+    request.app[SYNC_CONFIG](config)
+    return _json(_downloaders_view(config, request))
+
+
+async def _downloaders_test(request: web.Request) -> web.Response:
+    """``POST /api/downloaders/{id}/test``：只探测连通性，绝不发真实下载任务。
+
+    ``aria2_rpc`` 打一次 ``aria2.getVersion``；``cli`` 只查可执行文件是否存在
+    ——IDM 这类程序一旦被真的启动就会在用户屏幕上弹框，那不该是"测一下"的后果。
+    """
+    downloader_id = str(request.match_info["downloader_id"] or "").strip().casefold()
+    _, config = _agents_state(request)
+    entry = next((item for item in effective_downloaders(config)
+                  if item["id"] == downloader_id), None)
+    if entry is None:
+        return _json({"ok": False, "error": "E_DOWNLOADER_UNKNOWN",
+                      "detail": downloader_id}, 404)
+    from litman.acquisition.external_downloaders import test_downloader
+
+    # 探测会等一个 HTTP 往返（最长 5s），必须在工作线程里做。
+    report = await asyncio.to_thread(test_downloader, entry)
+    return _json(dict(report, id=downloader_id), 200 if report.get("ok") else 400)
 
 
 async def _terminal_list(request: web.Request) -> web.Response:

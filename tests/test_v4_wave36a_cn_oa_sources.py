@@ -51,7 +51,7 @@ from litman.db import Database  # noqa: E402
 from litman.discovery import cn_sources  # noqa: E402
 from litman.discovery.bib_record import BibRecord  # noqa: E402
 from litman.pipeline.orchestrator import execute_bib_records, run_discovery  # noqa: E402
-from litman.portable import PortableConfig, init_portable_root  # noqa: E402
+from litman.portable import LAST_RESORT_SOURCES, PortableConfig, init_portable_root  # noqa: E402
 from litman.reporting import export_unresolved_manifest  # noqa: E402
 from litman.validation.identity import cn_author_hit, extract_cn_first_author  # noqa: E402
 
@@ -546,7 +546,13 @@ class CnStageTwoTests(unittest.TestCase):
         names = [adapter.name for adapter in chain.order]
         self.assertIn("ncpssd", names)
         self.assertIn("pubscholar", names)
-        self.assertEqual(names[-1], "scihub", "L2 恒排链尾")
+        # L2 是"整组"排在链尾，不是"某个特定名字排在链尾"：Wave 39A 之后这一组
+        # 有三个源（scihub / libgen / annas_archive），链尾是哪一个由 last_resort_order
+        # 决定，真正的契约是"任何一个 L2 都不许排到 L1 前面"。
+        self.assertIn(names[-1], LAST_RESORT_SOURCES, "L2 恒排链尾")
+        for name in names[:-len(LAST_RESORT_SOURCES)] or names:
+            self.assertNotIn(name, LAST_RESORT_SOURCES,
+                             "L1 之前不许出现任何 L2 源")
         self.assertLess(names.index("ncpssd"), names.index("scihub"))
         self.assertFalse(next(a for a in chain.order if a.name == "scihub").enabled,
                          "影子库默认关闭")

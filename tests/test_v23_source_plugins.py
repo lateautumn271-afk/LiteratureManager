@@ -45,6 +45,7 @@ from litman.db import Database  # noqa: E402
 from litman.discovery import BibRecord, doi_storage  # noqa: E402
 from litman.pipeline import execute_bib_records  # noqa: E402
 from litman.portable import (  # noqa: E402
+    LAST_RESORT_SOURCES,
     SUBDIRS,
     PortableConfig,
     PortableError,
@@ -689,8 +690,12 @@ class LayoutAndConfigTests(_Base):
 
     def test_l2_stays_out_of_the_chain_until_the_switch_is_on(self):
         chain = reg.build_source_chain(self.paths, self.config)
-        self.assertEqual(chain.order[-1].name, "scihub",
-                         "L2 必须恒排链尾，source_order 不能把它提到 L1 前面")
+        # Wave 39A 把 L2 从"一个 scihub"扩成"三个"（scihub / libgen /
+        # annas_archive），链尾因此不再是固定的 scihub。这条断言要钉的是**契约**
+        # ——"L2 恒排链尾、source_order 不能把它提到 L1 前面"，而不是那个具体名字，
+        # 所以改成对集合断言；下面仍然单独检查 scihub 那一份 stub。
+        self.assertIn(chain.order[-1].name, LAST_RESORT_SOURCES,
+                      "L2 必须恒排链尾，source_order 不能把它提到 L1 前面")
         stub = next(a for a in chain.order if a.name == "scihub")
         self.assertIsInstance(stub, LastResortShadowAdapter)
         self.assertFalse(stub.enabled)

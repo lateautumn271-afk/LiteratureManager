@@ -64,6 +64,7 @@ from ..discovery.bib_record import (
 from ..discovery.doi_service import Settings
 from ..discovery.doi_session import Session
 from ..portable import (
+    LAST_RESORT_SOURCES,
     PortableConfig,
     PortableError,
     init_portable_root,
@@ -1766,7 +1767,11 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     # ---- V2.8：Stage-2 有界 3 并发下载/校验 -------------------------------
     # 只在纯生产路径启用：注入自定义 downloader / validator_backend 的都是测试
     # 替身或特殊调用方，必须继续走既有同步路径（逐字节兼容）。
-    stage2_workers = max(1, min(3, concurrency))
+    # V4.3 Wave 39A：Stage-2 的执行线程数 = ``download_concurrency``（1..6，默认 3）。
+    # 默认值刻意等于旧硬编码的 3 —— 升级后线程数与提交窗口逐字节不变；用户把它
+    # 调大只是"允许更多不同域名同时在飞"，同域名仍由下载器里的 per-host 锁严格
+    # 串行（礼貌间隔因此不需要重算）。
+    stage2_workers = max(1, min(6, int(getattr(config, "download_concurrency", 3) or 3)))
     stage2_executor = None
     stage2_inflight: dict = {}
     stage2_targets: dict = {}
@@ -2200,8 +2205,10 @@ def _pick_failure(current, candidate) -> dict:
         else current
 
 
-#: L2 影子库来源名（与 ``portable.LAST_RESORT_SOURCES`` 同源，这里只做本地集合）。
-_L2_SOURCE_NAMES = frozenset({"scihub"})
+#: L2 影子库来源名（与 ``portable.LAST_RESORT_SOURCES`` 同源，这里只做成查表集合）。
+#: Wave 39A 起是三个（scihub / libgen / annas_archive），集合本身不参与任何门控——
+#: 门控永远是 ``enable_shadow_library_fallback`` + ``l1_exhausted`` 那两道。
+_L2_SOURCE_NAMES = frozenset(name.casefold() for name in LAST_RESORT_SOURCES)
 
 #: trail 里**不算失败**的码：成功聚合、预处理跳过、L2 自身门控拒绝。
 #: ``SKIPPED_NOT_CHINESE``（Wave 36A）也算——那是中文 L1 源对英文目标的一句
@@ -2279,7 +2286,9 @@ def _collect_last_resort(chain, doi: str, item_id) -> tuple:
         rows, trail = collector(doi, item_id=str(item_id), l1_exhausted=True)
         return list(rows or ()), list(trail or ())
     except Exception as exc:  # noqa: BLE001 - L2 出问题不能毁掉已经跑完的 L1
-        return [], [{"source": "scihub", "code": "SOURCE_ERROR",
+        # Wave 39A：L2 不再只有 scihub，所以失败留痕也不该写死一个名字——记第一个
+        # 名义上的 L2 源即可，它的作用是"这次 L2 抛异常了"，而不是"具体是谁"。
+        return [], [{"source": LAST_RESORT_SOURCES[0], "code": "SOURCE_ERROR",
                      "detail": type(exc).__name__}]
 
 
@@ -2568,7 +2577,7 @@ def _attempt_last_resort(*, chain, record, item_id, state, l1_trail, target,
     _backfill_l1_trail(l1_trail, record_attempt)
     rows, trail = _collect_last_resort(chain, record.doi, item_id)
     for row in trail:
-        source = str(row.get("source") or "scihub")
+        source = str(row.get("source") or LAST_RESORT_SOURCES[0])
         code = str(row.get("code") or "")
         if not code or code in _TRAIL_NON_FAILURE:
             continue

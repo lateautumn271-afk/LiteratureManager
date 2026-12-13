@@ -25,6 +25,17 @@ from ..portable import PortableConfig, PortablePaths
 
 META_SUFFIX = ".meta.json"
 DATA_SUFFIX = ".part"
+#: 待人工复核的现场单独放一个子目录（Wave 38A）。原因有两层：
+#:
+#: 1. ``temp/`` 的配额只该管"正在下载/刚下完"，而待核实文件可能要躺上几天等用户
+#:    点一下——把它们算进配额，一次大批量就会因为几十个待核实文件把下载配额顶满，
+#:    后面的正常条目全部 ``TEMP_BUDGET_EXCEEDED``；
+#: 2. 配额清理（``enforce_budget`` / ``clean``）按"空闲且最老先删"轮转，待核实
+#:    文件恰好是"空闲"的——留着它们在顶层，迟早会被当成垃圾删掉。
+#:
+#: 槽位扫描只看 ``temp/`` 顶层（``_slots()`` 用非递归 glob），所以这个子目录天然
+#: 不参与配额统计与清理，不需要额外的排除逻辑。
+REVIEW_HOLD_DIRNAME = "review_hold"
 #: 同一 ``(job, item, source)`` 最多为多少个不同候选各留一个槽位，超过就退化成
 #: 时间戳命名的兜底名（避免病态页面抽出上百条候选时把 temp/ 撑满）。
 SLOT_NAME_ATTEMPTS = 24
@@ -203,6 +214,111 @@ class TempWorkspace:
                 except OSError:
                     pass
 
+    # -- 单条收尾：立即清 / 移进待核实区 ------------------------------------
+
+    @property
+    def review_hold_root(self) -> Path:
+        return self.root / REVIEW_HOLD_DIRNAME
+
+    def discard_file(self, path) -> bool:
+        """按路径删掉一个临时文件（连同它的 ``.meta.json``）；返回是否真的删了。
+
+        只认 ``temp/`` 顶层与 ``review_hold/`` 之下的文件——传进来一个别处的路径
+        直接拒掉，避免"某处拼错一个变量名就把用户库里的 PDF 删了"。
+        """
+        target = Path(str(path))
+        with self._lock:
+            if not self._owns(target):
+                return False
+            removed = False
+            for candidate in (target, Path(str(target) + META_SUFFIX)):
+                try:
+                    if candidate.is_file():
+                        candidate.unlink()
+                        removed = True
+                    elif candidate.exists():
+                        candidate.unlink()
+                        removed = True
+                except OSError:
+                    continue
+            return removed
+
+    def hold_for_review(self, path, *, job_id=None, item_id=None) -> Path | None:
+        """把"下到了但身份存疑"的现场移进 ``temp/review_hold/``，返回新路径。
+
+        移动而不是复制：原文件已经不再参与任何续传（元数据 ``active=False``），
+        留着它只会占配额；而删除它等于把"人工只要看一眼就能定案"的证据扔掉。
+        移动失败（被占用/权限）时返回 ``None``，调用方保留原路径照常报错。
+        """
+        source = Path(str(path))
+        with self._lock:
+            if not self._owns(source) or not source.is_file():
+                return None
+            directory = self.review_hold_root
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return None
+            destination = directory / source.name
+            counter = 1
+            while destination.exists():
+                destination = directory / ("%s.%d%s" % (
+                    source.stem, counter, source.suffix))
+                counter += 1
+            meta_source = Path(str(source) + META_SUFFIX)
+            meta_target = Path(str(destination) + META_SUFFIX)
+            try:
+                os.replace(str(source), str(destination))
+            except OSError:
+                return None
+            meta = self._read_meta(meta_source)
+            meta.update({"active": False, "review_hold": True,
+                         "held_at": _now_iso(), "bytes_written": destination.stat().st_size})
+            if job_id is not None:
+                meta.setdefault("job_id", job_id)
+            if item_id is not None:
+                meta.setdefault("item_id", item_id)
+            try:
+                meta_target.write_text(
+                    json.dumps(meta, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            except OSError:  # pragma: no cover - 元数据写不进去不影响文件本身
+                pass
+            try:
+                meta_source.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return destination
+
+    def _owns(self, path: Path) -> bool:
+        """这个路径是否落在本工作区（``temp/`` 顶层或 ``review_hold/`` 下）。"""
+        try:
+            target = path.resolve()
+            root = self.root.resolve()
+            hold = self.review_hold_root.resolve()
+        except OSError:  # pragma: no cover - Windows 上的畸形路径
+            return False
+        if target.parent == root:
+            return True
+        return hold == target.parent or hold in target.parents
+
+    def review_hold(self) -> dict:
+        """待核实区的只读清单（不进配额、不被清理）。"""
+        directory = self.review_hold_root
+        entries: list = []
+        total = 0
+        try:
+            paths = sorted(directory.glob("*.part"))
+        except OSError:  # pragma: no cover
+            paths = []
+        for path in paths:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            total += size
+            entries.append({"path": path.name, "bytes": size})
+        return {"root": str(directory), "files": entries, "bytes": total}
+
     def find_resumable(self, *, job_id: int, item_id: int, source: str) -> TempSlot | None:
         with self._lock:
             for slot in self._slots():
@@ -318,12 +434,16 @@ class TempWorkspace:
     def status(self) -> dict:
         with self._lock:
             slots = self._slots()
+            held = self.review_hold()
             return {
                 "root": str(self.root),
                 "usage_bytes": sum(slot.size for slot in slots),
                 "quota_bytes": self.config.temp_max_bytes,
                 "max_age_days": self.config.temp_max_age_days,
                 "single_file_max_bytes": self.config.temp_single_file_max_bytes,
+                # 待核实区独立计量：它不进配额、不被清理，但要能看见它有多大。
+                "review_hold_bytes": held["bytes"],
+                "review_hold_count": len(held["files"]),
                 "files": [{"path": slot.path.name, "bytes": slot.size,
                            "active": bool(slot.meta.get("active")),
                            "job_id": slot.meta.get("job_id"), "item_id": slot.meta.get("item_id"),

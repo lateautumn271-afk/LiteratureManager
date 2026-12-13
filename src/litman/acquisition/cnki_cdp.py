@@ -143,17 +143,60 @@ def _first_hit(tokens, *texts) -> str:
     return ""
 
 
-def detect_cnki_block_signal(url: str, title: str,
-                             body_text: str) -> tuple | None:
+def detect_cnki_block_signal(url: str, title: str, body_text: str = "",
+                             *, has_result_rows: bool = False,
+                             has_detail_content: bool = False,
+                             has_visible_overlay: bool = False,
+                             overlay_kind: str = "",
+                             overlay_text: str = "") -> tuple | None:
     """认出"这一页不能继续跑"的四类信号；返回 ``(reason, detail)`` 或 ``None``。
 
     顺序是**拦截优先级**：一张"请拖动滑块完成验证"的页面往往同时带着"登录"字样，
     先报验证码才能让人做对动作。检测到即返回，绝不尝试任何自动通过手段。
 
-    这一版刻意**不**收录"登录"这个弱信号在正文里的出现：知网每张结果页的右上角
+    **结果优先（Wave 38A 根治点）**：旧版只把整个 ``document.body`` 的文本扫一遍，
+    而知网检索结果页的模板里塞着一个 ``display:none`` 的"安全验证"弹窗——正常列表页
+    因此被误判成 ``CAPTCHA_REQUIRED``，整批停摆。现在三个可见性信号一起进来：
+
+    * ``has_result_rows`` / ``has_detail_content`` —— 页面上**可见**的检索行或详情内容；
+    * ``has_visible_overlay`` —— 页面上**可见**的验证码/登录遮罩、遮罩层或密码框；
+    * ``overlay_kind`` / ``overlay_text`` —— 那个遮罩自己的种类与文字。
+
+    判据因此变成：可见内容在、可见遮罩不在 → 隐藏节点里的任何"安全验证""登录"
+    都是模板残留，直接放行；可见遮罩在 → 严格报验证码/登录，交给人处理。
+
+    这一版依旧刻意**不**收录"登录"这个弱信号在正文里的出现：知网每张结果页的右上角
     都有"登录"，把它算进去等于让整条链路第一天就废掉。
     """
     page_url, page_title, body = _haystacks(url, title, body_text)
+    overlay = str(overlay_text or "")
+    kind = str(overlay_kind or "").strip().casefold()
+    rendered = bool(has_result_rows or has_detail_content)
+
+    if rendered and not has_visible_overlay:
+        return None
+
+    if has_visible_overlay:
+        # 遮罩的种类由页面脚本给出，比在整页文字里猜准得多：一个可见遮罩里既可能
+        # 写着"登录"也可能写着"安全验证"，先认种类，再认文字。
+        if kind in ("captcha", "login"):
+            tokens = _CAPTCHA_TOKENS if kind == "captcha" else _LOGIN_STRONG
+            hit = _first_hit(tokens, overlay, page_url, page_title)
+            if kind == "captcha":
+                return (BLOCK_CAPTCHA,
+                        "页面出现可见的验证码遮罩：%s" % (hit or overlay[:40] or "captcha"))
+            return (BLOCK_LOGIN,
+                    "页面出现可见的登录遮罩：%s" % (hit or overlay[:40] or "login"))
+        hit = _first_hit(_CAPTCHA_TOKENS, overlay, page_url, page_title)
+        if hit:
+            return (BLOCK_CAPTCHA, "页面出现可见的验证码遮罩：%s" % hit)
+        hit = _first_hit(_LOGIN_STRONG, overlay, page_url, page_title)
+        if not hit:
+            hit = _first_hit(_LOGIN_WEAK, overlay, page_url, page_title)
+        if hit:
+            return (BLOCK_LOGIN, "页面出现可见的登录遮罩：%s" % hit)
+        # 遮罩看不出是什么（例如广告弹层）：只要页面上还有可见的检索结果就不拦；
+        # 没有可见内容时继续按整页文字判，判不出也不假装"已通过验证码"。
 
     hit = _first_hit(_CAPTCHA_TOKENS, page_url, page_title, body)
     if hit:
@@ -286,6 +329,20 @@ def _thesis_degree(*texts) -> str:
     return ""
 
 
+def _hint_from_database(value: str) -> str:
+    """``td.data`` 的中文库名 → 文献细类。认不出就返回空串，绝不瞎猜。"""
+    text = str(value or "")
+    if not text:
+        return ""
+    if "学位论文" in text or "博士" in text or "硕士" in text:
+        return "THESIS"
+    if "会议" in text:
+        return "CONFERENCE"
+    if "期刊" in text or "辑刊" in text:
+        return "JOURNAL"
+    return ""
+
+
 def cnki_item_to_bib_record(raw: dict) -> BibRecord:
     """DOM 提取结果 → 标准 :class:`BibRecord`（可直接入队的那一种）。
 
@@ -308,10 +365,17 @@ def cnki_item_to_bib_record(raw: dict) -> BibRecord:
     if not hint:
         dbcode = _dbcode_prefix(raw.get("dbcode") or raw.get("dbname") or "")
         hint = _CNKI_DBCODES.get(dbcode, "")
+        if not hint:
+            # ``td.data`` 是"数据库"列的中文名（期刊/学位论文/会议…）：老页面没有
+            # ``dbcode`` 参数时，这一列是唯一还能认出文献细类的证据。
+            hint = _hint_from_database(_text(raw.get("database")))
         if not hint and (_thesis_degree(title, source, raw.get("doc_type_hint"))):
             hint = "THESIS"
     if hint == "THESIS" and not degree:
-        degree = _thesis_degree(title, source, raw.get("doc_type_hint"))
+        # ``database`` 的中文库名（"中国博士学位论文全文数据库"）是学位层级最直接的
+        # 证据：老页面没有 ``doc_type_hint`` 时，只有它能区分博士与硕士。
+        degree = _thesis_degree(title, source, raw.get("doc_type_hint"),
+                                raw.get("database"))
 
     external_ids = (("cnki", cnki_id),) if cnki_id else ()
     first = extract_cn_first_author(authors[0]) if authors else ""
@@ -419,29 +483,226 @@ def pick_cnki_match(target_title: str, target_author,
 # 页面脚本（只做读取与点击，不做任何"绕过"）
 # --------------------------------------------------------------------------- #
 
-#: 页面可见文字（截断）：阻断识别的输入。
-JS_BODY_TEXT = """/*LM_CNKI_BODY*/(function(){
-  var body = document.body;
-  var text = body ? (body.innerText || body.textContent || '') : '';
-  return text.slice(0, 4000);
+#: 可见性判定的公共前缀：两个诊断脚本共用，避免"两处阈值各写一遍"。
+#:
+#: 三条硬规矩（Wave 38A）：
+#:
+#: * ``offsetParent === null`` **不能**用来判隐藏——``position: fixed`` / ``sticky``
+#:   的弹层本来就没有 offsetParent，会把自己判成不可见，正好放过真的验证码；
+#: * ``opacity: 0`` 的元素浏览器照样排版（``innerText`` 也会收它的字），必须显式排除；
+#: * 宽高都塌成 0 才是"没占位"，只在宽或高其一为 0 时不算——单行文字的 ``<br>``
+#:   与零宽字符容器很容易碰到这种情况，一刀切会把正文也删掉。
+_LM_VISIBILITY_HELPERS = """
+  function _lmSelfHidden(el) {
+    if (!el || el.nodeType !== 1) { return false; }
+    var style = null;
+    try { style = window.getComputedStyle(el); } catch (e) { style = null; }
+    if (style) {
+      if (style.display === 'none') { return true; }
+      if (style.visibility === 'hidden' || style.visibility === 'collapse') { return true; }
+      var opacity = parseFloat(style.opacity);
+      if (!isNaN(opacity) && opacity === 0) { return true; }
+      if (style.clipPath && style.clipPath.indexOf('inset(50%') === 0) { return true; }
+    }
+    if (el.hasAttribute && el.hasAttribute('hidden')) { return true; }
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') { return true; }
+    var rect = null;
+    try { rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null; } catch (e) { rect = null; }
+    if (rect && !isNaN(rect.width) && !isNaN(rect.height)
+        && rect.width === 0 && rect.height === 0) { return true; }
+    return false;
+  }
+  function _lmHidden(el) {
+    var node = el;
+    var depth = 0;
+    while (node && node.nodeType === 1 && depth < 64) {
+      if (_lmSelfHidden(node)) { return true; }
+      node = node.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+  function _lmRect(el) {
+    try { return el.getBoundingClientRect ? el.getBoundingClientRect() : null; }
+    catch (e) { return null; }
+  }
+  function _lmVisible(el) {
+    if (!el || el.nodeType !== 1) { return false; }
+    if (_lmHidden(el)) { return false; }
+    var rect = _lmRect(el);
+    if (rect && !isNaN(rect.width) && !isNaN(rect.height)
+        && (rect.width <= 0 || rect.height <= 0)) { return false; }
+    return true;
+  }
+  var _lmSkipTags = {SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, TITLE: 1};
+  function _lmVisibleText(limit) {
+    var root = document.body;
+    if (!root || !document.createTreeWalker) { return ''; }
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    var parts = [];
+    var total = 0;
+    var node = walker.nextNode();
+    while (node) {
+      var parent = node.parentElement;
+      var text = node.nodeValue || '';
+      if (text.trim() && parent
+          && !_lmSkipTags[(parent.tagName || '').toUpperCase()]
+          && _lmVisible(parent)) {
+        parts.push(text.trim());
+        total += text.length;
+        if (total >= limit) { break; }
+      }
+      node = walker.nextNode();
+    }
+    return parts.join(' ').slice(0, limit);
+  }
+"""
+
+#: 页面可见文字（截断）：阻断识别的输入。**只收可见节点**，绝不退回
+#: ``textContent``——那正是"隐藏弹窗里的安全验证被当成真的"这条误报的来源。
+JS_BODY_TEXT = """/*LM_CNKI_BODY*/(function(){""" + _LM_VISIBILITY_HELPERS + """
+  return _lmVisibleText(4000);
 })()"""
 
-#: 检索结果表 → 行数组。选择器按由新到旧依次尝试：知网改版频繁，写死一个类名
-#: 等于给自己埋一个三个月后必炸的定时炸弹。
+#: 一页一次的完整诊断：可见文字 + 三类可见性信号。合并成一次 ``Runtime.evaluate``
+#: 是因为每次往返都要等一个 CDP 回包，而这几个判据看的是同一个时刻的 DOM——
+#: 分三次取反而会读到"翻页翻到一半"的中间态。
+JS_PAGE_DIAGNOSTIC = """/*LM_CNKI_DIAG*/(function(){""" + _LM_VISIBILITY_HELPERS + """
+  var out = {
+    url: '', title: '', visible_text: '',
+    has_result_rows: false, result_row_count: 0,
+    has_detail_content: false,
+    has_visible_overlay: false, overlay_kind: '', overlay_text: ''
+  };
+  try { out.url = location.href; } catch (e) {}
+  try { out.title = document.title; } catch (e) {}
+  out.visible_text = _lmVisibleText(4000);
+
+  function firstVisible(sels) {
+    for (var i = 0; i < sels.length; i++) {
+      var nodes = document.querySelectorAll(sels[i]);
+      for (var j = 0; j < nodes.length; j++) {
+        if (_lmVisible(nodes[j]) && (nodes[j].innerText || '').trim()) { return nodes[j]; }
+      }
+    }
+    return null;
+  }
+
+  // 检索结果行：只数可见且带文字的行，表头/占位行不算。
+  var rows = document.querySelectorAll(
+    'table.result-table-list tbody tr, .result-table-list tbody tr');
+  var visibleRows = 0;
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r];
+    if (!_lmVisible(row)) { continue; }
+    if (((row.innerText || '') + '').trim()) { visibleRows += 1; }
+  }
+  out.result_row_count = visibleRows;
+  out.has_result_rows = visibleRows > 0;
+
+  // 详情页：可见题名 + 至少一处可见的摘要/作者/下载区，才算"真的有内容"。
+  var detailTitle = firstVisible(['h1', '.wx-tit h1', '.doc-top h1', '.brief h1',
+                                  '.wx-tit', '.doc-top']);
+  var detailBody = firstVisible(['#ChDivSummary', '.abstract-text', '.abstract',
+                                 '#authorpart', '.wx-tit .author', '.doc-top .tips',
+                                 '#pdfDown', '.btn-dlpdf', 'a[href*="dflag=pdfdown"]']);
+  out.has_detail_content = !!(detailTitle && detailBody);
+
+  // 可见遮罩：先按选择器找"天生就是验证码/登录的东西"，再按文字认通用弹层。
+  var captchaRe = /captcha|tcaptcha|geetest|nc_wrapper|slider|verify|vcode|验证码|滑块|安全验证|人机验证|拖动/;
+  var loginRe = /login|passport|signin|登录|机构认证|统一身份认证|CARSI/i;
+  var overlaySels = ['#tcaptcha_iframe', '.tcaptcha', '.geetest_panel', '.geetest_holder',
+                     '.nc_wrapper', '#nc_1_wrapper', '.verify-wrap', '.verify-box',
+                     '.slider-verify', '#captcha', '.captcha', '#vcodeDiv',
+                     '.layui-layer', '.layui-layer-page', '.modal', '.modal-dialog',
+                     '.dialog', '.popup', '.mask', '.overlay', '.login-dialog',
+                     '#loginDialog'];
+  function describe(el) {
+    var text = ((el.innerText || '') + '').trim();
+    var signature = ((el.id || '') + ' ' + (el.className || '')).toString();
+    var kind = '';
+    if (captchaRe.test(signature)) { kind = 'captcha'; }
+    else if (loginRe.test(signature)) { kind = 'login'; }
+    else if (captchaRe.test(text)) { kind = 'captcha'; }
+    else if (loginRe.test(text)) { kind = 'login'; }
+    return {kind: kind, text: text.slice(0, 200)};
+  }
+  for (var s = 0; s < overlaySels.length && !out.has_visible_overlay; s++) {
+    var nodes = document.querySelectorAll(overlaySels[s]);
+    for (var n = 0; n < nodes.length; n++) {
+      var el = nodes[n];
+      if (!_lmVisible(el)) { continue; }
+      var rect = _lmRect(el);
+      if (rect && (rect.width <= 0 || rect.height <= 0)) { continue; }
+      var info = describe(el);
+      // 通用弹层（modal / layui-layer / mask）只有在自带验证码/登录证据时才算遮罩：
+      // 知网详情页也会挂可见的广告层，把它当遮罩等于把正常页全拦下来。
+      var generic = /layui-layer|modal|dialog|popup|mask|overlay/.test(overlaySels[s]);
+      if (info.kind || !generic) {
+        out.has_visible_overlay = true;
+        out.overlay_kind = info.kind || 'other';
+        out.overlay_text = info.text;
+        break;
+      }
+    }
+  }
+  if (!out.has_visible_overlay) {
+    var frames = document.querySelectorAll('iframe');
+    for (var f = 0; f < frames.length; f++) {
+      var frame = frames[f];
+      if (!_lmVisible(frame)) { continue; }
+      var rect2 = _lmRect(frame);
+      if (rect2 && (rect2.width <= 0 || rect2.height <= 0)) { continue; }
+      var sig = ((frame.id || '') + ' ' + (frame.name || '') + ' '
+                 + (frame.getAttribute('src') || '')).toString();
+      if (captchaRe.test(sig)) {
+        out.has_visible_overlay = true; out.overlay_kind = 'captcha';
+        out.overlay_text = sig.slice(0, 200); break;
+      }
+      if (loginRe.test(sig)) {
+        out.has_visible_overlay = true; out.overlay_kind = 'login';
+        out.overlay_text = sig.slice(0, 200); break;
+      }
+    }
+  }
+  if (!out.has_visible_overlay && document.querySelectorAll) {
+    // 可见的密码框 = 登录遮罩（知网未登录时顶部会盖一层登录卡片）。
+    var passwords = document.querySelectorAll('input[type="password"]');
+    for (var p = 0; p < passwords.length; p++) {
+      if (_lmVisible(passwords[p])) {
+        out.has_visible_overlay = true; out.overlay_kind = 'login';
+        out.overlay_text = 'input[type=password]'; break;
+      }
+    }
+  }
+  return out;
+})()"""
+
+#: 检索结果表 → 行数组。选择器按"新站 → 老站 → 兜底"三级依次尝试：知网改版频繁，
+#: 写死一个类名等于给自己埋一个三个月后必炸的定时炸弹。
+#:
+#: ``kns.cnki.net`` 现行的列序是：``td.name``（题名，链接 ``a.fz14``）/ ``td.author``
+#: （作者）/ ``td.source``（来源）/ ``td.date``（发表时间）/ ``td.data``（数据库）。
+#: 列名先行、``:nth-child`` 兜底——表格列顺序改过的老页面只剩位置可认。
 JS_SEARCH_ROWS = """/*LM_CNKI_ROWS*/(function(){
   var out = [];
   var rows = document.querySelectorAll(
     'table.result-table-list tbody tr, table.result-table-list tr, .result-table-list tr, .list-item');
   function pick(root, sels) {
     for (var i = 0; i < sels.length; i++) {
-      var el = root.querySelector(sels[i]);
-      if (el && (el.innerText || '').trim()) { return el.innerText.trim(); }
+      var nodes = root.querySelectorAll(sels[i]);
+      for (var j = 0; j < nodes.length; j++) {
+        var text = (nodes[j].innerText || '').trim();
+        if (text) { return text; }
+      }
     }
     return '';
   }
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i];
-    var link = row.querySelector('a.fz14, a[href*="filename="], a[href*="detail"]');
+    if (row.querySelector && row.querySelector('th')) { continue; }
+    var link = row.querySelector(
+      'td.name a.fz14, td.name a, a.fz14, a[href*="filename="], a[href*="detail"]');
     if (!link) { continue; }
     var title = (link.innerText || '').trim();
     if (!title) { continue; }
@@ -453,6 +714,7 @@ JS_SEARCH_ROWS = """/*LM_CNKI_ROWS*/(function(){
       authors: pick(row, ['td.author', '.author', 'td:nth-child(2)']),
       source: pick(row, ['td.source', '.source', 'td:nth-child(3)']),
       year: pick(row, ['td.date', '.date', 'td:nth-child(4)']),
+      database: pick(row, ['td.data', '.data', 'td:nth-child(5)']),
       dbcode: params.dbcode || '',
       dbname: params.dbname || '',
       filename: params.filename || '',
@@ -461,6 +723,9 @@ JS_SEARCH_ROWS = """/*LM_CNKI_ROWS*/(function(){
   }
   return out;
 })()"""
+
+#: 对外文档里用的名字（Wave 38A）：与 :data:`JS_SEARCH_ROWS` 是同一个脚本。
+JS_EXTRACT_SEARCH_RESULTS = JS_SEARCH_ROWS
 
 #: 单篇详情页 → 一个对象。学位论文的 ``degree`` / ``institution`` 就在这里。
 JS_DETAIL = """/*LM_CNKI_DETAIL*/(function(){
@@ -618,8 +883,49 @@ async def _page_state(session) -> tuple:
     return (str(url), str(title), str(body))
 
 
+async def _page_diagnostics(session) -> dict:
+    """一次读取可见文字 + 可见性信号；脚本不可用/返回形状不对时给空字典。"""
+    raw = await session.eval_js(JS_PAGE_DIAGNOSTIC, await_promise=False)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _signal_flags(diagnostic: dict) -> dict:
+    """把页面诊断压成 :func:`detect_cnki_block_signal` 的关键字参数。"""
+    diag = diagnostic if isinstance(diagnostic, dict) else {}
+    return {
+        "has_result_rows": bool(diag.get("has_result_rows")),
+        "has_detail_content": bool(diag.get("has_detail_content")),
+        "has_visible_overlay": bool(diag.get("has_visible_overlay")),
+        "overlay_kind": str(diag.get("overlay_kind") or ""),
+        "overlay_text": str(diag.get("overlay_text") or ""),
+    }
+
+
+async def _diagnose(session) -> tuple:
+    """``(url, title, visible_text, diagnostic)``。
+
+    诊断脚本能跑就用它的可见文字；跑不了（老页面、JS 被禁、测试替身不认这个标记）
+    就退回"``location.href`` + ``document.title`` + 可见正文"三件套。可见性信号
+    在这条退路上是空集，判据随之退化成 Wave 37A 的老行为——绝不比旧版更宽松。
+    """
+    diag = await _page_diagnostics(session)
+    if diag:
+        url = str(diag.get("url") or "")
+        title = str(diag.get("title") or "")
+        text = str(diag.get("visible_text") or "")
+        if not url or not title:
+            page_url, page_title, page_body = await _page_state(session)
+            url = url or page_url
+            title = title or page_title
+            text = text or page_body
+        return url, title, text, diag
+    url, title, body = await _page_state(session)
+    return url, title, body, {}
+
+
 async def _block_or_none(session) -> tuple | None:
-    return detect_cnki_block_signal(*await _page_state(session))
+    url, title, text, diag = await _diagnose(session)
+    return detect_cnki_block_signal(url, title, text, **_signal_flags(diag))
 
 
 # --------------------------------------------------------------------------- #
@@ -657,8 +963,8 @@ async def capture_cnki_tab(portable_root, *, config: PortableConfig | None = Non
                             "请先在校园网 Chrome :%d 打开知网检索结果页或详情页"
                             % target_port)
         session = await client.connect_tab(target)
-        page_url, page_title, body = await _page_state(session)
-        block = detect_cnki_block_signal(page_url, page_title, body)
+        page_url, page_title, body, diag = await _diagnose(session)
+        block = detect_cnki_block_signal(page_url, page_title, body, **_signal_flags(diag))
         if block:
             raise _need_human(block)
 
@@ -1514,6 +1820,8 @@ __all__ = [
     "CnkiEnrichManager",
     "CnkiError",
     "CnkiStage3Manager",
+    "JS_EXTRACT_SEARCH_RESULTS",
+    "JS_PAGE_DIAGNOSTIC",
     "TITLE_MATCH_THRESHOLD",
     "capture_cnki_tab",
     "cnki_item_to_bib_record",

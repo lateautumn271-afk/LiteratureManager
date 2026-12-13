@@ -32,7 +32,9 @@ from litman.portable import (
     init_portable_root,
     load_config,
     normalize_agent_entry,
+    normalize_temp_max_mb,
     save_config,
+    temp_max_mb,
 )
 from . import db_access
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
@@ -84,6 +86,9 @@ UI_SETTING_KEYS = (
     "cnki_delay_min",
     "cnki_delay_max",
 )
+
+#: 设置接口里唯一"非持久化键"：``temp_max_mb`` 是 ``temp_max_bytes`` 的整数 MiB 视图。
+TEMP_MAX_MB_KEY = "temp_max_mb"
 
 GUARD = web.AppKey("guard", AccessGuard)
 PORTABLE_ROOT = web.AppKey("portable_root", Path)
@@ -865,26 +870,43 @@ async def _themes_open_dir(request: web.Request) -> web.Response:
     return _json({"ok": True, "path": str(directory)})
 
 
+def _ui_settings_view(config) -> dict:
+    """设置接口的读视图：持久化键原样带上，``temp_max_mb`` 由字节数换算出来。
+
+    ``temp_max_bytes`` 是磁盘上的真相（旧 ``settings.json`` 里就是它），界面要的是
+    整数 MiB——两个名字都给，读的一方不用自己去除 1024*1024，写的一方也不会因为
+    单位换算写回一个"看起来对但其实差 1 MiB"的字节数。
+    """
+    view = {key: getattr(config, key) for key in UI_SETTING_KEYS}
+    view["temp_max_mb"] = temp_max_mb(config)
+    return view
+
+
 async def _settings_get(request: web.Request) -> web.Response:
     paths = init_portable_root(request.app[PORTABLE_ROOT])
     config = load_config(paths)
-    return _json({"ok": True, "settings": {key: getattr(config, key)
-                                           for key in UI_SETTING_KEYS}})
+    return _json({"ok": True, "settings": _ui_settings_view(config)})
 
 
 async def _settings_patch(request: web.Request) -> web.Response:
     payload = await _read_json(request)
     if not isinstance(payload, dict) or not payload:
         return _json({"ok": False, "error": "E_BAD_JSON"}, 400)
-    unknown = [key for key in payload if key not in UI_SETTING_KEYS]
+    unknown = [key for key in payload
+               if key not in UI_SETTING_KEYS and key != TEMP_MAX_MB_KEY]
     if unknown:
         return _json({"ok": False, "error": "E_UNKNOWN_FIELD",
                       "detail": ", ".join(sorted(unknown))}, 400)
     paths = init_portable_root(request.app[PORTABLE_ROOT])
     config = load_config(paths)
+    # ``temp_max_mb`` 只活在请求/响应里，落盘的永远是字节数（``temp_max_bytes``）。
+    payload = dict(payload)
+    temp_mb = payload.pop(TEMP_MAX_MB_KEY, None)
     for key, value in payload.items():
         setattr(config, key, value)
     try:
+        if temp_mb is not None:
+            config.temp_max_bytes = normalize_temp_max_mb(temp_mb)
         config.validate()
         save_config(paths, config)
     except PortableError as exc:
@@ -892,8 +914,7 @@ async def _settings_patch(request: web.Request) -> web.Response:
     request.app[TERMINALS].config = config
     request.app[PIPELINE].config = config
     registry: ThemeRegistry = request.app[THEMES]
-    return _json({"ok": True,
-                  "settings": {key: getattr(config, key) for key in UI_SETTING_KEYS},
+    return _json({"ok": True, "settings": _ui_settings_view(config),
                   "active": registry.active()["id"]})
 
 

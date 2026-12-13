@@ -1275,11 +1275,19 @@ class Database:
     # -- M2: acquisition telemetry and job state --------------------------
 
     def record_source_attempt(self, job_item_id: int, source: str, url: str,
-                              http_status: int | None, code: str) -> int:
-        """Persist one attempt with a sanitised URL (no credentials, ever)."""
+                              http_status: int | None, code: str,
+                              *, detail: str = "") -> int:
+        """Persist one attempt with a sanitised URL (no credentials, ever).
+
+        ``detail`` 是可选的一行人话补充（Wave 38A：``COOLDOWN_SKIPPED`` 要带上
+        "还剩多少秒"）。它进 ``candidate_json`` 而不是新列——诊断面板读的是那个
+        JSON，加一列会让所有既有读取方都要跟着改。
+        """
         from ..acquisition.sources import sanitize_mapping, sanitize_url
 
         payload = sanitize_mapping({"url": sanitize_url(url), "code": code})
+        if detail:
+            payload["detail"] = str(detail)[:200]
         stamp = _now()
         with self.tx():
             cursor = self._conn.execute(

@@ -39,6 +39,10 @@ from litman.acquisition.cnki_cdp import (
     capture_cnki_tab,
 )
 from litman.portable import PortableConfig, PortableError, init_portable_root
+from litman.pipeline.checkpoint import (
+    PipelineCheckpointError,
+    PipelineCheckpointStore,
+)
 from litman.pipeline.discovery_store import (
     DEFAULT_QUERY_LIMIT,
     MAX_QUERY_LIMIT,
@@ -296,6 +300,15 @@ class PipelineManager:
         self._error: dict | None = None
         self._started_at: str | None = None
         self._finished_at: str | None = None
+        # Wave 38A：跨重启断点。``_records`` 留着整批记录的字典形态，进度回调
+        # 拿它算"还剩哪些"；``_resume_base`` / ``_total_override`` 是续跑时的偏移，
+        # 让进度条接在"已完成 437 / 共 1600"上，而不是从 0 重数。
+        self._checkpoint_store = PipelineCheckpointStore(self.root)
+        self._records: list = []
+        self._resume_base = 0
+        self._total_override = 0
+        self._pause_reason = ""
+        self._ck_last_save = 0.0
 
     # -- discovery (no DB, no lock) ---------------------------------------
 
@@ -350,7 +363,8 @@ class PipelineManager:
             return self._state in (RUNNING, STOPPING)
 
     def start(self, library_id: str, records: list, *, allow_network: bool = True,
-              loop: asyncio.AbstractEventLoop | None = None) -> dict:
+              loop: asyncio.AbstractEventLoop | None = None,
+              checkpoint: dict | None = None) -> dict:
         with self._state_lock:
             if self._state in (RUNNING, STOPPING) or (
                     self._thread is not None and self._thread.is_alive()):
@@ -365,8 +379,15 @@ class PipelineManager:
             self._job_id = None
             self._library_id = library_id
             self._allow_network = bool(allow_network)
-            self._progress = {"index": 0, "total": len(records), "doi": "",
-                              "stage": "QUEUED", "percent": 0}
+            # 续跑时把偏移接上：``completed`` 是上次已经跑掉的条数，``total`` 是
+            # 整批的原始条数。进度条因此是连续的，而不是"从 0 跑到 437"。
+            self._resume_base = int((checkpoint or {}).get("completed") or 0)
+            self._total_override = int((checkpoint or {}).get("total") or 0)
+            total = self._total_override or len(records)
+            self._progress = {"index": self._resume_base, "total": total, "doi": "",
+                              "stage": "QUEUED",
+                              "percent": int(round(100.0 * self._resume_base / total))
+                              if total else 0}
             self._counts = {}
             self._items = []
             self._source_hits = {}
@@ -374,9 +395,15 @@ class PipelineManager:
             self._pending_plans = []
             self._unresolved = None
             self._error = None
+            self._pause_reason = ""
             self._started_at = _now()
             self._finished_at = None
+            self._records = [dict(record) if isinstance(record, dict) else record.to_dict()
+                             for record in records]
             self._loop = loop or asyncio.get_event_loop()
+            # 先落一份"刚开始"的断点：进程如果在第一条之前就被杀掉，重启后仍然
+            # 知道"有一批 1600 条一条都没跑"，而不是彻底失忆。
+            self._write_checkpoint(state=RUNNING, completed=self._resume_base)
             self._thread = threading.Thread(
                 target=self._run, args=(library_id, list(records), bool(allow_network)),
                 name="lm-pipeline", daemon=True)
@@ -397,6 +424,89 @@ class PipelineManager:
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+
+    # -- checkpoint（跨重启断点）------------------------------------------
+
+    def checkpoint_summary(self) -> dict | None:
+        """服务重启后也能读到的断点摘要（不含待跑记录本体）。"""
+        return self._checkpoint_store.summary()
+
+    def clear_checkpoint(self) -> bool:
+        """放弃断点：删文件。**不做任何"顺手删记录"的动作**，记录仍在 SQLite 里。"""
+        return self._checkpoint_store.clear()
+
+    def resume_from_checkpoint(self, *, loop: asyncio.AbstractEventLoop | None = None) -> dict:
+        """从断点把剩下的记录接着跑 Stage-2。
+
+        三件事按顺序做：读断点 → 重建 ``BibRecord`` → 用原库、原偏移启动。
+        任何一步不成立都抛一个带稳定码的 :class:`PipelineInputError` 由路由翻译。
+        """
+        data = self._checkpoint_store.load()
+        if data is None:
+            raise PipelineInputError("E_NO_CHECKPOINT", "没有可续跑的断点")
+        if self.is_running():
+            raise PipelineBusy()
+        records = []
+        for entry in data.get("remaining") or []:
+            try:
+                records.append(BibRecord.from_dict(entry))
+            except (TypeError, ValueError):
+                continue
+        if not records:
+            self._checkpoint_store.clear()
+            raise PipelineInputError("E_CHECKPOINT_EMPTY", "断点里没有待跑条目")
+        library_id = str(data.get("library") or "")
+        try:
+            with db_access.short_db(self.root) as database:
+                if database.get_library(library_id) is None:
+                    raise PipelineInputError("E_LIBRARY_MISSING", library_id)
+        except db_access.DatabaseError as exc:
+            raise PipelineInputError(exc.code, exc.detail) from None
+        snapshot = self.start(library_id, records, allow_network=True,
+                              loop=loop, checkpoint=data)
+        return {"ok": True, "resumed": len(records),
+                "completed_before": int(data.get("completed") or 0),
+                "total": int(data.get("total") or len(records)),
+                "library_id": library_id, "snapshot": snapshot}
+
+    def _checkpoint_payload(self, *, state: str, completed: int) -> dict:
+        """拼一份断点。调用方持有 ``_state_lock``，这里只读字段、不再加锁。
+
+        ``completed`` 是**整批**的已完成数（含续跑前那一截），而 ``self._records``
+        只保存"这一轮待跑的记录"。两者相差一个 ``_resume_base``：不减去它，续跑后
+        写出来的断点会少算好几条（第二批跑完一条就被当成跑完两条）。
+        """
+        total = self._total_override or len(self._records)
+        completed = max(0, min(int(completed or 0), total))
+        local = max(0, completed - max(0, int(self._resume_base or 0)))
+        remaining = list(self._records[local:]) if self._records else []
+        return {
+            "job_id": self._job_id,
+            "library": str(self._library_id or ""),
+            "total": total,
+            "completed": completed,
+            "remaining": remaining,
+            "remaining_count": len(remaining),
+            "state": state,
+            "reason": self._pause_reason,
+            "started_at": self._started_at,
+        }
+
+    def _write_checkpoint(self, *, state: str, completed: int) -> None:
+        """落断点；写成败都不影响作业本身（断点是增强，不是前置条件）。"""
+        try:
+            self._checkpoint_store.save(self._checkpoint_payload(
+                state=state, completed=completed))
+            self._ck_last_save = time.monotonic()
+        except (PipelineCheckpointError, OSError, ValueError):
+            pass
+
+    def _maybe_write_checkpoint(self, completed: int, *, force: bool = False) -> None:
+        """节流：每 10 条或每 2 秒一次，收尾/暂停时强制写。"""
+        now = time.monotonic()
+        if not force and (completed % 10) and (now - self._ck_last_save) < 2.0:
+            return
+        self._write_checkpoint(state=RUNNING, completed=completed)
 
     # -- worker ------------------------------------------------------------
 
@@ -459,9 +569,18 @@ class PipelineManager:
             if failure is not None:
                 self._state = ERROR
                 self._error = failure
+                self._pause_reason = str(failure.get("code") or "") or "E_PIPELINE_FAILED"
+                # **明细与统计一律保留。** 旧行为在异常路径上让 ``items`` 停在空列表
+                # （它只在 ``_settle`` 成功分支里被赋值），界面上就成了"无条目"——
+                # 一批 1600 条跑到 1200 条崩了，用户看到的是"什么都没发生"。
+                # 现在进度回调早就把每条结果追加进来了，这里一个字段都不清空。
+                if not self._counts:
+                    self._counts = {"total": len(self._items),
+                                    "remaining": max(0, len(self._records) - len(self._items))}
             else:
                 stage = str(getattr(result, "stage", "") or "").upper()
                 self._state = PAUSED if stage == "PAUSED" else DONE
+                self._pause_reason = str(getattr(result, "pause_reason", "") or "")
                 counts = dict(getattr(result, "counts", {}) or {})
                 self._counts = counts
                 # 每条条目都带一份自己的脱敏尝试记录：前端据此回答"为什么这条失败"，
@@ -473,27 +592,79 @@ class PipelineManager:
                 self._pending_plans = list(
                     getattr(result, "pending_approval_plans", []) or [])
                 self._job_id = getattr(result, "job_id", None)
-                total = int(counts.get("total") or len(self._items))
-                self._progress = {"index": len(self._items), "total": total, "doi": "",
+                # 续跑时这条 run 的 counts 只统计"这一轮"，进度条要接在原偏移上：
+                # 否则一批 1600 条跑到 437 条暂停、续跑又跑了 100 条，界面会显示
+                # "100/1163"——看起来像退回了起点。
+                run_total = int(counts.get("total") or len(self._items))
+                overall_total = self._total_override or (self._resume_base + run_total)
+                done = self._resume_base + len(self._items)
+                if overall_total:
+                    done = min(done, overall_total)
+                self._progress = {"index": done, "total": overall_total, "doi": "",
                                   "stage": "PAUSED" if self._state == PAUSED else "COMPLETED",
-                                  "percent": 100 if total else 0}
+                                  "percent": 100 if self._state == DONE and overall_total else
+                                  (int(round(100.0 * done / overall_total))
+                                   if overall_total else 0)}
                 self._source_hits = dict(source_hits or {})
                 self._unresolved = unresolved
             self._finished_at = _now()
+            # 断点收尾：跑完就删（下次不该再"续跑"一次已经完成的批次），
+            # 暂停/出错则落成当时的状态与剩余游标，重启后照样能接上。
+            self._finalize_checkpoint()
             snapshot = self._snapshot_locked()
+
+        if failure is not None:
+            self._mark_db_job_failed()
 
         event_type = {"DONE": "done", "PAUSED": "done", "ERROR": "error"}.get(
             self._state, "done")
         self._emit({"type": event_type, "snapshot": snapshot})
         self._emit_final()
 
+    def _finalize_checkpoint(self) -> None:
+        """收尾时的断点动作（调用方持有 ``_state_lock``）。"""
+        completed = int(self._progress.get("index") or 0)
+        if self._state == DONE and not int(self._counts.get("remaining") or 0):
+            try:
+                self._checkpoint_store.clear()
+                return
+            except OSError:  # pragma: no cover - 删不掉就退化成"留着旧断点"
+                pass
+        self._write_checkpoint(state=self._state, completed=completed)
+
+    def _mark_db_job_failed(self) -> None:
+        """兜底：工作线程把异常抛穿时，别让库里留一条永远 RUNNING 的作业。
+
+        正常路径由 ``execute_bib_records`` 自己在 ``finally`` 之后收尾（含
+        ``TEMP_BUDGET_EXCEEDED`` 收成 PAUSED）；这里只处理"根本没走到收尾"的那种。
+        """
+        library_id = self._library_id
+        if not library_id:
+            return
+        code = str((self._error or {}).get("code") or "E_PIPELINE_FAILED")
+        try:
+            with db_access.short_db(self.root) as database:
+                row = database._conn.execute(
+                    "SELECT id FROM jobs WHERE library_id = ? AND state = 'RUNNING'"
+                    " ORDER BY id DESC LIMIT 1", (library_id,)).fetchone()
+                if row is None:
+                    return
+                database.update_job_state(int(row["id"]), "FAILED", stage="FAILED",
+                                          recovery_point=code)
+                if self._job_id is None:
+                    self._job_id = int(row["id"])
+        except Exception:  # noqa: BLE001 - 兜底失败不影响已经发出的快照
+            return
+
     def _on_progress(self, event) -> None:
         """Called from the worker thread on every item; never raises."""
         if not isinstance(event, dict):
             return
         with self._state_lock:
-            total = int(event.get("total") or 0)
-            index = int(event.get("index") or 0)
+            base = self._resume_base
+            total = self._total_override or int(event.get("total") or 0)
+            index = min(total, base + int(event.get("index") or 0)) if total else \
+                base + int(event.get("index") or 0)
             self._counts = dict(event.get("counts") or {})
             self._progress = {
                 "index": index,
@@ -502,10 +673,17 @@ class PipelineManager:
                 "stage": str(event.get("stage") or ""),
                 "percent": int(round(100.0 * index / total)) if total else 0,
             }
+            # 增量明细：工作线程每条跑完就带一份结果进来，界面可以边跑边追加。
+            item = event.get("item")
+            if isinstance(item, dict):
+                self._items.append(dict(item))
+            self._maybe_write_checkpoint(index)
             payload = {"type": "progress", "progress": dict(self._progress),
                        "counts": dict(self._counts),
                        "detail": str(event.get("detail") or ""),
                        "state": self._state, "job_id": self._job_id}
+            if isinstance(item, dict):
+                payload["item"] = dict(item)
         self._emit(payload)
 
     # -- snapshot / subscribers -------------------------------------------
@@ -526,6 +704,9 @@ class PipelineManager:
             "unresolved_count": self._unresolved,
             "pending_approval_plans": [dict(plan) for plan in self._pending_plans],
             "warnings": list(self._warnings),
+            # PAUSED 的原因（Wave 38A）：``E_TEMP_BUDGET`` 表示"临时空间不足"，
+            # 界面据此显示"释放空间后可从断点继续"，而不是一条吓人的错误。
+            "pause_reason": self._pause_reason,
             "error": dict(self._error) if self._error else None,
             "started_at": self._started_at,
             "finished_at": self._finished_at,
@@ -1573,6 +1754,45 @@ async def _pipeline_status(request: web.Request) -> web.Response:
     return _json(manager.snapshot())
 
 
+async def _pipeline_checkpoint_get(request: web.Request) -> web.Response:
+    """``GET /api/pipeline/checkpoint`` —— 服务重启后也能读到"上次跑到哪儿"。
+
+    ``remaining`` 是**条数**：界面要显示的是"还剩 437 条"，把整份待跑记录塞进
+    状态响应会让每次刷新都传近 1 MB。真正的记录留在断点文件里，续跑由服务端读。
+    """
+    manager: PipelineManager = request.app[PIPELINE]
+    summary = await asyncio.to_thread(manager.checkpoint_summary)
+    return _json({"ok": True,
+                  "has_checkpoint": summary is not None,
+                  "checkpoint": summary,
+                  "state": manager.state})
+
+
+async def _pipeline_resume(request: web.Request) -> web.Response:
+    """``POST /api/pipeline/resume`` —— 从持久化断点继续跑 Stage-2。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    if manager.is_running():
+        return _json({"ok": False, "error": "E_PIPELINE_BUSY",
+                      "detail": "已有一次 Stage-2 在运行"}, 409)
+    loop = asyncio.get_running_loop()
+    try:
+        payload = await asyncio.to_thread(manager.resume_from_checkpoint, loop=loop)
+    except PipelineBusy:
+        return _json({"ok": False, "error": "E_PIPELINE_BUSY",
+                      "detail": "已有一次 Stage-2 在运行"}, 409)
+    except PipelineInputError as exc:
+        status = 404 if exc.code in ("E_NO_CHECKPOINT", "E_CHECKPOINT_EMPTY") else 400
+        return _json({"ok": False, "error": exc.code, "detail": exc.detail}, status)
+    return _json(payload, 202)
+
+
+async def _pipeline_checkpoint_delete(request: web.Request) -> web.Response:
+    """``DELETE /api/pipeline/checkpoint`` —— 放弃断点（只删文件，不删任何记录）。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    cleared = await asyncio.to_thread(manager.clear_checkpoint)
+    return _json({"ok": True, "cleared": bool(cleared)})
+
+
 async def _ws_pipeline(request: web.Request) -> web.StreamResponse:
     guard: AccessGuard = request.app[GUARD_KEY]
     manager: PipelineManager = request.app[PIPELINE]
@@ -1924,4 +2144,8 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router.add_post("/api/pipeline/start", _pipeline_start)
     router.add_post("/api/pipeline/stop", _pipeline_stop)
     router.add_get("/api/pipeline/status", _pipeline_status)
+    # V4.3-W38A：跨重启断点。三个动词各司其职——读、续跑、放弃。
+    router.add_get("/api/pipeline/checkpoint", _pipeline_checkpoint_get)
+    router.add_post("/api/pipeline/resume", _pipeline_resume)
+    router.add_delete("/api/pipeline/checkpoint", _pipeline_checkpoint_delete)
     router.add_get("/ws/pipeline", _ws_pipeline)

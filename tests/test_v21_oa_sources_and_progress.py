@@ -492,11 +492,18 @@ class ProgressAndLoggingTests(_DbCase):
         self.assertEqual(result.counts["archived_new"], 1, result.items)
         self.assertEqual(result.counts["failed"], 1, result.items)
         self.assertTrue(events, "必须触发进度回调")
+        # Wave 38A：事件多了一个**可选**的 ``item`` 键（"这一条刚跑完"的明细）。
+        # 加它的目的是让工作线程意外抛错时界面还能保留已经跑出来的条目——旧行为
+        # 只在成功收尾时一次性填 items，一崩就是"无条目"。七个核心字段一个没变，
+        # 所以这里改成"核心字段必须齐、除 item 外不许有别的新键"。
         for event in events:
-            self.assertEqual(set(event), {"phase", "index", "total", "doi", "stage",
-                                          "counts", "detail"})
+            self.assertEqual(set(event) - {"item"},
+                             {"phase", "index", "total", "doi", "stage",
+                              "counts", "detail"})
             self.assertEqual(event["phase"], "stage2")
             self.assertEqual(event["total"], 2)
+            if "item" in event:
+                self.assertIsInstance(event["item"], dict)
         self.assertEqual(events[0]["stage"], "RUNNING")
         self.assertEqual(events[-1]["stage"], "COMPLETED")
         self.assertEqual(events[-1]["index"], 2)

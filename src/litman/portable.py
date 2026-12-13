@@ -142,6 +142,74 @@ def normalize_source_names(values) -> list:
 
 MB = 1024 * 1024
 
+#: ``temp/`` 的默认配额（Wave 38A：100 MiB → 1 GiB）。100 MiB 装不下一个几百篇的
+#: 批次：Stage-2 一次要同时挂着几条在飞的大 PDF，只要有一条卡在慢镜像上，剩下的
+#: 就会撞 ``TEMP_BUDGET_EXCEEDED`` 把整批打成 ``ERROR``。默认值给到 1 GiB，既不会
+#: 让一台 256 GB 的机器肉疼，也足够跑完一个真实批次。
+DEFAULT_TEMP_MAX_BYTES = 1024 * MB
+#: 合法区间：低于 64 MiB 连一篇 100 页的扫描版 PDF 都放不下；高于 64 GiB 就不再是
+#: "临时工作区"而是第二个下载目录了。
+TEMP_MAX_BYTES_MIN = 64 * MB
+TEMP_MAX_BYTES_MAX = 64 * 1024 * MB
+TEMP_MAX_MB_MIN = TEMP_MAX_BYTES_MIN // MB
+TEMP_MAX_MB_MAX = TEMP_MAX_BYTES_MAX // MB
+
+
+def normalize_temp_max_bytes(value, *, default: int = DEFAULT_TEMP_MAX_BYTES) -> int:
+    """把任意输入收敛成合法的字节数；越界抛 ``E_CONFIG_TEMP_MAX``。
+
+    只在**写入边界**（设置接口 / 显式配置）走严格版。读旧 ``settings.json`` 时
+    不调用它：旧文件里那个 100 MiB 本身合法，而一个手改坏的数字也不该让程序起不来
+    （与 ``cnki_delay`` 的读/写分流同一条规矩）。
+    """
+    if isinstance(value, bool) or value is None:
+        raise PortableError("E_CONFIG_TEMP_MAX", "temp_max_bytes must be an integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_TEMP_MAX",
+                            "temp_max_bytes must be an integer: %r" % (value,)) from None
+    if number < TEMP_MAX_BYTES_MIN or number > TEMP_MAX_BYTES_MAX:
+        raise PortableError(
+            "E_CONFIG_TEMP_MAX",
+            "temp_max_bytes out of range (%d..%d MiB): %d" % (
+                TEMP_MAX_MB_MIN, TEMP_MAX_MB_MAX, number // MB))
+    return number
+
+
+def normalize_temp_max_mb(value) -> int:
+    """``temp_max_mb`` → 合法字节数。设置接口唯一的入口。"""
+    if isinstance(value, bool) or value is None:
+        raise PortableError("E_CONFIG_TEMP_MAX",
+                            "temp_max_mb must be an integer in %d..%d"
+                            % (TEMP_MAX_MB_MIN, TEMP_MAX_MB_MAX))
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise PortableError("E_CONFIG_TEMP_MAX",
+                            "temp_max_mb must be an integer in %d..%d"
+                            % (TEMP_MAX_MB_MIN, TEMP_MAX_MB_MAX)) from None
+    return normalize_temp_max_bytes(number * MB)
+
+
+def temp_max_mb(config) -> int:
+    """配置里的字节配额 → 界面用的整数 MiB（向下取整，不足 1 MiB 记 0）。"""
+    try:
+        return int(getattr(config, "temp_max_bytes", DEFAULT_TEMP_MAX_BYTES)) // MB
+    except (TypeError, ValueError):
+        return DEFAULT_TEMP_MAX_BYTES // MB
+
+
+def _safe_temp_max_bytes(value) -> int:
+    """读配置专用：坏值/缺键退回默认，**不做区间校验**（旧文件必须能打开）。"""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_TEMP_MAX_BYTES
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TEMP_MAX_BYTES
+    return number if number > 0 else DEFAULT_TEMP_MAX_BYTES
+
 
 class PortableError(RuntimeError):
     """A portable-root failure with a stable code."""
@@ -754,7 +822,8 @@ def effective_agents(config: "PortableConfig", which_fn=None) -> list:
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
 
-    temp_max_bytes: int = 100 * MB          # 100 MB == 100 MiB (binary megabytes)
+    # Wave 38A：默认配额 100 MiB → 1 GiB（见 DEFAULT_TEMP_MAX_BYTES 的说明）。
+    temp_max_bytes: int = DEFAULT_TEMP_MAX_BYTES
     temp_max_age_days: int = 7
     temp_single_file_max_bytes: int | None = None   # deliberate: no hidden book-size assumption
     legacy_part_max_age_hours: int = 24
@@ -929,7 +998,8 @@ class PortableConfig:
             raise PortableError("E_CONFIG_SHAPE", "settings must be a JSON object")
         cnki_low, cnki_high = _safe_cnki_delays(data)
         return cls(
-            temp_max_bytes=int(data.get("temp_max_bytes", 100 * MB)),
+            # 旧文件里的 100 MiB 原样保留（向后兼容），缺键才用新默认值。
+            temp_max_bytes=_safe_temp_max_bytes(data.get("temp_max_bytes")),
             temp_max_age_days=int(data.get("temp_max_age_days", 7)),
             temp_single_file_max_bytes=(None if data.get("temp_single_file_max_bytes") is None
                                         else int(data["temp_single_file_max_bytes"])),

@@ -21,6 +21,13 @@ from datetime import datetime, timezone
 from ..portable import LAST_RESORT_SOURCES, PortableConfig, normalize_proxy_url
 from ..keepalive import KeepAliveError, KeepAlivePool
 from . import oa_discovery
+from .source_health import SourceHealthTracker
+
+
+def _cooldown_detail(seconds: float) -> str:
+    """``COOLDOWN_SKIPPED`` 的人话说明（写进 ``source_attempts`` 与 trail）。"""
+    return "源处于冷却期，剩余 %.0f 秒，本次不发请求" % max(0.0, float(seconds or 0.0))
+
 
 # ``email`` 与 ``mailto`` 并列：Unpaywall 的礼貌邮箱是个人身份信息，绝不能出现在
 # Candidate.url / 日志 / source_attempts 里。
@@ -1080,7 +1087,8 @@ def _pid_values(record: dict) -> list:
 
 class SourceChain:
     def __init__(self, adapters, config: PortableConfig, *, sleep=time.sleep,
-                 min_interval_seconds: float = 1.0, max_attempts: int = 2) -> None:
+                 min_interval_seconds: float = 1.0, max_attempts: int = 2,
+                 health=None) -> None:
         by_name = {adapter.name: adapter for adapter in adapters}
         order = [name for name in config.source_order if name in by_name]
         order += [a.name for a in adapters if a.name not in config.source_order]
@@ -1093,6 +1101,10 @@ class SourceChain:
         self.min_interval = min_interval_seconds
         self.max_attempts = max_attempts
         self._last_call = 0.0
+        # V4.3-W38A：按源熔断。冷却期的源直接跳过真实请求，并在 trail 里留
+        # ``COOLDOWN_SKIPPED``（附剩余秒数）。**不影响 L1/L2 门控**——它只是让
+        # "明知会被 429 的请求"不发出，不是给 L2 提前开门。
+        self.health = health if health is not None else SourceHealthTracker()
 
     def run(self, **kwargs) -> tuple:
         """Return (result, trail). Trail records every source and why it moved on.
@@ -1107,11 +1119,19 @@ class SourceChain:
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
                 continue
+            allowed, cooling = self.health.admit(adapter.name)
+            if not allowed:
+                trail.append({"source": adapter.name, "code": "COOLDOWN_SKIPPED",
+                              "cooldown_remaining": cooling,
+                              "detail": _cooldown_detail(cooling)})
+                continue
             self._throttle()
             attempt = 0
             while True:
                 attempt += 1
                 result = self._fetch_once(adapter, kwargs, l1_exhausted=is_l2)
+                self.health.record(adapter.name, code=result.code,
+                                   http_status=result.http_status)
                 trail.append({"source": adapter.name, "code": result.code,
                               "attempt": attempt, "skipped": result.skipped,
                               "http_status": result.http_status,
@@ -1196,6 +1216,14 @@ class SourceChain:
             if str(adapter.name).casefold() in skip:
                 trail.append({"source": adapter.name, "code": "SKIPPED_PREFETCHED"})
                 continue
+            allowed, cooling = self.health.admit(adapter.name)
+            if not allowed:
+                # 冷却期：一个请求都不发。留痕要带剩余秒数——诊断面板上"这个源
+                # 还要 42 秒才恢复"和"这个源坏了"是两种完全不同的处置。
+                trail.append({"source": adapter.name, "code": "COOLDOWN_SKIPPED",
+                              "cooldown_remaining": cooling,
+                              "detail": _cooldown_detail(cooling)})
+                continue
             active.append(adapter)
 
         kwargs = {"doi": doi, "target": target,
@@ -1203,9 +1231,14 @@ class SourceChain:
         rows = self._fetch_all(active, kwargs)
         for adapter, (result, exc) in rows:
             if exc is not None or result is None:
+                # 异常本身也是"这个源现在不通"的证据：按传输故障记账，连续够多次
+                # 就进冷却，别让后面上千条继续一条条撞同一个死源。
+                self.health.record(adapter.name, code="TRANSPORT_ERROR")
                 trail.append({"source": adapter.name, "code": "SOURCE_ERROR",
                               "detail": type(exc).__name__ if exc is not None else "None"})
                 continue
+            self.health.record(adapter.name, code=result.code,
+                               http_status=result.http_status)
             trail.append({"source": adapter.name, "code": result.code,
                           "skipped": result.skipped, "http_status": result.http_status,
                           "detail": (result.detail or "")[:160]})
@@ -1281,6 +1314,12 @@ class SourceChain:
         for adapter in self.last_resort_adapters:
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
+                continue
+            allowed, cooling = self.health.admit(adapter.name)
+            if not allowed:
+                trail.append({"source": adapter.name, "code": "COOLDOWN_SKIPPED",
+                              "cooldown_remaining": cooling,
+                              "detail": _cooldown_detail(cooling)})
                 continue
             self._throttle()
             result, exc = self._safe_fetch(adapter, kwargs, l1_exhausted=True)

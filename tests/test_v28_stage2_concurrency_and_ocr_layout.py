@@ -387,7 +387,12 @@ class ParallelStage2Tests(unittest.TestCase):
         skip = {"openalex_content", "openalex"}
         cached = {ALPHA.casefold(): {"query": ALPHA}}
         seen: dict = {}
-        original = orchestrator._collect_candidates
+        # Wave 38A：执行路径改了观察点。旧断言盯的是 ``_collect_candidates``，
+        # 但它现在的唯一职责就是"调 ``_collect_candidates_with_trail`` 再丢掉 trail"，
+        # 而 Stage-2 两条路径都直接调后者（因为冷却跨过的源要靠 trail 落库）。
+        # 断言的原意——"预取命中过的 DOI 必须把 skip_sources 透传到 collect_candidates"
+        # ——没有变，只是换到真正被调用的那个函数上验证。
+        original = orchestrator._collect_candidates_with_trail
 
         def spy(chain, doi, item_id, skip_sources=None):
             seen[doi.casefold()] = skip_sources
@@ -399,7 +404,8 @@ class ParallelStage2Tests(unittest.TestCase):
                        for index, record in enumerate(self.records)}
             with mock.patch.object(orchestrator, "_prefetch_openalex_batch",
                                    return_value=(cached, skip)), \
-                 mock.patch.object(orchestrator, "_collect_candidates", side_effect=spy):
+                 mock.patch.object(orchestrator, "_collect_candidates_with_trail",
+                                   side_effect=spy):
                 result = orchestrator.execute_bib_records(
                     self.db, self.paths, self.config, "lib-a", self.records,
                     source_chain=_Chain(mapping), allow_network=True)

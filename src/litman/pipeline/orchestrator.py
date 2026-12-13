@@ -173,6 +173,9 @@ class PipelineResult:
     items: list = field(default_factory=list)
     pending_approval_plans: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    #: ``PAUSED`` 的原因（Wave 38A）：目前只有 ``E_TEMP_BUDGET``——临时空间不足
+    #: 是可恢复的暂停，不是失败。空串表示这次不是被预算拦下来的。
+    pause_reason: str = ""
 
     def as_dict(self) -> dict:
         payload = {
@@ -186,6 +189,7 @@ class PipelineResult:
             "items": list(self.items),
             "pending_approval_plans": list(self.pending_approval_plans),
             "warnings": list(self.warnings),
+            "pause_reason": self.pause_reason,
         }
         if self.discovery is not None:
             payload["discovery"] = self.discovery.as_dict()
@@ -1704,8 +1708,14 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     之前完全一致。
 
     ``on_progress(event)`` 是可选进度回调（V2.1-T2 的实时进度条）：每处理一条前后
-    各触发一次，事件字段固定为 ``phase/index/total/doi/stage/counts/detail``。
+    各触发一次，事件字段固定为 ``phase/index/total/doi/stage/counts/detail``；
+    每条跑完的那一次额外带一个**可选**的 ``item``（Wave 38A）——界面据此增量追加
+    明细，工作线程万一抛错，已经跑出来的条目也不会变成"无条目"。
     回调抛异常会被吞掉——**界面出错绝不允许中断作业**。
+
+    ``TempBudgetExceeded``（``temp/`` 放不下）不再是异常出口：它被就地收束成
+    ``stage="PAUSED"`` + ``pause_reason="E_TEMP_BUDGET"``，游标停在触发的那一条，
+    ``jobs`` 表落 ``PAUSED``（旧行为会残留 ``RUNNING``），已处理的条目与统计全保留。
     """
     library = db.get_library(library_id)
     if library is None:
@@ -1797,6 +1807,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     pending = list(records)
     total = len(pending)
     paused = False
+    pause_reason = ""
 
     if stage2_executor is not None:
         # 主线程预判：已登记（含损坏待审批）/ 有跨库 donor / 未确认 / 重复 DOI
@@ -1855,7 +1866,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                          "detail": "未确认条目：不进入下载链"}
                 items.append(entry)
                 _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
-                               stage=entry["stage"], counts=counts, detail=entry["detail"])
+                               stage=entry["stage"], counts=counts, detail=entry["detail"],
+                               item=entry)
                 continue
             if record_key.casefold() in seen:
                 continue
@@ -1880,18 +1892,35 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
             # V2.10：书目元数据独立于字节持久化，Stage-3 兜底导出/归档才有依据。
             _persist_work_metadata(db, record)
             stage2_future = stage2_inflight.pop(index, None)
-            if stage2_future is not None:
-                outcome = _finish_isolated_item(db=db, library_id=library_id,
-                                                record=record, item_id=item_id,
-                                                future=stage2_future)
-            else:
-                outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
-                                       item_id=item_id, chain=chain,
-                                       downloader=active_downloader,
-                                       validator_backend=validator_backend,
-                                       allow_network=allow_network, proxy_url=proxy_used,
-                                       prefetched=entry_prefetch, precollected=precollected,
-                                       skip_sources=_skip_for(record.doi))
+            try:
+                if stage2_future is not None:
+                    outcome = _finish_isolated_item(db=db, library_id=library_id,
+                                                    record=record, item_id=item_id,
+                                                    future=stage2_future)
+                else:
+                    outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
+                                           item_id=item_id, chain=chain,
+                                           downloader=active_downloader,
+                                           validator_backend=validator_backend,
+                                           allow_network=allow_network, proxy_url=proxy_used,
+                                           prefetched=entry_prefetch, precollected=precollected,
+                                           skip_sources=_skip_for(record.doi))
+            except TempBudgetExceeded as exc:
+                # Wave 38A：``temp/`` 放不下**不是**数据损坏，也不该是一条 ERROR。
+                # 旧行为让它一路抛穿整个函数，``finally`` 只关线程池，``jobs`` 表里
+                # 这条作业永远停在 RUNNING，界面上"无条目"。现在收束成 PAUSED：
+                # 游标停在"这一条"，已处理的条目与统计全部保留，界面能续跑。
+                paused = True
+                pause_reason = "E_TEMP_BUDGET"
+                counts["remaining"] = total - index
+                budget_note = (
+                    "临时空间配额不足，批次已暂停（%s）。已处理 %d 条全部保留，"
+                    "释放 temp/ 空间后可从这一条继续。"
+                    % (getattr(exc, "detail", "") or str(exc), index))
+                _emit_progress(on_progress, index=index, total=total,
+                               doi=record.doi or "", stage="PAUSED", counts=counts,
+                               detail=budget_note)
+                break
             counts[outcome["status"]] += 1
             plan_entry = outcome.pop("plan", None)
             items.append(outcome)
@@ -1899,7 +1928,7 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 plans.append(plan_entry)
             _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
                            stage=outcome.get("stage", ""), counts=counts,
-                           detail=outcome.get("detail", ""))
+                           detail=outcome.get("detail", ""), item=outcome)
     finally:
         if executor is not None:
             # 暂停/异常都不留悬挂线程：取消未开始的预取，已发出的自然超时收尾。
@@ -1918,22 +1947,33 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                     pass
 
     final_stage = "PAUSED" if paused else "COMPLETED"
-    db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage)
+    # ``recovery_point`` 记一个稳定码而不是整句中文：库里的这个字段是给"下次从哪
+    # 接着跑"和诊断面板用的，翻译层在界面上。
+    db.update_job_state(job_id, "PAUSED" if paused else "DONE", stage=final_stage,
+                        recovery_point=pause_reason or None)
     _emit_progress(on_progress, index=len(items), total=total, doi="",
-                   stage=final_stage, counts=counts)
+                   stage=final_stage, counts=counts,
+                   detail=pause_reason and "已暂停：%s" % pause_reason or "")
     _log_job_summary(paths, job_id, library_id, counts, items)
     return PipelineResult(ok=True, mode=mode, stage=final_stage,
                           library_id=library_id, job_id=job_id, counts=counts,
-                          items=items, pending_approval_plans=plans, warnings=warnings)
+                          items=items, pending_approval_plans=plans, warnings=warnings,
+                          pause_reason=pause_reason)
 
 
 def _emit_progress(on_progress, *, index: int, total: int, doi: str, stage: str,
-                   counts: dict, detail: str = "") -> None:
-    """进度回调的安全包装：界面异常绝不回流到作业。"""
+                   counts: dict, detail: str = "", item: dict | None = None) -> None:
+    """进度回调的安全包装：界面异常绝不回流到作业。
+
+    ``item`` 是"这一条刚刚跑完"的条目字典（Wave 38A）：界面拿它做增量追加，
+    这样工作线程万一抛错转 ERROR，已经跑出来的明细也还在，而不是整页变"无条目"。
+    """
     if on_progress is None:
         return
     event = {"phase": "stage2", "index": index, "total": total, "doi": doi,
              "stage": stage, "counts": dict(counts or {}), "detail": detail}
+    if isinstance(item, dict):
+        event["item"] = dict(item)
     try:
         on_progress(event)
     except Exception:  # noqa: BLE001 - 回调失败不中断整批
@@ -2143,6 +2183,8 @@ _FAILURE_INFORMATIVENESS = {
     "CAPTCHA_REQUIRED": 72,
     "TRANSPORT_ERROR": 68, "TIMEOUT": 66, "SERVICE_UNAVAILABLE": 60,
     "HTTP_401": 58, "HTTP_202": 56, "TEMP_BUDGET_EXCEEDED": 55,
+    # 源在冷却期：比"没有候选"（30）更具体——它说的是"这个源还没试，因为刚被限流"。
+    "COOLDOWN_SKIPPED": 44,
     "E_DOWNLOAD": 50, "NO_OA_CANDIDATE": 30, "NO_CANDIDATE": 28, "NOT_FOUND": 20,
 }
 
@@ -2290,7 +2332,8 @@ def _backfill_l1_trail(trail, record_attempt) -> None:
             continue
         if source.casefold() in _L2_SOURCE_NAMES or code in _TRAIL_NON_FAILURE:
             continue
-        record_attempt(source, "", row.get("http_status"), code)
+        record_attempt(source, "", row.get("http_status"), code,
+                       str(row.get("detail") or ""))
 
 
 def _lookup_error(exc) -> dict:
@@ -2456,17 +2499,24 @@ def _run_mirrors(pending, *, state: dict, record, item_id, downloader, db,
                 # 兜底拒收：即使有人显式开了 ELSEVIER_PDF_OPT_IN，个人 Key 拿到的
                 # "200 application/pdf" 也可能只有首页（实网：24.1 MB / 145s / pages=1）。
                 # 这种文件绝不能当成功归档，继续试后面的镜像。
+                # 它不是"待核实现场"：单页预览没有任何人工定案的价值，立即清掉。
+                _settle_downloaded(downloader, outcome.path, keep=False)
                 state["worst"] = _pick_failure(state["worst"], {
                     "code": "PREVIEW_PDF_ONLY",
-                    "detail": "Elsevier 只返回单页预览（缺机构 Insttoken）；"
-                              "已下载候选：%s" % outcome.path})
+                    "detail": "Elsevier 只返回单页预览（缺机构 Insttoken）"})
                 continue
             return {"ok": True, "path": outcome.path, "validation": validation}
-        # 保留"已下到文件但身份存疑"的现场：方法名 + 临时文件路径，
-        # 让人工核实时不必从头重下。
+        # 校验没过：``NEED_REVIEW`` 是"看一眼就能定案"，把现场移进待核实隔离区；
+        # 其余（HTML 不是 PDF、损坏、截断…）当场删掉，别拿临时配额当收藏夹。
+        # 保留说明里的路径：待核实的指向隔离区的新位置，删掉的如实说原路径已清理。
+        decision = str(validation.decision or "").upper()
+        kept = _settle_downloaded(downloader, outcome.path,
+                                  keep=(decision == "NEED_REVIEW"))
+        detail = "%s；%s：%s" % (validation.identity.method,
+                                "待核实文件" if decision == "NEED_REVIEW" else "已清理临时文件",
+                                kept)
         state["worst"] = _pick_failure(state["worst"], {
-            "code": validation.decision,
-            "detail": "%s；已下载候选：%s" % (validation.identity.method, outcome.path)})
+            "code": validation.decision, "detail": detail})
     return None
 
 
@@ -2474,6 +2524,32 @@ def _preview_only(validation) -> bool:
     """校验通过但只有 1 页？Elsevier 个人 Key 的"单页预览"就是这个形态。"""
     tech = getattr(validation, "tech", None)
     return int(getattr(tech, "page_count", 0) or 0) == 1
+
+
+def _settle_downloaded(downloader, path, *, keep: bool) -> str:
+    """校验没过的那份临时文件的归宿：待核实 → 隔离区，其余 → 立即删。
+
+    旧行为是"全都留在 ``temp/`` 顶层等它自然过期"：失败的那条没进 NEED_REVIEW
+    也不归档，却在配额里占着位置；而待核实文件恰好是"空闲"槽位，会在下一次
+    配额清理时被当成垃圾删掉。现在两条路分开走：
+
+    * ``keep=True``（``NEED_REVIEW``）→ 移进 ``temp/review_hold/``，不计配额、不被清理；
+    * ``keep=False``（HTML 冒充 PDF / 损坏 / 单页预览）→ 立刻删掉 ``.part`` 与元数据。
+
+    返回"以后还找得到它"的路径：移走的给新位置，删掉的给原路径（说明里会写"已清理"）。
+    """
+    workspace = getattr(downloader, "workspace", None)
+    original = str(path)
+    if workspace is None:
+        return original
+    try:
+        if keep:
+            held = workspace.hold_for_review(path)
+            return str(held or original)
+        workspace.discard_file(path)
+    except Exception:  # noqa: BLE001 - 收尾失败只影响这一条的可读性，不得中断批次
+        return original
+    return original
 
 
 def _attempt_last_resort(*, chain, record, item_id, state, l1_trail, target,
@@ -2565,20 +2641,22 @@ def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_bac
             fetch_error = {"ok": False, "kind": "failed", "code": _cn_failure_code(cn_trail),
                            "detail": _cn_failure_detail(cn_trail)}
     elif chain is not None:
-        # 只有链上真的开启了 L2 时才需要 trail（它是 l1_exhausted 的证据）；
-        # 开关关着就走老的 ``_collect_candidates`` 通道，行为与遥测逐字节不变。
-        if _l2_available(chain):
-            others, fetch_error, l1_trail = _collect_candidates_with_trail(
-                chain, record.doi, item_id, skip_sources=skip_sources)
-        else:
-            others, fetch_error = _collect_candidates(
-                chain, record.doi, item_id, skip_sources=skip_sources)
+        # 一律拿 trail：开启 L2 时它是 ``l1_exhausted`` 的证据；没开 L2 时它是
+        # "哪些源在冷却期被跳过"的唯一留痕（Wave 38A）。两次调用走的是同一条
+        # ``collect_candidates``，所以这样改不会多一个请求。
+        others, fetch_error, l1_trail = _collect_candidates_with_trail(
+            chain, record.doi, item_id, skip_sources=skip_sources)
         pending.extend(others)
     if fetch_error is not None and not pending and not _l2_available(chain):
         return fetch_error
 
-    def _record_attempt(source, url, status, code):
-        _record_failure(db, item_id, source, url, code, http_status=status)
+    def _record_attempt(source, url, status, code, detail=""):
+        _record_failure(db, item_id, source, url, code, http_status=status,
+                        detail=detail)
+
+    # 冷却跳过必须在**本条目**就落库：进了 L2 才由 ``_backfill_l1_trail`` 补写，
+    # 而默认配置根本不进 L2，那时这一行永远写不进去。
+    _note_cooldown_skips(l1_trail, _record_attempt)
 
     def _run_l2(rows):
         return _run_mirrors(rows, state=state, record=record, item_id=item_id,
@@ -2664,20 +2742,21 @@ def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
         # V2.8.1：必须把 ``skip_sources`` 透传下去。V2.8.0 这里写死 None，导致
         # 批量预取已经覆盖过的 ``openalex_content`` / ``openalex`` 在每条非快车道
         # DOI 上又被问了一遍，匀速浪费往返（也把"命中即短路"的遥测语义冲淡）。
-        if _l2_available(chain):
-            others, fetch_error, l1_trail = _collect_candidates_with_trail(
-                chain, record.doi, slot_id, skip_sources=skip_sources)
-        else:
-            others, fetch_error = _collect_candidates(
-                chain, record.doi, slot_id, skip_sources=skip_sources)
+        others, fetch_error, l1_trail = _collect_candidates_with_trail(
+            chain, record.doi, slot_id, skip_sources=skip_sources)
         pending.extend(others)
     if fetch_error is not None and not pending and not _l2_available(chain):
         return {**fetch_error, "attempts": attempts}
 
-    def _record_attempt(source, url, status, code):
+    def _record_attempt(source, url, status, code, detail=""):
         # 只往本地列表追加：SQLite 连接严禁跨线程，由主线程统一落库。
-        attempts.append({"source": source, "url": sanitize_url(url),
-                         "http_status": status, "code": code})
+        entry = {"source": source, "url": sanitize_url(url),
+                 "http_status": status, "code": code}
+        if detail:
+            entry["detail"] = str(detail)[:200]
+        attempts.append(entry)
+
+    _note_cooldown_skips(l1_trail, _record_attempt)
 
     if not pending:
         l2_hit = _attempt_last_resort(chain=chain, record=record, item_id=slot_id,
@@ -2723,7 +2802,8 @@ def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) 
         try:
             db.record_source_attempt(item_id, attempt.get("source", ""),
                                      attempt.get("url", ""), attempt.get("http_status"),
-                                     attempt.get("code", ""))
+                                     attempt.get("code", ""),
+                                     detail=str(attempt.get("detail") or ""))
         except Exception:  # noqa: BLE001 - 遥测不得中断作业
             pass
 
@@ -2744,12 +2824,37 @@ def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) 
             "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
 
 
-def _record_failure(db, item_id, source, url, code, http_status=None) -> None:
+def _record_failure(db, item_id, source, url, code, http_status=None,
+                    detail="") -> None:
     """把下载器之外的失败也写进 source_attempts（URL 先脱敏）。"""
     try:
-        db.record_source_attempt(item_id, source, sanitize_url(url), http_status, code)
+        db.record_source_attempt(item_id, source, sanitize_url(url), http_status, code,
+                                 detail=detail)
+    except TypeError:  # 旧签名（测试替身/外部集成）不含 detail
+        try:
+            db.record_source_attempt(item_id, source, sanitize_url(url), http_status, code)
+        except Exception:  # noqa: BLE001
+            pass
     except Exception:  # noqa: BLE001 - 遥测不得中断作业
         pass
+
+
+def _note_cooldown_skips(trail, record_attempt) -> None:
+    """把"这个源在冷却期，本次没发请求"写进 ``source_attempts``。
+
+    只在**真的发生了冷却跳过**时才写：默认路径（没有 429、没有连续传输故障）的
+    遥测一条都不多，既有断言逐字不变。
+    """
+    for row in trail or ():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("code") or "") != "COOLDOWN_SKIPPED":
+            continue
+        source = str(row.get("source") or "")
+        if not source:
+            continue
+        record_attempt(source, "", None, "COOLDOWN_SKIPPED",
+                       str(row.get("detail") or ""))
 
 
 def _job_of(item_id: int) -> int:

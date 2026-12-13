@@ -56,7 +56,12 @@ class PortableLayout(unittest.TestCase):
 
     def test_defaults_are_explicit(self):
         config = PortableConfig()
-        self.assertEqual(config.temp_max_bytes, 100 * MB)
+        # Wave 38A：默认临时配额由 100 MiB 升到 1 GiB。理由不是"给多一点更保险"，
+        # 而是 100 MiB 在真实批次里必然撞墙——Stage-2 有 3 条并发在飞，一条卡在慢
+        # 镜像上就能把整个 temp/ 顶满，把一次正常的批量任务变成 TEMP_BUDGET_EXCEEDED
+        # 硬错误。旧 settings.json 里写着 104857600 的仍然按 100 MiB 生效（读旧值
+        # 原样保留），所以这条改的只是"缺键时的默认值"。
+        self.assertEqual(config.temp_max_bytes, 1024 * MB)
         self.assertEqual(config.temp_max_age_days, 7)
         self.assertIsNone(config.temp_single_file_max_bytes)
         self.assertEqual(config.legacy_part_max_age_hours, 24)

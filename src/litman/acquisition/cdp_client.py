@@ -261,13 +261,25 @@ class CdpTabSession:
             await asyncio.sleep(min(poll_interval, max(0.0, deadline - loop.time())))
 
     async def eval_js(self, expression: str, *, await_promise: bool = True,
-                      timeout: float = DEFAULT_TIMEOUT) -> Any:
-        """``Runtime.evaluate`` with ``returnByValue`` → the plain Python value."""
-        result = await self.send("Runtime.evaluate", {
+                      timeout: float = DEFAULT_TIMEOUT,
+                      user_gesture: bool = False) -> Any:
+        """``Runtime.evaluate`` with ``returnByValue`` → the plain Python value.
+
+        ``user_gesture=True`` 只在"要像人真的点了一下"时用：实机知网详情页的
+        ``#pdfDown`` 是 ``<a target="_blank">``，不带 ``userGesture`` 的
+        ``Runtime.evaluate`` 里 ``el.click()`` 会被 Chrome 的内置弹窗拦截器
+        **静默丢弃**——返回 ``true``、不抛错、也不发起任何导航或下载，四个条目
+        于是全是空目录。带上它之后同一按钮 0.6 秒开始 ``.crdownload``。
+        默认不加这个键，老调用的 payload 形态因此一字不变。
+        """
+        params = {
             "expression": str(expression),
             "returnByValue": True,
             "awaitPromise": bool(await_promise),
-        }, timeout=timeout)
+        }
+        if user_gesture:
+            params["userGesture"] = True
+        result = await self.send("Runtime.evaluate", params, timeout=timeout)
         details = result.get("exceptionDetails")
         if isinstance(details, dict) and details:
             text = (details.get("exception") or {}).get("description") \
@@ -328,7 +340,8 @@ class CdpTabSession:
     async def wait_for_new_pdf(self, download_dir: Path | str,
                                before_files: set | frozenset,
                                *, timeout: float = 45.0,
-                               poll_interval: float = 0.25) -> Path | None:
+                               poll_interval: float = 0.25,
+                               stable: dict[str, int] | None = None) -> Path | None:
         """Wait for one *complete* new ``.pdf`` to appear; ``None`` on timeout.
 
         "Complete" is three conditions, all cheap and all necessary: the file is
@@ -336,19 +349,31 @@ class CdpTabSession:
         still being written, and two consecutive polls report the same non-zero
         size. Without the size check a 2-page PDF would be handed to the archive
         layer mid-write and fail technical validation for no reason.
+
+        ``stable`` 可以跨多次短调用复用（``CnkiStage3Manager._wait_for_pdf`` 就是
+        每 0.25 秒调一次）：把"上次看到的字节数"留在调用方手里，两次采样一致才有
+        可能成立。此前每次调用都新建一个空字典，等于每 0.25 秒从零开始数——1.47 MB
+        的 PDF 明明已经完整落盘，也要一路等到 45 秒超时。
+
+        单次调用且没给 ``stable`` 时，休眠间隔会被压到 ``timeout / 3`` 以内，
+        保证短超时调用也能凑够两次采样，而不是 ``poll_interval >= timeout`` 时
+        第一次就撞上 deadline 返回 ``None``。
         """
         directory = Path(download_dir).expanduser()
         seen = {str(name) for name in (before_files or ())}
         loop = asyncio.get_running_loop()
         deadline = loop.time() + float(timeout)
-        stable: dict[str, int] = {}
+        tracker = stable if stable is not None else {}
+        interval = max(0.01, float(poll_interval))
+        if stable is None and float(timeout) > 0:
+            interval = min(interval, max(0.01, float(timeout) / 3.0))
         while True:
-            candidate = _settled_pdf(directory, seen, stable)
+            candidate = _settled_pdf(directory, seen, tracker)
             if candidate is not None:
                 return candidate
             if loop.time() >= deadline:
                 return None
-            await asyncio.sleep(max(0.01, float(poll_interval)))
+            await asyncio.sleep(interval)
 
 
 def _settled_pdf(directory: Path, seen: set, stable: dict) -> Path | None:

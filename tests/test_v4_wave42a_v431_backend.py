@@ -896,5 +896,265 @@ class UiStateApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(load_config(self.paths).ui_page_layouts, {})
 
 
+# --------------------------------------------------------------------------- #
+# 实机取证修复（V4.3.1 hotfix）：userGesture 与跨切片 stable
+# --------------------------------------------------------------------------- #
+class EvalGestureTests(unittest.IsolatedAsyncioTestCase):
+    """根因 1：``el.click()`` 少了 ``userGesture`` 会被弹窗拦截器静默吃掉。"""
+
+    def _session(self):
+        return CdpTabSession("ws://127.0.0.1:9333/devtools/page/GESTURE")
+
+    async def _call(self, session, **kwargs):
+        calls: list = []
+
+        async def send(method, params=None, **_kwargs):
+            calls.append((method, dict(params or {})))
+            return {"result": {"type": "boolean", "value": True}}
+
+        session.send = send
+        value = await session.eval_js("el.click()", **kwargs)
+        return value, calls
+
+    async def test_user_gesture_reaches_runtime_evaluate(self):
+        value, calls = await self._call(self._session(), await_promise=False,
+                                        user_gesture=True)
+        self.assertTrue(value)
+        self.assertEqual(calls[0][0], "Runtime.evaluate")
+        self.assertIs(calls[0][1]["userGesture"], True)
+        self.assertIs(calls[0][1]["awaitPromise"], False)
+
+    async def test_default_payload_keeps_the_old_shape(self):
+        _value, calls = await self._call(self._session(), await_promise=False)
+        params = calls[0][1]
+        self.assertNotIn("userGesture", params)
+        self.assertEqual(set(params), {"expression", "returnByValue", "awaitPromise"})
+
+
+class _LateSession:
+    """``_wait_for_pdf`` 用的替身：页面永远没有验证码，文件落盘交给真实实现判。"""
+
+    async def eval_js(self, *_args, **_kwargs):
+        return {}
+
+    wait_for_new_pdf = CdpTabSession.wait_for_new_pdf
+
+
+class WaitForNewPdfTests(unittest.IsolatedAsyncioTestCase):
+    """根因 2：``stable`` 每次重建时，落盘的 PDF 永远等不到"两次采样一致"。"""
+
+    def _session(self):
+        return CdpTabSession("ws://127.0.0.1:9333/devtools/page/PDF")
+
+    async def test_short_single_call_still_detects_a_finished_pdf(self):
+        # 没给 stable + timeout=0.25 + poll_interval=0.25：旧实现第一次就撞 deadline。
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            target = directory / "item.pdf"
+            target.write_bytes(b"%PDF-1.7 payload" * 512)
+            started = time.monotonic()
+            found = await self._session().wait_for_new_pdf(
+                directory, set(), timeout=0.25, poll_interval=0.25)
+            self.assertEqual(found, target)
+            self.assertLess(time.monotonic() - started, 2.0)
+
+    async def test_shared_stable_carries_across_the_slice_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            target = directory / "grow.pdf"
+            target.write_bytes(b"%PDF-1.7 partial" * 64)
+            # 还在写：有 .crdownload 兄弟的 PDF 一律不算完成。
+            sibling = directory / (target.name + ".crdownload")
+            sibling.write_bytes(b"")
+            stable: dict = {}
+            first = await self._session().wait_for_new_pdf(
+                directory, set(), timeout=0.25, poll_interval=0.25, stable=stable)
+            self.assertIsNone(first)
+            sibling.unlink()
+            second = await self._session().wait_for_new_pdf(
+                directory, set(), timeout=0.25, poll_interval=0.25, stable=stable)
+            self.assertEqual(second, target)
+
+    async def test_manager_loop_returns_within_a_second_of_the_file_landing(self):
+        """真正复现根因 2：文件在等待期间才落盘，必须秒级检出而不是 45 秒超时。"""
+        manager = cnki.CnkiStage3Manager(Path(tempfile.gettempdir()),
+                                         config=PortableConfig(), port=9333)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            target = directory / "late.pdf"
+
+            async def _write_later():
+                await asyncio.sleep(0.15)
+                target.write_bytes(b"%PDF-1.7 late" * 256)
+
+            started = time.monotonic()
+            writer = asyncio.create_task(_write_later())
+            pdf, why = await manager._wait_for_pdf(_LateSession(), directory, set(), "t")
+            await writer
+            self.assertEqual(why, "")
+            self.assertEqual(pdf, target)
+            self.assertLess(time.monotonic() - started, 3.0)
+
+
+class _GestureSession:
+    """新签名替身：认 ``user_gesture``，并记录点击时传了什么。"""
+
+    def __init__(self):
+        self.gestures: list = []
+        self.buttons = {"pdf": {"id": "pdfDown", "cls": "", "text": "PDF下载",
+                                "href": "https://bar.cnki.net/bar/download/order?id=1"},
+                        "caj": None}
+
+    async def navigate(self, _url, **_kwargs):
+        return {}
+
+    async def set_download_behavior(self, *_args, **_kwargs):
+        return None
+
+    async def eval_js(self, expression, *, await_promise=True, user_gesture=False):
+        text = str(expression or "")
+        if "LM_CNKI_DIAG" in text:
+            return {}
+        if "LM_CNKI_BUTTONS" in text:
+            return dict(self.buttons)
+        if "LM_CNKI_CLICK" in text:
+            self.gestures.append(bool(user_gesture))
+            return True
+        return {}
+
+    async def wait_for_new_pdf(self, _directory, _before, *, timeout=45.0,
+                               poll_interval=0.25, stable=None):
+        return None
+
+
+class _LegacyGestureSession(_GestureSession):
+    """旧签名替身：不认 ``user_gesture``，调它必须抛 ``TypeError``。"""
+
+    def __init__(self):
+        super().__init__()
+        self.clicks = 0
+
+    async def eval_js(self, expression, *, await_promise=True):
+        text = str(expression or "")
+        if "LM_CNKI_CLICK" in text:
+            self.clicks += 1
+            return True
+        return await super().eval_js(text, await_promise=await_promise)
+
+
+class ClickGestureTests(unittest.IsolatedAsyncioTestCase):
+    """``_process`` 点下载按钮必须带 ``userGesture``，且老替身不许被弄坏。"""
+
+    def _manager(self):
+        return cnki.CnkiStage3Manager(Path(tempfile.gettempdir()),
+                                      config=PortableConfig(), port=9333)
+
+    def _item(self):
+        return {"job_item_id": 11, "work_key": "cnki:HOTFIX", "title": "深度学习",
+                "source_url": "https://kns.cnki.net/kcms2/article/abstract?v=FIX"}
+
+    async def test_click_sends_user_gesture(self):
+        manager = self._manager()
+        session = _GestureSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            manager._run_dir = Path(tmp) / "run"
+            manager._run_dir.mkdir(parents=True)
+            outcome = await manager._process(session, self._item())
+        self.assertEqual(session.gestures, [True])
+        self.assertEqual(outcome, "failed")  # 替身不落盘 → 下载超时，但点对了
+
+    async def test_legacy_session_without_the_keyword_still_clicks(self):
+        manager = self._manager()
+        session = _LegacyGestureSession()
+        with tempfile.TemporaryDirectory() as tmp:
+            manager._run_dir = Path(tmp) / "run"
+            manager._run_dir.mkdir(parents=True)
+            outcome = await manager._process(session, self._item())
+        self.assertEqual(session.clicks, 1)
+        self.assertEqual(outcome, "failed")
+
+    def test_button_js_prefers_a_visible_duplicate(self):
+        source = cnki.JS_DOWNLOAD_BUTTONS
+        self.assertIn("getBoundingClientRect", source)
+        self.assertIn("box.width > 0 && box.height > 0", source)
+        # 可见桶优先、隐藏桶兜底。
+        self.assertIn("shown.pdf || hidden.pdf", source)
+        click = cnki._click_js({"id": "pdfDown"})
+        self.assertIn("getBoundingClientRect", click)
+        self.assertIn("box.width > 0 && box.height > 0", click)
+        # 先点可见的，全部都不可见才回退第一个匹配项。
+        self.assertLess(click.index("if (visible(el))"), click.index("if (fallback)"))
+
+
+class _FakeTargetsClient:
+    """只回答 ``list_targets()`` 的假客户端。"""
+
+    def __init__(self, targets):
+        self._targets = list(targets)
+
+    async def list_targets(self):
+        return list(self._targets)
+
+
+class _SilentSession:
+    """页面无声：没有遮罩、也没有文件落盘（新标签页才是要观测的对象）。"""
+
+    async def eval_js(self, *_args, **_kwargs):
+        return {}
+
+    async def wait_for_new_pdf(self, _directory, _before, *, timeout=45.0,
+                               poll_interval=0.25, stable=None):
+        return None
+
+
+def _tab(tab_id, url, title="", kind="page"):
+    return SimpleNamespace(id=tab_id, target_type=kind, url=url, title=title,
+                           ws_url="ws://127.0.0.1:9333/devtools/page/" + tab_id)
+
+
+class NewTabCaptchaTests(unittest.IsolatedAsyncioTestCase):
+    """根因 3：拼图校验落在**新开的下载标签页**上，原详情页一声不吭。"""
+
+    def _manager(self):
+        return cnki.CnkiStage3Manager(Path(tempfile.gettempdir()),
+                                      config=PortableConfig(), port=9333)
+
+    async def test_a_verify_tab_reached_by_the_click_pauses_within_a_second(self):
+        old = _tab("OLD", "https://kns.cnki.net/kcms2/article/abstract?v=W42A", "详情")
+        verify = _tab("NEW", "https://bar.cnki.net/bar/verify/index.html?platform=nxgp",
+                      "拼图校验-中国知网")
+        client = _FakeTargetsClient([old, verify])
+        manager = self._manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            started = time.monotonic()
+            pdf, why = await manager._wait_for_pdf(
+                _SilentSession(), Path(tmp), set(), "深度学习",
+                client=client, before_tab_ids={"OLD"})
+            elapsed = time.monotonic() - started
+        self.assertIsNone(pdf)
+        self.assertEqual(why, "need_human")
+        self.assertEqual(manager.state, cnki.STATE_PAUSED)
+        self.assertEqual(manager.pause_reason, cnki.BLOCK_CAPTCHA)
+        self.assertIn("拼图校验", manager.pause_detail)
+        # 45 秒超时变成秒级提醒：这才是这条修复的全部意义。
+        self.assertLess(elapsed, 1.0)
+
+    async def test_old_or_foreign_tabs_never_trigger_a_false_pause(self):
+        # 1) 点击前就存在的知网 verify 页（旧标签页）不算；2) 新开但非知网域名的
+        #    verify 文档也不算——只认"点击后新出现的知网页"。
+        stale = _tab("STALE", "https://bar.cnki.net/bar/verify/index.html", "拼图校验-中国知网")
+        foreign = _tab("FOREIGN", "https://example.org/docs/verify", "verify notes")
+        client = _FakeTargetsClient([stale, foreign])
+        manager = self._manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf, why = await manager._wait_for_pdf(
+                _SilentSession(), Path(tmp), set(), "深度学习",
+                client=client, before_tab_ids={"STALE"})
+        self.assertIsNone(pdf)
+        self.assertEqual(why, "timeout")
+        self.assertEqual(manager.state, cnki.STATE_IDLE)
+        self.assertEqual(manager.pause_reason, "")
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

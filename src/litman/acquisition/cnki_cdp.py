@@ -141,6 +141,9 @@ class CnkiError(RuntimeError):
 #: 人机验证。命中即停：我们不尝试过它，只把原因交给用户。
 _CAPTCHA_TOKENS = (
     "验证码", "滑块", "拖动滑块", "安全验证", "人机验证", "滑动验证",
+    # Wave 42A hotfix：新开的下载标签页被重定向到 bar.cnki.net/bar/verify 时，
+    # 页面标题就是"拼图校验-中国知网"，不含任何一个旧 token。
+    "拼图校验",
     "verify", "captcha", "tcaptcha", "geetest",
 )
 #: 登录墙。强的那些在任何位置出现都算；光秃秃的"登录"只在网址/标题里算——
@@ -799,8 +802,16 @@ JS_NEXT_PAGE = """/*LM_CNKI_NEXT*/(function(){
 
 #: 详情页的下载按钮：PDF 优先，CAJ 作为"只有 CAJ"的证据。
 #: 返回描述符而不是 DOM 句柄——描述符能跨一次 ``Runtime.evaluate`` 复用。
+#:
+#: 实机页面上有**两个** ``#pdfDown``：``.download-btns`` 里那个 101x32 可见，
+#: ``.operate-btn`` 里那个是 0x0 隐藏的。点隐藏节点不会有任何反应，所以这里
+#: 先挑可见的，只有全部不可见（无头 / 测试桩环境）才退回第一个匹配项。
 JS_DOWNLOAD_BUTTONS = """/*LM_CNKI_BUTTONS*/(function(){
   var nodes = document.querySelectorAll('a, button');
+  function visible(el) {
+    var box = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return !!(box && box.width > 0 && box.height > 0);
+  }
   function describe(el) {
     return {
       id: el.id || '',
@@ -809,38 +820,69 @@ JS_DOWNLOAD_BUTTONS = """/*LM_CNKI_BUTTONS*/(function(){
       href: el.getAttribute('href') || ''
     };
   }
-  var pdf = null, caj = null;
+  var shown = { pdf: null, caj: null };
+  var hidden = { pdf: null, caj: null };
+  function consider(kind, el) {
+    var bucket = visible(el) ? shown : hidden;
+    if (!bucket[kind]) { bucket[kind] = describe(el); }
+  }
   for (var i = 0; i < nodes.length; i++) {
     var el = nodes[i];
     var id = el.id || '';
     var cls = (el.className || '').toString();
     var text = (el.innerText || '').trim();
     var href = el.getAttribute('href') || '';
-    if (!pdf && (id === 'pdfDown' || cls.indexOf('btn-dlpdf') !== -1
+    if (id === 'pdfDown' || cls.indexOf('btn-dlpdf') !== -1
         || href.indexOf('dflag=pdfdown') !== -1
-        || (/PDF/.test(text) && /下载/.test(text)))) { pdf = describe(el); }
-    if (!caj && (id === 'cajDown' || cls.indexOf('btn-dlcaj') !== -1
-        || (/CAJ/.test(text) && /下载/.test(text)))) { caj = describe(el); }
+        || (/PDF/.test(text) && /下载/.test(text))) { consider('pdf', el); }
+    if (id === 'cajDown' || cls.indexOf('btn-dlcaj') !== -1
+        || (/CAJ/.test(text) && /下载/.test(text))) { consider('caj', el); }
   }
-  return { pdf: pdf, caj: caj };
+  return { pdf: shown.pdf || hidden.pdf, caj: shown.caj || hidden.caj };
 })()"""
 
 
 def _click_js(descriptor: dict) -> str:
-    """按描述符点一个按钮（找不到就返回 false，绝不抛）。"""
+    """按描述符点一个按钮（找不到就返回 false，绝不抛）。
+
+    同名节点有多个时**优先点可见的那个**：命中集合里记住第一个，继续往后找，
+    谁先满足"宽高都大于 0"就点谁；一个可见的都没有才退回第一个匹配项（这样
+    无头环境与只认描述符的测试桩行为不变）。
+    """
     return """/*LM_CNKI_CLICK*/(function(){
   var spec = %s;
   var nodes = document.querySelectorAll('a, button');
+  var fallback = null;
+  function visible(el) {
+    var box = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return !!(box && box.width > 0 && box.height > 0);
+  }
   for (var i = 0; i < nodes.length; i++) {
     var el = nodes[i];
     var hit = true;
     if (spec.id && el.id !== spec.id) { hit = false; }
     if (hit && spec.cls && (el.className || '').toString().indexOf(spec.cls) === -1) { hit = false; }
     if (hit && spec.text && (el.innerText || '').trim().indexOf(spec.text) === -1) { hit = false; }
-    if (hit) { el.click(); return true; }
+    if (!hit) { continue; }
+    if (!fallback) { fallback = el; }
+    if (visible(el)) { el.click(); return true; }
   }
+  if (fallback) { fallback.click(); return true; }
   return false;
 })()""" % json.dumps(descriptor or {}, ensure_ascii=False)
+
+
+async def _eval_click(session, expression: str) -> bool:
+    """点一个"会开新标签页/触发下载"的按钮。
+
+    必须带 ``userGesture``：``target="_blank"`` 的下载链在缺它时会被 Chrome 的
+    弹窗拦截器静默吃掉。旧替身（只认 ``expression``/``await_promise``）会抛
+    ``TypeError``，那时退回老签名——测试替身不该为了一个 CDP 参数全体改写。
+    """
+    try:
+        return await session.eval_js(expression, await_promise=False, user_gesture=True)
+    except TypeError:
+        return await session.eval_js(expression, await_promise=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -1026,7 +1068,9 @@ async def capture_cnki_tab(portable_root, *, config: PortableConfig | None = Non
                 if index + 1 >= pages:
                     break
                 before_no = await session.eval_js(JS_PAGE_NO, await_promise=False)
-                if not await session.eval_js(JS_NEXT_PAGE, await_promise=False):
+                # 翻页也是"人点的"，同样带上 userGesture：缺它时某些页面的
+                # 拦截器会把这次点击当成脚本行为直接丢掉。
+                if not await _eval_click(session, JS_NEXT_PAGE):
                     break
                 await sleep(random.uniform(delay_min, delay_max))
                 moved = await _wait_page_change(session, before_no, sleep=sleep)
@@ -1687,7 +1731,7 @@ class CnkiStage3Manager(_CnkiTaskBase):
                         return  # pause() 已经把状态落成 PAUSED，这里只需退出协程
                     item = self._items[self._index]
                     self.current_item = _item_view(item)
-                    outcome = await self._process(session, item)
+                    outcome = await self._process(session, item, client=client)
                     if outcome in ("paused", "stopped"):
                         # 两种中止都不该被 _finish() 改写成 DONE：暂停保持 PAUSED，
                         # 停止保持 STOPPED（stop() 已经落好了，这里只是兜底）。
@@ -1719,7 +1763,7 @@ class CnkiStage3Manager(_CnkiTaskBase):
             self.state = STATE_ERROR
             self.error = "%s: %s" % (type(exc).__name__, exc)
 
-    async def _process(self, session, item: dict) -> str:
+    async def _process(self, session, item: dict, *, client=None) -> str:
         item_id = item.get("job_item_id")
         title = _text(item.get("title"))
         # 暂停后 resume 会重跑同一条：复用已有那一行结果，不再追加第二条摘要。
@@ -1777,7 +1821,16 @@ class CnkiStage3Manager(_CnkiTaskBase):
         directory.mkdir(parents=True, exist_ok=True)
         await session.set_download_behavior(directory)
         before = _snapshot_files(directory)
-        if not await session.eval_js(_click_js(pdf_button), await_promise=False):
+        # 点击前先记下已存在的标签页：``#pdfDown`` 是 ``target="_blank"``，知网会
+        # 新开一个标签页去下载；连下几篇后那个新标签页可能被换成拼图校验页，而
+        # 原详情页一句提示都不会有。列标签页失败不该影响主流程，退化成空集。
+        before_tab_ids: set = set()
+        if client is not None:
+            try:
+                before_tab_ids = {str(target.id) for target in await client.list_targets()}
+            except Exception:  # noqa: BLE001
+                before_tab_ids = set()
+        if not await _eval_click(session, _click_js(pdf_button)):
             return self._land(entry, "FAILED", "E_CNKI_CLICK_FAILED")
         block = await _block_or_none(session)
         if block:
@@ -1786,7 +1839,9 @@ class CnkiStage3Manager(_CnkiTaskBase):
             entry["error_code"] = block[0]
             return "paused"
         self._set_step(STEP_WAITING_DOWNLOAD)
-        pdf, why = await self._wait_for_pdf(session, directory, before, title)
+        pdf, why = await self._wait_for_pdf(session, directory, before, title,
+                                           client=client,
+                                           before_tab_ids=before_tab_ids)
         if why in ("pause", "stop"):
             entry["status"] = "PAUSED" if why == "pause" else "STOPPED"
             return "paused" if why == "pause" else "stopped"
@@ -1850,27 +1905,75 @@ class CnkiStage3Manager(_CnkiTaskBase):
                 return payload, state
         return payload, "timeout"
 
-    async def _wait_for_pdf(self, session, directory: Path, before, title: str = "") -> tuple:
+    async def _wait_for_pdf(self, session, directory: Path, before, title: str = "",
+                            *, client=None, before_tab_ids=None) -> tuple:
         """分片等 PDF 落盘：每 0.25 秒看一次文件、一次页面有没有弹验证码。
 
         返回 ``(pdf_path_or_None, why)``；``why`` 的取值同 :meth:`_wait_for_render`，
         另有 ``"timeout"``。``Browser.setDownloadBehavior`` 已经把整个浏览器实例的
         下载接管到 ``directory``，所以新标签页 / 重定向触发的下载也落在同一个目录，
         这里的目录扫描对两者一视同仁。
+
+        ``client`` / ``before_tab_ids`` 一起打开第二条观测线：点击 ``#pdfDown`` 会
+        新开一个标签页，那个标签页若被换成 ``bar.cnki.net/bar/verify`` 的拼图校验页，
+        **原详情页毫无提示**。只盯原标签页的话这里会白等 45 秒。所以每 4 轮（约 1
+        秒）扫一次新出现的知网标签页，命中就立刻转 ``PAUSED_NEED_HUMAN`` 提醒用户去
+        完成校验——绝不尝试绕过。
         """
         limit = max(1, int(round(PDF_TIMEOUT / RENDER_POLL)))
+        # 根因 2：``stable`` 必须在循环外建一次、跨切片活下去。每轮新建一个空字典
+        # 等于每 0.25 秒从零开始数文件大小，"两次采样一致"永远不可能成立——1.47 MB
+        # 的 PDF 明明已经完整落盘，也要一路等到 45 秒报 E_CNKI_DOWNLOAD_TIMEOUT。
+        stable: dict = {}
         for _tick in range(limit):
             state = self._should_abort()
             if state:
                 return None, state
+            if client is not None and _tick % 4 == 0:
+                tab_block = await self._new_tab_block(client, before_tab_ids)
+                if tab_block:
+                    self._pause(tab_block, "第 %d 条（%s）" % (self._index + 1, title))
+                    return None, "need_human"
             block = await _block_or_none(session)
             if block:
                 self._pause(block, "第 %d 条（%s）" % (self._index + 1, title))
                 return None, "need_human"
-            pdf = await session.wait_for_new_pdf(directory, before, timeout=RENDER_POLL)
+            try:
+                pdf = await session.wait_for_new_pdf(
+                    directory, before, timeout=RENDER_POLL,
+                    poll_interval=RENDER_POLL, stable=stable)
+            except TypeError:
+                # 老替身只认 ``timeout``：它自己会在单次调用里采两次样，行为不变。
+                pdf = await session.wait_for_new_pdf(
+                    directory, before, timeout=RENDER_POLL)
             if pdf is not None:
                 return pdf, ""
         return None, "timeout"
+
+    async def _new_tab_block(self, client, before_tab_ids) -> tuple | None:
+        """点击后**新出现**的知网标签页里有没有验证码/登录墙；返回 ``(reason, detail)``。
+
+        只认 ``page``、只认知网域名、只认点击前不存在的 id：旧标签页（别的页面、
+        扩展页、worker）一律不看，避免把一张早已开着的"verify"文档误判成拦截。
+        """
+        known = {str(item) for item in (before_tab_ids or ())}
+        try:
+            targets = await client.list_targets()
+        except Exception:  # noqa: BLE001 - 列标签页失败不该打断下载等待
+            return None
+        for target in targets or ():
+            if str(getattr(target, "target_type", "")) != "page":
+                continue
+            if str(getattr(target, "id", "")) in known:
+                continue
+            url = str(getattr(target, "url", "") or "")
+            title = str(getattr(target, "title", "") or "")
+            if not _is_cnki_url(url):
+                continue
+            block = detect_cnki_block_signal(url, title, "")
+            if block:
+                return block
+        return None
 
     async def _locate(self, session, item: dict):
         """没有知网详情页时，按题名+作者在知网检索定位；返回匹配行或 ``None``。"""

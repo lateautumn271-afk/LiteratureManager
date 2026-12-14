@@ -117,6 +117,27 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   return payload as T;
 }
 
+/**
+ * 知网两条链路（Stage-3 下 PDF / 会话补查）的状态响应有**两种形状**。
+ *
+ * - `POST …/start|pause|resume|stop` 回 `{"ok": true, "status": {state, total, …}}`；
+ * - `GET  …/status` 直接回平铺的 snapshot。
+ *
+ * 不解包的话，POST 回来的对象里 `state` / `total` / `completed` 全是 `undefined`，
+ * 界面拿到的是「0/0 · 0%」，轮询也不会启动。这里把两种形状归一：外层包了
+ * `status` 就拆一层，否则原样返回——两种形态都兼容，以后哪边改了形状也不会炸。
+ *
+ * 判定要求 `status` **本身是个对象**：逐条结果里的 `items[].status` 是字符串，
+ * 平铺 snapshot 顶层也没有 `status` 键，所以不会误拆。
+ */
+function unwrapCnkiStatus<T>(raw: T | { status?: T }): T {
+  if (raw && typeof raw === "object") {
+    const inner = (raw as { status?: unknown }).status;
+    if (inner && typeof inner === "object") return inner as T;
+  }
+  return raw as T;
+}
+
 /** multipart upload: the browser sets Content-Type (with its boundary) itself. */
 async function uploadForm<T>(path: string, form: FormData): Promise<T> {
   const response = await fetch(path, {
@@ -426,24 +447,24 @@ export const api = {
       "POST",
       `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki`,
       body,
-    ),
+    ).then(unwrapCnkiStatus),
   resumeCnkiEnrich: (sessionId: string) =>
     request<CnkiEnrichStatus>(
       "POST",
       `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/resume`,
       {},
-    ),
+    ).then(unwrapCnkiStatus),
   stopCnkiEnrich: (sessionId: string) =>
     request<CnkiEnrichStatus>(
       "POST",
       `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/stop`,
       {},
-    ),
+    ).then(unwrapCnkiStatus),
   getCnkiEnrichStatus: (sessionId: string) =>
     request<CnkiEnrichStatus>(
       "GET",
       `/api/discover/sessions/${encodeURIComponent(sessionId)}/enrich-cnki/status`,
-    ),
+    ).then(unwrapCnkiStatus),
   /** 能力 C：Stage-3 串行下 PDF 并归档（`job_item_ids` 省略即整批知网候选）。 */
   startStage3Cnki: (
     body: {
@@ -453,12 +474,17 @@ export const api = {
       delay_min?: number;
       delay_max?: number;
     } = {},
-  ) => request<CnkiStage3Status>("POST", "/api/stage3/cnki/start", body),
-  resumeStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/resume", {}),
+  ) =>
+    request<CnkiStage3Status>("POST", "/api/stage3/cnki/start", body).then(unwrapCnkiStatus),
+  resumeStage3Cnki: () =>
+    request<CnkiStage3Status>("POST", "/api/stage3/cnki/resume", {}).then(unwrapCnkiStatus),
   /** V4.3.1-W42A：用户主动暂停，落 `PAUSED`（与"等你过验证码"分开）。 */
-  pauseStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/pause", {}),
-  stopStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}),
-  getStage3CnkiStatus: () => request<CnkiStage3Status>("GET", "/api/stage3/cnki/status"),
+  pauseStage3Cnki: () =>
+    request<CnkiStage3Status>("POST", "/api/stage3/cnki/pause", {}).then(unwrapCnkiStatus),
+  stopStage3Cnki: () =>
+    request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}).then(unwrapCnkiStatus),
+  getStage3CnkiStatus: () =>
+    request<CnkiStage3Status>("GET", "/api/stage3/cnki/status").then(unwrapCnkiStatus),
 };
 
 /* ---------------------------------------------------------- V4.3-W40B ----

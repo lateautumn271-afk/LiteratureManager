@@ -55,6 +55,19 @@ def _strip_jsx_comments(text: str) -> str:
     return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
 
+def _member_block(text: str, name: str) -> str:
+    """取 `api` 对象里 ``  name: …`` 这一个成员的源码段。
+
+    成员边界是"行首两个空格 + 标识符 + 冒号"或"行首两个空格 + 文档注释"——
+    用 `},` 切会切错，因为这些成员是以 `).then(…),` 结尾的。
+    """
+    match = re.search(r"^  %s:" % re.escape(name), text, flags=re.M)
+    assert match, name
+    rest = text[match.end():]
+    nxt = re.search(r"^  (?:/\*\*|[A-Za-z_]\w*\s*:)", rest, flags=re.M)
+    return rest[: nxt.start()] if nxt else rest
+
+
 def _block_after(text: str, head: str, tail: str = "\n  );") -> str:
     """取 ``head`` 之后、到 ``tail`` 之前的那一段——用来断言"某个回调体里有什么"。"""
     assert head in text, head
@@ -164,14 +177,42 @@ class Q1DownloaderCardTests(Wave43BBase):
 
 class Q2Stage3Tests(Wave43BBase):
     def test_api_gained_pause_and_the_status_type_gained_the_control_fields(self) -> None:
-        self.assertIn(
-            'pauseStage3Cnki: () => request<CnkiStage3Status>("POST", "/api/stage3/cnki/pause", {}),',
-            self.api,
-        )
+        self.assertIn('request<CnkiStage3Status>("POST", "/api/stage3/cnki/pause", {})',
+                      self.api)
         for field in ("current_step?: string;", "can_pause?: boolean;",
                       "can_resume?: boolean;", "can_stop?: boolean;"):
             self.assertIn(field, self.types, field)
         self.assertIn('| "PAUSED"', self.types)
+
+    def test_stage3_cnki_responses_are_unwrapped(self) -> None:
+        """POST 四个动作回 `{"ok": true, "status": {...}}`，GET 回平铺 snapshot。
+
+        不解包的话 `state` / `total` / `completed` 全是 `undefined`——界面停在
+        「0/0 · 0%」，轮询也不会启动。四个动作都必须过 `.then(unwrapCnkiStatus)`。
+        """
+        body = _strip_jsx_comments(self.api)
+        self.assertIn("function unwrapCnkiStatus<T>(raw: T | { status?: T }): T {", body)
+        # 判定必须要求 `status` 本身是对象：逐条 `items[].status` 是字符串，
+        # 平铺 snapshot 顶层也没有 `status` 键，误拆会把状态换成 undefined。
+        self.assertIn("const inner = (raw as { status?: unknown }).status;", body)
+        self.assertIn("if (inner && typeof inner === \"object\") return inner as T;", body)
+        self.assertIn("return raw as T;", body)
+
+        for name, path in (("startStage3Cnki", "/api/stage3/cnki/start"),
+                           ("pauseStage3Cnki", "/api/stage3/cnki/pause"),
+                           ("resumeStage3Cnki", "/api/stage3/cnki/resume"),
+                           ("stopStage3Cnki", "/api/stage3/cnki/stop")):
+            block = _member_block(body, name)
+            self.assertIn(path, block, name)
+            self.assertIn(".then(unwrapCnkiStatus)", block, name)
+
+    def test_cnki_enrich_responses_are_unwrapped_too(self) -> None:
+        """会话补查（能力 B）是同一套后端形状，必须一起解包。"""
+        body = _strip_jsx_comments(self.api)
+        for name in ("startCnkiEnrich", "resumeCnkiEnrich", "stopCnkiEnrich",
+                     "getCnkiEnrichStatus"):
+            block = _member_block(body, name)
+            self.assertIn(".then(unwrapCnkiStatus)", block, name)
 
     def test_the_card_title_is_the_new_one(self) -> None:
         self.assertIn('t("Stage-3 浏览器补齐（校园网 / 知网）")', self.acquire)

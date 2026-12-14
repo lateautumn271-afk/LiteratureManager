@@ -466,7 +466,6 @@ _SINGLE_TABLE = """
 员 Yun
 贠 Yun
 阿 A
-敖 Ao
 北 Bei
 宾 Bin
 藏 Cang
@@ -476,7 +475,6 @@ _SINGLE_TABLE = """
 畅 Chang
 朝 Chao
 臣 Chen
-迟 Chi
 冲 Chong
 初 Chu
 春 Chun
@@ -494,7 +492,6 @@ _SINGLE_TABLE = """
 典 Dian
 殿 Dian
 调 Diao
-丁 Ding
 定 Ding
 冬 Dong
 斗 Dou
@@ -532,7 +529,6 @@ _SINGLE_TABLE = """
 恭 Gong
 拱 Gong
 共 Gong
-贡 Gong
 构 Gou
 姑 Gu
 孤 Gu
@@ -561,13 +557,11 @@ _SINGLE_TABLE = """
 赫 He
 横 Heng
 鸿 Hong
-侯 Hou
 厚 Hou
 忽 Hu
 湖 Hu
 虎 Hu
 互 Hu
-华 Hua
 化 Hua
 淮 Huai
 坏 Huai
@@ -582,6 +576,58 @@ _SINGLE_TABLE = """
 昏 Hun
 活 Huo
 火 Huo
+# Wave 42A hotfix：实机归档暴露的漏收姓氏。用户作者的「智」落出 ``智/`` 而不是
+# ``Zh/``，就是因为这张表一行都没有它。补的这批是真姓氏（西北/少数民族/高校论文
+# 作者里常见），每一行都核对过：这些汉字在 ``_SINGLE_TABLE`` 里此前一个都没有；
+# 「鲜」「冶」「木」「呼」只出现在复合姓（鲜于/公冶/端木/呼延）里，单姓键互不冲突，
+# 复合姓查找仍然先于单姓。
+智 Zhi
+晋 Jin
+漆 Qi
+缑 Gou
+巨 Ju
+颉 Jie
+雒 Luo
+豆 Dou
+撒 Sa
+鲜 Xian
+冶 Ye
+买 Mai
+拜 Bai
+尕 Ga
+博 Bo
+铁 Tie
+鹿 Lu
+鹤 He
+鹏 Peng
+青 Qing
+银 Yin
+木 Mu
+宝 Bao
+洛 Luo
+普 Pu
+布 Bu
+赛 Sai
+斯 Si
+呼 Hu
+哈 Ha
+图 Tu
+额 E
+特 Te
+其 Qi
+托 Tuo
+扎 Zha
+仁 Ren
+顿 Dun
+拉 La
+才 Cai
+旺 Wang
+热 Re
+迪 Di
+娜 Na
+麦 Mai
+吐 Tu
+努 Nu
 """
 
 #: Two-character surnames. Checked **before** the single-character table so

@@ -40,6 +40,7 @@ from litman.acquisition import cnki_cdp as cnki  # noqa: E402
 from litman.acquisition import external_downloaders as downloaders  # noqa: E402
 from litman.acquisition import shadow_annas  # noqa: E402
 from litman.acquisition.cdp_client import CdpError, CdpTabSession  # noqa: E402
+from litman.archive import zh_pinyin  # noqa: E402
 from litman.db import Database  # noqa: E402
 from litman.migration import cross_library as migration  # noqa: E402
 from litman.portable import (  # noqa: E402
@@ -1154,6 +1155,29 @@ class NewTabCaptchaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(why, "timeout")
         self.assertEqual(manager.state, cnki.STATE_IDLE)
         self.assertEqual(manager.pause_reason, "")
+
+
+class ZhSurnameHotfixTests(unittest.TestCase):
+    """实机归档：作者的「智」落出 ``智/`` 而不是 ``Zh/``——漏收姓氏的回归。"""
+
+    def test_common_real_surnames_land_in_the_right_bucket(self):
+        self.assertEqual(zh_pinyin.extract_zh_surname("智三"), ("智", "Zhi"))
+        self.assertEqual(zh_pinyin.zh_surname_bucket("智三"), "Zh")
+        self.assertEqual(zh_pinyin.zh_surname_bucket("晋三"), "Ji")
+        self.assertEqual(zh_pinyin.zh_surname_bucket("漆三"), "Qi")
+        # 复合姓优先于单姓：补了单姓「鲜」「呼」之后不能被抢读。
+        self.assertEqual(zh_pinyin.extract_zh_surname("鲜于修"), ("鲜于", "Xianyu"))
+        self.assertEqual(zh_pinyin.extract_zh_surname("呼延修"), ("呼延", "Huyan"))
+
+    def test_the_single_table_has_no_duplicate_hanzi_keys(self):
+        keys = []
+        for line in zh_pinyin._SINGLE_TABLE.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1][:1].isupper() and not parts[0].startswith("#"):
+                keys.append(parts[0])
+        duplicated = sorted({key for key in keys if keys.count(key) > 1})
+        self.assertEqual(duplicated, [], "单姓表重复键：%s" % duplicated)
+        self.assertEqual(len(keys), len(zh_pinyin.SINGLE_SURNAMES))
 
 
 if __name__ == "__main__":  # pragma: no cover

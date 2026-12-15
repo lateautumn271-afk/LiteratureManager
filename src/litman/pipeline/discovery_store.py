@@ -16,7 +16,7 @@
    常驻句柄。测试跑完不该出现 ``ResourceWarning``，Windows 上也不留占用中的
    文件。
 3. **合并规则不重写。** 行的形状与合并语义直接复用
-   ``orchestrator.merge_discovery_records``：状态优先
+   ``stage1_discovery.merge_discovery_records``：状态优先
    ``confirmed > review > not_found``、档位优先 ``DIRECT > A > B > C``、只补空位
    不覆盖、同一文件内重复的无 DOI 引文不折叠。规则写两遍就会漂移，所以这里
    导入的是同一批函数。
@@ -146,10 +146,10 @@ _HELPERS: dict | None = None
 
 
 def _helpers() -> dict:
-    """惰性拿到 orchestrator 里那套合并原语（导入一次，之后走缓存）。"""
+    """惰性拿到 Stage-1 发现模块那套合并原语（导入一次，之后走缓存）。"""
     global _HELPERS
     if _HELPERS is None:
-        from .orchestrator import (
+        from litman.pipeline.stage1_discovery import (
             MAX_ROW_CANDIDATES, _absorb, _coerce_record, _sanitize_candidate,
         )
 
@@ -357,7 +357,7 @@ class DiscoverySessionStore:
                         payload = helpers["coerce"](raw).to_dict()
                     except (TypeError, ValueError):
                         # 单条坏记录不该让整份文件消失，更不该让会话半写：
-                        # 与 orchestrator 一致，只跳过这一条。
+                        # 与 Stage-1 发现模块一致，只跳过这一条。
                         continue
                     fresh = candidates_list[index] if index < len(candidates_list) else []
                     note = script_notes[index] if index < len(script_notes) else ""
@@ -466,7 +466,7 @@ class DiscoverySessionStore:
                     _json_load(session["warnings_json"], []), warnings)
                 sources = _json_load(session["sources_json"], [])
                 if not sources:
-                    # orchestrator 的兜底：一条记录都没产出时，源名就是输入文件表。
+                    # Stage-1 发现模块的兜底：一条记录都没产出时，源名就是输入文件表。
                     names = [row["display_name"] for row in conn.execute(
                         "SELECT display_name FROM discovery_files"
                         " WHERE session_id = ? ORDER BY file_index", (session_id,))]
@@ -916,7 +916,7 @@ class DiscoverySessionStore:
 
     def _merge_key_of(self, payload: dict, file_index: int, index: int, source: str,
                       conn, session_id: str) -> str:
-        """与 ``orchestrator._merge_key`` 同一套身份规则，只是序列化成文本。
+        """与 Stage-1 ``_merge_key`` 同一套身份规则，只是序列化成文本。
 
         ``row:<file_index>:<idx>`` 用文件序号而不是文件名：文件名可能重复
         （两个目录各有一份 ``refs.txt``），序号不会。

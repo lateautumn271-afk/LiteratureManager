@@ -213,7 +213,21 @@ class LibraryApiRoutingTests(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 EXPECTED_CASCADE = ["shell", "controls", "themes", "help", "terminal", "pipeline",
-                    "library", "workspace", "pages", "discover", "appearance", "tasks",
+                    # V4.4 Wave 50A：pipeline.css 的尾部（Stage-3 / Stage-2 诊断）。
+                    "stage3",
+                    "library",
+                    # V4.4 Wave 50A：library.css 中段的通用弹窗规则。
+                    "modals",
+                    "workspace",
+                    # V4.4 Wave 50A：workspace.css 的尾部（安全网与状态分布卡）。
+                    "dist",
+                    "pages",
+                    # V4.4 Wave 50A：pages.css 的尾部（入库面板 / 分页条 / MCP 卡）。
+                    "panels",
+                    "discover", "appearance",
+                    # V4.4 Wave 50A：appearance.css 的尾部（音效与动效段）。
+                    "appearance-extra",
+                    "tasks",
                     # V4.3 Wave 40B：下载加速 / 外部下载器 / 断点续跑 / L2 门控区。
                     # 排在 fluent 之前——fluent 必须留在最后（见 test_v4_ui_governance）。
                     "downloaders",

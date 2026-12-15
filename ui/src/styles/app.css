@@ -16,13 +16,26 @@
 @import "./help.css";
 @import "./terminal.css";
 @import "./pipeline.css";
+/* V4.4 Wave 50A：pipeline.css 的尾部（Stage-3 纵向节奏 / 出版商页签 / Stage-2 失败
+ * 诊断子行）拆出成表。紧跟 pipeline.css：拆出去的是它的**尾部**，层叠顺序逐条等价。 */
+@import "./stage3.css";
 @import "./library.css";
+/* V4.4 Wave 50A：通用弹窗规则（ADR-0003 审批面板 / PlanInspector / Agent 引擎卡 /
+ * 确认弹窗）从 library.css 中段拆出。紧跟 library.css，且与 library.css 余下部分
+ * 的类名零交集，层叠结果与拆分前一致。 */
+@import "./modals.css";
 @import "./workspace.css";
+/* V4.4 Wave 50A：workspace.css 的尾部（窄内容盒安全网 + .dist-* 状态分布卡）。 */
+@import "./dist.css";
 @import "./pages.css";
+/* V4.4 Wave 50A：pages.css 的尾部（存量入库面板 / 分页条 / MCP 服务集成卡）。 */
+@import "./panels.css";
 /* V3.5.0: 「发现与导入」页专属规则从 pages.css 拆出（700 行上限），位置紧贴
  * 它原来的宿主，层叠顺序与拆分前逐条一致。 */
 @import "./discover.css";
 @import "./appearance.css";
+/* V4.4 Wave 50A：appearance.css 的尾部（音效与动效段 / 外观预览与令牌网格覆盖）。 */
+@import "./appearance-extra.css";
 @import "./tasks.css";
 /* V4.3 Wave 40B：下载加速 / 外部下载器 / 跨重启断点 / L2 门控区。
  * 排在 fluent 之前：fluent 是对 .card / .btn / .nav-item 这些**既有**表面的增强层，

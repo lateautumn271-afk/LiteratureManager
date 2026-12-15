@@ -90,7 +90,9 @@ class Stage2DiagRowTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.acquire = _read(PAGES / "AcquirePage.tsx")
         cls.acquire_jsx = _strip_jsx_comments(cls.acquire)
-        cls.pipeline = _strip_css_comments(_read(STYLES / "pipeline.css"))
+        # Wave 50A 把 pipeline.css 的尾部（Stage-3 / Stage-2 诊断子行）拆成了
+        # stage3.css：这些规则现在住在那里，断言跟着搬家，**一个字都没删**。
+        cls.pipeline = _strip_css_comments(_read(STYLES / "stage3.css"))
         cls.pages = _strip_css_comments(_read(STYLES / "pages.css"))
 
     def test_the_settings_page_diagonal_row_is_untouched(self):
@@ -108,7 +110,7 @@ class Stage2DiagRowTests(unittest.TestCase):
 
     def test_the_pipeline_stylesheet_no_longer_styles_the_colliding_class(self):
         self.assertNotIn(".diag-row", self.pipeline,
-                         "pipeline.css 里不能再有 .diag-row：它会和 pages.css 抢同一批元素")
+                         "Stage-2 诊断所在的样式表里不能再有 .diag-row：它会和 pages.css 抢同一批元素")
 
     def test_the_subrow_is_forced_back_to_a_real_table_row(self):
         body = _rule(self.pipeline, ".table tbody tr.stage2-diag-row")
@@ -140,7 +142,9 @@ class Stage2ColumnWidthTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.acquire_jsx = _strip_jsx_comments(_read(PAGES / "AcquirePage.tsx"))
-        cls.pipeline = _strip_css_comments(_read(STYLES / "pipeline.css"))
+        # Wave 50A 把 pipeline.css 的尾部（Stage-3 / Stage-2 诊断子行）拆成了
+        # stage3.css：这些规则现在住在那里，断言跟着搬家，**一个字都没删**。
+        cls.pipeline = _strip_css_comments(_read(STYLES / "stage3.css"))
 
     def test_the_doi_cell_is_capped_and_the_title_cell_has_a_floor(self):
         doi = _rule(self.pipeline, ".stage2-results .table td.c-doi")

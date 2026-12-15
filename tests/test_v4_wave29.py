@@ -35,6 +35,8 @@ STYLES = UI / "styles"
 COMPONENTS = UI / "components"
 PAGES = UI / "pages"
 
+from tests.style_source import read_stylesheet  # noqa: E402
+
 VERSION = "4.3.2"
 
 
@@ -165,7 +167,7 @@ class Stage3ActionTests(unittest.TestCase):
     def setUp(self):
         self.acquire = _read(PAGES / "AcquirePage.tsx")
         self.acquire_jsx = _strip_jsx_comments(self.acquire)
-        self.pipeline = _strip_css_comments(_read(STYLES / "pipeline.css"))
+        self.pipeline = _strip_css_comments(_read(STYLES / "stage3.css"))
 
     def test_the_action_row_and_publisher_bar_are_separated(self):
         body = _rule(self.pipeline, ".stage3-actions")
@@ -259,8 +261,12 @@ class TypographyApplicationTests(unittest.TestCase):
         """语义色板必须真的被用上，否则它只是 base.css 里的一串死变量。"""
         body = self.controls
         self.assertRegex(body, r"var\(--lm-ink-[1234]\)")
-        self.assertIn("var(--lm-space-3)", _strip_css_comments(_read(STYLES / "pipeline.css")))
-        self.assertIn("var(--lm-text-meta)", _strip_css_comments(_read(STYLES / "pipeline.css")))
+        # Wave 50A 把 pipeline.css 的尾部（Stage-3 / Stage-2 诊断）拆成了 stage3.css：
+        # 这两个令牌原先就是在那段里被用上的，所以改查**整条级联**——断言的意图是
+        # "令牌真的有人用"，不是"令牌恰好写在某一个文件里"。
+        cascade = _strip_css_comments(read_stylesheet(STYLES / "app.css"))
+        self.assertIn("var(--lm-space-3)", cascade)
+        self.assertIn("var(--lm-text-meta)", cascade)
 
 
 # --------------------------------------------------------------------------- #

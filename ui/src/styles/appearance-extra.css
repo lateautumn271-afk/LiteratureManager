@@ -1,0 +1,153 @@
+/* V4.4 Wave 50A：从 appearance.css 尾部拆出的音效与动效段（音量滑块、range、
+ * 外观预览覆盖、高级折叠与令牌网格覆盖）。
+ *
+ * 这一段是 appearance.css 的**尾部**，拆出后紧跟 appearance.css import，层叠顺序
+ * 与拆分前逐条一致——本表里的 .preview-* / .token-* 正是靠"排在前面那批同名规则
+ * 之后"才生效的，位置一动覆盖关系就反了。 */
+/* ------------------------------------------- V4.0-W26 音效与动效 ------- */
+
+/* 音量滑块：Fluent 2 的细轨 + 实心拇指。`accent-color` 只影响原生控件内部，
+   轨道与拇指仍需自己画，否则深色主题下是一条几乎看不见的灰线。 */
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sound-volume {
+  flex: 1;
+  justify-content: flex-end;
+  max-width: 420px;
+}
+
+.range {
+  flex: 1;
+  min-width: 120px;
+  height: 20px;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}
+
+.range::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--lm-accent) 70%, var(--lm-border));
+  background: var(--lm-accent);
+  box-shadow: 0 1px 3px color-mix(in srgb, #000000 28%, transparent);
+  transition: transform var(--lm-dur-fast, 140ms) var(--lm-ease-out, ease-out);
+}
+
+.range:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+
+.range:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.range::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lm-fg) 18%, transparent);
+}
+
+.range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: none;
+  background: var(--lm-accent);
+}
+
+.sound-volume-n {
+  width: 42px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.appearance-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--lm-border);
+}
+
+.preview-card {
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  background: var(--lm-bg-card);
+  padding: 12px;
+}
+
+.preview-muted {
+  color: var(--lm-fg-muted);
+  font-size: 12px;
+  margin: 4px 0 8px;
+}
+
+.preview-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--lm-radius-sm);
+  background: var(--lm-terminal-bg);
+  color: var(--lm-terminal-fg);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  overflow: auto;
+}
+
+.advanced-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 0;
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.advanced-caret {
+  transition: transform 0.15s ease;
+}
+
+.advanced-head.is-open .advanced-caret {
+  transform: rotate(90deg);
+}
+
+.token-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+  padding: 8px 0;
+}
+
+.token-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.token-chip {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--lm-border);
+  flex: none;
+}

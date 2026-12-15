@@ -346,7 +346,9 @@ class CssCeilingTests(Wave45BBase):
 
     def test_every_stylesheet_is_strictly_under_the_ceiling(self) -> None:
         sheets = sorted(STYLES.glob("*.css"))
-        self.assertEqual(len(sheets), 16)
+        # Wave 50A 按功能域拆出 5 张新表（stage3 / modals / dist / panels /
+        # appearance-extra），把紧绷的表压回安全区；16 → 21。
+        self.assertEqual(len(sheets), 21)
         for path in sheets:
             lines = len(path.read_text(encoding="utf-8").splitlines())
             self.assertLess(lines, CSS_CEILING, "%s.css %d 行" % (path.name, lines))
@@ -363,8 +365,9 @@ class CssCeilingTests(Wave45BBase):
     def test_no_new_stylesheet_was_added_to_the_cascade(self) -> None:
         entry = _read(STYLES / "app.css")
         imports = re.findall(r'@import\s+"\./([^"]+)\.css";', entry)
-        # 16 张表 = app.css（入口）+ base.css（main.tsx 先加载）+ 14 条 @import。
-        self.assertEqual(len(imports), 14)
+        # 21 张表 = app.css（入口）+ base.css（main.tsx 先加载）+ 19 条 @import。
+        # Wave 50A 新增的 5 张表都紧跟各自的宿主表，层叠顺序与拆分前等价。
+        self.assertEqual(len(imports), 19)
         self.assertEqual(imports[-1], "fluent")
         # 迁移不许变成"再加一张表"——新样式一律扩现有表。
         for name in TOUCHED_SHEETS:

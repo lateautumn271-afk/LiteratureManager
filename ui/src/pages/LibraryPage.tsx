@@ -35,6 +35,7 @@ import ModuleGrid, { type GridHandle, type GridPreset } from "../components/Modu
 import { PlanInspector } from "../components/PlanInspector";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
 import { TaskProgressBar, formatDuration } from "../components/TaskProgressBar";
+import VirtualRows from "../components/VirtualRows";
 import useMultiSelect from "../hooks/useMultiSelect";
 import { playSound } from "../sound";
 import { followTask } from "../tasks";
@@ -390,6 +391,23 @@ export default function LibraryPage({
     () => (browse?.files ?? []).map((file) => file.rel_path),
     [browse?.files],
   );
+  /**
+   * V4.4-W50A：目录浏览视图接上 `<VirtualRows>`。
+   *
+   * 一个装满 PDF 的文件夹动辄上千行，一张全量 `<table>` 就是上万颗 `<td>`——勾一个
+   * 复选框都要整表重排。这里把「文件夹 + 文件」合成一条有序列表交给窗口化渲染：
+   * 低于阈值时组件原样直出（零开销、DOM 与以前一模一样），超过阈值才放上下两个
+   * 占位 `<tr>`。多选 / 框选 / 右键菜单 / 键盘交互都挂在行上，行为不变。
+   */
+  const browseRows = useMemo(
+    () => [
+      ...(browse?.dirs ?? []).map((dir) => ({ kind: "dir" as const, dir })),
+      ...(browse?.files ?? []).map((file) => ({ kind: "file" as const, file })),
+    ],
+    [browse?.dirs, browse?.files],
+  );
+  /** 目录表的滚动容器：`.table-wrap.tall` 自己滚，窗口化要读它的 scrollTop。 */
+  const browseWrapRef = useRef<HTMLDivElement>(null);
   const workBrushGuard = useMultiSelect({ visibleIds: workRowKeys });
   const fileBrushGuard = useMultiSelect({ visibleIds: fileRowKeys });
   /** `endBrush` 的依赖是空数组（Wave 33B 契约），所以守卫的开关走 ref 转发。 */
@@ -3107,6 +3125,7 @@ export default function LibraryPage({
 
           {batchBar}
           <div
+            ref={browseWrapRef}
             className={`table-wrap tall${brushKind === "browse" ? " is-brush-selecting" : ""}`}
           >
             <table className="table">
@@ -3140,100 +3159,110 @@ export default function LibraryPage({
                 </tr>
               </thead>
               <tbody>
-                {(browse?.dirs ?? []).map((dir) => (
-                  <tr
-                    key={dir.rel_path}
-                    className="is-clickable"
-                    onClick={() => setBrowsePath(dir.rel_path)}
-                    onContextMenu={(event) => openMenu(event, dirMenu(dir.name, dir.rel_path))}
-                    onDoubleClick={() => void openDir(dir.rel_path)}
-                  >
-                    {multiSelect ? <td className="c-check" /> : null}
-                    <td className="ellip" title={dir.rel_path}>
-                      <FolderOpen size={13} className="row-icon" /> {dir.name}
-                    </td>
-                    <td className="c-year">{t("文件夹")}</td>
-                    <td className="c-files">—</td>
-                    <td className="c-op">
-                      <button
-                        className="icon-btn"
-                        title={t("更多操作")}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          openMenu(event, dirMenu(dir.name, dir.rel_path));
+                <VirtualRows
+                  items={browseRows}
+                  scrollContainerRef={browseWrapRef}
+                  rowHeight={36}
+                  colSpan={multiSelect ? 5 : 4}
+                  renderRow={(row) => {
+                    if (row.kind === "dir") {
+                      const dir = row.dir;
+                      return (
+                        <tr
+                          key={dir.rel_path}
+                          className="is-clickable"
+                          onClick={() => setBrowsePath(dir.rel_path)}
+                          onContextMenu={(event) => openMenu(event, dirMenu(dir.name, dir.rel_path))}
+                          onDoubleClick={() => void openDir(dir.rel_path)}
+                        >
+                          {multiSelect ? <td className="c-check" /> : null}
+                          <td className="ellip" title={dir.rel_path}>
+                            <FolderOpen size={13} className="row-icon" /> {dir.name}
+                          </td>
+                          <td className="c-year">{t("文件夹")}</td>
+                          <td className="c-files">—</td>
+                          <td className="c-op">
+                            <button
+                              className="icon-btn"
+                              title={t("更多操作")}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openMenu(event, dirMenu(dir.name, dir.rel_path));
+                              }}
+                            >
+                              <Ellipsis size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    }
+                    const file = row.file;
+                    const checked = pickedFiles.has(file.rel_path);
+                    return (
+                      <tr
+                        key={file.rel_path}
+                        className={`is-clickable${checked ? " is-selected" : ""}`}
+                        onClick={(event) => handleFileClick(event, file)}
+                        onPointerEnter={() => brushEnter("browse", file.rel_path)}
+                        onContextMenu={(event) => {
+                          const single = browseFileMenu(file.name, file.rel_path);
+                          const items =
+                            batchOpen && checked
+                              ? [...batchMenu(), ...single.map((entry, index) =>
+                                  index === 0 ? { ...entry, separatorBefore: true } : entry)]
+                              : single;
+                          openMenu(event, items, file.title ?? file.name);
                         }}
+                        onDoubleClick={() => void openDir(dirname(file.rel_path))}
                       >
-                        <Ellipsis size={14} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {(browse?.files ?? []).map((file) => {
-                  const checked = pickedFiles.has(file.rel_path);
-                  return (
-                    <tr
-                      key={file.rel_path}
-                      className={`is-clickable${checked ? " is-selected" : ""}`}
-                      onClick={(event) => handleFileClick(event, file)}
-                      onPointerEnter={() => brushEnter("browse", file.rel_path)}
-                      onContextMenu={(event) => {
-                        const single = browseFileMenu(file.name, file.rel_path);
-                        const items =
-                          batchOpen && checked
-                            ? [...batchMenu(), ...single.map((entry, index) =>
-                                index === 0 ? { ...entry, separatorBefore: true } : entry)]
-                            : single;
-                        openMenu(event, items, file.title ?? file.name);
-                      }}
-                      onDoubleClick={() => void openDir(dirname(file.rel_path))}
-                    >
-                      {multiSelect ? (
-                        <td
-                          className="c-check"
-                          onPointerDown={(event) => {
-                            if (event.button !== 0 || event.shiftKey) return;
-                            beginBrush("browse", file.rel_path, checked);
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            className="row-check"
-                            checked={checked}
-                            aria-label={t("选中 {target}", { target: file.name })}
-                            title={t("选中这一条")}
-                            onClick={(event) => handleFileCheckClick(event, file)}
-                            onChange={() => {}}
-                            onKeyDown={(event) => {
-                              if (event.key === " " || event.key === "Enter") {
-                                event.preventDefault();
-                                toggleFile(file);
-                              }
+                        {multiSelect ? (
+                          <td
+                            className="c-check"
+                            onPointerDown={(event) => {
+                              if (event.button !== 0 || event.shiftKey) return;
+                              beginBrush("browse", file.rel_path, checked);
                             }}
-                          />
+                          >
+                            <input
+                              type="checkbox"
+                              className="row-check"
+                              checked={checked}
+                              aria-label={t("选中 {target}", { target: file.name })}
+                              title={t("选中这一条")}
+                              onClick={(event) => handleFileCheckClick(event, file)}
+                              onChange={() => {}}
+                              onKeyDown={(event) => {
+                                if (event.key === " " || event.key === "Enter") {
+                                  event.preventDefault();
+                                  toggleFile(file);
+                                }
+                              }}
+                            />
+                          </td>
+                        ) : null}
+                        <td className="ellip" title={file.rel_path}>
+                          <FileText size={13} className="row-icon" /> {file.name}
                         </td>
-                      ) : null}
-                      <td className="ellip" title={file.rel_path}>
-                        <FileText size={13} className="row-icon" /> {file.name}
-                      </td>
-                      <td className="c-year">
-                        {file.indexed ? <span className="badge ok">{t("已入库")}</span> : "PDF"}
-                      </td>
-                      <td className="c-files mono">{humanSize(file.size_bytes)}</td>
-                      <td className="c-op">
-                        <button
-                          className="icon-btn"
-                          title={t("更多操作")}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
-                          }}
-                        >
-                          <Ellipsis size={14} />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
+                        <td className="c-year">
+                          {file.indexed ? <span className="badge ok">{t("已入库")}</span> : "PDF"}
+                        </td>
+                        <td className="c-files mono">{humanSize(file.size_bytes)}</td>
+                        <td className="c-op">
+                          <button
+                            className="icon-btn"
+                            title={t("更多操作")}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openMenu(event, browseFileMenu(file.name, file.rel_path), file.title ?? file.name);
+                            }}
+                          >
+                            <Ellipsis size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  }}
+                />
               </tbody>
             </table>
             {libId && !browseBusy && browse

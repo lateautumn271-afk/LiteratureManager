@@ -265,7 +265,8 @@ class I18nTests(Wave48BBase):
 class CssCeilingTests(unittest.TestCase):
     def test_every_stylesheet_is_strictly_under_the_ceiling(self) -> None:
         sheets = sorted(STYLES.glob("*.css"))
-        self.assertEqual(len(sheets), 16)
+        # Wave 50A 拆出 5 张新表（stage3 / modals / dist / panels / appearance-extra）。
+        self.assertEqual(len(sheets), 21)
         for path in sheets:
             lines = len(path.read_text(encoding="utf-8").splitlines())
             with self.subTest(sheet=path.name):

@@ -280,7 +280,7 @@ class ChromeDisciplineTests(unittest.TestCase):
         self.assertRegex(base, r"--lm-topbar:\s*44px")
 
     def test_discover_uses_the_new_primitives_instead_of_pill_rows(self):
-        raw = _read(UI / "pages" / "DiscoverPage.tsx")
+        raw = read_page_source(UI / "pages" / "DiscoverPage.tsx")
         self.assertIn("<PopoverMenu", raw, "筛选/布局必须收进弹层")
         self.assertIn("<CollapsibleBar", raw, "低频面板必须默认收起")
         self.assertIn("import PopoverMenu", raw)
@@ -289,7 +289,7 @@ class ChromeDisciplineTests(unittest.TestCase):
         self.assertNotIn("均衡 ▾", _strip_jsx_comments(raw))
 
     def test_every_low_frequency_control_is_inside_a_popover(self):
-        body = _read(UI / "pages" / "DiscoverPage.tsx")
+        body = read_page_source(UI / "pages" / "DiscoverPage.tsx")
         # 三个高频动作留在明面上；其余都走 popover。
         self.assertIn('className="cmd-bar', body)
         self.assertIn("cmd-trigger", body)

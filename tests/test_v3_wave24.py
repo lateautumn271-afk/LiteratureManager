@@ -37,6 +37,8 @@ import litman  # noqa: E402
 # 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
 # 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
 from tests.types_source import read_types  # noqa: E402
+# Wave 50B-2 把 DiscoverPage.tsx 拆进 pages/discover/，读页面要按编译器同形内联。
+from tests.ui_source import read_page_source  # noqa: E402
 from litman.discovery import adjudication as adj  # noqa: E402
 from litman.discovery import doi_service  # noqa: E402
 from litman.mcp import tools as mcp_tools  # noqa: E402
@@ -629,7 +631,7 @@ class SkillContract(unittest.TestCase):
 
 class FrontendContract(unittest.TestCase):
     def setUp(self):
-        self.discover = UI_DISCOVER.read_text(encoding="utf-8")
+        self.discover = read_page_source(UI_DISCOVER)
         self.app = UI_APP.read_text(encoding="utf-8")
         self.api = UI_API.read_text(encoding="utf-8")
         self.types = read_types(UI_TYPES)

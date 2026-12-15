@@ -480,7 +480,7 @@ class FrontendContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.css = read_stylesheet(UI / "styles" / "app.css")
-        cls.discover = (UI / "pages" / "DiscoverPage.tsx").read_text(encoding="utf-8")
+        cls.discover = read_page_source(UI / "pages" / "DiscoverPage.tsx")
         cls.library = read_page_source(UI / "pages" / "LibraryPage.tsx")
         cls.acquire = read_page_source(UI / "pages" / "AcquirePage.tsx")
         cls.dock = (UI / "components" / "TerminalDock.tsx").read_text(encoding="utf-8")

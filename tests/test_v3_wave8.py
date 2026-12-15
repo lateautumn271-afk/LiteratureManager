@@ -437,7 +437,7 @@ class I18nTests(unittest.TestCase):
 
 class DiscoverPageContractTests(unittest.TestCase):
     def setUp(self):
-        self.page = (SOURCE / "ui/src/pages/DiscoverPage.tsx").read_text(encoding="utf-8")
+        self.page = read_page_source(SOURCE / "ui/src/pages/DiscoverPage.tsx")
         self.app = (SOURCE / "ui/src/App.tsx").read_text(encoding="utf-8")
 
     def test_settings_callback_is_wired(self):

@@ -83,7 +83,7 @@ class Wave47BBase(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.grid = _read(COMPONENTS / "ModuleGrid.tsx")
         cls.registry = _read(COMPONENTS / "LayoutRegistry.tsx")
-        cls.discover = _read(PAGES / "DiscoverPage.tsx")
+        cls.discover = read_page_source(PAGES / "DiscoverPage.tsx")
         cls.library = read_page_source(PAGES / "LibraryPage.tsx")
         cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.review = _read(PAGES / "ReviewReportsPage.tsx")

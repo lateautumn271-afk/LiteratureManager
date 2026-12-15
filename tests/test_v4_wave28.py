@@ -315,7 +315,7 @@ class NoCrushedLabelsTests(unittest.TestCase):
         self.assertIn("min-width: 0", grow)
 
     def test_the_discover_page_uses_that_row(self):
-        body = _strip_jsx_comments(_read(PAGES / "DiscoverPage.tsx"))
+        body = _strip_jsx_comments(read_page_source(PAGES / "DiscoverPage.tsx"))
         self.assertIn('className="cmd-bar discover-cmd"', body)
         # 「开始解析」仍然是一个完整的 `.btn.primary`。
         self.assertIn('className="btn primary"', body)
@@ -323,7 +323,7 @@ class NoCrushedLabelsTests(unittest.TestCase):
 
     def test_the_zotero_module_grows_with_its_content(self):
         """Zotero 折叠条收起时不该在「解析结果」上方留一块死空白。"""
-        body = _read(PAGES / "DiscoverPage.tsx")
+        body = read_page_source(PAGES / "DiscoverPage.tsx")
         block = body[body.index('id: "zotero"'):]
         block = block[:block.index('id: "results"')]
         self.assertIn("autoHeight: true", block)
@@ -368,7 +368,7 @@ class UnifiedLayoutEntryTests(unittest.TestCase):
 
     def test_every_page_registers_its_presets_and_draws_nothing_itself(self):
         for name, nav in PAGE_NAV.items():
-            raw = _read(PAGES / ("%s.tsx" % name))
+            raw = read_page_source(PAGES / ("%s.tsx" % name))
             body = _strip_jsx_comments(raw)
             with self.subTest(page=name):
                 self.assertIn("import { useLayoutSlot }", raw)
@@ -382,7 +382,7 @@ class UnifiedLayoutEntryTests(unittest.TestCase):
 
     def test_the_presets_still_come_from_the_grid_handle(self):
         for name in PAGE_NAV:
-            body = _read(PAGES / ("%s.tsx" % name))
+            body = read_page_source(PAGES / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("useRef<GridHandle>(null)", body)
                 self.assertIn("onPresetChange={setGridPreset}", body)
@@ -489,7 +489,7 @@ class CrossPageHygieneTests(unittest.TestCase):
 
     def test_no_batch_disk_delete_surface_appeared(self):
         for name in PAGE_NAV:
-            body = _read(PAGES / ("%s.tsx" % name))
+            body = read_page_source(PAGES / ("%s.tsx" % name))
             with self.subTest(page=name):
                 for forbidden in ("批量删除", "删除所选", "batch_delete",
                                   "/api/library/files/delete"):

@@ -46,7 +46,7 @@ class Wave33BBase(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.library = read_page_source(PAGES / "LibraryPage.tsx")
         cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
-        cls.discover = _read(PAGES / "DiscoverPage.tsx")
+        cls.discover = read_page_source(PAGES / "DiscoverPage.tsx")
         cls.app = _read(UI / "App.tsx")
         cls.en = _read(UI / "i18n" / "en.ts")
         cls.shell = _read(STYLES / "shell.css")

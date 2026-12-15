@@ -48,7 +48,7 @@ class Wave37BBase(unittest.TestCase):
         cls.types = read_types(UI / "types.ts")
         cls.api = _read(UI / "api.ts")
         cls.work_key = _read(UI / "lib" / "workKey.ts")
-        cls.discover = _read(PAGES / "DiscoverPage.tsx")
+        cls.discover = read_page_source(PAGES / "DiscoverPage.tsx")
         cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.settings = _read(PAGES / "SettingsShell.tsx")
         cls.en = _read(UI / "i18n" / "en.ts")

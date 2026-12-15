@@ -93,7 +93,7 @@ class Wave43BBase(unittest.TestCase):
         cls.downloaders = _read(COMPONENTS / "DownloadersCard.tsx")
         cls.help_page = _read(PAGES / "HelpPage.tsx")
         cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
-        cls.discover = _read(PAGES / "DiscoverPage.tsx")
+        cls.discover = read_page_source(PAGES / "DiscoverPage.tsx")
         cls.library = read_page_source(PAGES / "LibraryPage.tsx")
         cls.app = _read(UI / "App.tsx")
         cls.modal = _read(COMPONENTS / "MigrateLibraryModal.tsx")

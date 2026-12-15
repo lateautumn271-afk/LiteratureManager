@@ -903,7 +903,7 @@ class LibraryPageBatchContract(unittest.TestCase):
     def setUp(self) -> None:
         self.page = read_page_source(UI_LIBRARY)
         self.app = _read(UI_APP)
-        self.discover = _read(UI_DISCOVER)
+        self.discover = read_page_source(UI_DISCOVER)
         self.en = _read(UI_EN)
 
     def test_dual_mode_selection_uses_modifier_keys(self) -> None:

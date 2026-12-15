@@ -134,7 +134,7 @@ class ModuleGridAutoHeightTests(unittest.TestCase):
         for page, module in (("DiscoverPage.tsx", "input"),
                              ("DiscoverPage.tsx", "zotero"),
                              ("AcquirePage.tsx", "stage2")):
-            body = _read(PAGES / page)
+            body = read_page_source(PAGES / page)
             with self.subTest(page=page, module=module):
                 # 模块声明块：id 之后到 node 之前必须出现 autoHeight: true。
                 block = re.search(

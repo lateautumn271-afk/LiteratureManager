@@ -44,6 +44,8 @@ from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 # 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
 # 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
 from tests.types_source import read_types  # noqa: E402
+# Wave 50B-2 把 DiscoverPage.tsx 拆进 pages/discover/，读页面要按编译器同形内联。
+from tests.ui_source import read_page_source  # noqa: E402
 
 from litman import cli  # noqa: E402
 from litman.db import Database  # noqa: E402
@@ -774,7 +776,7 @@ class NoPersonalPaths(unittest.TestCase):
     def test_no_leaks(self):
         for path in self.FILES:
             self.assertTrue(path.is_file(), path)
-            text = path.read_text(encoding="utf-8")
+            text = read_page_source(path)
             for fragment in LEAK_PATTERNS:
                 with self.subTest(path=path.name, fragment=fragment):
                     self.assertNotIn(fragment, text)
@@ -784,7 +786,7 @@ class FrontendContract(unittest.TestCase):
     """面板与指南必须真的接上了后端，而不是只在测试里存在。"""
 
     def _read(self, name: str) -> str:
-        return (UI / "pages" / name).read_text(encoding="utf-8")
+        return read_page_source(UI / "pages" / name)
 
     def test_the_discover_page_carries_the_reverse_scan_panel(self):
         text = self._read("DiscoverPage.tsx")

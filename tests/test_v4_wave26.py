@@ -43,6 +43,8 @@ from litman.discovery import adjudication as adj  # noqa: E402
 # 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
 # 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
 from tests.types_source import read_types  # noqa: E402
+# Wave 50B-2 把 DiscoverPage.tsx 拆进 pages/discover/，读页面要按编译器同形内联。
+from tests.ui_source import read_page_source  # noqa: E402
 from litman.portable import (  # noqa: E402
     UI_MOTION_DEFAULT,
     UI_MOTION_MODES,
@@ -424,7 +426,7 @@ class FrontendSoundContract(unittest.TestCase):
     def test_sound_is_never_wired_to_hover_or_typing(self):
         for name in ("App.tsx", "pages/DiscoverPage.tsx", "pages/ThemePage.tsx",
                      "components/PopoverMenu.tsx", "components/CollapsibleBar.tsx"):
-            body = _read(UI / name)
+            body = read_page_source(UI / name)
             self.assertNotRegex(body, r"onMouseEnter[^\n]*playSound",
                                 "%s 给悬停配音了" % name)
             self.assertNotRegex(body, r"onKeyDown[^\n]*playSound",
@@ -433,7 +435,7 @@ class FrontendSoundContract(unittest.TestCase):
 
 class DiscoverCursorContract(unittest.TestCase):
     def setUp(self):
-        self.body = _read(UI / "pages" / "DiscoverPage.tsx")
+        self.body = read_page_source(UI / "pages" / "DiscoverPage.tsx")
 
     def test_pending_counts_only_unadjudicated_rows(self):
         self.assertIn("function isUnadjudicated", self.body)
@@ -487,7 +489,7 @@ class ShellContract(unittest.TestCase):
         self.assertIn('playSound("toggle")', body)
 
     def test_the_discover_input_collapses_after_a_parse(self):
-        body = _read(UI / "pages" / "DiscoverPage.tsx")
+        body = read_page_source(UI / "pages" / "DiscoverPage.tsx")
         self.assertIn("inputCollapsed", body)
         self.assertIn("展开输入", body)
         self.assertIn("result-foot", body)
@@ -532,7 +534,7 @@ WAVE26_FILES = (
 class HygieneTests(unittest.TestCase):
     def test_no_wave26_file_hardcodes_a_personal_path(self):
         for name in WAVE26_FILES:
-            body = _read(REPO / name)
+            body = read_page_source(REPO / name)
             with self.subTest(file=name):
                 self.assertIsNone(PROFILE_PATH.search(body), "%s 里出现了用户目录" % name)
                 self.assertIsNone(DRIVE_ROOT.search(body), "%s 里出现了盘符根路径" % name)
@@ -540,7 +542,7 @@ class HygieneTests(unittest.TestCase):
 
     def test_no_wave26_file_writes_zotero_state(self):
         for name in WAVE26_FILES:
-            body = _read(REPO / name)
+            body = read_page_source(REPO / name)
             self.assertNotRegex(body, r"open\([^)]*zotero\.sqlite[^)]*['\"]w",
                                 "%s 打开了 zotero.sqlite 写模式" % name)
             self.assertNotRegex(body, r"open\([^)]*prefs\.js[^)]*['\"]w",
@@ -549,7 +551,7 @@ class HygieneTests(unittest.TestCase):
     def test_no_batch_disk_delete_surface_was_added(self):
         for name in ("ui/src/pages/DiscoverPage.tsx", "ui/src/pages/ThemePage.tsx",
                      "ui/src/components/PopoverMenu.tsx"):
-            body = _read(UI / name.replace("ui/src/", ""))
+            body = read_page_source(UI / name.replace("ui/src/", ""))
             self.assertNotRegex(body, r"(清空|批量删除).{0,6}(磁盘|文件|PDF)",
                                 "%s 里出现了批量删除入口" % name)
 

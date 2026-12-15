@@ -40,6 +40,8 @@ if str(REPO) not in sys.path:
 # 所以读取时要把 re-export 内联（与 tsc 同形）。
 from tests.types_source import read_types  # noqa: E402
 from tests.style_source import read_stylesheet  # noqa: E402
+# Wave 50B-2 把 DiscoverPage.tsx 拆进 pages/discover/，读页面要按编译器同形内联。
+from tests.ui_source import read_page_source  # noqa: E402
 
 UI = REPO / "ui" / "src"
 PAGES = UI / "pages"
@@ -97,7 +99,7 @@ class Wave45BBase(unittest.TestCase):
         cls.terminal_css = _read(STYLES / "terminal.css")
         cls.workspace_css = _read(STYLES / "workspace.css")
         cls.terminal_dock = _read(COMPONENTS / "TerminalDock.tsx")
-        cls.discover = _read(PAGES / "DiscoverPage.tsx")
+        cls.discover = read_page_source(PAGES / "DiscoverPage.tsx")
         cls.app = _read(UI / "App.tsx")
         cls.settings_shell = _read(PAGES / "SettingsShell.tsx")
         cls.review_reports = _read(PAGES / "ReviewReportsPage.tsx")

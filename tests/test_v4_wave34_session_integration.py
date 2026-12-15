@@ -75,7 +75,7 @@ def _read(path: Path) -> str:
 class Wave34FrontendBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.discover = _read(UI / "src" / "pages" / "DiscoverPage.tsx")
+        cls.discover = read_page_source(UI / "src" / "pages" / "DiscoverPage.tsx")
         cls.library = read_page_source(UI / "src" / "pages" / "LibraryPage.tsx")
         cls.acquire = read_page_source(UI / "src" / "pages" / "AcquirePage.tsx")
         cls.app = _read(UI / "src" / "App.tsx")

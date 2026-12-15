@@ -418,7 +418,7 @@ class FrontendSourceTests(unittest.TestCase):
             self.assertIn(name, en, name)
 
     def test_copy_doi_buttons_exist_on_both_pages(self):
-        discover = self.read("pages", "DiscoverPage.tsx")
+        discover = read_page_source(self.UI / "pages" / "DiscoverPage.tsx")
         acquire = read_page_source(self.UI / "pages" / "AcquirePage.tsx")
         self.assertIn("copyPickedDois", discover)
         self.assertIn('t("复制 DOI 列表")', discover)
@@ -426,7 +426,7 @@ class FrontendSourceTests(unittest.TestCase):
         self.assertIn('t("已复制 {n} 条 DOI"', discover)
 
     def test_dois_are_deduplicated_before_copying(self):
-        discover = self.read("pages", "DiscoverPage.tsx")
+        discover = read_page_source(self.UI / "pages" / "DiscoverPage.tsx")
         acquire = read_page_source(self.UI / "pages" / "AcquirePage.tsx")
         self.assertIn("if (doi && !out.includes(doi)) out.push(doi);", discover)
         self.assertIn("const seen = new Set<string>();", acquire)
@@ -441,7 +441,7 @@ class FrontendSourceTests(unittest.TestCase):
 
     def test_help_dots_link_to_the_right_sections(self):
         sources = self.read("pages", "SettingsSources.tsx")
-        discover = self.read("pages", "DiscoverPage.tsx")
+        discover = read_page_source(self.UI / "pages" / "DiscoverPage.tsx")
         self.assertIn('onOpenHelp("source:" + entry.name)', sources)
         self.assertIn('onOpenHelp("grobid-setup")', discover)
 

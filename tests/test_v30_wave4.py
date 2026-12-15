@@ -27,6 +27,7 @@ from unittest import mock
 SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
@@ -394,7 +395,7 @@ class FrontendSourceTests(unittest.TestCase):
                      "pages/SettingsShell.tsx", "pages/SettingsSources.tsx",
                      "pages/ThemePage.tsx", "pages/HelpPage.tsx",
                      "components/TerminalDock.tsx", "components/ModuleGrid.tsx"):
-            text = self.read(*name.split("/"))
+            text = read_page_source(self.UI.joinpath(*name.split("/")))
             self.assertTrue("i18n" in text, name)
             self.assertTrue(re.search(r"\bt\(|useI18n\(", text), name)
 
@@ -418,7 +419,7 @@ class FrontendSourceTests(unittest.TestCase):
 
     def test_copy_doi_buttons_exist_on_both_pages(self):
         discover = self.read("pages", "DiscoverPage.tsx")
-        acquire = self.read("pages", "AcquirePage.tsx")
+        acquire = read_page_source(self.UI / "pages" / "AcquirePage.tsx")
         self.assertIn("copyPickedDois", discover)
         self.assertIn('t("复制 DOI 列表")', discover)
         self.assertIn("copyQueueDois", acquire)
@@ -426,13 +427,13 @@ class FrontendSourceTests(unittest.TestCase):
 
     def test_dois_are_deduplicated_before_copying(self):
         discover = self.read("pages", "DiscoverPage.tsx")
-        acquire = self.read("pages", "AcquirePage.tsx")
+        acquire = read_page_source(self.UI / "pages" / "AcquirePage.tsx")
         self.assertIn("if (doi && !out.includes(doi)) out.push(doi);", discover)
         self.assertIn("const seen = new Set<string>();", acquire)
 
     def test_onboarding_shows_up_when_no_library_exists(self):
-        library = self.read("pages", "LibraryPage.tsx")
-        acquire = self.read("pages", "AcquirePage.tsx")
+        library = read_page_source(self.UI / "pages" / "LibraryPage.tsx")
+        acquire = read_page_source(self.UI / "pages" / "AcquirePage.tsx")
         self.assertIn("libraries.length === 0", library)
         self.assertIn('t("还没有文献库：先建一个目标库，下载才会归档进去")', library)
         self.assertIn("libraryCount === 0", acquire)

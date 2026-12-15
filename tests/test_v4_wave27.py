@@ -39,6 +39,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 UI = REPO / "ui" / "src"
 STYLES = UI / "styles"
@@ -64,7 +65,7 @@ def _strip_jsx_comments(text: str) -> str:
 class LibraryPageMinimalismTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = _read(PAGES / "LibraryPage.tsx")
+        cls.raw = read_page_source(PAGES / "LibraryPage.tsx")
         cls.body = _strip_jsx_comments(cls.raw)
 
     def test_it_no_longer_writes_its_own_title_or_badge_stack(self):
@@ -133,7 +134,7 @@ class LibraryBatchContractStillHolds(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.body = _read(PAGES / "LibraryPage.tsx")
+        cls.body = read_page_source(PAGES / "LibraryPage.tsx")
 
     def test_dual_mode_selection_survives(self):
         self.assertIn("ctrlKey", self.body)
@@ -176,7 +177,7 @@ class LibraryBatchContractStillHolds(unittest.TestCase):
 class AcquirePageMinimalismTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = _read(PAGES / "AcquirePage.tsx")
+        cls.raw = read_page_source(PAGES / "AcquirePage.tsx")
         cls.body = _strip_jsx_comments(cls.raw)
 
     def test_it_no_longer_writes_its_own_title(self):
@@ -218,7 +219,7 @@ class AcquirePageMinimalismTests(unittest.TestCase):
 class AcquireDismissContractStillHolds(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.body = _read(PAGES / "AcquirePage.tsx")
+        cls.body = read_page_source(PAGES / "AcquirePage.tsx")
 
     def test_row_checkboxes_and_the_header_select_all_survive(self):
         self.assertIn('className="row-check"', self.body)
@@ -330,7 +331,7 @@ class ReviewReportsMinimalismTests(unittest.TestCase):
 
 class SoundWiringTests(unittest.TestCase):
     def test_library_wires_toggle_tap_success_warn(self):
-        body = _read(PAGES / "LibraryPage.tsx")
+        body = read_page_source(PAGES / "LibraryPage.tsx")
         self.assertIn("import { playSound }", body)
         self.assertIn('playSound("toggle")', body)   # 多选/勾选/全选本页
         self.assertIn('playSound("tap")', body)      # 切视图/批量复制/送去解析
@@ -341,7 +342,7 @@ class SoundWiringTests(unittest.TestCase):
         self.assertNotRegex(body, r"onKeyDown[^\n]*playSound")
 
     def test_acquire_wires_tap_toggle_success_warn(self):
-        body = _read(PAGES / "AcquirePage.tsx")
+        body = read_page_source(PAGES / "AcquirePage.tsx")
         self.assertIn("import { playSound }", body)
         for kind in ("tap", "toggle", "success", "warn"):
             with self.subTest(kind=kind):
@@ -358,7 +359,7 @@ class SoundWiringTests(unittest.TestCase):
 
     def test_no_page_plays_a_sound_on_hover_or_typing(self):
         for name in ("LibraryPage", "AcquirePage", "ReviewReportsPage"):
-            body = _read(PAGES / ("%s.tsx" % name))
+            body = read_page_source(PAGES / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertNotRegex(body, r"onMouseEnter[^\n]*playSound")
                 self.assertNotRegex(body, r"onKeyDown[^\n]*playSound")

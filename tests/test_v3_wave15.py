@@ -25,6 +25,7 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 try:
     import pymupdf
@@ -835,7 +836,7 @@ class DetailUiContract(unittest.TestCase):
             self.assertIn(field, text, field)
 
     def test_the_detail_panel_renders_badges_and_a_folded_abstract(self):
-        text = _read(REPO / "ui" / "src" / "pages" / "LibraryPage.tsx")
+        text = read_page_source(REPO / "ui" / "src" / "pages" / "LibraryPage.tsx")
         self.assertIn("externalIdEntries", text)
         self.assertIn("EXTERNAL_ID_LABELS", text)
         self.assertIn('className="id-badges"', text)
@@ -844,7 +845,7 @@ class DetailUiContract(unittest.TestCase):
         self.assertIn("selected.language", text)
 
     def test_every_badge_key_has_a_label(self):
-        text = _read(REPO / "ui" / "src" / "pages" / "LibraryPage.tsx")
+        text = read_page_source(REPO / "ui" / "src" / "pages" / "LibraryPage.tsx")
         for key in ("cstr:", "cnki_id:", "wanfang_id:", "vip_id:", "arxiv:", "pmid:"):
             self.assertIn(key, text, key)
 

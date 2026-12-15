@@ -28,6 +28,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tests.ui_source import read_page_source  # noqa: E402
 
 # `types.ts` 现在只是 barrel；断言查的是「UI 从 ./types 导入的那个模块」，
 # 所以读取时要把 re-export 内联（与 tsc 同形）。
@@ -68,7 +69,7 @@ def _strip_comments(text: str) -> str:
 class Wave48BBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.api = _read(UI / "api.ts")
         cls.en = _read(UI / "i18n" / "en.ts")
         cls.acquire_types = _read(TYPES_DIR / "acquire.ts")
@@ -281,7 +282,7 @@ class CssCeilingTests(unittest.TestCase):
     def test_the_new_block_reuses_existing_classes_only(self) -> None:
         # 这一波没有新表、新类名：区块只能用既有的 `.field-row` / `.hint-inline` /
         # `.btn tiny` / `.stage2-banner`。
-        page = _strip_comments(_read(PAGES / "AcquirePage.tsx"))
+        page = _strip_comments(read_page_source(PAGES / "AcquirePage.tsx"))
         start = page.index("const tempBudgetBlock = (")
         block = page[start:page.index("</div>", start)]
         for token in ('className="field-row"', 'className="hint-inline"',

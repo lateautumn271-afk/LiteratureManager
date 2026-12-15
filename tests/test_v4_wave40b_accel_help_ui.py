@@ -27,6 +27,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tests.ui_source import read_page_source  # noqa: E402
 
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
 # 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
@@ -101,7 +102,7 @@ class TypesAndApiTests(unittest.TestCase):
 class AcquirePageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.page = _read(UI / "pages" / "AcquirePage.tsx")
+        cls.page = read_page_source(UI / "pages" / "AcquirePage.tsx")
 
     def test_the_checkpoint_endpoints_are_wired(self):
         for name in ("getPipelineCheckpoint", "resumePipelineCheckpoint",

@@ -34,6 +34,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 import litman  # noqa: E402
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
@@ -855,7 +856,7 @@ class ZoteroScoping(_Fixtures):
 
 class AcquirePageDismissContract(unittest.TestCase):
     def setUp(self) -> None:
-        self.page = _read(UI_ACQUIRE)
+        self.page = read_page_source(UI_ACQUIRE)
         self.api = _read(UI_API)
         self.types = read_types(UI_TYPES)
         self.en = _read(UI_EN)
@@ -900,7 +901,7 @@ class AcquirePageDismissContract(unittest.TestCase):
 
 class LibraryPageBatchContract(unittest.TestCase):
     def setUp(self) -> None:
-        self.page = _read(UI_LIBRARY)
+        self.page = read_page_source(UI_LIBRARY)
         self.app = _read(UI_APP)
         self.discover = _read(UI_DISCOVER)
         self.en = _read(UI_EN)
@@ -1028,7 +1029,7 @@ class NoPrivatePathLeaks(unittest.TestCase):
                    UI_APP, UI_API, UI_TYPES, UI_EN, UI_ACQUIRE, UI_LIBRARY,
                    UI_DISCOVER, UI_STYLES / "controls.css", SYNC_PS1, SYNC_WEB_PS1]
         for path in targets:
-            text = _read(path)
+            text = read_page_source(path)
             for pattern in LEAK_PATTERNS:
                 self.assertNotIn(pattern, text, "%s contains %s" % (path.name, pattern))
 

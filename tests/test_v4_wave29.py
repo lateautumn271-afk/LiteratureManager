@@ -29,6 +29,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 UI = REPO / "ui" / "src"
 STYLES = UI / "styles"
@@ -143,7 +144,7 @@ class ModuleGridAutoHeightTests(unittest.TestCase):
                               "%s 的 %s 模块必须自适应高度，否则会留死空白" % (page, module))
 
     def test_the_acquire_stage2_preset_is_compact_by_default(self):
-        body = _read(PAGES / "AcquirePage.tsx")
+        body = read_page_source(PAGES / "AcquirePage.tsx")
         presets = re.search(r"const PRESETS: GridPreset\[\] = \[(.*?)\n\];", body, flags=re.S)
         self.assertIsNotNone(presets, "AcquirePage 的 PRESETS 不见了")
         inner = presets.group(1)
@@ -165,7 +166,7 @@ class ModuleGridAutoHeightTests(unittest.TestCase):
 
 class Stage3ActionTests(unittest.TestCase):
     def setUp(self):
-        self.acquire = _read(PAGES / "AcquirePage.tsx")
+        self.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         self.acquire_jsx = _strip_jsx_comments(self.acquire)
         self.pipeline = _strip_css_comments(_read(STYLES / "stage3.css"))
 
@@ -328,7 +329,7 @@ class EmptyStateTests(unittest.TestCase):
 
     def test_every_page_adopts_it(self):
         for name in ("DiscoverPage", "AcquirePage", "LibraryPage", "ReviewReportsPage"):
-            body = _read(PAGES / ("%s.tsx" % name))
+            body = read_page_source(PAGES / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("import EmptyState", body)
                 self.assertIn("<EmptyState", body)
@@ -352,7 +353,7 @@ class EmptyStateTests(unittest.TestCase):
         self.assertIn(".empty-state.is-compact .empty-state-icon", self.controls)
 
     def test_the_library_loading_state_uses_skeletons(self):
-        library = _read(PAGES / "LibraryPage.tsx")
+        library = read_page_source(PAGES / "LibraryPage.tsx")
         self.assertIn('className="skeleton-list"', library)
         self.assertIn('className="skeleton-row"', library)
         self.assertIn('className="skeleton-row is-short"', library)
@@ -450,7 +451,7 @@ class HygieneTests(unittest.TestCase):
 
     def test_no_personal_paths_or_credentials(self):
         for path in self._files():
-            body = _read(path)
+            body = read_page_source(path)
             for name, pattern in (("profile", PROFILE_PATH), ("drive-root", DRIVE_ROOT),
                                   ("secret", SECRET_PREFIX)):
                 with self.subTest(file=path.name, rule=name):

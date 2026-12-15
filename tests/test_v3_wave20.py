@@ -36,6 +36,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 from aiohttp import ClientSession  # noqa: E402
 
@@ -568,7 +569,7 @@ class VersionBump(unittest.TestCase):
 class FrontendContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.page = LIBRARY_PAGE.read_text(encoding="utf-8")
+        cls.page = read_page_source(LIBRARY_PAGE)
         cls.api = UI_API.read_text(encoding="utf-8")
         cls.en = UI_EN.read_text(encoding="utf-8")
 

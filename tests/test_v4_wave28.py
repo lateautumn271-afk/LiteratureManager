@@ -32,6 +32,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 UI = REPO / "ui" / "src"
 STYLES = UI / "styles"
@@ -343,7 +344,7 @@ class UnifiedLayoutEntryTests(unittest.TestCase):
     def test_the_registry_component_exists_and_renders_one_popover(self):
         path = COMPONENTS / "LayoutRegistry.tsx"
         self.assertTrue(path.is_file(), "四页共用的布局入口必须是一个独立组件")
-        body = _read(path)
+        body = read_page_source(path)
         self.assertIn("export function LayoutRegistryProvider", body)
         self.assertIn("export function useLayoutSlot", body)
         self.assertIn("export function LayoutMenu", body)
@@ -480,7 +481,7 @@ class CrossPageHygieneTests(unittest.TestCase):
                  SRC / "litman" / "server" / "themes.py",
                  REPO / "tests" / "test_v4_wave28.py"]
         for path in files:
-            body = _read(path)
+            body = read_page_source(path)
             with self.subTest(file=path.name):
                 self.assertIsNone(profile.search(body), "%s 里出现了用户目录" % path.name)
                 self.assertIsNone(drive.search(body), "%s 里出现了盘符根路径" % path.name)
@@ -496,7 +497,7 @@ class CrossPageHygieneTests(unittest.TestCase):
 
     def test_no_page_writes_zotero_state(self):
         for path in list(PAGES.glob("*.tsx")) + [UI / "App.tsx"]:
-            body = _read(path)
+            body = read_page_source(path)
             with self.subTest(file=path.name):
                 self.assertNotRegex(body, r"open\([^)]*zotero\.sqlite[^)]*['\"]w")
                 self.assertNotRegex(body, r"open\([^)]*prefs\.js[^)]*['\"]w")

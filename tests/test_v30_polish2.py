@@ -25,6 +25,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 
@@ -480,8 +481,8 @@ class FrontendContracts(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.css = read_stylesheet(UI / "styles" / "app.css")
         cls.discover = (UI / "pages" / "DiscoverPage.tsx").read_text(encoding="utf-8")
-        cls.library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
-        cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
+        cls.library = read_page_source(UI / "pages" / "LibraryPage.tsx")
+        cls.acquire = read_page_source(UI / "pages" / "AcquirePage.tsx")
         cls.dock = (UI / "components" / "TerminalDock.tsx").read_text(encoding="utf-8")
         cls.menu = (UI / "components" / "ContextMenu.tsx").read_text(encoding="utf-8")
 

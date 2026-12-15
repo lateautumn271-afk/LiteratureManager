@@ -31,6 +31,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 
@@ -217,7 +218,7 @@ class ActivityBarContract(unittest.TestCase):
 
     def test_every_slow_page_mounts_it(self):
         for page in ("DiscoverPage", "AcquirePage", "LibraryPage", "ReviewReportsPage"):
-            source = (UI / "pages" / f"{page}.tsx").read_text(encoding="utf-8")
+            source = read_page_source(UI / "pages" / f"{page}.tsx")
             self.assertTrue('from "../components/ActivityBar"' in source, page)
             self.assertTrue("<ActivityBar" in source, page)
 
@@ -261,7 +262,7 @@ class ModuleGridContract(unittest.TestCase):
 
     def test_grid_pages_declare_three_presets(self):
         for page in ("DiscoverPage", "AcquirePage", "LibraryPage", "ReviewReportsPage"):
-            source = (UI / "pages" / f"{page}.tsx").read_text(encoding="utf-8")
+            source = read_page_source(UI / "pages" / f"{page}.tsx")
             self.assertTrue('from "../components/ModuleGrid"' in source, page)
             if page == "LibraryPage":
                 self.assertIn("page={mode", source)
@@ -282,7 +283,7 @@ class PortalContract(unittest.TestCase):
     """``.content`` is a query container, i.e. a containing block for fixed kids."""
 
     def test_overlays_still_render_into_the_body(self):
-        library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
+        library = read_page_source(UI / "pages" / "LibraryPage.tsx")
         self.assertIn("createPortal(", library)
         self.assertIn("document.body", library)
         self.assertIn("<ContextMenu", library)

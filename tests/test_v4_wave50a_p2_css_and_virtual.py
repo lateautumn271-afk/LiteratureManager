@@ -131,7 +131,7 @@ class CssReliefTests(unittest.TestCase):
 class LibraryBrowseVirtualRowsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.page = _read(PAGES / "LibraryPage.tsx")
+        cls.page = read_page_source(PAGES / "LibraryPage.tsx")
         cls.body = _strip_comments(cls.page)
 
     def _browse_tbody(self) -> str:
@@ -253,10 +253,19 @@ class UiSourceTests(unittest.TestCase):
         self.assertIn("const BARREL = 4;", source)
 
     def test_the_real_pages_still_read_as_single_files(self) -> None:
-        for name in ("AcquirePage.tsx", "LibraryPage.tsx", "DiscoverPage.tsx"):
+        # Wave 50B-1 已经把 AcquirePage / LibraryPage 拆进各自的页面子目录，
+        # 「整页只有入口一个文件」对它们不再成立——那条断言守的是
+        # **read_page_source 从不改写入口文本**这个不变量，这里按新形态重述：
+        # 入口文本必须原样出现在最前面，一个字节都不动。
+        # DiscoverPage 留给 Wave 50B-2，还没拆，它必须仍然逐字等于入口。
+        discover = PAGES / "DiscoverPage.tsx"
+        self.assertEqual(read_page_source(discover), _read(discover))
+        for name in ("AcquirePage.tsx", "LibraryPage.tsx"):
             path = PAGES / name
             with self.subTest(page=name):
-                self.assertEqual(read_page_source(path), _read(path))
+                source = read_page_source(path)
+                self.assertTrue(source.startswith(_read(path)),
+                                "%s 的入口文本被 read_page_source 改写了" % name)
 
 
 class GovernanceSelfCheckTests(unittest.TestCase):

@@ -32,6 +32,7 @@ UI = REPO / "ui"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 from aiohttp import ClientSession  # noqa: E402
 
@@ -75,8 +76,8 @@ class Wave34FrontendBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.discover = _read(UI / "src" / "pages" / "DiscoverPage.tsx")
-        cls.library = _read(UI / "src" / "pages" / "LibraryPage.tsx")
-        cls.acquire = _read(UI / "src" / "pages" / "AcquirePage.tsx")
+        cls.library = read_page_source(UI / "src" / "pages" / "LibraryPage.tsx")
+        cls.acquire = read_page_source(UI / "src" / "pages" / "AcquirePage.tsx")
         cls.app = _read(UI / "src" / "App.tsx")
         cls.api = _read(UI / "src" / "api.ts")
         cls.types = read_types(UI / "src" / "types.ts")

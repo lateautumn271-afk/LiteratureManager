@@ -35,6 +35,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
@@ -822,7 +823,7 @@ class ProfileSessionRestore(unittest.TestCase):
 class QueuePreviewContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
+        cls.acquire = read_page_source(UI / "pages" / "AcquirePage.tsx")
         cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
         cls.css = read_stylesheet(UI / "styles" / "app.css")
 
@@ -867,7 +868,7 @@ class SettingsLayoutContract(unittest.TestCase):
         cls.shell = (UI / "pages" / "SettingsShell.tsx").read_text(encoding="utf-8")
         cls.help = (UI / "pages" / "HelpPage.tsx").read_text(encoding="utf-8")
         cls.sources = (UI / "pages" / "SettingsSources.tsx").read_text(encoding="utf-8")
-        cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
+        cls.acquire = read_page_source(UI / "pages" / "AcquirePage.tsx")
         cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
         cls.types = read_types(UI / "types.ts")
 

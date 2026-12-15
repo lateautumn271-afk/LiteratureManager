@@ -34,6 +34,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 from litman.adoption import (  # noqa: E402
     QuotaState,
@@ -726,7 +727,7 @@ class SharedBreakerAcrossPhasesTests(unittest.TestCase):
 class PlanInspectorContextMenuTests(unittest.TestCase):
     def setUp(self):
         self.source = (UI / "components" / "PlanInspector.tsx").read_text(encoding="utf-8")
-        self.page = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
+        self.page = read_page_source(UI / "pages" / "LibraryPage.tsx")
 
     def test_the_dialog_wires_the_one_shared_context_menu(self):
         for needle in ("useContextMenu",
@@ -836,7 +837,7 @@ class NoPersonalPaths(unittest.TestCase):
     def test_no_leaks(self):
         for path in self.FILES:
             self.assertTrue(path.is_file(), path)
-            text = path.read_text(encoding="utf-8")
+            text = read_page_source(path)
             for fragment in LEAK_PATTERNS:
                 with self.subTest(path=path.name, fragment=fragment):
                     self.assertNotIn(fragment, text)

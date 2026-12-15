@@ -32,6 +32,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tests.ui_source import read_page_source  # noqa: E402
 
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
 # 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
@@ -91,9 +92,9 @@ class Wave43BBase(unittest.TestCase):
         cls.en = _read(UI / "i18n" / "en.ts")
         cls.downloaders = _read(COMPONENTS / "DownloadersCard.tsx")
         cls.help_page = _read(PAGES / "HelpPage.tsx")
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.discover = _read(PAGES / "DiscoverPage.tsx")
-        cls.library = _read(PAGES / "LibraryPage.tsx")
+        cls.library = read_page_source(PAGES / "LibraryPage.tsx")
         cls.app = _read(UI / "App.tsx")
         cls.modal = _read(COMPONENTS / "MigrateLibraryModal.tsx")
         cls.hook = _read(HOOKS / "useMultiSelect.ts")

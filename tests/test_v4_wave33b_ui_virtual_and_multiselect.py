@@ -30,6 +30,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+from tests.ui_source import read_page_source  # noqa: E402
 UI = REPO / "ui" / "src"
 PAGES = UI / "pages"
 COMPONENTS = UI / "components"
@@ -43,8 +44,8 @@ def _read(path: Path) -> str:
 class Wave33BBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.library = _read(PAGES / "LibraryPage.tsx")
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.library = read_page_source(PAGES / "LibraryPage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.discover = _read(PAGES / "DiscoverPage.tsx")
         cls.app = _read(UI / "App.tsx")
         cls.en = _read(UI / "i18n" / "en.ts")

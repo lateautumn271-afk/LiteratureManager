@@ -30,6 +30,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tests.ui_source import read_page_source  # noqa: E402
 
 UI = REPO / "ui" / "src"
 STYLES = UI / "styles"
@@ -314,7 +315,7 @@ class AllPagesDisclosureTests(unittest.TestCase):
     def test_no_four_page_renders_its_own_page_title(self):
         offenders = []
         for name in PAGES:
-            body = _strip_jsx_comments(_read(UI / "pages" / ("%s.tsx" % name)))
+            body = _strip_jsx_comments(read_page_source(UI / "pages" / ("%s.tsx" % name)))
             if 'className="page-title"' in body:
                 offenders.append(name)
         self.assertEqual(offenders, [],
@@ -323,7 +324,7 @@ class AllPagesDisclosureTests(unittest.TestCase):
 
     def test_every_page_imports_and_uses_the_popover(self):
         for name in PAGES:
-            body = _read(UI / "pages" / ("%s.tsx" % name))
+            body = read_page_source(UI / "pages" / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("import PopoverMenu", body,
                               "%s 没有引入 PopoverMenu：二级控件只能进弹层" % name)
@@ -331,14 +332,14 @@ class AllPagesDisclosureTests(unittest.TestCase):
 
     def test_the_dense_pages_fold_their_low_frequency_panels(self):
         for name in COLLAPSIBLE_PAGES:
-            body = _read(UI / "pages" / ("%s.tsx" % name))
+            body = read_page_source(UI / "pages" / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("import CollapsibleBar", body)
                 self.assertIn("<CollapsibleBar", body)
 
     def test_no_page_kept_the_standalone_layout_row(self):
         for name in PAGES:
-            body = _strip_jsx_comments(_read(UI / "pages" / ("%s.tsx" % name)))
+            body = _strip_jsx_comments(read_page_source(UI / "pages" / ("%s.tsx" % name)))
             with self.subTest(page=name):
                 self.assertNotIn("均衡 ▾", body,
                                  "%s 还留着独占一行的「均衡 ▾」" % name)
@@ -347,7 +348,7 @@ class AllPagesDisclosureTests(unittest.TestCase):
 
     def test_every_page_has_a_single_row_command_bar(self):
         for name in PAGES:
-            body = _read(UI / "pages" / ("%s.tsx" % name))
+            body = read_page_source(UI / "pages" / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn('className="cmd-bar', body)
                 self.assertIn("stat-inline", body,
@@ -356,7 +357,7 @@ class AllPagesDisclosureTests(unittest.TestCase):
 
     def test_the_three_filter_pages_use_borderless_segments(self):
         for name in ("DiscoverPage", "LibraryPage", "ReviewReportsPage"):
-            body = _read(UI / "pages" / ("%s.tsx" % name))
+            body = read_page_source(UI / "pages" / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("seg-control", body, "筛选/视图切换必须是无声分段器")
         # 报告页原来把 6 个筛选摆成一排药丸；那排已经换成 `seg-control`。
@@ -517,7 +518,7 @@ class Wave29CraftTests(unittest.TestCase):
             self.assertIn(cls, body, "EmptyState 缺少类名 %s" % cls)
         self.assertIn("compact", body, "紧凑形态（表格下方/侧栏）必须存在")
         for name in PAGES:
-            page = _read(UI / "pages" / ("%s.tsx" % name))
+            page = read_page_source(UI / "pages" / ("%s.tsx" % name))
             with self.subTest(page=name):
                 self.assertIn("import EmptyState", page, "%s 没有引入 EmptyState" % name)
                 self.assertIn("<EmptyState", page, "%s 引入了却没用" % name)

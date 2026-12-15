@@ -34,6 +34,7 @@ from unittest import mock
 SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
@@ -404,7 +405,7 @@ class UiContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.inspector = (UI / "components" / "PlanInspector.tsx").read_text(encoding="utf-8")
-        cls.library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
+        cls.library = read_page_source(UI / "pages" / "LibraryPage.tsx")
         cls.app = (UI / "App.tsx").read_text(encoding="utf-8")
         cls.types = read_types(UI / "types.ts")
         cls.css = read_stylesheet(UI / "styles" / "app.css")

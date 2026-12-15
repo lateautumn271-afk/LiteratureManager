@@ -29,6 +29,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+from tests.ui_source import read_page_source  # noqa: E402
 UI = REPO / "ui" / "src"
 STYLES = UI / "styles"
 PAGES = UI / "pages"
@@ -88,7 +89,7 @@ def _rule(css: str, selector: str) -> str:
 class Stage2DiagRowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.acquire_jsx = _strip_jsx_comments(cls.acquire)
         # Wave 50A 把 pipeline.css 的尾部（Stage-3 / Stage-2 诊断子行）拆成了
         # stage3.css：这些规则现在住在那里，断言跟着搬家，**一个字都没删**。
@@ -141,7 +142,7 @@ class Stage2DiagRowTests(unittest.TestCase):
 class Stage2ColumnWidthTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.acquire_jsx = _strip_jsx_comments(_read(PAGES / "AcquirePage.tsx"))
+        cls.acquire_jsx = _strip_jsx_comments(read_page_source(PAGES / "AcquirePage.tsx"))
         # Wave 50A 把 pipeline.css 的尾部（Stage-3 / Stage-2 诊断子行）拆成了
         # stage3.css：这些规则现在住在那里，断言跟着搬家，**一个字都没删**。
         cls.pipeline = _strip_css_comments(_read(STYLES / "stage3.css"))
@@ -187,7 +188,7 @@ class Stage2ColumnWidthTests(unittest.TestCase):
 class Stage3CopyDoiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.acquire_jsx = _strip_jsx_comments(cls.acquire)
         cls.en = _read(UI / "i18n" / "en.ts")
 
@@ -304,7 +305,7 @@ class HygieneTests(unittest.TestCase):
     def test_no_personal_paths_or_credentials_in_the_touched_files(self):
         for path in (PAGES / "AcquirePage.tsx", STYLES / "pipeline.css",
                      UI / "i18n" / "en.ts"):
-            body = _read(path)
+            body = read_page_source(path)
             for name, pattern in (("profile", self.PROFILE_PATH),
                                   ("secret", self.SECRET_PREFIX)):
                 with self.subTest(file=path.name, rule=name):

@@ -29,6 +29,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 
@@ -83,8 +84,8 @@ class Wave47BBase(unittest.TestCase):
         cls.grid = _read(COMPONENTS / "ModuleGrid.tsx")
         cls.registry = _read(COMPONENTS / "LayoutRegistry.tsx")
         cls.discover = _read(PAGES / "DiscoverPage.tsx")
-        cls.library = _read(PAGES / "LibraryPage.tsx")
-        cls.acquire = _read(PAGES / "AcquirePage.tsx")
+        cls.library = read_page_source(PAGES / "LibraryPage.tsx")
+        cls.acquire = read_page_source(PAGES / "AcquirePage.tsx")
         cls.review = _read(PAGES / "ReviewReportsPage.tsx")
         cls.api = _read(UI / "api.ts")
         cls.library_types = _read(TYPES_DIR / "library.ts")

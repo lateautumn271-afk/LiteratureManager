@@ -45,6 +45,7 @@ SRC = REPO / "src"
 for _entry in (str(REPO), str(SRC)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
+from tests.ui_source import read_page_source  # noqa: E402
 
 import litman  # noqa: E402
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
@@ -459,21 +460,21 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("export type AdoptStatusPayload = AdoptStatus;", text)
 
     def test_the_stop_button_switches_to_a_disabled_cancelling_state(self):
-        page = UI_PAGE.read_text(encoding="utf-8")
+        page = read_page_source(UI_PAGE)
         self.assertIn('t("正在中止…")', page)
         self.assertIn("disabled={adoptCancelling}", page)
         self.assertIn("adopt-spinner", page, "按钮里必须有旋转指示器")
         self.assertIn("is-cancelling", page)
 
     def test_the_cancelling_badge_only_shows_while_the_job_is_still_running(self):
-        page = UI_PAGE.read_text(encoding="utf-8")
+        page = read_page_source(UI_PAGE)
         self.assertIn("adoptCancelling", page)
         self.assertIn("adopt-cancelling-badge", page)
         self.assertIn("adoptStatus.cancelled && !adoptRunning", page,
                       "「已中止」只许在真的停下之后出现")
 
     def test_the_eta_is_replaced_by_a_live_waiting_hint(self):
-        page = UI_PAGE.read_text(encoding="utf-8")
+        page = read_page_source(UI_PAGE)
         self.assertIn("const adoptEta = adoptCancelling ? null : adoptStatus?.eta_ms ?? null;",
                       page, "取消中必须把预计剩余摘掉")
         self.assertIn("已入库条目不会丢失", page)
@@ -514,7 +515,7 @@ class NoPrivatePathLeakTests(unittest.TestCase):
 
     def test_touched_files_carry_no_personal_path(self):
         for path in (ENRICH, ADOPT_API, UI_PAGE, UI_TYPES, UI_EN, UI_CSS):
-            text = path.read_text(encoding="utf-8")
+            text = read_page_source(path)
             for pattern in LEAK_PATTERNS:
                 self.assertNotIn(pattern, text, "%s 泄露了个人路径片段" % path.name)
 

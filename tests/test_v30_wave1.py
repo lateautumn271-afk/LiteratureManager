@@ -28,6 +28,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 # Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel；
@@ -777,8 +778,7 @@ class DofeResolve(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 class ImportFailureContract(unittest.TestCase):
     def setUp(self) -> None:
-        self.page = (REPO / "ui" / "src" / "pages" / "AcquirePage.tsx").read_text(
-            encoding="utf-8")
+        self.page = read_page_source(REPO / "ui" / "src" / "pages" / "AcquirePage.tsx")
         self.css = read_stylesheet(REPO / "ui" / "src" / "styles" / "app.css")
 
     def test_the_failure_table_has_a_stable_selector(self):

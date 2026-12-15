@@ -9,7 +9,9 @@ evidence/
 # change and a recorded hash, not an allow-rule that any drop could exploit.
 *.pdf
 real_library/
-library/
+# Root-anchored so ui/src/pages/library/ (TSX page modules) stays tracked while
+# any portable root library/ directory remains ignored.
+/library/
 downloads/
 *.sqlite3
 *.sqlite

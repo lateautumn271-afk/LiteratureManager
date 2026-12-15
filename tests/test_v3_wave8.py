@@ -28,6 +28,7 @@ from unittest import mock
 SOURCE = Path(__file__).resolve().parents[1]
 if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
+from tests.ui_source import read_page_source  # noqa: E402
 
 from tests.style_source import read_stylesheet  # noqa: E402
 
@@ -284,7 +285,7 @@ class GridContractTests(unittest.TestCase):
     def setUp(self):
         self.css = read_stylesheet(SOURCE / "ui/src/styles/app.css")
         self.grid = (SOURCE / "ui/src/components/ModuleGrid.tsx").read_text(encoding="utf-8")
-        self.library = (SOURCE / "ui/src/pages/LibraryPage.tsx").read_text(encoding="utf-8")
+        self.library = read_page_source(SOURCE / "ui/src/pages/LibraryPage.tsx")
 
     def test_tight_cards_use_safe_center(self):
         # plain ``center`` 在 flex 负溢出时会把顶部推出滚动范围。

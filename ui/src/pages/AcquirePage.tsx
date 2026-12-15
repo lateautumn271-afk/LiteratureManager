@@ -5,6 +5,7 @@ import {
   ClipboardCopy,
   Copy,
   Download,
+  Eraser,
   FileDown,
   Hammer,
   ListX,
@@ -35,6 +36,7 @@ import type {
   PipelineAttempt,
   PipelineCheckpoint,
   PipelineSnapshot,
+  PipelineTempStatusPayload,
   SessionQueueHandoff,
   Stage3DismissPayload,
   Stage3ExportPayload,
@@ -137,6 +139,17 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 const EXTERNAL_CHANNEL_PREFIX = "external:";
+
+/**
+ * V4.4-W48B：字节 → MiB，保留 1 位小数。
+ *
+ * 配额默认 1024 MiB、缓存常常是几百 MiB 的零头：只给整数的话，"已用 0 / 配额 1024"
+ * 会让用户以为按钮没生效，给一位小数才看得出清理确实腾出了空间。
+ */
+function toMib(bytes: number): string {
+  const value = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  return (value / 1048576).toFixed(1);
+}
 
 /**
  * V4.3.1-W43B：`snapshot()["current_step"]` → 一句人话。
@@ -558,11 +571,40 @@ export default function AcquirePage(props: Props) {
      所以只在挂载与"这一轮不再跑了"时拉一次——每次进度推送都拉等于白烧一个往返。 */
   const [checkpoint, setCheckpoint] = useState<PipelineCheckpoint | null>(null);
   const [checkpointBusy, setCheckpointBusy] = useState("");
+  /**
+   * V4.4-W48B：`temp/` 缓存用量。**只在 `E_TEMP_BUDGET` 暂停/断点时才拉一次**——
+   * 平时这个数字没人关心，而每条进度帧都问一遍等于白烧一个往返。
+   */
+  const [tempStatus, setTempStatus] = useState<PipelineTempStatusPayload | null>(null);
+  const [cleaningTemp, setCleaningTemp] = useState(false);
   /** V4.3.1-W43B：迁错库的事后补救——按本批 `job_id` 生成迁移计划。 */
   const [migrateJobId, setMigrateJobId] = useState<number | null>(null);
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const running = snapshot?.state === "RUNNING" || snapshot?.state === "STOPPING";
+
+  /* V4.4-W48B：`E_TEMP_BUDGET` 有两个来源——本次运行暂停（`snapshot.pause_reason`）
+     与跨重启断点（`checkpoint.reason`）。两者都意味着"temp/ 缓存把配额吃满了"，
+     所以要拉一次用量，好让横幅说清楚指的是哪个目录、还能腾多少。 */
+  const tempBudgetPaused =
+    (snapshot?.state === "PAUSED" && snapshot.pause_reason === "E_TEMP_BUDGET")
+    || checkpoint?.reason === "E_TEMP_BUDGET";
+
+  useEffect(() => {
+    if (!tempBudgetPaused) return;
+    let alive = true;
+    void (async () => {
+      try {
+        const payload = await api.pipelineTempStatus();
+        if (alive) setTempStatus(payload);
+      } catch {
+        /* 读不到就不显示数字：横幅本身已经把原因说清楚了 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [tempBudgetPaused]);
 
   const loadLibraries = useCallback(async () => {
     try {
@@ -627,6 +669,8 @@ export default function AcquirePage(props: Props) {
             counts?: Record<string, number>;
             state?: string;
             job_id?: number | null;
+            /** V4.4-W48B：实时帧的人话详情（预取阶段就靠它）。 */
+            detail?: string;
           };
           if (message.type === "snapshot" && message.snapshot) {
             setSnapshot(message.snapshot);
@@ -639,6 +683,10 @@ export default function AcquirePage(props: Props) {
                     job_id: message.job_id ?? current.job_id,
                     progress: message.progress ?? current.progress,
                     counts: message.counts ?? current.counts,
+                    /* 预取进度只走帧里的 `detail`；丢了它，界面就只会显示
+                       "正在自动下载（0/500）"，看起来像卡死在首条。 */
+                    stage: message.progress?.stage ?? current.stage,
+                    detail: message.detail ?? current.detail,
                   }
                 : current,
             );
@@ -830,6 +878,55 @@ export default function AcquirePage(props: Props) {
       setCheckpointBusy("");
     }
   }, []);
+
+  /**
+   * V4.4-W48B：一键清理 `temp/` 里的**空闲**下载缓存。
+   *
+   * 这一步只动临时目录：待核实文件与文献库里的 PDF 都不碰（服务端 `purge_idle()`
+   * 本身也不碰 `review_hold`）。清理完立刻重读用量——用户要的是"腾出了多少"，
+   * 而不是按钮转一圈之后横幅上还是旧数字。
+   */
+  const cleanTemp = useCallback(async () => {
+    setCleaningTemp(true);
+    try {
+      const payload = await api.cleanPipelineTemp();
+      try {
+        setTempStatus(await api.pipelineTempStatus());
+      } catch {
+        /* 重读失败就退回清理响应里的数字，总比留着旧值强 */
+        setTempStatus((current) => ({
+          ok: true,
+          usage_bytes: payload.usage_bytes,
+          quota_bytes: payload.quota_bytes,
+          file_count: current?.file_count ?? 0,
+          active_count: current?.active_count ?? 0,
+          review_hold_bytes: payload.review_hold_bytes,
+          review_hold_count: payload.review_hold_count,
+          root: current?.root ?? "",
+        }));
+      }
+      playSound("success");
+      if (payload.removed_count > 0) {
+        onNotice(
+          t("已清理 {n} 个临时缓存文件，释放 {mb} MiB（待核实文件与文献库未动）", {
+            n: payload.removed_count,
+            mb: toMib(payload.freed_bytes),
+          }),
+        );
+      } else {
+        onNotice(t("当前没有可清理的空闲临时缓存"));
+      }
+    } catch (caught) {
+      playSound("warn");
+      onNotice(
+        t("清理临时缓存失败：{reason}", {
+          reason: caught instanceof Error ? caught.message : String(caught),
+        }),
+      );
+    } finally {
+      setCleaningTemp(false);
+    }
+  }, [onNotice, t]);
 
   const launchChrome = useCallback(async (): Promise<boolean> => {
     setBusy("chrome");
@@ -1421,14 +1518,56 @@ export default function AcquirePage(props: Props) {
             : busy === "resume"
               ? t("正在生成第二轮补齐提示词并送入终端…")
               : "";
+  /**
+   * V4.4-W48B：OpenAlex 预取窗口要**说人话**。
+   *
+   * 续跑大批量时后端先滑窗预取元数据，这一段时间 `progress.index` 停在断点处不动——
+   * 界面如果还写"正在自动下载（0/500）"，用户只会以为卡死了。帧里的 `detail`
+   * （"正在预取 OpenAlex 元数据（120/100）…"）优先；没有就退回一句固定文案。
+   */
+  const prefetching =
+    snapshot?.state === "RUNNING"
+    && (snapshot.stage === "PREFETCH"
+      || snapshot.progress?.stage === "PREFETCH"
+      || String(snapshot.detail ?? "").includes("预取"));
   const pipelineLabel =
     snapshot?.state === "STOPPING"
       ? t("正在停止 Stage-2…")
       : running
-        ? t("Stage-2 正在自动下载（{i}/{n}）…", {
+        ? prefetching
+          ? snapshot?.detail || t("正在预取 OpenAlex 元数据…")
+          : t("Stage-2 正在自动下载（{i}/{n}）…", {
               i: snapshot?.progress.index ?? 0, n: snapshot?.progress.total ?? 0,
             })
         : "";
+
+  /* V4.4-W48B：配额用尽时的"指的是哪里 + 能干什么"区块。
+     横幅与断点卡片共用同一块，免得两处文案各说各话。 */
+  const tempBannerShown =
+    snapshot?.state === "PAUSED" && snapshot.pause_reason === "E_TEMP_BUDGET";
+  const tempBudgetBlock = (
+    <div className="field-row">
+      <span className="hint-inline">
+        {tempStatus
+          ? t("temp/ 临时缓存已用 {used} / 配额 {quota} MiB", {
+              used: toMib(tempStatus.usage_bytes),
+              quota: toMib(tempStatus.quota_bytes),
+            })
+          : t("正在读取 temp/ 临时缓存用量…")}
+      </span>
+      <button
+        className="btn tiny"
+        disabled={cleaningTemp || running}
+        title={t("只清理 temp/ 临时下载缓存，绝不动待核实文件与文献库")}
+        onClick={() => void cleanTemp()}
+      >
+        <Eraser size={13} /> {t("清理临时缓存")}
+      </button>
+      <span className="hint-inline">
+        {t("可点击清理临时缓存，或在「设置 → 下载加速」调大配额；待核实文件与文献库均不受影响")}
+      </span>
+    </div>
+  );
 
   return (
     <div className="page">
@@ -1606,6 +1745,9 @@ export default function AcquirePage(props: Props) {
             </span>
           </div>
         ) : null}
+        {/* V4.4-W48B：配额用尽时把"是哪个目录、已用多少、怎么腾"摆出来。
+            放在横幅正下方而不是塞进横幅里：横幅是一条不换行的 flex 行。 */}
+        {tempBannerShown ? tempBudgetBlock : null}
         {snapshot?.state === "ERROR" ? (
           <div className="stage2-banner is-err">
             <span className="badge warn">{t("出错")}</span>
@@ -1655,6 +1797,9 @@ export default function AcquirePage(props: Props) {
                 {t("续跑只跑剩余条目；放弃只删断点，不删任何记录")}
               </span>
             </div>
+            {/* V4.4-W48B：断点原因同样是配额用尽时，续跑之前先让人把空间腾出来。
+                横幅已经说过一遍就不重复。 */}
+            {checkpoint.reason === "E_TEMP_BUDGET" && !tempBannerShown ? tempBudgetBlock : null}
           </div>
         ) : null}
 

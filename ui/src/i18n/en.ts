@@ -1518,4 +1518,14 @@ export const EN: Record<string, string> = {
   "已从文献库移除 {n} 条索引记录（磁盘文件未动）": "Removed {n} index records from the library (files on disk untouched)",
   "仅从当前文献库移除数据库索引记录，绝不删除磁盘上的任何 PDF 文件；仍在磁盘上的文件下次扫描时可重新入库。": "Only the database index records are removed from this library. No PDF file on disk is ever deleted; files still on disk can be indexed again by the next scan.",
   "把所选的 {n} 篇文献从当前库移除（仅删数据库索引，不删磁盘 PDF）": "Remove the {n} selected works from this library (database index only, PDFs on disk are kept)",
+  /* V4.4-W48B：Stage-2 临时缓存（temp/）用量、一键清理与 OpenAlex 预取进度。 */
+  "temp/ 临时缓存已用 {used} / 配额 {quota} MiB": "temp/ cache in use {used} / quota {quota} MiB",
+  "正在读取 temp/ 临时缓存用量…": "Reading the temp/ cache usage…",
+  "清理临时缓存": "Clean temp cache",
+  "只清理 temp/ 临时下载缓存，绝不动待核实文件与文献库": "Only the temp/ download cache is cleaned; files awaiting review and the library are never touched",
+  "可点击清理临时缓存，或在「设置 → 下载加速」调大配额；待核实文件与文献库均不受影响": "Click to clean the temp cache, or raise the quota under Settings → Download acceleration; files awaiting review and the library are not affected",
+  "已清理 {n} 个临时缓存文件，释放 {mb} MiB（待核实文件与文献库未动）": "Cleaned {n} temp cache files and freed {mb} MiB (files awaiting review and the library untouched)",
+  "当前没有可清理的空闲临时缓存": "There is no idle temp cache to clean right now",
+  "清理临时缓存失败：{reason}": "Failed to clean the temp cache: {reason}",
+  "正在预取 OpenAlex 元数据…": "Prefetching OpenAlex metadata…",
 };

@@ -111,6 +111,15 @@ export interface PipelineSnapshot {
   warnings: string[];
   /** V4.3-W38A：`E_TEMP_BUDGET` 表示临时配额用尽，不是错误。 */
   pause_reason?: string | null;
+  /**
+   * V4.4-W48B：实时进度帧（`type: "progress"`）带回的**阶段**与**人话详情**。
+   *
+   * 快照本身（`GET /api/pipeline/status`）不带这两个键，它们只走 WebSocket 帧；
+   * 预取阶段（`stage === "PREFETCH"`）要靠它们才能说出"正在预取 OpenAlex 元数据
+   * （120/100）…"，否则续跑大批量时界面看起来像卡死在首条。
+   */
+  stage?: string;
+  detail?: string | null;
   error: { code: string; detail: string } | null;
   started_at: string | null;
   finished_at: string | null;
@@ -255,4 +264,30 @@ export interface PipelineCheckpointAction {
   total?: number;
   error?: string;
   detail?: string;
+}
+/**
+ * `GET /api/pipeline/temp/status`：便携目录 `temp/` 下载缓存的用量与配额。
+ *
+ * `review_hold_*` 是**待核实文件**占的那部分——清理永远不碰它们，界面也必须把
+ * 这句话说清楚，否则用户会以为点一下按钮就把他刚下回来的 PDF 删了。
+ */
+export interface PipelineTempStatusPayload {
+  ok: boolean;
+  usage_bytes: number;
+  quota_bytes: number;
+  file_count: number;
+  active_count: number;
+  review_hold_bytes: number;
+  review_hold_count: number;
+  root: string;
+}
+/** `POST /api/pipeline/temp/clean`：只清空闲临时缓存；待核实文件与文献库不动。 */
+export interface PipelineTempCleanPayload {
+  ok: boolean;
+  freed_bytes: number;
+  removed_count: number;
+  usage_bytes: number;
+  quota_bytes: number;
+  review_hold_bytes: number;
+  review_hold_count: number;
 }

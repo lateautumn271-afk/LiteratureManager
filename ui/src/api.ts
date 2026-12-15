@@ -29,6 +29,8 @@ import type {
   MigrateResult,
   PipelineCheckpointAction,
   PipelineCheckpointPayload,
+  PipelineTempCleanPayload,
+  PipelineTempStatusPayload,
   SessionExportDoisPayload,
   SessionSelection,
   Stage3DismissPayload,
@@ -496,6 +498,18 @@ export const api = {
     request<CnkiStage3Status>("POST", "/api/stage3/cnki/stop", {}).then(unwrapCnkiStatus),
   getStage3CnkiStatus: () =>
     request<CnkiStage3Status>("GET", "/api/stage3/cnki/status").then(unwrapCnkiStatus),
+  /* -------------------------------------------------------- V4.4-W48B ---- */
+  /** 便携目录 `temp/` 下载缓存的用量 / 配额 / 待核实占用（只读）。 */
+  pipelineTempStatus: () =>
+    request<PipelineTempStatusPayload>("GET", "/api/pipeline/temp/status"),
+  /**
+   * 一键清理**空闲**临时下载缓存。
+   *
+   * 只动 `temp/` 里已经不再使用的分片与 `.part`；待核实文件（`review_hold_*`）与
+   * 文献库里的 PDF 一个字节都不碰。运行中服务端会回 409 `E_PIPELINE_BUSY`。
+   */
+  cleanPipelineTemp: () =>
+    request<PipelineTempCleanPayload>("POST", "/api/pipeline/temp/clean", {}),
 };
 
 /* ---------------------------------------------------------- V4.3-W40B ----

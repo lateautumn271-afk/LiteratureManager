@@ -61,6 +61,7 @@ from .library_adopt_api import (
     _with_derived_progress,
 )
 from .library_browse_api import (
+    REMOVE_WORKS_LIMIT,
     _FTS_CLAUSE,
     _HINT_CHUNK,
     _absorb_hints,
@@ -96,6 +97,9 @@ from .library_browse_api import (
     _page_of,
     _primary_abs_path,
     _probe_payload,
+    # Wave 47A：从某库移除选中文献的索引记录（只删 DB，不碰磁盘）。
+    _remove_library_works,
+    _remove_library_works_payload,
     _resolve_relative_dir,
     _rows_to_entries,
     _search_clause,
@@ -202,6 +206,7 @@ __all__ = [
     "_browse_hints", "_absorb_hints", "_browse_payload", "_browse",
     "_open_dir_payload", "_open_dir", "_probe_payload", "_unindexed_probe",
     "_delete_library", "_delete_library_payload", "_truthy", "_library_counts",
+    "REMOVE_WORKS_LIMIT", "_remove_library_works", "_remove_library_works_payload",
     # plan slice
     "_plan_with", "_plan_payload", "_plan_task", "_apply_with", "_apply_payload",
     "_apply_task", "_read_plan_request", "_task_conflict", "_plan", "_plan_start",

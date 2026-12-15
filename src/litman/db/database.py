@@ -1355,7 +1355,8 @@ class Database:
     def dismiss_job_items(self, job_id: int | None = None, *,
                           job_item_ids: list | None = None,
                           dois: list | None = None,
-                          dismiss_all: bool = False) -> dict:
+                          dismiss_all: bool = False,
+                          allow_success_ids: list | set | tuple | None = None) -> dict:
         """把作业条目标记为 ``SKIPPED``——"这条我不要了"，不是"这条成功了"。
 
         V3.6 Wave 25。三个刻意的边界：
@@ -1377,6 +1378,11 @@ class Database:
 
         既不传 ``job_item_ids`` / ``dois`` 又没开 ``dismiss_all`` 时，**一条都不
         改**：一个空请求永远不该被解释成"全部放弃"。
+
+        Wave 47A 新增 ``allow_success_ids``：白名单里的 ``SUCCESS`` 条目同样允许
+        被置为 ``SKIPPED``。它只给"状态写着 SUCCESS、归档文件却已经不在盘上"的
+        僵尸行用——判定由 ``collect_unresolved`` 做出，调用方把那些 ``job_item_id``
+        传进来。默认 ``None`` 时行为与 Wave 25 完全一致：``SUCCESS`` 不可再改。
         """
         ids = []
         for value in (job_item_ids or []):
@@ -1389,6 +1395,19 @@ class Database:
             text = str(value or "").strip()
             if text:
                 keys.append(text.casefold())
+        allowed_success: list = []
+        seen_success: set = set()
+        for value in (allow_success_ids or []):
+            if isinstance(value, bool):
+                continue
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number <= 0 or number in seen_success:
+                continue
+            seen_success.add(number)
+            allowed_success.append(number)
 
         result = {"dismissed": 0, "job_id": job_id, "requested": len(ids) + len(keys),
                   "dismiss_all": bool(dismiss_all), "job_item_ids": []}
@@ -1399,32 +1418,139 @@ class Database:
         # every identifier we match on (DOI suffixes, ASCII namespaced keys) is
         # ASCII after the prefix, so this is exact for every real case and never
         # silently matches a different work.
-        clauses, params = [], []
+        clauses, selector_params = [], []
         if ids:
             clauses.append("id IN (%s)" % ",".join("?" * len(ids)))
-            params.extend(ids)
+            selector_params.extend(ids)
         if keys:
             clauses.append("LOWER(doi_key) IN (%s)" % ",".join("?" * len(keys)))
-            params.extend(keys)
+            selector_params.extend(keys)
         selector = "(%s)" % " OR ".join(clauses) if clauses else "1 = 1"
-        sql = ("UPDATE job_items SET state = 'SKIPPED', updated_at = ?"
-               " WHERE state NOT IN ('SUCCESS', 'SKIPPED') AND " + selector)
+
+        # 状态条件：默认 SUCCESS / SKIPPED 只读；只有白名单里被点名的 SUCCESS
+        # 行（调用方已核对过归档文件确实不在盘上）才允许降级为 SKIPPED。
+        if allowed_success:
+            state_clause = (
+                "(state NOT IN ('SUCCESS', 'SKIPPED')"
+                " OR (state = 'SUCCESS' AND id IN (%s)))"
+                % ",".join("?" * len(allowed_success)))
+            state_params: list = list(allowed_success)
+        else:
+            state_clause = "state NOT IN ('SUCCESS', 'SKIPPED')"
+            state_params = []
+
+        where = state_clause + " AND " + selector
+        params: list = state_params + selector_params
         if job_id is not None:
-            sql += " AND job_id = ?"
+            where += " AND job_id = ?"
             params.append(int(job_id))
+        sql = ("UPDATE job_items SET state = 'SKIPPED', updated_at = ? WHERE " + where)
 
         with self.tx():
             # Read the ids first: the GUI wants to know *which* rows changed so it
             # can drop exactly those lines instead of re-fetching everything.
             picked = [int(row["id"]) for row in self._conn.execute(
-                "SELECT id FROM job_items WHERE state NOT IN ('SUCCESS', 'SKIPPED')"
-                " AND " + selector + ("" if job_id is None else " AND job_id = ?")
-                + " ORDER BY id", params).fetchall()]
+                "SELECT id FROM job_items WHERE " + where + " ORDER BY id", params).fetchall()]
             if not picked:
                 return result
             cursor = self._conn.execute(sql, [_now()] + params)
             result["dismissed"] = int(cursor.rowcount or 0)
             result["job_item_ids"] = picked
+        return result
+
+    def remove_library_works(self, library_id: str, work_ids: list) -> dict:
+        """把若干文献记录从某个库的索引里摘掉——只动数据库，绝不碰磁盘。
+
+        Wave 47A。「从文献库移除」是索引维护动作，不是文件操作：
+
+        * 只摘掉本库的 ``work_files`` 关联，以及本库不再被任何关联引用的
+          ``files`` 行；磁盘上的 PDF、目录与 mtime 一个字节都不改，返回值里的
+          ``disk_touched`` 恒为 ``False``。
+        * 只有**全库**都不再有任何 ``work_files`` 引用的 ``works`` 行才被清掉；
+          同一个 ``work_id`` 若还被另一个库挂着，那边原样保留。
+        * ``identity_evidence`` 显式按 ``work_id`` 清，不依赖连接上的
+          ``PRAGMA foreign_keys`` 是否打开。
+        * ``works`` 的 FTS5 触发器会同步清掉 ``works_fts`` / ``works_fts_cjk``，
+          检索不会再命中已清掉的孤儿文献。
+        """
+        if self.get_library(library_id) is None:
+            raise DatabaseError("E_LIBRARY_MISSING", library_id)
+
+        wanted: list = []
+        seen: set = set()
+        for value in (work_ids or []):
+            if isinstance(value, bool):
+                continue
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number <= 0 or number in seen:
+                continue
+            seen.add(number)
+            wanted.append(number)
+
+        result = {
+            "library_id": library_id,
+            "unlinked": 0,
+            "removed_files": 0,
+            "removed_works": 0,
+            "removed_work_ids": [],
+            "deleted_orphan_work_ids": [],
+            "missing_work_ids": [],
+            "disk_touched": False,
+        }
+        if not wanted:
+            return result
+
+        marks = ",".join("?" * len(wanted))
+        with self.tx() as conn:
+            links = conn.execute(
+                "SELECT work_id, file_id FROM work_files"
+                " WHERE library_id = ? AND work_id IN (%s)" % marks,
+                [library_id] + wanted).fetchall()
+            linked_works = sorted({int(row["work_id"]) for row in links})
+            linked_files = sorted({int(row["file_id"]) for row in links})
+            result["removed_work_ids"] = linked_works
+            result["missing_work_ids"] = [wid for wid in wanted
+                                          if wid not in set(linked_works)]
+            if not links:
+                return result
+
+            cursor = conn.execute(
+                "DELETE FROM work_files WHERE library_id = ? AND work_id IN (%s)" % marks,
+                [library_id] + wanted)
+            result["unlinked"] = int(cursor.rowcount or 0)
+
+            dropped_files = 0
+            for file_id in linked_files:
+                still = conn.execute(
+                    "SELECT COUNT(*) AS n FROM work_files WHERE file_id = ?",
+                    (file_id,)).fetchone()["n"]
+                if still:
+                    continue
+                cursor = conn.execute(
+                    "DELETE FROM files WHERE id = ? AND library_id = ?",
+                    (file_id, library_id))
+                dropped_files += int(cursor.rowcount or 0)
+            result["removed_files"] = dropped_files
+
+            orphans = []
+            for work_id in linked_works:
+                remaining = conn.execute(
+                    "SELECT COUNT(*) AS n FROM work_files WHERE work_id = ?",
+                    (work_id,)).fetchone()["n"]
+                if not remaining:
+                    orphans.append(work_id)
+            if orphans:
+                orphan_marks = ",".join("?" * len(orphans))
+                conn.execute(
+                    "DELETE FROM identity_evidence WHERE work_id IN (%s)" % orphan_marks,
+                    orphans)
+                cursor = conn.execute(
+                    "DELETE FROM works WHERE id IN (%s)" % orphan_marks, orphans)
+                result["removed_works"] = int(cursor.rowcount or 0)
+                result["deleted_orphan_work_ids"] = orphans
         return result
 
     def get_latest_job_id(self, library_id: str | None = None) -> int | None:

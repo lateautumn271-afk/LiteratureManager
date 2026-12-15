@@ -1407,9 +1407,19 @@ class Stage3Bridge:
                 job_id = _resolve_job(database, selector, library_id)
                 if job_id is None:
                     raise BridgeInputError("E_JOB_MISSING", "还没有任何作业")
+                # Wave 47A：先按与面板同一套判定读出当前清单。其中 state 仍是
+                # SUCCESS、归档文件却已经不在盘上的「僵尸行」，正是用户点
+                # 「移除」/「清空未完成」永远移不掉的条目；只有这些 id 进白名单，
+                # 允许被降级成 SKIPPED。盘上确有归档 PDF 的 SUCCESS 不在清单里，
+                # 因此永远不会被点名。
+                before = collect_unresolved(database, int(job_id))
+                missing_success_ids = [
+                    int(item["job_item_id"]) for item in before["items"]
+                    if item.get("state") == "SUCCESS"
+                    and item.get("job_item_id") is not None]
                 dismissed = database.dismiss_job_items(
                     int(job_id), job_item_ids=job_item_ids, dois=dois,
-                    dismiss_all=dismiss_all)
+                    dismiss_all=dismiss_all, allow_success_ids=missing_success_ids)
                 # Re-read through the same collector the panel uses: the numbers in
                 # the response are the numbers the next render will show, so the
                 # badge can never disagree with the table.

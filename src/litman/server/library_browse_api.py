@@ -994,6 +994,73 @@ async def _delete_library(request: web.Request) -> web.Response:
     return _json(body, status)
 
 
+#: Wave 47A: hard cap on one ``/works/remove`` request. The removal itself is a
+#: handful of SQL statements, but a single selection is a human gesture and the
+#: UI never offers more rows than this at once.
+REMOVE_WORKS_LIMIT = 2000
+
+
+def _remove_library_works_payload(root_key: Path, library_id: str,
+                                  raw_work_ids) -> tuple:
+    """Sync body of :func:`_remove_library_works` — runs on a worker thread.
+
+    **Index-only removal.** The library's ``work_files`` links for the selected
+    works go first, then any ``files`` / ``works`` rows left without a single
+    link (``identity_evidence`` is cleared explicitly). Not one PDF, folder or
+    mtime on disk is read for writing: ``disk_touched`` is always ``False``.
+    Nothing in here calls into the filesystem at all.
+    """
+    if not isinstance(raw_work_ids, list) or not raw_work_ids:
+        return 400, {"ok": False, "error": "E_BAD_INPUT",
+                     "detail": "work_ids 必须是非空整数列表"}
+    if len(raw_work_ids) > REMOVE_WORKS_LIMIT:
+        return 400, {"ok": False, "error": "E_BAD_INPUT",
+                     "detail": "一次最多移除 %d 条记录" % REMOVE_WORKS_LIMIT}
+    work_ids: list = []
+    seen: set = set()
+    for value in raw_work_ids:
+        if isinstance(value, (bool, float)):
+            return 400, {"ok": False, "error": "E_BAD_INPUT",
+                         "detail": "work_ids 里的 %r 不是正整数" % (value,)}
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "E_BAD_INPUT",
+                         "detail": "work_ids 里的 %r 不是正整数" % (value,)}
+        if number <= 0:
+            return 400, {"ok": False, "error": "E_BAD_INPUT",
+                         "detail": "work_ids 里的 %r 不是正整数" % (value,)}
+        if number not in seen:
+            seen.add(number)
+            work_ids.append(number)
+
+    if db_access.maintenance_busy() or db_access.adopt_busy() or db_access.stage2_busy():
+        return 409, {"ok": False, "error": "E_DB_BUSY",
+                     "detail": "a scan or plan is running; retry when it finishes",
+                     "busy": True}
+    try:
+        with db_access.short_db(root_key) as database:
+            result = database.remove_library_works(library_id, work_ids)
+    except DatabaseError as exc:
+        if exc.code == "E_LIBRARY_MISSING":
+            return 404, {"ok": False, "error": exc.code, "detail": exc.detail}
+        return _db_status(exc), {"ok": False, "error": exc.code, "detail": exc.detail,
+                                 "busy": exc.code == "E_DB_LOCKED"}
+    return 200, {"ok": True, **result}
+
+
+async def _remove_library_works(request: web.Request) -> web.Response:
+    """``POST /api/libraries/{lib_id}/works/remove`` — drop index rows only.
+
+    Body: ``{"work_ids": [1, 2, ...]}``. Every PDF stays exactly where it is.
+    """
+    payload = await _read_json(request)
+    status, body = await asyncio.to_thread(
+        _remove_library_works_payload, request.app[ROOT],
+        request.match_info["lib_id"], payload.get("work_ids"))
+    return _json(body, status)
+
+
 def add_routes(app: web.Application) -> None:
     """Mount the read side; called once by :func:`library_api.add_routes`.
 
@@ -1009,6 +1076,9 @@ def add_routes(app: web.Application) -> None:
     router.add_get("/api/libraries/{lib_id}/browse", _browse)
     router.add_post("/api/libraries/{lib_id}/open-file", _open_file)
     router.add_post("/api/libraries/{lib_id}/open-dir", _open_dir)
+    # V4.3.1 Wave 47A: drop selected works from one library's index. Only DB rows
+    # move; disk PDFs are never unlinked, so ``disk_touched`` is always False.
+    router.add_post("/api/libraries/{lib_id}/works/remove", _remove_library_works)
     # V3.4 Wave 20: deregistration. Declared last, and it can never swallow the
     # literal three-segment paths above — ``DELETE /api/libraries/adopt/status``
     # has one more segment than this pattern.

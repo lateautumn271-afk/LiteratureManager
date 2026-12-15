@@ -141,6 +141,10 @@ class LibraryApiSplitTests(unittest.TestCase):
             ("GET", "/api/libraries/{lib_id}/browse"),
             ("POST", "/api/libraries/{lib_id}/open-file"),
             ("POST", "/api/libraries/{lib_id}/open-dir"),
+            # V4.3.1 Wave 47A：从某库移除选中文献记录（只删索引行，磁盘 PDF 原样
+            # 保留）。这条断言原本钉的是「拆分前后路由表逐字一致」，它过时的地方
+            # 只在「表里多不多东西」——多出来的正是 47A 有意新增的索引维护入口。
+            ("POST", "/api/libraries/{lib_id}/works/remove"),
             ("POST", "/api/libraries/{lib_id}/plan"),
             ("POST", "/api/libraries/{lib_id}/plan/start"),
             ("POST", "/api/libraries/{lib_id}/apply"),

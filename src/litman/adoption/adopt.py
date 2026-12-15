@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from .. import text_utils as _text_utils
 from ..db import DatabaseError
 from ..portable import init_portable_root
 from .extract import PROBE_VERSION, PdfProbe, identify, probe_pdf, sha256_of
@@ -42,7 +43,7 @@ REPORT_LISTS = ("corrupt", "single_page", "image_scan", "duplicate_sha256_groups
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _text_utils.utc_now_iso()
 
 
 def _stamp() -> str:

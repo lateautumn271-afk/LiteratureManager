@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
+from .. import text_utils as _text_utils
 from ..discovery import dofe_facade as dofe
 from ..discovery.bib_record import extract_first_author_family, normalize_doi
 
@@ -93,7 +94,7 @@ _SPACE_RE = re.compile(r"\s+")
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _text_utils.utc_now_iso()
 
 
 def _bib_of(row) -> dict:

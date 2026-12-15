@@ -10,6 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from .. import text_utils as _text_utils
 from ..intake import doi as doi_mod
 
 KINDS = ("ARTICLE", "BOOK", "CHAPTER")
@@ -91,12 +92,7 @@ def _words(text: str) -> list:
 
 def title_similarity(left: str | None, right: str | None) -> float:
     """Token-containment ratio; deliberately conservative and explainable."""
-    a, b = _words(left or ""), _words(right or "")
-    if not a or not b:
-        return 0.0
-    left_set, right_set = set(a), set(b)
-    overlap = len(left_set & right_set)
-    return overlap / max(len(left_set), len(right_set))
+    return _text_utils.word_title_similarity(left, right)
 
 
 #: A run of two or more CJK ideographs. Chinese has no word spaces, so the
@@ -113,7 +109,7 @@ _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 def has_cjk(text: str | None) -> bool:
-    return bool(_CJK_CHAR_RE.search(str(text or "")))
+    return _text_utils.has_cjk(text)
 
 
 def _cjk_char_count(text: str | None) -> int:

@@ -23,7 +23,6 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 from litman import __version__
-from litman.db.database import DB_FILENAME
 from litman.portable import (
     BUILTIN_AGENT_PRESETS,
     BUILTIN_DOWNLOADER_PRESETS,
@@ -40,23 +39,13 @@ from litman.portable import (
     save_config,
     temp_max_mb,
 )
-from . import db_access
 from .http_utils import (
     json_response as _json,
     library_roots as _library_roots,
     read_json as _read_json,
 )
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
-from .folder_picker import FolderPickerUnavailable, default_folder_picker, suggested_library_name
-from .grobid_manager import GrobidManager, GrobidStartError
-from .library_api import add_routes as add_library_routes
-from .pipeline_manager import PIPELINE, PipelineManager, add_routes as add_pipeline_routes
 from .pty_manager import TerminalError, TerminalManager
-from .review_sources_api import add_routes as add_review_source_routes
-from .skill_sync import list_bundled_skills
-from .stage3_bridge import STAGE3, Stage3Bridge, add_routes as add_stage3_routes
-from .zotero_api import ZOTERO, add_routes as add_zotero_routes  # noqa: E402
-from .task_runner import TaskRunner, add_routes as add_task_routes
 from .themes import (
     ThemeError,
     ThemeRegistry,
@@ -201,6 +190,8 @@ def probe_db_integrity(root: Path, state: dict) -> None:
     happens. It never takes ``.litman.lock`` — ``mode=ro`` cannot corrupt
     anything and must work while a batch owns the write lock.
     """
+    from litman.db.database import DB_FILENAME
+
     path = Path(root) / "data" / DB_FILENAME
     conn = None
     try:
@@ -333,6 +324,16 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     real time and in-process — no Chrome, no waiting.
     """
     root = Path(portable_root).expanduser().resolve()
+    from .folder_picker import default_folder_picker
+    from .grobid_manager import GrobidManager
+    from .library_api import add_routes as add_library_routes
+    from .pipeline_manager import (PIPELINE, PipelineManager,
+                                   add_routes as add_pipeline_routes)
+    from .review_sources_api import add_routes as add_review_source_routes
+    from .stage3_bridge import STAGE3, Stage3Bridge, add_routes as add_stage3_routes
+    from .task_runner import TaskRunner, add_routes as add_task_routes
+    from .zotero_api import ZOTERO, add_routes as add_zotero_routes
+
     paths = init_portable_root(root)
     if config is None:
         try:
@@ -492,6 +493,8 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 
 def _health_probe(root: Path, themes) -> tuple:
     """锁文件状态 + 当前主题：同步磁盘读，统一交给 ``to_thread``。"""
+    from . import db_access
+
     return db_access.db_locked(root), themes.active()
 
 
@@ -627,6 +630,9 @@ async def _diagnostics(request: web.Request) -> web.Response:
     # campus skill can be ready with no ``campus_lit_dir`` at all. The repo
     # fallback is deliberately off here: a bare test root must stay unconfigured
     # even though the checkout it lives in has ``skills/``.
+    from . import db_access
+    from .skill_sync import list_bundled_skills
+
     bundled_in_root = list_bundled_skills(root, include_repo_fallback=False)
     bundled_ready = any(entry.get("name") == "campus-literature-download"
                         for entry in bundled_in_root)
@@ -694,6 +700,7 @@ def _zotero_summary(app: web.Application, root: Path) -> dict:
     diagnosis.
     """
     from ..integrations.zotero import ZOTERO_ANCHOR as ANCHOR, ZoteroError
+    from .zotero_api import ZOTERO
 
     service = app.get(ZOTERO)
     if service is None:  # pragma: no cover - create_app always sets it
@@ -792,6 +799,8 @@ def _suggested_paths(root: Path, which_fn) -> dict:
 
 
 async def _overview(request: web.Request) -> web.Response:
+    from . import db_access
+
     # Counting 15k works/files opens the DB and reads three tables: on the event
     # loop that stalled every other request behind it (Wave 6).
     payload = await asyncio.to_thread(db_access.safe_overview, request.app[PORTABLE_ROOT])
@@ -921,6 +930,7 @@ async def _settings_patch(request: web.Request) -> web.Response:
     except PortableError as exc:
         return _json({"ok": False, "error": exc.code, "detail": exc.detail}, 400)
     request.app[TERMINALS].config = config
+    from .pipeline_manager import PIPELINE
     request.app[PIPELINE].config = config
     registry: ThemeRegistry = request.app[THEMES]
     return _json({"ok": True, "settings": _ui_settings_view(config),
@@ -955,6 +965,8 @@ async def _grobid_start(request: web.Request) -> web.Response:
     app = request.app
     config = _guarded_config(app)
     manager: GrobidManager = app[GROBID_MANAGER]
+    from .grobid_manager import GrobidStartError
+
     try:
         payload = await asyncio.to_thread(manager.start, config,
                                           _grobid_probe_for(app, config))
@@ -972,6 +984,8 @@ async def _system_pick_folder(request: web.Request) -> web.Response:
     GUI chooser at all is not, and says so with a stable code the UI can explain
     rather than dumping a Tcl traceback into a toast.
     """
+    from .folder_picker import FolderPickerUnavailable, suggested_library_name
+
     payload = await _read_json(request)
     initial = str(payload.get("initial_dir") or "").strip() or None
     picker = request.app.get(FOLDER_PICKER)

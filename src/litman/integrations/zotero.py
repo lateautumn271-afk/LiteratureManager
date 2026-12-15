@@ -46,6 +46,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+from .. import text_utils as _text_utils
 from ..db.database import compute_work_fingerprint
 
 # --------------------------------------------------------------------------- #
@@ -344,11 +345,9 @@ def _norm_doi(value) -> str:
 
 
 def _year_of(value) -> int | None:
-    match = re.search(r"(1[89]\d{2}|2[01]\d{2})", _text(value))
-    if not match:
-        return None
-    year = int(match.group(1))
-    return year if 1800 <= year <= 2100 else None
+    return _text_utils.extract_year(
+        _text(value), pattern=re.compile(r"(1[89]\d{2}|2[01]\d{2})"), group=1,
+        min_year=1800, max_year=2100)
 
 
 def _pref_value(raw: str):

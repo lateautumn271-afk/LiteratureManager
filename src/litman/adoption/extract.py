@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import text_utils as _text_utils
 from ..discovery import dofe_facade as dofe
 from ..discovery.bib_record import extract_first_author_family, normalize_doi
 
@@ -269,11 +270,9 @@ def _clean_author_prefix(raw: str) -> str | None:
 
 def _year_of(value: str) -> int | None:
     text = str(value or "").strip().strip("()[]")
-    match = re.search(r"\b((?:18|19|20|21)\d{2})\b", text)
-    if not match:
-        return None
-    year = int(match.group(1))
-    return year if 1800 <= year <= 2100 else None
+    return _text_utils.extract_year(
+        text, pattern=re.compile(r"\b((?:18|19|20|21)\d{2})\b"), group=1,
+        min_year=1800, max_year=2100)
 
 
 def parse_filename_identity(stem: str) -> dict:

@@ -28,6 +28,7 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 
+from .. import text_utils as _text_utils
 from ..validation.identity import (
     cjk_title_similarity,
     cn_author_hit,
@@ -291,13 +292,11 @@ def _author_values(mapping: dict) -> tuple:
 
 def _year_of(mapping: dict) -> int | None:
     raw = _first(mapping, _YEAR_KEYS)
-    match = _YEAR_RE.search(raw)
-    return int(match.group(1)) if match else None
+    return _text_utils.extract_year(raw, pattern=_YEAR_RE, group=1)
 
 
 def _year_of_text(text: str) -> int | None:
-    match = _YEAR_RE.search(str(text or ""))
-    return int(match.group(1)) if match else None
+    return _text_utils.extract_year(str(text or ""), pattern=_YEAR_RE, group=1)
 
 
 def _norm_doi(value: str) -> str | None:

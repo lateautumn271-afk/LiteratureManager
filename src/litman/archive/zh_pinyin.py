@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import re
 
+from .. import text_utils as _text_utils
+
 #: CJK Unified Ideographs. Extension planes are deliberately excluded: a surname
 #: outside the BMP is vanishingly rare and would still fall back safely.
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -826,7 +828,7 @@ def is_cjk_char(ch: str) -> bool:
 
 def has_cjk(text: str) -> bool:
     """True when *text* contains at least one CJK character."""
-    return bool(_CJK_RE.search(str(text or "")))
+    return _text_utils.has_cjk(text)
 
 
 def _compact(name: str) -> str:

@@ -34,6 +34,7 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .. import text_utils as _text_utils
 from .bib_record import (BibRecord, extract_first_author_family, normalize_doi,
                          normalize_external_ids)
 
@@ -59,7 +60,7 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
 def has_cjk(text) -> bool:
     """文本里有没有汉字（单字即算）。"""
-    return bool(_CJK_CHAR_RE.search(str(text or "")))
+    return _text_utils.has_cjk(text)
 
 
 def is_chinese_citation(text) -> bool:
@@ -214,8 +215,7 @@ _PAGES_RE = re.compile(r"^[0-9]{1,6}(?:\s*[-–—~]\s*[0-9]{1,6})?$")
 
 
 def _year_of(text) -> int | None:
-    match = _YEAR_RE.search(str(text or ""))
-    return int(match.group(0)) if match else None
+    return _text_utils.extract_year(str(text or ""), pattern=_YEAR_RE)
 
 
 def _doi_of(text) -> str:

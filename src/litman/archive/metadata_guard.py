@@ -27,6 +27,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from .. import text_utils as _text_utils
 from ..validation.identity import cjk_bigrams
 
 #: The one code the UI and the review list key on.
@@ -192,12 +193,7 @@ def title_tokens(title: Any) -> set:
     words too (``基于CRISPR的基因编辑`` → ``crispr`` + bigrams), which is what
     makes a Chinese PDF match an English bibliography entry.
     """
-    folded = fold(_MARKUP_RE.sub(" ", str(title or ""))).replace("_", " ")
-    tokens: set = cjk_bigrams(folded)
-    for word in _LATIN_WORD_RE.findall(folded):
-        if len(word) >= 2 and word not in _STOPWORDS:
-            tokens.add(word)
-    return tokens
+    return _text_utils.title_tokens(title)
 
 
 def normalize_title(title: Any) -> str:
@@ -226,10 +222,7 @@ def title_similarity(left: Any, right: Any) -> float | None:
     would score 1.0 — a file markedly different from its canonical name would be
     left alone. Dividing by the larger side makes the extra word cost something.
     """
-    mine, theirs = title_tokens(left), title_tokens(right)
-    if not mine or not theirs:
-        return None
-    return round(len(mine & theirs) / max(len(mine), len(theirs)), 4)
+    return _text_utils.title_similarity(left, right)
 
 
 def titles_unrelated(left: Any, right: Any, *, min_words: int = MIN_UNRELATED_WORDS,
@@ -368,7 +361,7 @@ def from_filename(value: Any) -> Record:
 
 
 def has_cjk(text: Any) -> bool:
-    return bool(_CJK_RE.search(str(text or "")))
+    return _text_utils.has_cjk(text)
 
 
 __all__ = [

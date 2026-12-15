@@ -20,6 +20,7 @@ the next reader knows the shape it is relying on.
 
 from __future__ import annotations
 
+from .. import text_utils as _text_utils
 from . import DOFE_v6
 
 #: ``10.NNNN/suffix`` as it appears in running text. Exposed because callers
@@ -70,7 +71,7 @@ def make_reference(number: str, raw: str) -> Reference:
 
 def title_similarity(a: str, b: str) -> float:
     """0.0-1.0 title agreement, tolerant of punctuation and word order."""
-    return DOFE_v6.title_similarity(a, b)
+    return _text_utils.dofe_title_similarity(a, b)
 
 
 def has_bib_locator(ref: Reference) -> bool:

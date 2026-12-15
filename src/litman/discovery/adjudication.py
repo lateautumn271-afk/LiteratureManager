@@ -38,6 +38,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from .. import text_utils as _text_utils
 from . import DOFE_v6 as core
 from .bib_record import (
     BibRecord,
@@ -98,7 +99,7 @@ def _text(value) -> str:
 
 
 def _now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return _text_utils.utc_now_iso()
 
 
 def _staging_dir(portable_root) -> Path:

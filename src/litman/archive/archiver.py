@@ -18,6 +18,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
+from .. import text_utils as _text_utils
 from ..db.database import EXTERNAL_ID_NAMESPACES, compute_work_fingerprint, is_work_key
 from ..discovery.bib_record import extract_first_author_family
 from ..validation import WorkTarget, validate_candidate
@@ -469,7 +470,7 @@ def _year_of(item) -> int | None:
     """``bib_json`` 里的年份是 ``_merge_bib`` 落进去的，行本身没有 year 列。"""
     raw = item.get("year")
     if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw
+        return _text_utils.extract_year(raw)
     blob = item.get("bib_json")
     if not blob:
         return None
@@ -479,7 +480,7 @@ def _year_of(item) -> int | None:
         return None
     year = parsed.get("year") if isinstance(parsed, dict) else None
     if isinstance(year, int) and not isinstance(year, bool):
-        return year
+        return _text_utils.extract_year(year)
     return None
 
 

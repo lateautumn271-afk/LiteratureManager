@@ -26,6 +26,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import text_utils as _text_utils
+
 CHECKPOINT_DIRNAME = "staging_discovery"
 CHECKPOINT_FILENAME = "pipeline_checkpoint.json"
 #: 版本号写进文件：将来改形状时老文件直接判"不认"，而不是被误读成新形状。
@@ -42,7 +44,7 @@ class PipelineCheckpointError(RuntimeError):
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _text_utils.utc_now_iso()
 
 
 class PipelineCheckpointStore:

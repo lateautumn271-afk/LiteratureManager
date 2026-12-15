@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import text_utils as _text_utils
 from ..portable import PortableConfig, PortablePaths
 
 META_SUFFIX = ".meta.json"
@@ -61,7 +62,7 @@ class TempBudgetExceeded(RuntimeError):
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return _text_utils.utc_now_iso()
 
 
 @dataclass

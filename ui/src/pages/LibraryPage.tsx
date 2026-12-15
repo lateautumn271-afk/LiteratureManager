@@ -20,6 +20,7 @@ import {
   Sparkles,
   Trash2,
   Type,
+  Unlink,
   X,
   Zap,
 } from "lucide-react";
@@ -337,6 +338,14 @@ export default function LibraryPage({
   const [multiSelect, setMultiSelect] = useState(false);
   /** V4.3.1-W43B：跨库迁移弹窗（ADR-0003：先预览计划，再审批执行）。 */
   const [migrateOpen, setMigrateOpen] = useState(false);
+  /**
+   * V4.3.2-W47B：「从库移除记录」的确认弹窗。
+   *
+   * 非空数组即展示弹窗。**只摘数据库索引**——磁盘上的 PDF 一个字节都不动，
+   * 所以这个弹窗不走 `danger` 按钮，也不用"删除"字样。
+   */
+  const [removeTargets, setRemoveTargets] = useState<LibraryWork[] | null>(null);
+  const [removingWorks, setRemovingWorks] = useState(false);
   /** Shift 连选的锚点：最后被单击/Ctrl 点过的那一行。 */
   const anchorWorkRef = useRef<number | null>(null);
   const anchorFileRef = useRef<string | null>(null);
@@ -430,6 +439,8 @@ export default function LibraryPage({
       const preset = presets.find((item) => item.id === id);
       if (preset) gridRef.current?.choosePreset(preset.id);
     },
+    // V4.3.2-W47B：把编辑态入口交回顶栏——`hideBar` 之后它是唯一入口。
+    edit: () => gridRef.current?.startEdit(),
   });
   /* 维护卡默认收起：它一年点几次，而列表与详情每天都要看。有计划或有审批面板
      打开时自动展开，否则"生成完计划却看不见"就是退步。 */
@@ -1195,6 +1206,72 @@ export default function LibraryPage({
   }, [clearSelection]);
 
   const pickedWorkList = useMemo(() => Array.from(pickedWorks.values()), [pickedWorks]);
+
+  /**
+   * V4.3.2-W47B：打开「从库移除记录」确认弹窗。
+   *
+   * 入参只给 id：批量条与右键菜单手里的快照是 `SelectedWork`（没有 `files`），
+   * 而弹窗要判断"磁盘文件是否缺失"，必须用完整的 `LibraryWork`。
+   * 跨页选中的行当前页查不到，就按"文件未知"处理——宁可少报一条缺失提示，
+   * 也不谎报一个数字。
+   */
+  const openRemoveWorksModal = useCallback(
+    (workIds: number[]) => {
+      if (!libId || !workIds.length) return;
+      const rows = data?.items ?? [];
+      const targets: LibraryWork[] = workIds.map((workId) => {
+        const found = rows.find((row) => row.work_id === workId);
+        if (found) return found;
+        const picked = pickedWorks.get(workId);
+        return {
+          work_id: workId,
+          doi: picked?.doi ?? null,
+          title: picked?.title ?? null,
+          first_author_family: null,
+          year: null,
+          journal: null,
+          authors: [],
+          kind: "",
+          files: [],
+        };
+      });
+      setRemoveTargets(targets);
+    },
+    [data?.items, libId, pickedWorks],
+  );
+
+  /** V4.3.2-W47B：提交移除——只动数据库索引，磁盘文件一个字节都不碰。 */
+  const removeWorksNow = useCallback(async () => {
+    if (!libId || !removeTargets?.length) return;
+    const ids = removeTargets.map((work) => work.work_id);
+    setRemovingWorks(true);
+    try {
+      const res = await api.removeLibraryWorks(libId, ids);
+      const gone = new Set(res.removed_work_ids ?? []);
+      setRemoveTargets(null);
+      setPickedWorks((current) => {
+        const next = new Map(current);
+        for (const id of gone) next.delete(id);
+        return next;
+      });
+      // 详情面板正开着被移除的那篇就关掉，否则它会指着一行已经不存在的记录。
+      setSelectedId((current) => (current !== null && gone.has(current) ? null : current));
+      await loadLibraries();
+      await loadWorks();
+      await loadProbe();
+      onChanged();
+      playSound("success");
+      onNotice(t("已从文献库移除 {n} 条索引记录（磁盘文件未动）", {
+        n: (res.removed_work_ids ?? []).length,
+      }));
+    } catch (caught) {
+      playSound("warn");
+      onNotice(friendlyError(caught, t));
+    } finally {
+      setRemovingWorks(false);
+    }
+  }, [friendlyError, libId, loadLibraries, loadProbe, loadWorks, onChanged, onNotice,
+      removeTargets, t]);
   /** V4.3.1-W43B：可迁移的 `work_key`（DOI 优先，退回 `fp:` 指纹）。 */
   const migrateKeys = useMemo(
     () => pickedWorkList.map((work) => String(work.work_key ?? "").trim()).filter(Boolean),
@@ -1670,26 +1747,35 @@ export default function LibraryPage({
           icon: <Hash size={13} />,
           onSelect: () => void copySelectedDois(),
         });
-        items.push({
-          id: "to-zotero",
-          label: t("批量导入到 Zotero"),
-          icon: <Zap size={13} />,
-          separatorBefore: true,
-          onSelect: () => openZoteroForSelection(),
-        });
-      }
       items.push({
-        id: "clear",
-        label: t("清空已选"),
-        icon: <X size={13} />,
+        id: "to-zotero",
+        label: t("批量导入到 Zotero"),
+        icon: <Zap size={13} />,
         separatorBefore: true,
-        onSelect: () => clearSelection(),
+        onSelect: () => openZoteroForSelection(),
       });
-      return items;
+      /* V4.3.2-W47B：仅在已入库视图提供；`mode === "browse"` 下选的是文件不是文献。 */
+      items.push({
+        id: "remove-from-library",
+        label: t("从库移除记录"),
+        icon: <Unlink size={13} />,
+        separatorBefore: true,
+        onSelect: () => openRemoveWorksModal(pickedWorkList.map((work) => work.work_id)),
+      });
+    }
+    items.push({
+      id: "clear",
+      label: t("清空已选"),
+      icon: <X size={13} />,
+      separatorBefore: true,
+      onSelect: () => clearSelection(),
+    });
+    return items;
     },
     [
       clearSelection, copySelectedDois, copySelectedPaths, mode,
-      openZoteroForSelection, sendSelectedToDiscover, t,
+      openRemoveWorksModal, openZoteroForSelection, pickedWorkList,
+      sendSelectedToDiscover, t,
     ],
   );
 
@@ -1811,6 +1897,16 @@ export default function LibraryPage({
             >
               <FolderTree size={12} /> {t("迁移到其他库")}
             </button>
+            {/* V4.3.2-W47B：只摘索引，不删磁盘文件——图标用 Unlink 而不是 Trash。 */}
+            <button
+              className="btn tiny"
+              title={t("把所选的 {n} 篇文献从当前库移除（仅删数据库索引，不删磁盘 PDF）", {
+                n: selectedCount,
+              })}
+              onClick={() => openRemoveWorksModal(pickedWorkList.map((work) => work.work_id))}
+            >
+              <Unlink size={12} /> {t("从库移除记录")}
+            </button>
           </>
         ) : null}
       </div>
@@ -1923,9 +2019,17 @@ export default function LibraryPage({
           disabled: !work.title,
           onSelect: () => void copy(work.title, t("标题")),
         },
+        /* V4.3.2-W47B：单行移除入口。只摘索引，磁盘 PDF 原样留在原处。 */
+        {
+          id: "remove-from-library",
+          label: t("从库移除记录"),
+          icon: <Unlink size={13} />,
+          separatorBefore: true,
+          onSelect: () => openRemoveWorksModal([work.work_id]),
+        },
       ];
     },
-    [copy, fullPath, openDir, openFile],
+    [copy, fullPath, openDir, openFile, openRemoveWorksModal],
   );
 
   const dirMenu = useCallback(
@@ -3263,6 +3367,92 @@ export default function LibraryPage({
                   >
                     <Trash2 size={13} />{" "}
                     {removing ? t("处理中…") : t("确认取消登记")}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* V4.3.2-W47B：从库移除记录的二次确认。
+          复用 `.modal-back` / `.modal` / `.danger-note`——零新样式，不碰
+          `library.css` / `fluent.css`。措辞里**不许出现"删除"**：这个动作只摘
+          数据库索引，磁盘上的 PDF 一个字节都不动（AGENTS.md §1.3）。 */}
+      {removeTargets?.length
+        ? createPortal(
+            <div
+              className="modal-back"
+              role="presentation"
+              onClick={() => {
+                if (!removingWorks) setRemoveTargets(null);
+              }}
+            >
+              <div
+                className="modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t("从当前文献库移除记录")}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="modal-head">
+                  <div className="modal-title-row">
+                    <span className="card-title">{t("从当前文献库移除记录")}</span>
+                    <span className="badge warn">{t("不删文件")}</span>
+                  </div>
+                  <div className="modal-summary">
+                    <span className="summary-item summary-grow">
+                      <span className="summary-key">{t("文献")}</span>
+                      <span className="summary-val mono">{removeTargets.length}</span>
+                    </span>
+                    <span className="summary-item">
+                      <span className="summary-key">{t("缺文件")}</span>
+                      <span className="summary-val mono">
+                        {removeTargets.filter((work) =>
+                          work.files.length > 0 && work.files.every((file) => !file.exists),
+                        ).length}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div className="modal-body">
+                  <div className="danger-note">
+                    <strong>{t("仅从当前文献库移除数据库索引记录，绝不删除磁盘上的任何 PDF 文件；仍在磁盘上的文件下次扫描时可重新入库。")}</strong>
+                  </div>
+                  <p className="field-hint">
+                    {t("将移除 {n} 篇文献记录", { n: removeTargets.length })}
+                  </p>
+                  {removeTargets.some((work) =>
+                    work.files.length > 0 && work.files.every((file) => !file.exists),
+                  ) ? (
+                    <p className="hint-inline err">
+                      {t("其中 {m} 篇当前磁盘文件缺失（0/1）", {
+                        m: removeTargets.filter((work) =>
+                          work.files.length > 0 && work.files.every((file) => !file.exists),
+                        ).length,
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="modal-foot">
+                  <span className="hint-inline">
+                    {t("移除后这些文献不再出现在当前库里，磁盘文件仍在原处。")}
+                  </span>
+                  <span className="spacer" />
+                  <button
+                    className="btn subtle"
+                    disabled={removingWorks}
+                    onClick={() => setRemoveTargets(null)}
+                  >
+                    {t("取消")}
+                  </button>
+                  <button
+                    className="btn"
+                    disabled={removingWorks}
+                    onClick={() => void removeWorksNow()}
+                  >
+                    <Unlink size={13} />{" "}
+                    {removingWorks ? t("处理中…") : t("确认仅移除索引")}
                   </button>
                 </div>
               </div>

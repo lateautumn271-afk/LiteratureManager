@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { LayoutGrid, RotateCcw } from "lucide-react";
+import { LayoutGrid, RotateCcw, SlidersHorizontal } from "lucide-react";
 import type { GridPreset } from "./ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "./PopoverMenu";
 import { useT } from "../i18n";
@@ -32,6 +32,14 @@ export interface LayoutSlot {
   presetId: string;
   /** 走网格自己的 `choosePreset`，页面不自己拼布局。 */
   choose: (id: string) => void;
+  /**
+   * V4.3.2-W47B：进入网格的拖拽/缩放编辑态。
+   *
+   * Wave 28 开了 `hideBar` 之后，`.grid-bar` 里的「自定义布局」项随工具条一起消失，
+   * 页面又只把 `choose` 登记上来——用户再也进不了编辑态。声明成可选是为了不破坏
+   * 任何还没接上的注册方（缺它就少画那一项，而不是报错）。
+   */
+  edit?: () => void;
 }
 
 interface RegisteredSlot extends LayoutSlot {
@@ -47,7 +55,9 @@ interface RegistryValue {
 const LayoutRegistryContext = createContext<RegistryValue | null>(null);
 
 function signatureOf(slot: LayoutSlot): string {
-  return `${slot.presetId}|${slot.presets.map((preset) => `${preset.id}:${preset.label}`).join(",")}`;
+  // V4.3.2-W47B：`edit` 也要进签名——页面补上它之后登记内容变了，但签名不变
+  // 就会走"已有条目直接返回"，顶栏永远拿不到新的那份。
+  return `${slot.presetId}|${slot.edit ? "1" : "0"}|${slot.presets.map((preset) => `${preset.id}:${preset.label}`).join(",")}`;
 }
 
 export function LayoutRegistryProvider({ children }: { children: ReactNode }) {
@@ -125,12 +135,28 @@ export function LayoutMenu({ page }: { page: string }) {
       checked: slot.presetId === preset.id,
       onSelect: () => slot.choose(preset.id),
     }));
+    const custom: PopoverEntry[] = slot.edit
+      ? [
+          /* V4.3.2-W47B：恢复编辑态入口。`hideBar` 之后 `.grid-bar` 不渲染，
+             这一项是用户唯一能进拖拽/缩放编辑态的地方。 */
+          { id: "layout-sep-custom", divider: true },
+          {
+            id: "layout-custom",
+            label: t("自定义布局"),
+            icon: <SlidersHorizontal size={13} />,
+            hint: t("调整大小与顺序"),
+            checked: slot.presetId === "custom",
+            onSelect: () => slot.edit?.(),
+          },
+        ]
+      : [];
     const reset: PopoverEntry[] = [
       { id: "layout-sep", divider: true },
       {
         id: "layout-reset",
         label: t("重置布局"),
         icon: <RotateCcw size={13} />,
+        // V4.3.2-W47B：`custom` 也算"偏离默认"，否则拖乱了没法一键回正。
         disabled: !slot.presets.length || slot.presetId === slot.presets[0].id,
         onSelect: () => {
           const first = slot.presets[0];
@@ -138,7 +164,7 @@ export function LayoutMenu({ page }: { page: string }) {
         },
       },
     ];
-    return [...presets, ...reset];
+    return [...presets, ...custom, ...reset];
   }, [slot, t]);
 
   // 页面还没挂载完（首帧）就什么都不画：按钮不会指向一个不存在的网格。

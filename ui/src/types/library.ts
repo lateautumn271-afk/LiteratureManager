@@ -448,3 +448,22 @@ export interface MigrateExecuteBody {
   approved: true;
   plan_sha256?: string;
 }
+/**
+ * V4.3.2-W47B：`POST /api/libraries/{lib_id}/works/remove` 的响应。
+ *
+ * 这个接口**只摘数据库里的索引记录**：`unlinked` 是解绑的文件行数，
+ * `removed_works` 是彻底失去所有文件引用的作品行数，`disk_touched` 恒为 `false`
+ * ——磁盘上的 PDF 一个字节都不会动。`deleted_orphan_work_ids` 是随之清掉的
+ * 孤儿作品行，`missing_work_ids` 是请求里本就不存在的 id。
+ */
+export interface LibraryWorksRemovePayload {
+  ok: boolean;
+  library_id: string;
+  unlinked: number;
+  removed_files: number;
+  removed_works: number;
+  removed_work_ids: number[];
+  deleted_orphan_work_ids: number[];
+  missing_work_ids: number[];
+  disk_touched: false;
+}

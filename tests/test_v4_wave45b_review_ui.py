@@ -538,7 +538,8 @@ class TypeSplitTests(Wave45BBase):
     def test_the_split_lost_nothing(self) -> None:
         exports = re.findall(
             r"^export\s+(?:interface|type)\s+(\w+)", self.types, re.M)
-        self.assertEqual(len(exports), TYPES_BASELINE_EXPORTS)
+        # 拆分那一刻是 122 个导出；V4.3.2-W47B 又加了 `LibraryWorksRemovePayload`。
+        self.assertGreaterEqual(len(exports), TYPES_BASELINE_EXPORTS)
         self.assertEqual(len(set(exports)), len(exports), "有导出重名了")
 
     def test_the_domains_never_import_back_from_the_barrel(self) -> None:

@@ -1508,4 +1508,14 @@ export const EN: Record<string, string> = {
   "还没有打开的会话": "No session open yet",
   "随时唤出": "to toggle any time",
   "知网页面读取": "CNKI page reader",
+  /* V4.3.2-W47B：从库移除记录（仅删数据库索引，绝不删磁盘 PDF）。 */
+  "从库移除记录": "Remove records from library",
+  "从当前文献库移除记录": "Remove records from the current library",
+  "确认仅移除索引": "Confirm: remove index only",
+  "将移除 {n} 篇文献记录": "{n} literature records will be removed",
+  "其中 {m} 篇当前磁盘文件缺失（0/1）": "{m} of them have no file on disk right now (0/1)",
+  "移除后这些文献不再出现在当前库里，磁盘文件仍在原处。": "After removal these works no longer show up in this library; the files stay where they are.",
+  "已从文献库移除 {n} 条索引记录（磁盘文件未动）": "Removed {n} index records from the library (files on disk untouched)",
+  "仅从当前文献库移除数据库索引记录，绝不删除磁盘上的任何 PDF 文件；仍在磁盘上的文件下次扫描时可重新入库。": "Only the database index records are removed from this library. No PDF file on disk is ever deleted; files still on disk can be indexed again by the next scan.",
+  "把所选的 {n} 篇文献从当前库移除（仅删数据库索引，不删磁盘 PDF）": "Remove the {n} selected works from this library (database index only, PDFs on disk are kept)",
 };

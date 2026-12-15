@@ -482,6 +482,8 @@ export default function AcquirePage(props: Props) {
       const preset = presets.find((item) => item.id === id);
       if (preset) gridRef.current?.choosePreset(preset.id);
     },
+    // V4.3.2-W47B：把编辑态入口交回顶栏——`hideBar` 之后它是唯一入口。
+    edit: () => gridRef.current?.startEdit(),
   });
 
   /** 队列里的裸 DOI，去重后按行复制：给别的工具或人工核对用。

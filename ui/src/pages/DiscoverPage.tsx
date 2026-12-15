@@ -170,10 +170,15 @@ const PRESETS: GridPreset[] = [
     id: "split",
     label: "宽屏分栏",
     hint: "左输入 5 · 右结果 7",
+    /* V4.3.2-W47B：旧的 `input(5) zotero(7) cnki(7) results(7)` 没有 order，按声明
+       顺序排下来 cnki(7) 折到第二行左侧、results(7) 折到第三行左侧，右边空出 5 列。
+       现在显式排成两整行：上排 zotero(6)+cnki(6)=12，下排 input(5)+results(7)=12。
+       `sanitizeLayout` 命中内置预设时会取这份最新定义，已选过 split 的用户重启即生效。 */
+    order: ["zotero", "cnki", "input", "results"],
     sizes: {
+      zotero: { w: 6, h: 2 },
+      cnki: { w: 6, h: 2 },
       input: { w: 5, h: 6 },
-      zotero: { w: 7, h: 3 },
-      cnki: { w: 7, h: 3 },
       results: { w: 7, h: 6 },
     },
   },
@@ -2681,6 +2686,8 @@ export default function DiscoverPage({
       const preset = presets.find((item) => item.id === id);
       if (preset) gridRef.current?.choosePreset(preset.id);
     },
+    // V4.3.2-W47B：把编辑态入口交回顶栏——`hideBar` 之后它是唯一入口。
+    edit: () => gridRef.current?.startEdit(),
   });
 
   /* 二级筛选是否生效：决定「筛选 ▾」右上角那个小圆点。 */

@@ -177,6 +177,8 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
       const preset = presets.find((item) => item.id === id);
       if (preset) gridRef.current?.choosePreset(preset.id);
     },
+    // V4.3.2-W47B：把编辑态入口交回顶栏——`hideBar` 之后它是唯一入口。
+    edit: () => gridRef.current?.startEdit(),
   });
   const [jobs, setJobs] = useState<JobEntry[]>([]);
   const [jobId, setJobId] = useState<string>("latest");

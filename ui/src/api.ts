@@ -21,6 +21,7 @@ import type {
   FolderPickPayload,
   ImportCandidatesPayload,
   LibraryRemovePayload,
+  LibraryWorksRemovePayload,
   McpConfigPayload,
   MigrateExecuteBody,
   MigratePlan,
@@ -252,6 +253,16 @@ export const api = {
     request<LibraryRemovePayload>(
       "DELETE", `/api/libraries/${encodeURIComponent(libraryId)}`,
       { reassign_children: true, ...(body ?? {}) }),
+  /**
+   * V4.3.2-W47B：从一个库里摘掉若干文献记录——**只删数据库索引，绝不删磁盘文件**。
+   *
+   * 与 `removeLibrary` 的区别是粒度：那个注销整座库，这个只解绑选中的作品。
+   * 响应里的 `disk_touched` 恒为 `false`，界面必须把这句话原样告诉用户。
+   */
+  removeLibraryWorks: (libId: string, workIds: number[]) =>
+    request<LibraryWorksRemovePayload>(
+      "POST", `/api/libraries/${encodeURIComponent(libId)}/works/remove`,
+      { work_ids: workIds }),
   /** One-click import: metadata + a `CANDIDATE_IMPORT` job, no downloads. */
   importCandidates: (body: {
     library_id: string;

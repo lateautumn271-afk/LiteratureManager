@@ -99,6 +99,12 @@ export function sanitizeLayout(
   const candidate = raw as Partial<PageLayout>;
   if (candidate.version !== 1) return null;
   if (!Array.isArray(candidate.order) || !candidate.sizes) return null;
+  /* V4.3.2-W47B：命中**内置预设**就直接取当前那份预设。
+     以前这里原样保留保存下来的 order/sizes，于是软件升级修好的内置预设（比如本波
+     修的发现页 `split`）对已经选过它的用户完全不生效——他们得手动重置一次。
+     `preset === "custom"` 的那份是用户自己拖出来的，必须完整保留，一个格都不能动。 */
+  const matched = presets.find((item) => item.id === candidate.preset);
+  if (matched) return layoutFromPreset(modules, matched);
   const known = new Map(modules.map((module) => [module.id, module]));
   const order = candidate.order.filter(
     (id, index, all): id is string =>
@@ -116,10 +122,7 @@ export function sanitizeLayout(
       h: clampSpan(given?.h ?? 1, module.minH ?? 1, MAX_H),
     };
   }
-  const preset = presets.some((item) => item.id === candidate.preset)
-    ? String(candidate.preset)
-    : "custom";
-  return { version: 1, preset, order, sizes };
+  return { version: 1, preset: "custom", order, sizes };
 }
 
 function readLayout(page: string, modules: GridModule[], presets: GridPreset[]): PageLayout {
@@ -156,9 +159,17 @@ interface Props {
   onPresetChange?: (presetId: string) => void;
 }
 
-/** 页面在藏起工具条后需要的唯一能力：按 id 切预设。 */
+/** 页面在藏起工具条后需要的两个能力：按 id 切预设、进入拖拽编辑态。 */
 export interface GridHandle {
   choosePreset: (id: string) => void;
+  /**
+   * V4.3.2-W47B：进入编辑态（拖拽换位 / 拖右下角改大小）。
+   *
+   * Wave 28 把布局入口收口进顶栏并开了 `hideBar`，却只把 `choosePreset` 暴露出去，
+   * 于是编辑态的入口从界面上彻底消失——`hideBar` 之后 `.grid-bar` 根本不渲染。
+   * 现在顶栏多一项「自定义布局」调它，编辑态一旦进入就照常画确认条。
+   */
+  startEdit: () => void;
 }
 
 const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
@@ -228,12 +239,18 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
     else apply(next);
   };
 
-  /* 外部入口（命令条里的布局图标）。走的是与工具条完全相同的 `choosePreset`，
-     所以"切预设"只有一条实现路径。 */
+  /* 外部入口（命令条里的布局图标 / 顶栏的「布局 ▾」）。走的是与工具条完全相同的
+     `choosePreset`，所以"切预设"只有一条实现路径。 */
   useImperativeHandle(ref, () => ({
     choosePreset: (id: string) => {
       const preset = presets.find((item) => item.id === id);
       if (preset) choosePreset(preset);
+    },
+    /* V4.3.2-W47B：已经在编辑态就原样留着——`setDraft(current => current ?? …)`
+       保证不会把用户拖了一半的草稿冲掉。 */
+    startEdit: () => {
+      setMenu(false);
+      setDraft((current) => current ?? { ...layout });
     },
   }), [presets, modules, editing, layout]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -297,7 +314,9 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
 
   return (
     <div className="module-grid">
-      {hideBar ? null : (
+      {/* V4.3.2-W47B：非编辑态下 `hideBar` 行为一字不变（零额外 chrome）；编辑态
+          无论如何都要画确认条，否则顶栏点进来的用户看不到「应用 / 取消」。 */}
+      {hideBar && !editing ? null : (
       <div className="grid-bar">
         {editing ? (
           <>
@@ -311,7 +330,15 @@ const ModuleGrid = forwardRef<GridHandle, Props>(function ModuleGrid(
             >
               <RotateCcw size={12} /> {t("重置")}
             </button>
-            <button className="btn primary" onClick={() => apply(draft)}>
+            {/* V4.3.2-W47B：应用后顺手退出编辑态。以前只 `apply(draft)`，
+                布局存下去了但编辑条还挂着、卡片仍可拖——用户以为没保存成功。 */}
+            <button
+              className="btn primary"
+              onClick={() => {
+                apply(draft);
+                setDraft(null);
+              }}
+            >
               <Check size={12} /> {t("应用")}
             </button>
           </>

@@ -37,6 +37,10 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 from tests.style_source import read_stylesheet  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」，不是「types.ts 这一个文件」，
+# 所以读取方式必须跟着编译器走（把 re-export 内联），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
 
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
@@ -865,7 +869,7 @@ class SettingsLayoutContract(unittest.TestCase):
         cls.sources = (UI / "pages" / "SettingsSources.tsx").read_text(encoding="utf-8")
         cls.acquire = (UI / "pages" / "AcquirePage.tsx").read_text(encoding="utf-8")
         cls.app = (REPO / "ui" / "src" / "App.tsx").read_text(encoding="utf-8")
-        cls.types = (UI / "types.ts").read_text(encoding="utf-8")
+        cls.types = read_types(UI / "types.ts")
 
     def test_the_rigid_settings_cap_is_gone(self):
         self.assertNotIn("max-width: 1200px", self.css)

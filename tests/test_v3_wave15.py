@@ -31,6 +31,11 @@ try:
 except ImportError:  # pragma: no cover
     pymupdf = None
 
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
+
 from litman.adoption.extract import (  # noqa: E402
     Identity, external_ids_from_front_text, parse_filename_identity,
 )
@@ -825,7 +830,7 @@ class DetailUiContract(unittest.TestCase):
     """源码级契约：徽章与摘要必须真的接在数据上，而不是只存在于类型里。"""
 
     def test_the_api_type_carries_the_new_fields(self):
-        text = _read(REPO / "ui" / "src" / "types.ts")
+        text = read_types(REPO / "ui" / "src" / "types.ts")
         for field in ("external_ids?", "abstract?", "language?", "fingerprint?"):
             self.assertIn(field, text, field)
 

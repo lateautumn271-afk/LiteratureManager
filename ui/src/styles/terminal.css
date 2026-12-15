@@ -149,25 +149,207 @@
   height: 100%;
 }
 
+/* ----------------------------- V4.3.1-W45B：空态重塑（Fluent 2 对齐） ----
+ * 以前这里零水平内边距、无 max-width，内部还套了一个 `justify-content: flex-start`
+ * 的 `.toolbar`——窄右坞下「+ PowerShell」「+ Claude Code」直接贴着左边框，和上方
+ * 居中的图标、`Ctrl + \`` 提示完全对不上。现在：对称内边距 + 居中容器 + 专属启动
+ * 网格。颜色全部从 `--lm-*` 派生，四个主题（Dracula / Win11 Dark / GitHub Light /
+ * High Contrast）都不需要额外分支。 */
+
 .term-empty {
   position: absolute;
   inset: 0;
   display: grid;
   place-items: center;
+  padding: 24px 20px;
+  overflow-y: auto;
   font-size: 12px;
   color: var(--lm-fg-muted);
-  gap: 8px;
 }
 
 .term-empty-inner {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+  /* 宽幅底坞下不被拉成一条细线，窄右坞下又能收缩到内边距以内。 */
+  max-width: 320px;
+  width: 100%;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.term-empty-badge {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  color: var(--lm-accent);
+  background: var(--lm-info-bg);
+  box-shadow: inset 0 1px 0 var(--lm-rim);
+}
+
+.term-empty-title {
+  font-size: var(--lm-text-section);
+  font-weight: var(--lm-text-section-weight);
+  color: var(--lm-fg);
+}
+
+.term-empty-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--lm-text-meta);
+  color: var(--lm-fg-muted);
+}
+
+.term-empty-hint kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--lm-border);
+  background: var(--lm-surface-elevated);
+  box-shadow: inset 0 1px 0 var(--lm-rim);
+  font-family: var(--lm-mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--lm-fg);
+}
+
+/* 启动按钮区：居中对称，窄右坞下自动折行而不是挤成一条或贴边。 */
+.term-launch-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.term-launch-grid .btn {
+  min-width: 132px;
+  justify-content: center;
+  border-radius: var(--lm-radius);
+  transition: transform var(--lm-dur-fast) var(--lm-ease-out),
+    background var(--lm-dur-fast) var(--lm-ease-out);
+}
+
+.term-launch-grid .btn:active {
+  transform: scale(0.985);
+}
+
+/* 当前默认预设引擎：轻强调（不是 primary——空态里"主操作"是用户自己选哪个）。 */
+.term-launch-grid .btn.is-preset {
+  background: var(--lm-info-bg);
+  color: var(--lm-info-fg);
+  border-color: color-mix(in srgb, var(--lm-accent) 32%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .term-launch-grid .btn {
+    transition: none;
+  }
+  .term-launch-grid .btn:active {
+    transform: none;
+  }
+}
+
+:root[data-motion="reduced"] .term-launch-grid .btn {
+  transition: none;
+}
+
+:root[data-motion="reduced"] .term-launch-grid .btn:active {
+  transform: none;
+}
+
+/* 零标签时顶栏保持左右平衡：左侧只有「新建」，右侧是停靠/关闭，中间不留空洞。 */
+.terminal-bar.is-empty .tabs {
+  flex: 0 0 auto;
 }
 
 .term-status {
   font-size: 11px;
   color: var(--lm-fg-muted);
   font-family: var(--lm-mono);
+}
+
+/* --------------------------------------------- V3.0: terminal [+] [v] ---- */
+
+.term-new-split {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: stretch;
+  height: 24px;
+  border: 1px solid var(--lm-border);
+  border-radius: var(--lm-radius-sm);
+  overflow: hidden;
+}
+
+.term-new-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--lm-fg-muted);
+}
+
+.term-new-caret {
+  width: 20px;
+  display: grid;
+  place-items: center;
+  border-left: 1px solid var(--lm-border);
+  color: var(--lm-fg-muted);
+}
+
+.term-new-main:hover,
+.term-new-caret:hover,
+.term-new-caret.is-open {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+  color: var(--lm-fg);
+}
+
+.term-new-split:has(button:disabled) {
+  opacity: 0.5;
+}
+
+.term-menu {
+  position: fixed;
+  z-index: 9000;
+  min-width: 172px;
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--lm-border);
+  background: color-mix(in srgb, var(--lm-bg-card) 96%, transparent);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
+  animation: ctx-in 90ms ease-out;
+}
+
+.term-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  color: var(--lm-fg);
+  text-align: left;
+}
+
+.term-menu-item:hover {
+  background: color-mix(in srgb, var(--lm-fg) 9%, transparent);
+}
+
+.term-menu-item .term-menu-check {
+  width: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--lm-accent);
 }

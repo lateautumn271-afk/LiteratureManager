@@ -162,6 +162,7 @@ const PRESETS: GridPreset[] = [
     sizes: {
       input: { w: 12, h: 2 },
       zotero: { w: 12, h: 2 },
+      cnki: { w: 12, h: 2 },
       results: { w: 12, h: 4 },
     },
   },
@@ -172,6 +173,7 @@ const PRESETS: GridPreset[] = [
     sizes: {
       input: { w: 5, h: 6 },
       zotero: { w: 7, h: 3 },
+      cnki: { w: 7, h: 3 },
       results: { w: 7, h: 6 },
     },
   },
@@ -182,6 +184,7 @@ const PRESETS: GridPreset[] = [
     sizes: {
       input: { w: 12, h: 2 },
       zotero: { w: 12, h: 2 },
+      cnki: { w: 12, h: 2 },
       results: { w: 12, h: 6 },
     },
   },
@@ -3172,6 +3175,14 @@ export default function DiscoverPage({
 
   /* ---------------------------------------------------------- 结果表 ------ */
 
+  /** 补查入口是否**该存在**：有中文行 / 有待裁决行 / 任务不在空闲态。
+   *
+   *  V4.3.1-W45B：这一条只是**必要条件**——具体画在哪里还要再过一遍状态：
+   *  空闲且无报错 → 结果工具条右侧的紧凑按钮；运行 / 等人工 / 报错 → 状态条。
+   *  以前空闲态也占一条 36px 的空 `.cmd-bar.cnki-bar`，左侧还挂着一个孤立的
+   *  图标——没有任务在跑时那一行除了一个按钮什么都没有。 */
+  const enrichEntryVisible = hasChineseRows || pendingCount > 0 || enrichState !== "IDLE";
+
   const resultBody = result ? (
     <div className="card grow discover-results">
       {/* 单行筛选条：状态分段 + 搜索 + 「筛选 ▾」。
@@ -3225,6 +3236,20 @@ export default function DiscoverPage({
           <span className="stat-inline" title={(result.sources ?? []).join("\n")}>
             {t("{n} 个文件", { n: result.file_count })}
           </span>
+        ) : null}
+        {/* V4.3.1-W45B：空闲态的「补查知网元数据」收进结果工具条右侧。
+            以前它独占一条 36px 高的空 `.cmd-bar.cnki-bar`，左侧还挂着一个孤立的
+            图标——没有任务在跑时，那一行除了一个按钮什么都没有。运行/暂停/报错
+            才需要那条状态条，空闲态不该为它留一行。 */}
+        {sessionId && enrichEntryVisible && enrichState === "IDLE" && !enrich?.error ? (
+          <button
+            className="btn tiny"
+            disabled={enrichBusy}
+            title={t("逐条到知网补齐题名 / 作者 / 年份 / 学位信息（单标签页串行，带随机间隔）")}
+            onClick={() => void startCnkiEnrich()}
+          >
+            <SearchCheck size={12} /> {t("补查知网元数据")}
+          </button>
         ) : null}
         <PopoverMenu
           label={t("筛选")}
@@ -3292,9 +3317,12 @@ export default function DiscoverPage({
         </div>
       ) : null}
 
-      {/* V4.4-W37B：按需补查知网元数据。只在会话里有中文行（或任务正在跑）时出现；
-          暂停态要**说人话**——"该你上一步了"，而不是甩一个错误码。 */}
-      {sessionId && (hasChineseRows || pendingCount > 0 || enrichState !== "IDLE") ? (
+      {/* V4.4-W37B：按需补查知网元数据的状态条。
+          V4.3.1-W45B：**只有**运行 / 等人工 / 报错时才画这一条——空闲态的启动按钮
+          已经收进上方结果工具条，不再为它留一行 36px 的空条。暂停态仍然要**说人话**
+          ——"该你上一步了"，而不是甩一个错误码。 */}
+      {sessionId && enrichEntryVisible && (enrichState === "RUNNING"
+        || enrichState === "PAUSED_NEED_HUMAN" || Boolean(enrich?.error)) ? (
         <div className="cmd-bar cnki-bar">
           <SearchCheck size={13} className="muted" />
           {enrichState === "PAUSED_NEED_HUMAN" ? (
@@ -3350,16 +3378,7 @@ export default function DiscoverPage({
             >
               <Square size={12} /> {t("停止")}
             </button>
-          ) : (
-            <button
-              className="btn tiny"
-              disabled={enrichBusy}
-              title={t("逐条到知网补齐题名 / 作者 / 年份 / 学位信息（单标签页串行，带随机间隔）")}
-              onClick={() => void startCnkiEnrich()}
-            >
-              <SearchCheck size={12} /> {t("补查知网元数据")}
-            </button>
-          )}
+          ) : null}
         </div>
       ) : null}
 
@@ -3562,7 +3581,6 @@ export default function DiscoverPage({
             minH: 2,
             autoHeight: true,
             node: (
-              <>
               <CollapsibleBar
                 title={t("从 Zotero 扫描缺 PDF")}
                 summary={
@@ -3741,9 +3759,21 @@ export default function DiscoverPage({
                   </div>
                 </div>
               </CollapsibleBar>
-
-              {/* V4.4-W37B：知网 CDP 读取条。与 Zotero 条同级、默认折叠、风格一致——
-                  它是**读取**用户已经打开的那一页，不是又一个爬虫入口。 */}
+            ),
+          },
+          {
+            /* V4.3.1-W45B：知网读取条拆成独立模块。
+               以前它和 Zotero 条用裸 Fragment 拼在同一个 `id: "zotero"` 里——两条
+               之间零间距、挤在一个格子里，用户也没法单独拖拽或隐藏。拆开之后各有
+               自己的格子，布局编辑模式里能独立摆放。 */
+            id: "cnki",
+            title: t("知网页面读取"),
+            minW: 4,
+            minH: 2,
+            autoHeight: true,
+            /* V4.4-W37B：知网 CDP 读取条。与 Zotero 条同级、默认折叠、风格一致——
+                它是**读取**用户已经打开的那一页，不是又一个爬虫入口。 */
+            node: (
               <CollapsibleBar
                 title={t("从浏览器知网页面读取（Chrome :9333）")}
                 summary={cnkiNotice || t("只读你已经打开的那一页 · 不检索、不绕过人机验证")}
@@ -3795,7 +3825,6 @@ export default function DiscoverPage({
                   ) : null}
                 </div>
               </CollapsibleBar>
-              </>
             ),
           },
           {

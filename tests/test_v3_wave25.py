@@ -36,6 +36,10 @@ for _entry in (str(REPO), str(SRC)):
         sys.path.insert(0, _entry)
 
 import litman  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
 from litman.db.database import Database  # noqa: E402
 from litman.discovery import adjudication as adj  # noqa: E402
 from litman.mcp import config_sync as cs  # noqa: E402
@@ -853,7 +857,7 @@ class AcquirePageDismissContract(unittest.TestCase):
     def setUp(self) -> None:
         self.page = _read(UI_ACQUIRE)
         self.api = _read(UI_API)
-        self.types = _read(UI_TYPES)
+        self.types = read_types(UI_TYPES)
         self.en = _read(UI_EN)
 
     def test_api_and_types_gained_the_call(self) -> None:

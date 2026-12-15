@@ -47,6 +47,10 @@ for _entry in (str(REPO), str(SRC)):
         sys.path.insert(0, _entry)
 
 import litman  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
 from litman.adoption import enrich_doi_bibliography, resolve_missing_dois  # noqa: E402
 from litman.adoption.enrich import (  # noqa: E402
     CROSSREF_WORKS,
@@ -449,7 +453,7 @@ class AdoptManagerCancelWindowTests(unittest.IsolatedAsyncioTestCase):
 
 class FrontendContractTests(unittest.TestCase):
     def test_the_payload_type_declares_the_cancel_window(self):
-        text = UI_TYPES.read_text(encoding="utf-8")
+        text = read_types(UI_TYPES)
         self.assertIn("cancelling?: boolean;", text)
         self.assertIn("cancel_elapsed_ms?: number | null;", text)
         self.assertIn("export type AdoptStatusPayload = AdoptStatus;", text)

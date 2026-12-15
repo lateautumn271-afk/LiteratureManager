@@ -36,6 +36,10 @@ if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
 
 from tests.style_source import read_stylesheet  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
 
 from aiohttp import ClientSession  # noqa: E402
 
@@ -402,7 +406,7 @@ class UiContractTests(unittest.TestCase):
         cls.inspector = (UI / "components" / "PlanInspector.tsx").read_text(encoding="utf-8")
         cls.library = (UI / "pages" / "LibraryPage.tsx").read_text(encoding="utf-8")
         cls.app = (UI / "App.tsx").read_text(encoding="utf-8")
-        cls.types = (UI / "types.ts").read_text(encoding="utf-8")
+        cls.types = read_types(UI / "types.ts")
         cls.css = read_stylesheet(UI / "styles" / "app.css")
 
     def test_plan_summary_carries_skipped_unchanged(self):

@@ -35,6 +35,11 @@ for _entry in (str(REPO), str(SRC)):
 
 from aiohttp import ClientSession  # noqa: E402
 
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
+
 from litman.db import Database  # noqa: E402
 from litman.discovery import adjudication  # noqa: E402
 from litman.pipeline.discovery_store import DiscoverySessionStore  # noqa: E402
@@ -74,7 +79,7 @@ class Wave34FrontendBase(unittest.TestCase):
         cls.acquire = _read(UI / "src" / "pages" / "AcquirePage.tsx")
         cls.app = _read(UI / "src" / "App.tsx")
         cls.api = _read(UI / "src" / "api.ts")
-        cls.types = _read(UI / "src" / "types.ts")
+        cls.types = read_types(UI / "src" / "types.ts")
         cls.en = _read(UI / "src" / "i18n" / "en.ts")
 
 

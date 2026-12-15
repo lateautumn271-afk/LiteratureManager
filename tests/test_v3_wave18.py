@@ -40,6 +40,11 @@ for _entry in (str(REPO), str(SRC)):
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
+
 from litman import cli  # noqa: E402
 from litman.db import Database  # noqa: E402
 from litman.discovery.candidates import parse_candidates_payload  # noqa: E402
@@ -796,7 +801,7 @@ class FrontendContract(unittest.TestCase):
             self.assertIn(needle, text, "HelpPage 的 Zotero 章节缺少 %s" % needle)
 
     def test_the_api_types_and_dictionary_agree(self):
-        types = (UI / "types.ts").read_text(encoding="utf-8")
+        types = read_types(UI / "types.ts")
         api = (UI / "api.ts").read_text(encoding="utf-8")
         dictionary = (UI / "i18n" / "en.ts").read_text(encoding="utf-8")
         for name in ("ZoteroCollection", "ZoteroMissingItem", "ZoteroMissingPayload",

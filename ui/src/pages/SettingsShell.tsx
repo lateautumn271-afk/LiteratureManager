@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -16,9 +16,11 @@ import AgentsCard from "../components/AgentsCard";
 import DownloadersCard from "../components/DownloadersCard";
 import McpCard from "../components/McpCard";
 import { useI18n } from "../i18n";
-import HelpPage from "./HelpPage";
 import SettingsSources from "./SettingsSources";
 import ThemePage from "./ThemePage";
+/* V4.3.1-W45B：帮助页只在用户点进「帮助」时才需要，懒加载把它挪出设置页的同步包。 */
+const LazyHelpPage = lazy(() => import("./HelpPage"));
+
 import type {
   DiagnosticsPayload,
   GrobidStatus,
@@ -834,11 +836,13 @@ export default function SettingsShell(props: Props) {
           ) : null}
 
           {section === "help" ? (
-            <HelpPage
-              targetAnchor={targetAnchor ?? ""}
-              health={health}
-              onOpenHelp={onOpenHelp}
-            />
+            <Suspense fallback={null}>
+              <LazyHelpPage
+                targetAnchor={targetAnchor ?? ""}
+                health={health}
+                onOpenHelp={onOpenHelp}
+              />
+            </Suspense>
           ) : null}
         </div>
       </div>

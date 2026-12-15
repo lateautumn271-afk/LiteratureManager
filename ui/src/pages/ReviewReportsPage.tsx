@@ -6,6 +6,7 @@ import EmptyState from "../components/EmptyState";
 import { useLayoutSlot } from "../components/LayoutRegistry";
 import ModuleGrid, { type GridHandle, type GridPreset } from "../components/ModuleGrid";
 import PopoverMenu, { type PopoverEntry } from "../components/PopoverMenu";
+import VirtualRows from "../components/VirtualRows";
 import { playSound } from "../sound";
 import type {
   JobEntry,
@@ -165,6 +166,8 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
   /* V4.0-W27：布局入口从"独占一行的 均衡 ▾"搬进命令条右侧的一个图标。
      V4.0.1（Wave 28）：再搬一次——四页统一由顶栏的「⊞ 布局」提供。 */
   const gridRef = useRef<GridHandle>(null);
+  /** V4.3.1-W45B：作业条目表的滚动容器——`VirtualRows` 要靠它算可见区间。 */
+  const itemsWrapRef = useRef<HTMLDivElement>(null);
   const [gridPreset, setGridPreset] = useState("balanced");
   useLayoutSlot({
     page: "review",
@@ -413,7 +416,7 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                     <FileJson size={12} /> {t("数据源")}
                   </button>
                 </div>
-                <div className="table-wrap tall">
+                <div className="table-wrap tall" ref={itemsWrapRef}>
                   <table className="table">
                     <thead>
                       <tr>
@@ -425,27 +428,37 @@ export default function ReviewReportsPage({ onNotice, onOpenSettings }: Props) {
                       </tr>
                     </thead>
                     <tbody>
-                      {(data?.items ?? []).map((item) => (
-                        <tr
-                          key={item.job_item_id}
-                          className={`is-clickable${
-                            item.job_item_id === selectedId ? " is-selected" : ""
-                          }`}
-                          onClick={() => setSelectedId(item.job_item_id)}
-                        >
-                          <td className="mono ellip" title={item.doi ?? ""}>
-                            {item.doi ?? "—"}
-                          </td>
-                          <td className="c-status">
-                            <span className={stateClass(item)}>{item.state}</span>
-                          </td>
-                          <td className="c-stage mono">{item.stage}</td>
-                          <td className="c-source ellip">{item.source ?? "—"}</td>
-                          <td className="c-error mono ellip" title={item.error_code ?? ""}>
-                            {item.error_code ?? "—"}
-                          </td>
-                        </tr>
-                      ))}
+                      {/* V4.3.1-W45B：条目表接虚拟滚动。
+                          一次复核可能带出上万条失败明细，全量画出来就是上万 × 5 个
+                          `<td>`，切一次筛选就重排一遍。`VirtualRows` 只在超过阈值时
+                          窗口化，几十条时仍然直出——小表不该为窗口化付两次 scroll 监听。 */}
+                      <VirtualRows
+                        items={data?.items ?? []}
+                        scrollContainerRef={itemsWrapRef}
+                        colSpan={5}
+                        rowHeight={36}
+                        renderRow={(item) => (
+                          <tr
+                            key={item.job_item_id}
+                            className={`is-clickable${
+                              item.job_item_id === selectedId ? " is-selected" : ""
+                            }`}
+                            onClick={() => setSelectedId(item.job_item_id)}
+                          >
+                            <td className="mono ellip" title={item.doi ?? ""}>
+                              {item.doi ?? "—"}
+                            </td>
+                            <td className="c-status">
+                              <span className={stateClass(item)}>{item.state}</span>
+                            </td>
+                            <td className="c-stage mono">{item.stage}</td>
+                            <td className="c-source ellip">{item.source ?? "—"}</td>
+                            <td className="c-error mono ellip" title={item.error_code ?? ""}>
+                              {item.error_code ?? "—"}
+                            </td>
+                          </tr>
+                        )}
+                      />
                     </tbody>
                   </table>
                   {(data?.items.length ?? 0) === 0 ? (

@@ -15,8 +15,6 @@ import { LayoutMenu, LayoutRegistryProvider } from "./components/LayoutRegistry"
 import AcquirePage from "./pages/AcquirePage";
 import DiscoverPage from "./pages/DiscoverPage";
 import LibraryPage from "./pages/LibraryPage";
-import ReviewReportsPage from "./pages/ReviewReportsPage";
-import SettingsShell from "./pages/SettingsShell";
 import { I18nProvider, makeT, resolveLanguage } from "./i18n";
 import { configureSound, playSound } from "./sound";
 import { applyTheme, SYSTEM_QUERY, systemPrefersDark } from "./theme";
@@ -71,6 +69,12 @@ function initialNav(): NavId {
 // only, and the chunk is fetched the first time the dock is needed.
 const loadTerminalDock = () => import("./components/TerminalDock");
 const LazyTerminalDock = lazy(loadTerminalDock);
+
+/* V4.3.1-W45B：低频页面挪出首屏包。
+ * 「复核报告」要用户主动切过去才看得到；「设置」是覆盖层，平时是关着的。
+ * 两者的代码都不该让首屏 `index-*.js` 付代价——首屏只该付「用户马上会看到的」那些。 */
+const LazyReviewReportsPage = lazy(() => import("./pages/ReviewReportsPage"));
+const LazySettingsShell = lazy(() => import("./pages/SettingsShell"));
 
 /** Wait until the lazy chunk has mounted and published its imperative handle. */
 async function waitForTerminalHandle(
@@ -538,6 +542,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
+      /* V4.3.1-W45B：后台窗口不轮询。
+         这个徽章只回答"现在有没有活儿要人处理"，窗口在后台时没人看它——每 15 秒
+         打一次本机服务纯属浪费。重新可见时立刻补一次，用户切回来就是最新的。 */
+      if (document.visibilityState !== "visible") return;
       try {
         const payload = await api.get<{ ok: boolean; attention: Stage3Attention }>(
           "/api/stage3/attention",
@@ -549,9 +557,14 @@ export default function App() {
     };
     void load();
     const timer = window.setInterval(() => void load(), 15000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [nav]);
 
@@ -612,7 +625,9 @@ export default function App() {
         />
       </div>
       <div className="pane" hidden={nav !== "review"}>
-        <ReviewReportsPage onNotice={setStatus} onOpenSettings={openSettings} />
+        <Suspense fallback={null}>
+          <LazyReviewReportsPage onNotice={setStatus} onOpenSettings={openSettings} />
+        </Suspense>
       </div>
     </>
   );
@@ -750,25 +765,27 @@ export default function App() {
       </div>
 
       {settingsOpen ? (
-        <SettingsShell
-          section={section}
-          onSection={setSection}
-          onClose={() => setSettingsOpen(false)}
-          themes={themes}
-          systemDark={systemDark}
-          settings={settings}
-          health={health}
-          busy={busy}
-          targetAnchor={helpAnchor}
-          onOpenHelp={openHelp}
-          onSelectTheme={(id) => void selectTheme(id)}
-          onReloadThemes={() => void reloadThemes()}
-          onTemplate={() => void exportTemplate()}
-          onOpenDir={() => void openThemeDir()}
-          onSave={(patch) => void saveSettings(patch)}
-          onNotice={setStatus}
-          onBusy={setBusy}
-        />
+        <Suspense fallback={null}>
+          <LazySettingsShell
+            section={section}
+            onSection={setSection}
+            onClose={() => setSettingsOpen(false)}
+            themes={themes}
+            systemDark={systemDark}
+            settings={settings}
+            health={health}
+            busy={busy}
+            targetAnchor={helpAnchor}
+            onOpenHelp={openHelp}
+            onSelectTheme={(id) => void selectTheme(id)}
+            onReloadThemes={() => void reloadThemes()}
+            onTemplate={() => void exportTemplate()}
+            onOpenDir={() => void openThemeDir()}
+            onSave={(patch) => void saveSettings(patch)}
+            onNotice={setStatus}
+            onBusy={setBusy}
+          />
+        </Suspense>
       ) : null}
       </LayoutRegistryProvider>
     </I18nProvider>

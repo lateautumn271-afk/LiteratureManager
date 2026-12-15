@@ -1505,4 +1505,7 @@ export const EN: Record<string, string> = {
   "执行迁移失败": "Failed to run the migration",
   "已迁移 {works} 篇文献 / {files} 个文件到「{library}」": "Migrated {works} works / {files} files to “{library}”",
   "完成": "Done",
+  "还没有打开的会话": "No session open yet",
+  "随时唤出": "to toggle any time",
+  "知网页面读取": "CNKI page reader",
 };

@@ -30,6 +30,9 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 from tests.style_source import read_stylesheet  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel；
+# 类型契约断言查的是编译器眼里的那个模块，所以读取时要把 re-export 内联。
+from tests.types_source import read_types  # noqa: E402
 
 try:
     import pymupdf
@@ -803,7 +806,7 @@ class ImportFailureContract(unittest.TestCase):
         self.assertIn(".import-failures .table-wrap", self.css)
 
     def test_the_payload_type_declares_the_new_columns(self):
-        types = (REPO / "ui" / "src" / "types.ts").read_text(encoding="utf-8")
+        types = read_types(REPO / "ui" / "src" / "types.ts")
         for field in ("file?: string;", "filled?: string[];", "matched_by?: string;"):
             self.assertIn(field, types, field)
 

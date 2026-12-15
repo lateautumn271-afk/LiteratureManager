@@ -350,7 +350,7 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         aria-orientation={dock === "bottom" ? "horizontal" : "vertical"}
         onPointerDown={beginDrag}
       />
-      <div className="terminal-bar">
+      <div className={`terminal-bar${tabs.length === 0 ? " is-empty" : ""}`}>
         <div className="tabs">
           {tabs.map((tab) => (
             <span
@@ -425,13 +425,23 @@ const TerminalDock = forwardRef<TerminalHandle, DockProps>(function TerminalDock
         {tabs.length === 0 ? (
           <div className="term-empty">
             <div className="term-empty-inner">
-              <SquareTerminal size={20} />
-              <div className="hint-inline">{t("Ctrl + ` 随时唤出")}</div>
-              <div className="toolbar">
+              {/* V4.3.1-W45B：圆角徽章 + 安静标题 + kbd 胶囊 + 居中启动网格。
+                  窄右坞下不再贴着左边框，宽幅底坞下也不会被拉成一条细线。 */}
+              <div className="term-empty-badge">
+                <SquareTerminal size={20} />
+              </div>
+              <div className="term-empty-title">{t("还没有打开的会话")}</div>
+              <div className="term-empty-hint">
+                <kbd>Ctrl</kbd>
+                <span>+</span>
+                <kbd>`</kbd>
+                <span>{t("随时唤出")}</span>
+              </div>
+              <div className="term-launch-grid">
                 {engines.map((engine) => (
                   <button
                     key={engine.id}
-                    className="btn"
+                    className={`btn${engine.id === preset ? " is-preset" : ""}`}
                     onClick={() => void createSession(engine.id)}
                     disabled={busy}
                   >

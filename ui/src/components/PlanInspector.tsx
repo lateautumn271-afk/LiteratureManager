@@ -5,6 +5,7 @@ import { useT } from "../i18n";
 import type { PlanAction, PlanOpenResult, PlanPayload, PlanReviewItem, TaskSnapshot } from "../types";
 import { ContextMenu, copyText, useContextMenu, type MenuItem } from "./ContextMenu";
 import { TaskProgressBar } from "./TaskProgressBar";
+import VirtualRows from "./VirtualRows";
 
 /**
  * ADR-0003 审批面板（V3.1 Wave 7）。
@@ -31,7 +32,10 @@ import { TaskProgressBar } from "./TaskProgressBar";
  * 底部那一个「确认审批并执行」。
  */
 
-const PAGE_SIZE = 50;
+/* V4.3.1-W45B：每页从 50 提到 200。动作表接了 `VirtualRows`，200 行里真正
+ * 画出来的只有视口那二三十行，翻页次数却少了四倍。小计划（< 80 个动作）
+ * 仍然直出——`VirtualRows` 的阈值就是 80，窗口化对小表只是多两次 scroll 监听。 */
+const PAGE_SIZE = 200;
 const KIND_LABEL: Record<string, string> = { dedup: "去重", organize: "整理" };
 const OP_LABEL: Record<string, string> = {
   MOVE: "移动",
@@ -366,6 +370,8 @@ export function PlanInspector({
   const [copyState, setCopyState] = useState<"idle" | "ok" | "fail">("idle");
   const [openError, setOpenError] = useState("");
   const panelRef = useRef<HTMLDivElement | null>(null);
+  /** V4.3.1-W45B：动作表的滚动容器——`VirtualRows` 要靠它算可见区间。 */
+  const actionsWrapRef = useRef<HTMLDivElement | null>(null);
 
   const root = plan.library_root;
   const total = plan.actions.length;
@@ -771,7 +777,7 @@ export function PlanInspector({
                 ))}
               </div>
             </div>
-            <div className="modal-body">
+            <div className="modal-body" ref={actionsWrapRef}>
               <table className="table">
                 <thead>
                   <tr>
@@ -782,38 +788,47 @@ export function PlanInspector({
                   </tr>
                 </thead>
                 <tbody>
-                  {pageRows.map((action, index) => (
-                    <tr
-                      key={`${action.source_path}-${safePage}-${index}`}
-                      onContextMenu={(event) =>
-                        openMenu(event, actionMenu(action), baseOf(
-                          relativeTo(action.source_path, root)))
-                      }
-                    >
-                      <td className="c-op">
-                        <span className={`badge${action.op_type === "DELETE" ? " warn" : ""}`}>
-                          {t(OP_LABEL[action.op_type] ?? action.op_type)}
-                        </span>
-                      </td>
-                      <PathDiffRow
-                        source={relativeTo(action.source_path, root)}
-                        target={action.target_path ? relativeTo(action.target_path, root) : ""}
-                      />
-                      <td className="c-menu">
-                        <button
-                          className="icon-btn"
-                          title={t("更多操作")}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            openMenu(event, actionMenu(action), baseOf(
-                              relativeTo(action.source_path, root)));
-                          }}
-                        >
-                          <Ellipsis size={14} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {/* V4.3.1-W45B：动作表接虚拟滚动。
+                      整理/去重计划动辄上千个动作，全量画出来就是上千 × 3 个 `<td>`，
+                      切一次操作类型筛选就整表重排。右键菜单与「更多操作」一字未改。 */}
+                  <VirtualRows
+                    items={pageRows}
+                    scrollContainerRef={actionsWrapRef}
+                    colSpan={4}
+                    rowHeight={36}
+                    renderRow={(action, index) => (
+                      <tr
+                        key={`${action.source_path}-${safePage}-${index}`}
+                        onContextMenu={(event) =>
+                          openMenu(event, actionMenu(action), baseOf(
+                            relativeTo(action.source_path, root)))
+                        }
+                      >
+                        <td className="c-op">
+                          <span className={`badge${action.op_type === "DELETE" ? " warn" : ""}`}>
+                            {t(OP_LABEL[action.op_type] ?? action.op_type)}
+                          </span>
+                        </td>
+                        <PathDiffRow
+                          source={relativeTo(action.source_path, root)}
+                          target={action.target_path ? relativeTo(action.target_path, root) : ""}
+                        />
+                        <td className="c-menu">
+                          <button
+                            className="icon-btn"
+                            title={t("更多操作")}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openMenu(event, actionMenu(action), baseOf(
+                                relativeTo(action.source_path, root)));
+                            }}
+                          >
+                            <Ellipsis size={14} />
+                          </button>
+                        </td>
+                      </tr>
+                    )}
+                  />
                 </tbody>
               </table>
               {filteredActions.length === 0 ? (

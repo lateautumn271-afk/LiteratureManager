@@ -23,10 +23,19 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
+
 UI = REPO / "ui" / "src"
 PAGES = UI / "pages"
 STYLES = UI / "styles"
@@ -39,7 +48,7 @@ def _read(path: Path) -> str:
 class Wave35BBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.types = _read(UI / "types.ts")
+        cls.types = read_types(UI / "types.ts")
         cls.api = _read(UI / "api.ts")
         cls.work_key = _read(UI / "lib" / "workKey.ts")
         cls.discover = _read(PAGES / "DiscoverPage.tsx")

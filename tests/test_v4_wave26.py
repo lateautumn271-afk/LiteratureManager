@@ -39,6 +39,10 @@ for _entry in (str(REPO), str(SRC)):
         sys.path.insert(0, _entry)
 
 from litman.discovery import adjudication as adj  # noqa: E402
+# Wave 45B 把 ui/src/types.ts 拆成 types/ 下五个域模块、原路径只留 barrel。
+# 旧断言查的是「UI 从 ./types 导入的那个模块」而不是「types.ts 这一个文件」，
+# 所以读取时要把 re-export 内联（与编译器同形），断言本身一个字不用改。
+from tests.types_source import read_types  # noqa: E402
 from litman.portable import (  # noqa: E402
     UI_MOTION_DEFAULT,
     UI_MOTION_MODES,
@@ -376,7 +380,7 @@ class FrontendSettingsContract(unittest.TestCase):
                           "UI_SETTING_KEYS 少了 %s，前端保存会被 400 拒掉" % key)
 
     def test_the_typescript_types_declare_all_three_keys(self):
-        body = _read(UI / "types.ts")
+        body = read_types(UI / "types.ts")
         self.assertRegex(body, r"ui_sound_enabled:\s*boolean")
         self.assertRegex(body, r"ui_sound_volume:\s*number")
         self.assertRegex(body, r'ui_motion:\s*"full"\s*\|\s*"reduced"')

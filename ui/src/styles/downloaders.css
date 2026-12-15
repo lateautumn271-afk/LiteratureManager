@@ -150,18 +150,40 @@
 }
 
 /* V4.3.1-W43B（Q3）：未选目标文献库时的引导闸门。
-   它是"拦下提交"的地方，所以用 warn 语义色而不是 danger——这不是错误，是缺一步。 */
+   它是"拦下提交"的地方，所以用 warn 语义色而不是 danger——这不是错误，是缺一步。
+   Wave 52：顶行（徽章 + 提示 + 取消）与库选择区拆成两层——取消按钮永远稳固停在
+   右上角，库按钮再多也只在自己的列表区里折行 / 滚动，不会把顶行挤歪。 */
 .library-gate {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: 8px;
   margin-top: var(--lm-space-2);
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: 6px;
   color: var(--lm-warn-fg);
   background: var(--lm-warn-bg);
   border: 1px solid color-mix(in srgb, var(--lm-warn-fg) 28%, transparent);
+}
+
+.library-gate-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.library-gate-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.library-gate-list .btn.tiny {
+  white-space: nowrap;
 }
 
 /* 目标库还是空的时候，下拉框自己就该看起来"没选"。 */

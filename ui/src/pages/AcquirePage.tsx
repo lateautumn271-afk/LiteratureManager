@@ -62,6 +62,8 @@ interface Props {
    */
   targetLibraryId: string;
   onTargetLibraryChange: (id: string) => void;
+  /** 文献库清单版本号：库增删改后由 App 递增，驱动下拉框与闸门重拉库列表。 */
+  librariesVersion?: number;
 }
 
 
@@ -175,7 +177,8 @@ export default function AcquirePage(props: Props) {
   const t = useT();
   const { queue, sessionQueue, queuedCount, onConsumed, onRemoveQueued, onRemoveSessionRow,
     onAppendSessionPreview, onClearQueue, onSendPrompt, onNotice, onOverviewRefresh,
-    libraryCount, onOpenLibrary, onOpenHelp, targetLibraryId, onTargetLibraryChange } = props;
+    libraryCount, onOpenLibrary, onOpenHelp, targetLibraryId, onTargetLibraryChange,
+    librariesVersion = 0 } = props;
   const libraryId = targetLibraryId;
   const setLibraryId = onTargetLibraryChange;
 
@@ -283,11 +286,16 @@ export default function AcquirePage(props: Props) {
   }, []);
 
   useEffect(() => {
-    void loadLibraries();
     void loadStatus();
     void loadStage3();
     void loadCheckpoint();
-  }, [loadLibraries, loadStatus, loadStage3, loadCheckpoint]);
+  }, [loadStatus, loadStage3, loadCheckpoint]);
+
+  /* 文献库清单：首次挂载与库增删改（`librariesVersion` 变化）时重拉——页面全程
+     挂载，只在首次拉一次会让新登记的库永远不出现在下拉框与闸门里。 */
+  useEffect(() => {
+    void loadLibraries();
+  }, [librariesVersion, loadLibraries]);
 
   useEffect(() => {
     let alive = true;
@@ -386,6 +394,8 @@ export default function AcquirePage(props: Props) {
       /* 不直接报错完事：打开引导闸门，选好库之后一键续跑。 */
       setLibraryGate("start");
       setError("");
+      // 兜底：库可能是经 CLI / MCP 在外部登记的，打开闸门时顺手重拉一次清单。
+      void loadLibraries();
       return;
     }
     setLibraryGate("");
@@ -418,7 +428,7 @@ export default function AcquirePage(props: Props) {
     } finally {
       setBusy("");
     }
-  }, [queue, sessionQueue, queuedCount, libraryId, onConsumed, loadStatus, t]);
+  }, [queue, sessionQueue, queuedCount, libraryId, onConsumed, loadStatus, loadLibraries, t]);
 
   const stop = useCallback(async () => {
     setBusy("stop");
@@ -564,6 +574,7 @@ export default function AcquirePage(props: Props) {
     if (!target) {
       setLibraryGate("import");
       setError("");
+      void loadLibraries();
       return;
     }
     setLibraryGate("");
@@ -595,7 +606,7 @@ export default function AcquirePage(props: Props) {
     } finally {
       setBusy("");
     }
-  }, [libraryId, allowSinglePage, loadStage3, loadStatus, onOverviewRefresh, onNotice]);
+  }, [libraryId, allowSinglePage, loadStage3, loadStatus, loadLibraries, onOverviewRefresh, onNotice]);
 
   const focusChrome = useCallback(async () => {
     setBusy("focus");

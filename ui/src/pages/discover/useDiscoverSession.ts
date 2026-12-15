@@ -90,6 +90,8 @@ export function useDiscoverSession({
   const [includedRowIds, setIncludedRowIds] = useState<Set<string>>(new Set());
   /** 分页游标放 ref：`loadSessionPage` 不能依赖 `records`，否则会自激。 */
   const sessionOffsetRef = useRef(0);
+  /** 单调递增请求序号：解析进行中发出的旧请求晚于终态刷新返回时，不许覆盖新数据。 */
+  const loadSeqRef = useRef(0);
   const restoreTriedRef = useRef(false);
   /** 搜索框的防抖值：每敲一个字母就查一次服务端是纯粹的浪费。 */
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -134,8 +136,10 @@ export function useDiscoverSession({
    * 游标接着上一次。两条路都以服务端的 `counts` / `tier_counts` 为准——前端不再
    * 从"已加载的那几百行"现算，否则「已确认 1,590」会和表里的 500 行对不上。
    */
-  const loadSessionPage = useCallback(async (append: boolean) => {
-    if (!sessionId) return;
+  const loadSessionPage = useCallback(async (append: boolean, overrideSessionId?: string) => {
+    const activeId = overrideSessionId ?? sessionId;
+    if (!activeId) return;
+    const seq = ++loadSeqRef.current;
     const offset = append ? sessionOffsetRef.current : 0;
     setSessionBusy(true);
     try {
@@ -156,13 +160,14 @@ export function useDiscoverSession({
         // 一个值。分两次查再按 `row_seq` 合回原顺序；这一档不做「加载更多」，
         // 两边各取服务端上限就是这一档的全部。
         const [rejected, blocked] = await Promise.all([
-          api.discoverSessionRows(sessionId, {
+          api.discoverSessionRows(activeId, {
             ...base, adjudication: "rejected", offset: 0, limit: SESSION_REJECTED_PAGE,
           }),
-          api.discoverSessionRows(sessionId, {
+          api.discoverSessionRows(activeId, {
             ...base, adjudication: "blocked", offset: 0, limit: SESSION_REJECTED_PAGE,
           }),
         ]);
+        if (seq !== loadSeqRef.current) return;
         pageRows = [...rejected.rows, ...blocked.rows].sort(
           (left, right) => Number(left.row_seq ?? 0) - Number(right.row_seq ?? 0),
         );
@@ -170,7 +175,8 @@ export function useDiscoverSession({
         counts = rejected.counts;
         tierCounts = rejected.tier_counts;
       } else {
-        const page = await api.discoverSessionRows(sessionId, base);
+        const page = await api.discoverSessionRows(activeId, base);
+        if (seq !== loadSeqRef.current) return;
         pageRows = page.rows;
         total = page.total;
         counts = page.counts;
@@ -185,17 +191,19 @@ export function useDiscoverSession({
       setSessionLoaded(sessionOffsetRef.current);
       // 只有「换筛选」才需要重新数一遍导出条数；加载更多不改变它。
       if (!append && !showRejected) {
-        const exportable = await api.discoverSessionRows(sessionId, {
+        const exportable = await api.discoverSessionRows(activeId, {
           status: "confirmed", only_queueable: true, limit: 1,
         });
+        if (seq !== loadSeqRef.current) return;
         setExportableTotal(exportable.total);
       }
     } catch (caught) {
+      if (seq !== loadSeqRef.current) return;
       setNote(caught instanceof ApiError
         ? `${caught.code} ${caught.message}`
         : t("读取会话失败"));
     } finally {
-      setSessionBusy(false);
+      if (seq === loadSeqRef.current) setSessionBusy(false);
     }
   }, [sessionId, status, tier, sourceFilter, debouncedQuery, showRejected, t]);
 
@@ -205,6 +213,10 @@ export function useDiscoverSession({
       const payload = await api.discoverSession(id);
       setSession(payload.session);
       setResult(payloadOfSession(payload.session));
+      /* 任何走 `refreshSession` 的路径（终态落地、裁决应用、续跑）都必须把服务端
+         统计一起收敛，否则 `serverCounts` 会残留上一轮的旧值或全 0。 */
+      setServerCounts(payload.session.counts);
+      setServerTierCounts(payload.session.tier_counts);
       setFailures((payload.session.failed_files ?? []).map((item) => ({
         name: item.display_name || item.path,
         error: item.error ?? "",

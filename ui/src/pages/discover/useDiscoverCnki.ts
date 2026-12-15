@@ -36,6 +36,8 @@ export interface DiscoverCnkiOptions {
   loadSessionPage: (append: boolean) => Promise<void>;
   refreshSession: (id: string) => Promise<void>;
   sessionOffsetRef: { current: number };
+  setServerCounts: (value: DiscoverPayload["counts"] | null) => void;
+  setServerTierCounts: (value: Record<string, number> | null) => void;
 }
 
 export function useDiscoverCnki({
@@ -57,6 +59,8 @@ export function useDiscoverCnki({
   loadSessionPage,
   refreshSession,
   sessionOffsetRef,
+  setServerCounts,
+  setServerTierCounts,
 }: DiscoverCnkiOptions) {
   const [cnkiPages, setCnkiPages] = useState(1);
   const [cnkiBusy, setCnkiBusy] = useState(false);
@@ -78,6 +82,9 @@ export function useDiscoverCnki({
       setSession(summary);
       setResult(payloadOfSession(summary));
       setSessionId(payload.session_id);
+      // 新会话接管：统计立刻同步成这份摘要的真值，不残留上一轮会话的计数。
+      setServerCounts(summary.counts);
+      setServerTierCounts(summary.tier_counts);
       setAllConfirmedSelected(true);
       setExcludedRowIds(new Set());
       setIncludedRowIds(new Set());
@@ -102,7 +109,7 @@ export function useDiscoverCnki({
     } finally {
       setCnkiBusy(false);
     }
-  }, [cnkiBusy, cnkiPages, payloadOfSession, t]);
+  }, [cnkiBusy, cnkiPages, payloadOfSession, setServerCounts, setServerTierCounts, t]);
 
   /** 把校园网 Chrome 切回前台：验证/登录只能在用户自己的浏览器里做。 */
   const focusChrome = useCallback(async () => {

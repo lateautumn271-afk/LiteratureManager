@@ -18,7 +18,13 @@ import type {
 } from "../../types";
 import type { T } from "./constants";
 
-export function useDiscoverZotero({ t }: { t: T }) {
+export function useDiscoverZotero({
+  t,
+  librariesVersion = 0,
+}: {
+  t: T;
+  librariesVersion?: number;
+}) {
   const [zoteroMissing, setZoteroMissing] = useState<ZoteroMissingPayload | null>(null);
   const [zoteroCollectionList, setZoteroCollectionList] = useState<ZoteroCollection[]>([]);
   const [zoteroCollection, setZoteroCollection] = useState("");
@@ -31,6 +37,28 @@ export function useDiscoverZotero({ t }: { t: T }) {
   const [libraries, setLibraries] = useState<LibraryEntry[]>([]);
   const [targetLibrary, setTargetLibrary] = useState("");
 
+  /**
+   * 拉一次目标库清单。
+   *
+   * 首次挂载、文献库增删改（`librariesVersion` 变化）以及打开目标库闸门时都要调：
+   * 页面常驻挂载，只在 `[]` 里拉一次会让新登记的库永远不出现。
+   * 原选择仍存在就保持不动；库被删掉时退回第一个，避免停在已不存在的库上。
+   */
+  const refreshLibraries = useCallback(async () => {
+    try {
+      const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>(
+        "/api/libraries",
+      );
+      const list = payload.libraries ?? [];
+      setLibraries(list);
+      setTargetLibrary((current) => (
+        list.some((library) => library.id === current) ? current : (list[0]?.id ?? "")
+      ));
+    } catch {
+      /* 库列表读不到就留空，导入按钮自然禁用 */
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -40,22 +68,15 @@ export function useDiscoverZotero({ t }: { t: T }) {
       } catch {
         // 没装 Zotero = 空下拉；这是正常状态，不该在页面上喊错。
       }
-      try {
-        const payload = await api.get<{ ok: boolean; libraries: LibraryEntry[] }>(
-          "/api/libraries",
-        );
-        if (!cancelled) {
-          setLibraries(payload.libraries ?? []);
-          setTargetLibrary((current) => current || payload.libraries?.[0]?.id || "");
-        }
-      } catch {
-        /* 库列表读不到就留空，导入按钮自然禁用 */
-      }
     })();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    void refreshLibraries();
+  }, [librariesVersion, refreshLibraries]);
 
   const scanZoteroMissing = useCallback(async () => {
     setZoteroBusy(true);
@@ -158,6 +179,7 @@ export function useDiscoverZotero({ t }: { t: T }) {
     libraries,
     targetLibrary,
     setTargetLibrary,
+    refreshLibraries,
     scanZoteroMissing,
     toggleZoteroItem,
     zoteroItemCount,

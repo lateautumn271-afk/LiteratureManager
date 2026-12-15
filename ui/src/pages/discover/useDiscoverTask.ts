@@ -5,7 +5,7 @@
  * "已完成文件数 + 当前文件内的比例"折算——引文总数要等每份 PDF 解析完才知道，拿不到
  * 就别假装有分母。解析（extract）阶段一律走不确定波纹。
  */
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { ApiError, api, streamTask } from "../../api";
 import { playSound } from "../../sound";
 import type {
@@ -52,6 +52,7 @@ export interface DiscoverTaskOptions {
   resetDerived: () => void;
   resetAdjudicationState: () => void;
   refreshSession: (id: string) => Promise<void>;
+  loadSessionPage: (append: boolean, overrideSessionId?: string) => Promise<void>;
   setInputCollapsed: (value: boolean) => void;
 }
 
@@ -91,8 +92,14 @@ export function useDiscoverTask({
   resetDerived,
   resetAdjudicationState,
   refreshSession,
+  loadSessionPage,
   setInputCollapsed,
 }: DiscoverTaskOptions) {
+  /* `loadSessionPage` 的闭包跟着筛选条件变；走 ref 调用能让 `applyTerminal`
+     保持稳定——否则它会带动 SSE 跟随 effect 反复重连。 */
+  const loadSessionPageRef = useRef(loadSessionPage);
+  loadSessionPageRef.current = loadSessionPage;
+
   /* 结果落地：一次把 result / records / pristine / selected 全部对齐。 */
   const applyTerminal = useCallback((snapshot: DiscoverTaskSnapshot) => {
     setTaskId("");
@@ -116,7 +123,13 @@ export function useDiscoverTask({
         setExcludedRowIds(new Set());
         setIncludedRowIds(new Set());
         setSelected(new Set());
+        // 终态 payload 自带统计：先同步预填，计数 0ms 落地，不会闪一下全 0。
+        if (payload.counts) setServerCounts(payload.counts);
+        if (payload.tier_counts) setServerTierCounts(payload.tier_counts);
         void refreshSession(landedSession);
+        // 解析期间 `sessionId` 已指向同一会话（effect 不会重跑），这里显式重拉第 1 页，
+        // 让行数据、总数与导出统计全部收敛为服务端最新真值（序号保护旧请求不反盖）。
+        void loadSessionPageRef.current(false, landedSession);
       } else {
         setSelected(defaultSelection(payload.records));
       }
@@ -147,7 +160,7 @@ export function useDiscoverTask({
       n: payload?.total_records ?? payload?.records?.length ?? 0,
     }));
     playSound("success");
-  }, [t, resetAdjudicationState, refreshSession]);
+  }, [t, resetAdjudicationState, refreshSession, setServerCounts, setServerTierCounts]);
 
   /* SSE 断线的兜底：先补一次快照，还没落地就按 1 秒轮询，直到终态或卸载。 */
   const refetchTask = useCallback(async (id: string) => {

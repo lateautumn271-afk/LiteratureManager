@@ -117,30 +117,34 @@ export default function ControlPanel({
           提交被拦下之后不丢上下文：选好库直接续跑刚才那个动作。 */}
       {libraryGate ? (
         <div className="library-gate" role="alert">
-          <span className="badge warn">{t("先选目标文献库")}</span>
-          <span>
-            {libraryGate === "start"
-              ? t("这批文献要下到哪个库？选好之后直接开始下载。")
-              : t("这批 PDF 要归档到哪个库？选好之后直接批量校验归档。")}
-          </span>
-          <span className="spacer" />
-          {libraries.map((library) => (
-            <button
-              key={library.id}
-              className="btn tiny"
-              onClick={() => {
-                setLibraryId(library.id);
-                setLibraryGate("");
-                if (libraryGate === "start") void start(library.id);
-                else void runImport(library.id);
-              }}
-            >
-              {library.name}
+          <div className="library-gate-head">
+            <span className="badge warn">{t("先选目标文献库")}</span>
+            <span>
+              {libraryGate === "start"
+                ? t("这批文献要下到哪个库？选好之后直接开始下载。")
+                : t("这批 PDF 要归档到哪个库？选好之后直接批量校验归档。")}
+            </span>
+            <span className="spacer" />
+            <button className="btn tiny subtle" onClick={() => setLibraryGate("")}>
+              {t("取消")}
             </button>
-          ))}
-          <button className="btn tiny subtle" onClick={() => setLibraryGate("")}>
-            {t("取消")}
-          </button>
+          </div>
+          <div className="library-gate-list">
+            {libraries.map((library) => (
+              <button
+                key={library.id}
+                className="btn tiny"
+                onClick={() => {
+                  setLibraryId(library.id);
+                  setLibraryGate("");
+                  if (libraryGate === "start") void start(library.id);
+                  else void runImport(library.id);
+                }}
+              >
+                {library.name}
+              </button>
+            ))}
+          </div>
         </div>
       ) : null}
     </div>

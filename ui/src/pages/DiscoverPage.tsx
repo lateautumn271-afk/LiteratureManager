@@ -97,6 +97,8 @@ interface Props {
    */
   targetLibraryId?: string;
   onTargetLibraryChange?: (id: string) => void;
+  /** 文献库清单版本号：库增删改后由 App 递增，驱动库列表重拉。 */
+  librariesVersion?: number;
 }
 
 export default function DiscoverPage({
@@ -110,6 +112,7 @@ export default function DiscoverPage({
   onHandoffConsumed,
   targetLibraryId = "",
   onTargetLibraryChange,
+  librariesVersion = 0,
 }: Props) {
   const t = useT();
   const [busy, setBusy] = useState(false);
@@ -210,9 +213,11 @@ export default function DiscoverPage({
     setFailures, setInputCollapsed, setRunTone, setRunNotice, setNote,
     loadSessionPage: sessionApi.loadSessionPage, refreshSession: sessionApi.refreshSession,
     sessionOffsetRef: sessionApi.sessionOffsetRef,
+    setServerCounts: sessionApi.setServerCounts,
+    setServerTierCounts: sessionApi.setServerTierCounts,
   });
 
-  const zoteroApi = useDiscoverZotero({ t });
+  const zoteroApi = useDiscoverZotero({ t, librariesVersion });
 
   const candidatesApi = useDiscoverCandidates({
     t, onQueue, setRecords, setPristine, setSelected, setTier, setStatus, setQuery, setNote,
@@ -254,7 +259,9 @@ export default function DiscoverPage({
     setExportableTotal: sessionApi.setExportableTotal,
     sessionOffsetRef: sessionApi.sessionOffsetRef, resetDerived,
     resetAdjudicationState: adjudicationApi.resetAdjudicationState,
-    refreshSession: sessionApi.refreshSession, setInputCollapsed,
+    refreshSession: sessionApi.refreshSession,
+    loadSessionPage: sessionApi.loadSessionPage,
+    setInputCollapsed,
   });
 
   /* 拆回原来的名字：下面的 JSX 与契约测试读的仍是 Wave 50B-1 之前的字面量。 */
@@ -283,7 +290,7 @@ export default function DiscoverPage({
   const {
     zoteroMissing, zoteroCollectionList, zoteroCollection, setZoteroCollection,
     zoteroPicked, zoteroBusy, zoteroNotice, zoteroImported, libraries, targetLibrary,
-    setTargetLibrary, scanZoteroMissing, toggleZoteroItem, zoteroAllPicked,
+    setTargetLibrary, refreshLibraries, scanZoteroMissing, toggleZoteroItem, zoteroAllPicked,
     pickAllZotero, openInZotero, importZoteroMissing,
   } = zoteroApi;
   const { candidates, candidateBusy, candidateNotice, checkCandidates, loadCandidates } =
@@ -413,6 +420,8 @@ export default function DiscoverPage({
       /* V4.3.1-W43B：没选目标库就不许提交——但也不把用户的选择丢掉：
          闸门里点一个库就直接续跑刚才这次入队。 */
       setLibraryGate(true);
+      /* 兜底：库可能是经 CLI / MCP 在外部登记的，打开闸门时顺手重拉一次清单。 */
+      void refreshLibraries();
       return;
     }
     setLibraryGate(false);
@@ -441,7 +450,7 @@ export default function DiscoverPage({
     onQueue(picked);
   }, [
     sessionId, currentSelection, selectedCount, records, isSelected,
-    onQueueSession, session, selected, onQueue, targetLibraryId,
+    onQueueSession, session, selected, onQueue, targetLibraryId, refreshLibraries,
   ]);
 
   /**
@@ -940,25 +949,29 @@ export default function DiscoverPage({
       {/* V4.3.1-W43B：目标文献库闸门。选完直接续跑，不用来回切页。 */}
       {libraryGate ? (
         <div className="library-gate" role="alert">
-          <span className="badge warn">{t("先选目标文献库")}</span>
-          <span>{t("这批文献要下到哪个库？选好之后直接送入下载队列。")}</span>
-          <span className="spacer" />
-          {libraries.map((library) => (
-            <button
-              key={library.id}
-              className="btn tiny"
-              onClick={() => {
-                onTargetLibraryChange?.(library.id);
-                setLibraryGate(false);
-                queue(library.id);
-              }}
-            >
-              {library.name}
+          <div className="library-gate-head">
+            <span className="badge warn">{t("先选目标文献库")}</span>
+            <span>{t("这批文献要下到哪个库？选好之后直接送入下载队列。")}</span>
+            <span className="spacer" />
+            <button className="btn tiny subtle" onClick={() => setLibraryGate(false)}>
+              {t("取消")}
             </button>
-          ))}
-          <button className="btn tiny subtle" onClick={() => setLibraryGate(false)}>
-            {t("取消")}
-          </button>
+          </div>
+          <div className="library-gate-list">
+            {libraries.map((library) => (
+              <button
+                key={library.id}
+                className="btn tiny"
+                onClick={() => {
+                  onTargetLibraryChange?.(library.id);
+                  setLibraryGate(false);
+                  queue(library.id);
+                }}
+              >
+                {library.name}
+              </button>
+            ))}
+          </div>
         </div>
       ) : null}
     </div>

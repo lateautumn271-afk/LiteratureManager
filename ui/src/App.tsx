@@ -141,6 +141,11 @@ export default function App() {
    * 任何一页都不许自己再存一份；Stage-2 跑完时由下载页清空。
    */
   const [downloadLibraryId, setDownloadLibraryId] = useState("");
+  /**
+   * 文献库清单版本号：发现页与下载页全程挂载（只切 `hidden`），库新增 / 删除 /
+   * 重命名后靠它变化触发两页重新拉 `/api/libraries`。
+   */
+  const [librariesVersion, setLibrariesVersion] = useState(0);
 
   /** 从会话队列里移出一行：改的是 `selection`，不是内存里的数组。 */
   const removeSessionRow = useCallback((rowId: string) => {
@@ -511,6 +516,12 @@ export default function App() {
     void loadOverview();
   }, [loadOverview]);
 
+  /** 文献库页 `onChanged`：既刷新顶栏概览，也通知两个常驻页重拉库列表。 */
+  const handleLibraryChanged = useCallback(() => {
+    refreshOverview();
+    setLibrariesVersion((v) => v + 1);
+  }, [refreshOverview]);
+
   /**
    * 文献库把选中的 PDF 交出来：切到发现页，并把载荷挂上。
    *
@@ -592,6 +603,7 @@ export default function App() {
           onOpenQueue={() => setNav("download")}
           targetLibraryId={downloadLibraryId}
           onTargetLibraryChange={setDownloadLibraryId}
+          librariesVersion={librariesVersion}
         />
       </div>
       <div className="pane" hidden={nav !== "download"}>
@@ -614,11 +626,12 @@ export default function App() {
           onOverviewRefresh={refreshOverview}
           targetLibraryId={downloadLibraryId}
           onTargetLibraryChange={setDownloadLibraryId}
+          librariesVersion={librariesVersion}
         />
       </div>
       <div className="pane" hidden={nav !== "library"}>
         <LibraryPage
-          onChanged={refreshOverview}
+          onChanged={handleLibraryChanged}
           onNotice={setStatus}
           onOpenHelp={openHelp}
           onSendToDiscover={sendToDiscover}

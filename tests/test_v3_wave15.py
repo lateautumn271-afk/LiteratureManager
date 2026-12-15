@@ -192,11 +192,12 @@ class SchemaV4(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "portable"
 
-    def test_fresh_store_is_v4_with_the_four_new_columns(self):
+    def test_fresh_store_is_v5_with_the_four_new_columns(self):
         db = Database(self.root)
         self.addCleanup(db.close)
-        self.assertEqual(database_module.SCHEMA_VERSION, 4)
-        self.assertEqual(db._user_version(), 4)
+        # Wave 45A 把 schema 抬到 v5（索引治理），字段断言仍从这里开始。
+        self.assertEqual(database_module.SCHEMA_VERSION, 5)
+        self.assertEqual(db._user_version(), 5)
         columns = {row[1] for row in db._conn.execute("PRAGMA table_info(works)")}
         for name in ("fingerprint", "external_ids_json", "abstract", "language"):
             self.assertIn(name, columns)
@@ -233,14 +234,15 @@ class SchemaV4(unittest.TestCase):
 
         db = Database(self.root)
         self.addCleanup(db.close)
-        self.assertEqual(db._user_version(), 4)
+        # Wave 45A：迁移目标版本是 v5（v4 字段 + 索引治理）。
+        self.assertEqual(db._user_version(), 5)
         self.assertIn("fingerprint", {row[1] for row in db._conn.execute(
             "PRAGMA table_info(works)")})
         self.assertEqual(db._conn.execute("SELECT count(*) FROM works").fetchone()[0], 1,
                          "迁移不允许丢数据")
 
-        backups = sorted((self.root / "backups").glob("pre-v4-*.sqlite3"))
-        self.assertEqual(len(backups), 1, "迁移前必须留一份 pre-v4 备份")
+        backups = sorted((self.root / "backups").glob("pre-v5-*.sqlite3"))
+        self.assertEqual(len(backups), 1, "迁移前必须留一份 pre-v5 备份")
         check = sqlite3.connect(str(backups[0]))
         try:
             self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 3)
@@ -251,8 +253,8 @@ class SchemaV4(unittest.TestCase):
 
         db.close()
         Database(self.root).close()
-        self.assertEqual(len(list((self.root / "backups").glob("pre-v4-*.sqlite3"))), 1,
-                         "已经是 v4 的库不允许再次备份")
+        self.assertEqual(len(list((self.root / "backups").glob("pre-v5-*.sqlite3"))), 1,
+                         "已经是最新版的库不允许再次备份")
 
 
 _V3_SCHEMA = """

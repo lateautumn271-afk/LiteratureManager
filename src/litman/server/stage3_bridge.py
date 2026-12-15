@@ -38,6 +38,12 @@ from aiohttp import web
 from litman.portable import PortableConfig, PortableError, init_portable_root, load_config
 
 from . import db_access
+from .http_utils import (
+    BadJsonError,
+    json_response as _json,
+    read_json_dict,
+    truthy as _truthy,
+)
 from .pty_manager import TerminalError, TerminalManager
 
 STAGE3 = web.AppKey("stage3", object)
@@ -149,14 +155,6 @@ class LaunchHandle:
         except OSError:
             return ""
         return text[-limit:]
-
-
-def _truthy(value) -> bool:
-    if value is True:
-        return True
-    if value is None or value is False:
-        return False
-    return str(value).strip().casefold() in ("1", "true", "yes", "on")
 
 
 def _float_or(value, fallback: float) -> float:
@@ -328,22 +326,12 @@ def _default_launch(plan: ChromeLaunchPlan) -> LaunchHandle:
                         extra={"argv": argv, "mode": plan.mode})
 
 
-def _json(payload: dict, status: int = 200) -> web.Response:
-    return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
-
-
 async def _read_json(request: web.Request) -> dict:
-    if not request.can_read_body:
-        return {}
+    """请求体解析走 http_utils；错误类型仍是本模块的 ``BridgeInputError``。"""
     try:
-        payload = await request.json()
-    except (json.JSONDecodeError, ValueError):
+        return await read_json_dict(request)
+    except BadJsonError:
         raise BridgeInputError("E_BAD_JSON") from None
-    if not isinstance(payload, dict):
-        raise BridgeInputError("E_BAD_JSON")
-    return payload
-
-
 def _port_open(port: int, timeout: float = CHROME_PROBE_TIMEOUT) -> bool:
     """Loopback-only TCP probe. Nothing else is ever contacted."""
     import socket

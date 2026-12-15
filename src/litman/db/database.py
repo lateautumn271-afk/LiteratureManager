@@ -48,7 +48,21 @@ STALE_LOCK_SECONDS = 6 * 3600
 #:   * ``works_fts_cjk`` — a second FTS5 index with the ``trigram`` tokenizer, the
 #:     only tokenizer that can match *inside* a Chinese phrase. English keeps
 #:     ``works_fts`` (``unicode61``) untouched.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+#: v5 索引治理（幂等）。三条补缺：attempts 按条目、证据按 works、作业按库+状态；
+#: 两条清理：``files(library_id, rel_path)`` 已有 UNIQUE 约束自带索引，
+#: ``work_files(library_id)`` 被 ``(library_id, work_id)`` 的最左前缀覆盖。
+INDEX_GOVERNANCE_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_source_attempts_job_item"
+    " ON source_attempts(job_item_id)",
+    "CREATE INDEX IF NOT EXISTS idx_identity_evidence_work"
+    " ON identity_evidence(work_id)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_library_state ON jobs(library_id, state)",
+    "DROP INDEX IF EXISTS idx_files_lib_rel",
+    "DROP INDEX IF EXISTS idx_work_files_library",
+)
+
 
 #: The FTS index row for a work: doi / title / first author / authors / journal /
 #: year / every linked rel_path. ``work_id`` is UNINDEXED because it is metadata,
@@ -740,7 +754,7 @@ class Database:
             conn.execute("PRAGMA journal_mode = %s" % journal_mode)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA synchronous = FULL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             # 16 MB page cache and in-memory temp tables: the works/browse
             # queries sort a few thousand rows and must not spill to a temp
             # file on the same removable drive.
@@ -920,6 +934,16 @@ class Database:
         self.fts_available = True
         self.fts_cjk_available = self._cjk_fts_present()
 
+    def _apply_index_governance(self) -> None:
+        """v5 索引治理：补 3 个缺失的、删 2 个已被唯一约束/复合索引覆盖的。
+
+        幂等：新建库跑完 ``schema_v1.sql`` 时这些语句是空操作，v4 旧库则在这里
+        真正完成迁移。冗余索引不是"多花一点空间"——每次写 ``files`` 都要多维护
+        一条与唯一约束完全同键的 b-tree。
+        """
+        for statement in INDEX_GOVERNANCE_SQL:
+            self._conn.execute(statement)
+
     def _apply_schema(self) -> None:
         """Run the DDL once per database, then record ``PRAGMA user_version``.
 
@@ -944,6 +968,7 @@ class Database:
             # ``_ensure_work_columns`` 只看得到空 catalog，会立刻返回。
             self._ensure_work_columns()
             self._conn.executescript(schema_sql())
+            self._apply_index_governance()
             self._ensure_mtime_column()
             self._ensure_fts(rebuild=rebuild)
             self._conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)

@@ -29,11 +29,14 @@ from . import db_access
 from .library_shared import (
     ADOPT,
     ROOT,
-    _db_failure,
     _int_or,
-    _json,
     _library_exists,
-    _read_json,
+)
+from .http_utils import (
+    db_failure as _db_failure,
+    json_response as _json,
+    read_json as _read_json,
+    utc_now_ms as _utc_now,
 )
 
 
@@ -44,11 +47,6 @@ def _parse_stamp(value) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
-
-
-def _utc_now() -> str:
-    """Millisecond precision on purpose: ``cancel_elapsed_ms`` is a stopwatch."""
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _with_derived_progress(state: dict) -> dict:

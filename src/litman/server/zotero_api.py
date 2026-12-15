@@ -35,7 +35,13 @@ from ..integrations.zotero import (
     missing_items_to_candidates_payload,
 )
 from . import db_access
-from .library_shared import OPENER, _db_failure, _json, _read_json, default_opener
+from .http_utils import (
+    db_failure as _db_failure,
+    json_response as _json,
+    library_roots as _library_roots,
+    read_json as _read_json,
+)
+from .library_shared import OPENER, default_opener
 
 #: The *only* URI shape we hand to the OS. A ``zotero://`` link is a protocol
 #: launch, so the scheme, the path and the item key are all validated here — a
@@ -55,17 +61,6 @@ def _library_root(database, library_id: str):
     """Registered root of one library, or ``None`` — never guess a path."""
     row = database.get_library(library_id)
     return Path(row["root_path"]).expanduser() if row else None
-
-
-def _library_roots(root: Path) -> list:
-    """Registered library roots — read-only, and an empty list is a valid answer."""
-    try:
-        with db_access.short_readonly_db(root) as database:
-            rows = database._conn.execute(
-                "SELECT root_path FROM libraries ORDER BY id").fetchall()
-        return [str(row[0]) for row in rows if str(row[0] or "").strip()]
-    except DatabaseError:
-        return []
 
 
 def _zotero_failure(exc: ZoteroError, *, busy_hint: bool = False) -> web.Response:

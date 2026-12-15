@@ -28,6 +28,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..env_lookup import first_env
 from ..portable import (
     LAST_RESORT_SOURCES,
     SHADOW_FALLBACK_RISK_NOTICE,
@@ -256,7 +257,7 @@ def validate_plugin_file(path) -> dict:
 
     report["manifest"] = manifest.as_dict()
     report["ok"] = True
-    missing = [name for name in manifest.required_env if not (os.environ.get(name) or "").strip()]
+    missing = [name for name in manifest.required_env if not first_env((name,))]
     if missing:
         report["warnings"].append("缺少必需环境变量：%s（启用后该源会被跳过）" % ", ".join(missing))
     if getattr(adapter, "enabled", True) is False:
@@ -306,7 +307,7 @@ def import_plugin_file(paths, source_file, *, overwrite: bool = False) -> dict:
 # 3. 列表（未启用 → 只做 AST，不执行）
 # --------------------------------------------------------------------------- #
 def _missing_env(names) -> list:
-    return [name for name in names if not (os.environ.get(name) or "").strip()]
+    return [name for name in names if not first_env((name,))]
 
 
 def _builtin_missing(spec) -> list | None:

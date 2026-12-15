@@ -65,6 +65,42 @@ def read_env_var(name: str) -> str:
     return ""
 
 
+def first_env(names, environ=None, *, registry: bool = False) -> str:
+    """按优先级取第一个非空环境变量（去首尾空白）；全空返回 ``""``。
+
+    与 :func:`read_env_var` 的分工刻意不同，避免测试被宿主环境污染：
+
+    * **显式传入 ``environ``**：只读那份映射，绝不看 ``os.environ`` 或注册表；
+    * **``environ=None``（默认）**：只读 ``os.environ``，**不回落注册表**。
+      任何 ``mock.patch.dict(os.environ, ..., clear=True)`` 的测试因此都读不到
+      开发机 Windows 注册表里的真实密钥；判定口径与 ``read_env_var`` 一致——
+      ``name in os.environ`` 优先，显式设空串也算"已配置但为空"；
+    * 确实需要"运行中刚写入用户环境变量也立即生效"的调用方显式传
+      ``registry=True``：Windows 上才会在 ``os.environ`` 缺键时回退注册表。
+    """
+    if isinstance(names, str):
+        names = (names,)
+    for name in names or ():
+        key = str(name or "").strip()
+        if not key:
+            continue
+        if environ is not None:
+            try:
+                value = environ.get(key) or ""
+            except Exception:  # noqa: BLE001 - 注入的假 environ
+                continue
+        elif key in os.environ:
+            value = os.environ.get(key) or ""
+        elif registry and sys.platform == "win32":
+            value = _from_registry(key)
+        else:
+            value = ""
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
 def env_var_state(name: str) -> tuple[bool, bool]:
     """返回 ``(是否配置了变量名, 是否读到非空值)``——只有布尔，绝不含值。
 

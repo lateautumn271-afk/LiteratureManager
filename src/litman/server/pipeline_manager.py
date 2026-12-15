@@ -51,6 +51,12 @@ from litman.pipeline.discovery_store import (
 )
 
 from . import db_access
+from .http_utils import (
+    BadJsonError,
+    json_response as _json,
+    read_json_dict,
+    truthy as _truthy,
+)
 from .auth import AccessGuard
 from .task_runner import TASKS
 
@@ -93,25 +99,12 @@ class PipelineInputError(RuntimeError):
         self.detail = detail
 
 
-def _json(payload: dict, status: int = 200) -> web.Response:
-    return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
-
-
 async def _read_json(request: web.Request) -> dict:
-    if not request.can_read_body:
-        return {}
+    """请求体解析走 http_utils；错误类型仍是本模块的 ``PipelineInputError``。"""
     try:
-        payload = await request.json()
-    except (json.JSONDecodeError, ValueError):
+        return await read_json_dict(request)
+    except BadJsonError:
         raise PipelineInputError("E_BAD_JSON") from None
-    if not isinstance(payload, dict):
-        raise PipelineInputError("E_BAD_JSON")
-    return payload
-
-
-# --------------------------------------------------------------------------- #
-# default collaborators (lazy imports: the shell must start without the extras)
-# --------------------------------------------------------------------------- #
 
 
 def _default_discover(input_path, *, paths, config, use_grobid, offline):
@@ -1222,10 +1215,6 @@ def _clamp_int(raw, default: int, *, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
-def _truthy(raw) -> bool:
-    return str(raw or "").strip().casefold() in ("1", "true", "yes", "on")
-
-
 def _session_missing(session_id: str) -> web.Response:
     return _json({"ok": False, "error": "E_SESSION_NOT_FOUND",
                   "detail": session_id}, 404)
@@ -1648,14 +1637,20 @@ async def _adjudicate_submit(request: web.Request) -> web.Response:
     return _json(result)
 
 
+def _read_libraries(root) -> list:
+    """短只读连接读库列表；只在工作线程里调，不占事件循环。"""
+    with db_access.short_readonly_db(root) as database:
+        return [dict(row) for row in database.list_libraries()]
+
+
 async def _libraries(request: web.Request) -> web.Response:
     """Library list, released immediately; a busy DB degrades instead of hanging."""
     manager: PipelineManager = request.app[PIPELINE]
     try:
         # V3.1-W9: the library list is a pure read — an adopt scan must not
         # blank it (the old short_db path answered "stage-2 batch is running").
-        with db_access.short_readonly_db(manager.root) as database:
-            rows = [dict(row) for row in database.list_libraries()]
+        # Wave 45A：同步 SQLite 读放线程里，主库持锁时不再卡死事件循环。
+        rows = await asyncio.to_thread(_read_libraries, manager.root)
     except db_access.DatabaseError as exc:
         status = 409 if exc.code == "E_DB_LOCKED" else 503
         return _json({"ok": False, "error": exc.code, "detail": exc.detail,

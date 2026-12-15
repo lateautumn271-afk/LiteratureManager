@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import (
     Candidate,
     SourceResult,
@@ -30,11 +30,7 @@ UNPAYWALL_EMAIL_ENV = ("UNPAYWALL_EMAIL", "LM_UNPAYWALL_EMAIL")
 
 
 def unpaywall_email_from_env() -> str:
-    for name in UNPAYWALL_EMAIL_ENV:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return value
-    return ""
+    return first_env(UNPAYWALL_EMAIL_ENV)
 
 
 class UnpaywallSourceAdapter(_JsonSourceAdapter):

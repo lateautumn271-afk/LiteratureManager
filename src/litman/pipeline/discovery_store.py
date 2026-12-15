@@ -126,8 +126,8 @@ _SCHEMA_STATEMENTS = (
         record_json TEXT NOT NULL
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_discovery_files_session"
-    " ON discovery_files(session_id, file_index)",
+    # v5: idx_discovery_files_session 与紧邻的 ux_discovery_files_session_file
+    # 同键重复；旧库在建表脚本之后显式 DROP 掉它。
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_discovery_files_session_file"
     " ON discovery_files(session_id, file_index)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_discovery_rows_session_row"
@@ -233,6 +233,7 @@ class DiscoverySessionStore:
             conn.execute("PRAGMA foreign_keys=ON")
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            conn.execute("DROP INDEX IF EXISTS idx_discovery_files_session")
             yield conn
         finally:
             conn.close()

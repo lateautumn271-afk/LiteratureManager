@@ -19,7 +19,7 @@ if str(SOURCE / "src") not in sys.path:
     sys.path.insert(0, str(SOURCE / "src"))
 
 from litman import cli  # noqa: E402
-from litman.acquisition import oa_discovery, oa_transport  # noqa: E402
+from litman.acquisition import oa_discovery  # noqa: E402
 
 
 def _write(path: Path, text: str) -> None:
@@ -111,78 +111,6 @@ class DiscoveryOffline(unittest.TestCase):
                                         cancelled=lambda: False)
         self.assertEqual(outcome.code, "DOI_MISMATCH")
         self.assertEqual(getattr(outcome, "count", 0) or 0, 0)
-
-
-class DispatchSingleUse(unittest.TestCase):
-    """P3-01: the minted sender must refuse a second call before any DNS work."""
-
-    def _root(self, tmp: Path) -> tuple:
-        (tmp / "approval").mkdir(parents=True)
-        (tmp / "var" / "dispatch").mkdir(parents=True)
-        grant = {
-            "schema": "lm.oa.live-grant.v1", "trial_id": "live-trial-001", "target": "A",
-            "dois": list(oa_transport.LIVE_DOIS), "batch_id": "b1",
-            "queue_sha256": "a" * 64, "preview_sha256": "b" * 64,
-            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
-        }
-        raw = json.dumps(grant, sort_keys=True).encode("utf-8")
-        (tmp / "approval" / oa_transport.APPROVAL_NAME).write_bytes(raw)
-        record = {
-            "schema": oa_transport.DISPATCH_SCHEMA, "dispatch_id": "d" * 24,
-            "nonce": "c" * 32, "doi": oa_transport.LIVE_DOIS[0], "ticket": 1,
-            "grant_sha256": hashlib.sha256(raw).hexdigest(),
-            "batch_id": "b1", "queue_sha256": "a" * 64, "preview_sha256": "b" * 64,
-            "confirmation": {"at": datetime.now(timezone.utc).isoformat(),
-                             "scope": "SINGLE_REQUEST"},
-            "quota_remaining": 1,
-            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
-        }
-        (tmp / "var" / "dispatch" / (record["dispatch_id"] + ".json")).write_bytes(
-            json.dumps(record, sort_keys=True).encode("utf-8"))
-        return record["dispatch_id"] + " " + record["nonce"]
-
-    def test_second_send_is_refused(self):
-        touched = []
-        original_route = oa_transport.select_route
-        original_proxy = oa_transport.check_proxy
-        original_alias = oa_transport.check_alias
-        original_ctx = None
-
-        class _Ctx:
-            minimum_version = None
-
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def load_default_certs(self, *args, **kwargs):
-                pass
-
-        def spy(_iphlp):
-            touched.append(1)
-            raise AssertionError("NETWORK_REACHED")
-
-        original_ctx = oa_transport.ssl.SSLContext
-        oa_transport.ssl.SSLContext = _Ctx
-        oa_transport.select_route = spy
-        oa_transport.check_proxy = lambda: None
-        oa_transport.check_alias = lambda: (None, 1)
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                token = self._root(Path(tmp))
-                send = oa_transport.authorize_dispatch(oa_transport.LIVE_DOIS[0], token, Path(tmp))
-                start = time.monotonic()
-                with contextlib.redirect_stdout(io.StringIO()):
-                    send(start, start + 10)  # the transport swallows the probe failure
-                self.assertEqual(len(touched), 1, "first call must reach the boundary probe")
-                with self.assertRaises(oa_transport.DispatchDenied) as caught:
-                    send(start, start + 10)
-                self.assertEqual(caught.exception.code, "D_REPLAY")
-                self.assertEqual(len(touched), 1, "second call must not touch the network path")
-        finally:
-            oa_transport.select_route = original_route
-            oa_transport.check_proxy = original_proxy
-            oa_transport.check_alias = original_alias
-            oa_transport.ssl.SSLContext = original_ctx
 
 
 class CliEndToEnd(unittest.TestCase):

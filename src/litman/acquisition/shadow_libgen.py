@@ -24,6 +24,12 @@ import urllib.error
 import urllib.parse
 from dataclasses import dataclass, field
 
+from .shadow_common import (
+    absolutize_strict as _absolutize,
+    fetch_page as _common_fetch_page,
+    mirrors_from_env as _common_mirrors_from_env,
+    validate_mirror as _validate_mirror,
+)
 from .shadow_scihub import (
     ErrorKind,
     MirrorPool,
@@ -117,28 +123,9 @@ class LibgenResolveResult:
 
 def mirrors_from_env(environ=None) -> list:
     """``LITMAN_LIBGEN_MIRRORS`` → 镜像列表；空/畸形时退回默认池。"""
-    import os
-
-    env = os.environ if environ is None else environ
-    try:
-        raw = str(env.get(LIBGEN_MIRRORS_ENV) or "").strip()
-    except Exception:  # noqa: BLE001 - 注入的假 environ
-        raw = ""
-    if not raw:
-        return list(DEFAULT_MIRRORS)
-    mirrors = []
-    for chunk in raw.split(","):
-        text = chunk.strip().rstrip("/")
-        if not text:
-            continue
-        parts = urllib.parse.urlsplit(text)
-        if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
-            continue
-        if parts.username or parts.password:
-            continue
-        if text not in mirrors:
-            mirrors.append(text)
-    return mirrors or list(DEFAULT_MIRRORS)
+    return _common_mirrors_from_env(
+        LIBGEN_MIRRORS_ENV, DEFAULT_MIRRORS, environ=environ,
+        normalize=_validate_mirror)
 
 
 def classify_libgen_page(html: str) -> str:
@@ -191,17 +178,7 @@ def extract_direct_links(html: str, base: str, *, max_candidates: int = MAX_CAND
     return links[:max(1, int(max_candidates))]
 
 
-def _absolutize(url: str, base: str) -> str:
-    text = str(url or "").strip()
-    if not text or text.startswith(("javascript:", "mailto:", "#")):
-        return ""
-    if text.startswith("//"):
-        return "https:" + text
-    if text.startswith("/"):
-        return "%s%s" % (str(base or "").rstrip("/"), text)
-    if text.lower().startswith(("http://", "https://")):
-        return text
-    return ""
+# ``_absolutize`` 由 :mod:`shadow_common` 以严格口径统一提供。
 
 
 def resolve_libgen_candidates(doi: str = "", isbn: str = "", *, transport,
@@ -325,22 +302,7 @@ def resolve_libgen_candidates(doi: str = "", isbn: str = "", *, transport,
 def _fetch_page(transport, url: str) -> tuple:
     """GET 一张检索页，返回 ``(status, headers, body)``；失败抛 ``SciHubRequestError``。
 
-    只带 :data:`PAGE_HEADERS`（浏览器 UA + Accept）——LibGen 页面不需要任何凭证，
-    带上去只会白送。
+    实现统一在 :func:`shadow_common.fetch_page`；只带 :data:`PAGE_HEADERS`
+    （浏览器 UA + Accept）——LibGen 页面不需要任何凭证，带上去只会白送。
     """
-    try:
-        status, headers, body = transport.fetch_bytes(
-            url, headers=PAGE_HEADERS, max_bytes=PAGE_MAX_BYTES)
-    except SciHubRequestError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise SciHubRequestError(_status_kind(getattr(exc, "code", None)),
-                                 "HTTP %s" % getattr(exc, "code", ""),
-                                 status=getattr(exc, "code", None)) from None
-    except Exception as exc:  # noqa: BLE001
-        kind = classify_error(exc)
-        raise SciHubRequestError(kind, "%s: %s" % (type(exc).__name__, exc)) from exc
-    status = int(status or 0)
-    if status >= 400:
-        raise SciHubRequestError(_status_kind(status), "HTTP %d" % status, status=status)
-    return status, dict(headers or {}), bytes(body or b"")
+    return _common_fetch_page(transport, url)

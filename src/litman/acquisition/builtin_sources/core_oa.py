@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import (
     Candidate,
     SourceResult,
@@ -43,7 +43,7 @@ class CoreOAAdapter(_JsonSourceAdapter):
     def __init__(self, transport, *, base_url: str | None = None,
                  api_key: str | None = None, enabled: bool = True) -> None:
         self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(CORE_KEY_ENV) or "")).strip()
+                           else first_env((CORE_KEY_ENV,))).strip()
         super().__init__(transport, base_url=base_url,
                          enabled=bool(enabled and self.api_key))
 

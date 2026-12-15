@@ -14,10 +14,10 @@
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import (
     Candidate,
     SourceResult,
@@ -54,7 +54,7 @@ class OpenAlexContentAdapter(_JsonSourceAdapter):
     def __init__(self, transport, *, base_url: str | None = None,
                  api_key: str | None = None, enabled: bool = True) -> None:
         self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
+                           else first_env((OPENALEX_KEY_ENV,))).strip()
         # 没 Key 就没法用：整源禁用，fetch() 也不会发请求。
         super().__init__(transport, base_url=base_url,
                          enabled=bool(enabled and self.api_key))
@@ -170,7 +170,7 @@ def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
     orchestrator 的"快车道"：命中即下载，其余 8 个源一个都不用问。
     """
     key = (api_key if api_key is not None
-           else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
+           else first_env((OPENALEX_KEY_ENV,))).strip()
     unique, seen = [], set()
     for raw in dois or ():
         cleaned = _clean_doi_value(raw)

@@ -21,9 +21,9 @@
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import Candidate, SourceResult, sanitize_url
 
 PLUGIN_MANIFEST = {
@@ -53,27 +53,17 @@ TDM_NOTE = "elsevier_tdm_pdf"
 ENDPOINT = "https://api.elsevier.com/content/article/doi/%s"
 
 
-def _first_env(names, environ=None) -> str:
-    env = os.environ if environ is None else environ
-    for name in names:
-        value = str(env.get(name) or "").strip()
-        if value:
-            return value
-    return ""
-
-
 def api_key(environ=None) -> str:
-    return _first_env(ELSEVIER_KEY_ENVS, environ)
+    return first_env(ELSEVIER_KEY_ENVS, environ)
 
 
 def insttoken(environ=None) -> str:
-    return _first_env(ELSEVIER_INSTTOKEN_ENVS, environ)
+    return first_env(ELSEVIER_INSTTOKEN_ENVS, environ)
 
 
 def pdf_opt_in(environ=None) -> bool:
     """``ELSEVIER_PDF_OPT_IN`` 是否为真值（``1/true/yes/on``，大小写不敏感）。"""
-    env = os.environ if environ is None else environ
-    return str(env.get(ELSEVIER_OPT_IN_ENV) or "").strip().casefold() in _TRUTHY
+    return first_env((ELSEVIER_OPT_IN_ENV,), environ).casefold() in _TRUTHY
 
 
 def missing_required_env(environ=None) -> list:

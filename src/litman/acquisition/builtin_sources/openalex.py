@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 
+from ...env_lookup import first_env
 from .. import oa_discovery
 from ..sources import (
     Candidate,
@@ -35,7 +35,7 @@ class OpenAlexSourceAdapter:
 
     def __init__(self, transport: HttpTransport, *, api_key: str | None = None) -> None:
         key = (api_key if api_key is not None
-               else (os.environ.get(OPENALEX_KEY_ENV) or "")).strip()
+               else first_env((OPENALEX_KEY_ENV,))).strip()
         self.api_key = key
         # 有 Key 就给它配一个专用包装：只有这一个适配器的请求带 Authorization。
         self.transport = _HeaderTransport(transport, {"Authorization": "Bearer " + key}) \

@@ -41,6 +41,11 @@ from litman.portable import (
     temp_max_mb,
 )
 from . import db_access
+from .http_utils import (
+    json_response as _json,
+    library_roots as _library_roots,
+    read_json as _read_json,
+)
 from .auth import CSP_POLICY, AccessGuard, inject_token, make_middleware
 from .folder_picker import FolderPickerUnavailable, default_folder_picker, suggested_library_name
 from .grobid_manager import GrobidManager, GrobidStartError
@@ -167,26 +172,6 @@ _MIME_OVERRIDES = {
     ".ttf": "font/ttf",
 }
 
-
-def _json(payload: dict, status: int = 200, *, cache: bool = False) -> web.Response:
-    headers = {"Cache-Control": "no-store"} if not cache else {}
-    return web.json_response(payload, status=status, headers=headers)
-
-
-async def _read_json(request: web.Request) -> dict:
-    if not request.can_read_body:
-        return {}
-    try:
-        payload = await request.json()
-    except (json.JSONDecodeError, ValueError):
-        raise web.HTTPBadRequest(text=json.dumps(
-            {"ok": False, "error": "E_BAD_JSON"}, ensure_ascii=False),
-            content_type="application/json") from None
-    if not isinstance(payload, dict):
-        raise web.HTTPBadRequest(text=json.dumps(
-            {"ok": False, "error": "E_BAD_JSON"}, ensure_ascii=False),
-            content_type="application/json")
-    return payload
 
 
 #: How long a shutdown waits for the cold-start integrity probe. The probe is a
@@ -505,18 +490,25 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
 # -- handlers ---------------------------------------------------------------
 
 
+def _health_probe(root: Path, themes) -> tuple:
+    """锁文件状态 + 当前主题：同步磁盘读，统一交给 ``to_thread``。"""
+    return db_access.db_locked(root), themes.active()
+
+
 async def _health(request: web.Request) -> web.Response:
     app = request.app
     root = app[PORTABLE_ROOT]
     guard: AccessGuard = app[GUARD]
     themes: ThemeRegistry = app[THEMES]
-    active = themes.active()
+    # 读锁文件与当前主题都是同步磁盘访问：放线程里跑，别让主库持锁时卡死
+    # WS/终端共享的这条事件循环（Wave 45A）。
+    locked, active = await asyncio.to_thread(_health_probe, root, themes)
     return _json({
         "ok": True,
         "version": __version__,
         "portable_root": str(root),
         "web_dir": str(app[WEB_DIR] or ""),
-        "db_locked": db_access.db_locked(root),
+        "db_locked": locked,
         "db_integrity": dict(app[DB_INTEGRITY]),
         "active_theme": active["id"],
         "theme_base": active["base"],
@@ -722,15 +714,6 @@ def _zotero_summary(app: web.Application, root: Path) -> dict:
         return {"installed": False, "error": "E_ZOTERO_PROBE", "anchor": ANCHOR}
 
 
-def _library_roots(root: Path) -> list:
-    """Registered library roots, read through a short read-only connection."""
-    try:
-        with db_access.short_readonly_db(root) as database:
-            rows = database._conn.execute(
-                "SELECT root_path FROM libraries ORDER BY id").fetchall()
-        return [str(row[0]) for row in rows if str(row[0] or "").strip()]
-    except Exception:  # noqa: BLE001 - diagnostics最近似答案即可
-        return []
 
 
 def _default_grobid_probe(base: str | None = None) -> dict:

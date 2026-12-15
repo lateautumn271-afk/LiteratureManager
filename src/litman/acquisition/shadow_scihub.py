@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import html as html_lib
 import http.client
-import os
 import random
 import re
 import socket
@@ -36,6 +35,13 @@ import time
 import urllib.error
 import urllib.parse
 from dataclasses import dataclass, field
+
+from .shadow_common import (
+    absolutize as _absolutize,
+    fetch_page as _common_fetch_page,
+    mirrors_from_env as _common_mirrors_from_env,
+    normalize_mirror as _normalize_mirror,
+)
 
 __all__ = [
     "BROWSER_UA",
@@ -161,47 +167,16 @@ class SciHubRequestError(Exception):
 # --------------------------------------------------------------------------- #
 # 镜像列表解析
 # --------------------------------------------------------------------------- #
-def _normalize_mirror(value: str) -> str:
-    """把一个镜像地址归一成 ``scheme://host[:port][/path]``；非法返回空串。
-
-    拒绝：非 http(s) 协议、带用户名/口令的 URL（明文凭证）、主机名为空。
-    """
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        parts = urllib.parse.urlsplit(text)
-    except ValueError:
-        return ""
-    if parts.scheme.casefold() not in ("http", "https"):
-        return ""
-    if not parts.hostname:
-        return ""
-    if parts.username or parts.password:
-        # 明文凭证既不该进日志，也不该出现在候选 URL 里。
-        return ""
-    netloc = parts.netloc.rsplit("@", 1)[-1]
-    path = parts.path.rstrip("/")
-    return "%s://%s%s" % (parts.scheme.casefold(), netloc, path)
-
-
+# ``_normalize_mirror`` 由 :mod:`shadow_common` 统一提供（保留同名别名以兼容旧调用方）。
 def mirrors_from_env(environ=None) -> list:
-    """解析 ``SCIHUB_MIRRORS``（逗号分隔）；为空/全非法时退回 :data:`DEFAULT_MIRRORS`。
+    """解析 ``SCIHUB_MIRRORS``（逗号/分号分隔）；为空/全非法时退回默认池。
 
     这里只做"能不能拿来用"的过滤，不判断镜像是否存活——存活由 :class:`MirrorPool`
     在运行时用熔断与半开探测决定。
     """
-    source = os.environ if environ is None else environ
-    raw = str((source or {}).get(SCIHUB_MIRRORS_ENV, "") or "")
-    mirrors: list = []
-    seen: set = set()
-    for chunk in raw.replace(";", ",").split(","):
-        normalized = _normalize_mirror(chunk)
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        mirrors.append(normalized)
-    return mirrors or list(DEFAULT_MIRRORS)
+    return _common_mirrors_from_env(
+        SCIHUB_MIRRORS_ENV, DEFAULT_MIRRORS, environ=environ,
+        normalize=_normalize_mirror, accept_semicolon=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -549,19 +524,7 @@ def _sanitize(url: str) -> str:
     return sanitize_url(str(url or ""))
 
 
-def _absolutize(url: str, base: str) -> str:
-    """相对 / 协议相对 / 绝对 URL 统一成绝对形式。"""
-    if url.startswith("//"):
-        return "https:" + url
-    if url.startswith("/"):
-        return base.rstrip("/") + url
-    if url.startswith(("http://", "https://")):
-        return url
-    if "://" in url:
-        return url
-    return base.rstrip("/") + "/" + url.lstrip("/")
-
-
+# ``_absolutize`` 由 :mod:`shadow_common` 统一提供（Sci-Hub 宽松口径别名）。
 def _score_link(url: str) -> int:
     """给候选链接打分；0 分表示直接丢弃。
 
@@ -793,26 +756,10 @@ class SciHubResolveResult:
 def _fetch_page(transport, url: str) -> tuple:
     """GET 一个落地页，返回 ``(status, headers, body)``；失败抛 :class:`SciHubRequestError`。
 
+    实现统一在 :func:`shadow_common.fetch_page`；Sci-Hub 口径额外保留 ``Retry-After``。
     只附加 :data:`PAGE_HEADERS`（UA + Accept），**绝不**携带任何 API Key。
     """
-    try:
-        status, headers, body = transport.fetch_bytes(
-            url, headers=PAGE_HEADERS, max_bytes=PAGE_MAX_BYTES)
-    except SciHubRequestError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise SciHubRequestError(_status_kind(getattr(exc, "code", None)),
-                                 "HTTP %s" % getattr(exc, "code", ""),
-                                 status=getattr(exc, "code", None),
-                                 retry_after=_retry_after_of(getattr(exc, "headers", None)))
-    except Exception as exc:  # noqa: BLE001 - 统一交给 classify_error 归一
-        kind = classify_error(exc)
-        raise SciHubRequestError(kind, "%s: %s" % (type(exc).__name__, exc)) from exc
-    status = int(status or 0)
-    if status >= 400:
-        raise SciHubRequestError(_status_kind(status), "HTTP %d" % status, status=status,
-                                 retry_after=_retry_after_of(headers))
-    return status, dict(headers or {}), bytes(body or b"")
+    return _common_fetch_page(transport, url, include_retry_after=True)
 
 
 def _sleep_retry(exc: SciHubRequestError, attempt: int, backoff: float, sleep) -> None:

@@ -11,7 +11,6 @@ Guarantees:
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import threading
 import time
@@ -21,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from ..env_lookup import first_env
 from ..keepalive import SENSITIVE_REDIRECT_HEADERS, KeepAliveError, KeepAlivePool
 from ..portable import (LAST_RESORT_SOURCES, PROTECTED_DOWNLOAD_SOURCES,
                         PortableConfig, effective_downloaders)
@@ -70,15 +70,6 @@ NON_PDF_CONTENT_TYPES = {"application/xml", "text/xml", "application/json"}
 _REJECT_CONTENT_TYPES = frozenset(HTML_CONTENT_TYPES | NON_PDF_CONTENT_TYPES)
 # 首块正文的网页特征：Elsevier/Wiley 风控页、HAL 落地页都以这些开头。
 HTML_PREFIXES = (b"<!doctype", b"<html", b"<?xml")
-
-
-def _first_env(names) -> str:
-    """按优先级取第一个非空环境变量；全空返回空串。"""
-    for name in names:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return value
-    return ""
 
 
 def _host_of(url: str) -> str:
@@ -528,17 +519,17 @@ class StreamDownloader:
         if not host:
             return {}
         if host in self._openalex_content_hosts:
-            key = _first_env((OPENALEX_KEY_ENV,))
+            key = first_env((OPENALEX_KEY_ENV,))
             return {"Authorization": "Bearer " + key} if key else {}
         if host in self._wiley_tdm_hosts:
-            token = _first_env(WILEY_TDM_TOKEN_ENVS)
+            token = first_env(WILEY_TDM_TOKEN_ENVS)
             return {"Wiley-TDM-Client-Token": token} if token else {}
         if host in self._elsevier_tdm_hosts:
-            key = _first_env(ELSEVIER_KEY_ENVS)
+            key = first_env(ELSEVIER_KEY_ENVS)
             if not key:
                 return {}
             headers = {"X-ELS-APIKey": key, "Accept": "application/pdf"}
-            inst_token = _first_env(ELSEVIER_INSTTOKEN_ENVS)
+            inst_token = first_env(ELSEVIER_INSTTOKEN_ENVS)
             if inst_token:
                 headers["X-ELS-Insttoken"] = inst_token
             return headers

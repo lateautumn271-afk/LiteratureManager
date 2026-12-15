@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import urllib.error
@@ -24,6 +23,12 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from ..env_lookup import read_env_var
+from .shadow_common import (
+    absolutize_strict as _absolutize,
+    fetch_page as _common_fetch_page,
+    mirrors_from_env as _common_mirrors_from_env,
+    validate_mirror as _validate_mirror,
+)
 from .shadow_scihub import (
     ErrorKind,
     MirrorPool,
@@ -140,26 +145,10 @@ def _scrub(text, secret: str = "") -> str:
 
 
 def mirrors_from_env(environ=None) -> list:
-    env = os.environ if environ is None else environ
-    try:
-        raw = str(env.get(ANNAS_MIRRORS_ENV) or "").strip()
-    except Exception:  # noqa: BLE001
-        raw = ""
-    if not raw:
-        return list(DEFAULT_MIRRORS)
-    mirrors = []
-    for chunk in raw.split(","):
-        text = chunk.strip().rstrip("/")
-        if not text:
-            continue
-        parts = urllib.parse.urlsplit(text)
-        if parts.scheme.casefold() not in ("http", "https") or not parts.hostname:
-            continue
-        if parts.username or parts.password:
-            continue
-        if text not in mirrors:
-            mirrors.append(text)
-    return mirrors or list(DEFAULT_MIRRORS)
+    """``LITMAN_ANNAS_MIRRORS`` → 镜像列表；空/畸形时退回默认池。"""
+    return _common_mirrors_from_env(
+        ANNAS_MIRRORS_ENV, DEFAULT_MIRRORS, environ=environ,
+        normalize=_validate_mirror)
 
 
 def classify_annas_page(html: str) -> str:
@@ -202,17 +191,7 @@ def fast_download_url(mirror: str, md5: str, key: str) -> str:
                                    urllib.parse.quote(str(key or ""), safe=""))
 
 
-def _absolutize(url: str, base: str) -> str:
-    text = str(url or "").strip()
-    if not text or text.startswith(("javascript:", "mailto:", "#")):
-        return ""
-    if text.startswith("//"):
-        return "https:" + text
-    if text.startswith("/"):
-        return "%s%s" % (str(base or "").rstrip("/"), text)
-    if text.lower().startswith(("http://", "https://")):
-        return text
-    return ""
+# ``_absolutize`` 由 :mod:`shadow_common` 以严格口径统一提供。
 
 
 def slow_links(html: str, base: str, *, max_candidates: int = MAX_CANDIDATES) -> list:
@@ -235,25 +214,11 @@ def slow_links(html: str, base: str, *, max_candidates: int = MAX_CANDIDATES) ->
 def _fetch_page(transport, url: str) -> tuple:
     """GET 一个页面（检索页 / Fast Download API 共用），失败抛 ``SciHubRequestError``。
 
-    只带 :data:`PAGE_HEADERS`：页面上没有任何东西需要凭证，而 key 走 URL 参数
-    （官方 API 的约定），绝不进请求头——请求头会跟着重定向跑到别的域去。
+    实现统一在 :func:`shadow_common.fetch_page`：只带 :data:`PAGE_HEADERS`：
+    页面上没有任何东西需要凭证，而 key 走 URL 参数（官方 API 的约定），绝不进
+    请求头——请求头会跟着重定向跑到别的域去。
     """
-    try:
-        status, headers, body = transport.fetch_bytes(
-            url, headers=PAGE_HEADERS, max_bytes=PAGE_MAX_BYTES)
-    except SciHubRequestError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise SciHubRequestError(_status_kind(getattr(exc, "code", None)),
-                                 "HTTP %s" % getattr(exc, "code", ""),
-                                 status=getattr(exc, "code", None)) from None
-    except Exception as exc:  # noqa: BLE001
-        kind = classify_error(exc)
-        raise SciHubRequestError(kind, "%s: %s" % (type(exc).__name__, exc)) from exc
-    status = int(status or 0)
-    if status >= 400:
-        raise SciHubRequestError(_status_kind(status), "HTTP %d" % status, status=status)
-    return status, dict(headers or {}), bytes(body or b"")
+    return _common_fetch_page(transport, url)
 
 
 def _fast_download(transport, mirror: str, md5: str, key: str) -> tuple:

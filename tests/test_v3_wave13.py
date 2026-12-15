@@ -78,7 +78,19 @@ class LibraryApiSplitTests(unittest.TestCase):
         for name in SLICES:
             path = SRC / "litman" / "server" / (name + ".py")
             self.assertTrue(path.is_file(), name)
+            if name == "library_shared":
+                # Wave 45A 把 _json/_read_json/_db_status/_db_failure 收口到
+                # server/http_utils.py，library_shared 从 95 行瘦身到 73 行，
+                # 旧的 >80 阈值只断言"抄来的辅助函数还在"，已过时；改为守住
+                # 它仍是独立切片，并断言公共辅助模块真实存在且非空。
+                self.assertGreater(len(path.read_text(encoding="utf-8").splitlines()),
+                                   40, name)
+                continue
             self.assertGreater(len(path.read_text(encoding="utf-8").splitlines()), 80, name)
+        http_utils = SRC / "litman" / "server" / "http_utils.py"
+        self.assertTrue(http_utils.is_file(), "http_utils.py 必须存在")
+        self.assertGreater(len(http_utils.read_text(encoding="utf-8").splitlines()),
+                           60, "http_utils.py 不应是空壳")
 
     def test_every_slice_is_importable_on_its_own(self):
         for name in SLICES:

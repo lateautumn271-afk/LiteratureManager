@@ -62,7 +62,6 @@ CREATE TABLE IF NOT EXISTS work_files (
     status     TEXT NOT NULL DEFAULT 'LINKED',
     UNIQUE (work_id, file_id)
 );
-CREATE INDEX IF NOT EXISTS idx_work_files_library ON work_files(library_id);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,9 +177,7 @@ CREATE TABLE IF NOT EXISTS validation_cache (
 -- gets them exactly once instead of re-executing the DDL on every request.
 -- ---------------------------------------------------------------------------
 
--- Paging the works list and the folder browser both look rows up by
--- (library, rel_path) — 6,316 rows without this is a full scan per page.
-CREATE INDEX IF NOT EXISTS idx_files_lib_rel ON files(library_id, rel_path);
+-- v5: idx_files_lib_rel dropped — UNIQUE(library_id, rel_path) already indexes it.
 -- COUNT(DISTINCT work_id) and the page slice are both scoped by library.
 CREATE INDEX IF NOT EXISTS idx_work_files_lib_work ON work_files(library_id, work_id);
 -- Deleting/relinking a file looks up its links by file id alone.
@@ -188,3 +185,8 @@ CREATE INDEX IF NOT EXISTS idx_work_files_file ON work_files(file_id);
 -- The default list order is author -> year -> title; the index removes the
 -- sort step (and the temp b-tree it used to write to the removable drive).
 CREATE INDEX IF NOT EXISTS idx_works_author_title ON works(first_author_family, title);
+-- v5 索引治理：补三个真实查询路径缺的索引（与 Database._apply_index_governance
+-- 同一组语句，保证新建库与 v4→v5 迁移库的 sqlite_master 完全一致）。
+CREATE INDEX IF NOT EXISTS idx_source_attempts_job_item ON source_attempts(job_item_id);
+CREATE INDEX IF NOT EXISTS idx_identity_evidence_work ON identity_evidence(work_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_library_state ON jobs(library_id, state);

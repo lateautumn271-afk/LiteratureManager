@@ -32,6 +32,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from aiohttp import web
+from .http_utils import (
+    json_response as _json,
+    utc_now_z as _utc_now,
+)
 
 STATES = ("queued", "running", "paused", "done", "cancelled", "error")
 TERMINAL = frozenset({"done", "cancelled", "error"})
@@ -61,10 +65,6 @@ class TaskCancelled(RuntimeError):
 #: How long ``wait_if_paused`` sleeps between checks. Short enough that a cancel
 #: frees a paused worker promptly, long enough not to spin a core.
 PAUSE_POLL_SECONDS = 0.05
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 class TaskRunner:
@@ -411,10 +411,6 @@ def _sse(event: str, payload: dict) -> bytes:
 def add_routes(app, runner: TaskRunner) -> None:
     """Mount ``/api/tasks/*``. Called from ``server.app.create_app``."""
     app[TASKS] = runner
-
-    def _json(payload: dict, status: int = 200):
-        return web.json_response(payload, status=status,
-                                 headers={"Cache-Control": "no-store"})
 
     async def _active(request):
         return _json({"ok": True, "tasks": runner.active()})

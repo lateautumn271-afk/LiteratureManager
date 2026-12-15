@@ -38,11 +38,14 @@ from .library_shared import (
     PROBE_SKIP_DIRS,
     ROOT,
     WORK_STATES,
-    _db_failure,
-    _db_status,
     _int_or,
-    _json,
-    _read_json,
+)
+from .http_utils import (
+    db_failure as _db_failure,
+    db_status as _db_status,
+    json_response as _json,
+    read_json as _read_json,
+    truthy as _truthy,
 )
 
 #: ``bib_json`` is written by ``_merge_bib`` and therefore always valid JSON, but
@@ -892,13 +895,6 @@ async def _unindexed_probe(request: web.Request) -> web.Response:
     status, body = await asyncio.to_thread(
         _probe_payload, request.app[ROOT], request.match_info["lib_id"])
     return _json(body, status)
-
-
-def _truthy(value) -> bool:
-    """Query/JSON flag parsing: only an explicit yes is a yes."""
-    if isinstance(value, bool):
-        return value
-    return str(value or "").strip().casefold() in ("1", "true", "yes", "on")
 
 
 def _library_counts(database, library_id: str) -> dict:

@@ -155,9 +155,14 @@ class FastOpenTests(unittest.TestCase):
         finally:
             database.close()
         self.assertEqual(int(version), db_module.SCHEMA_VERSION)
-        for name in ("idx_files_lib_rel", "idx_work_files_lib_work",
+        # Wave 45A 的 v5 索引治理：补 3 个缺失索引、删 2 个被唯一约束/复合索引
+        # 完全覆盖的冗余索引；旧断言要求 idx_files_lib_rel 存在已过时。
+        for name in ("idx_source_attempts_job_item", "idx_identity_evidence_work",
+                     "idx_jobs_library_state", "idx_work_files_lib_work",
                      "idx_work_files_file", "idx_works_author_title"):
             self.assertIn(name, indexes)
+        for name in ("idx_files_lib_rel", "idx_work_files_library"):
+            self.assertNotIn(name, indexes, "v5: 冗余索引必须已删除")
 
     def test_a_second_open_skips_quick_check_and_the_ddl(self):
         Database(self.root).close()

@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import re
 import urllib.error
 import urllib.parse
 
 from dataclasses import dataclass
 
+from ..env_lookup import first_env
 from .sources import Candidate, SourceResult, sanitize_url
 
 PLUGIN_API_VERSION = 1
@@ -216,7 +216,7 @@ class SourceContext:
         key = str(name or "").strip()
         if not key or key not in self.allowed_env:
             return default
-        value = (os.environ.get(key) or "").strip()
+        value = first_env((key,))
         return value or default
 
     # -- 候选构造 -----------------------------------------------------------

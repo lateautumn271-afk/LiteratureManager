@@ -19,9 +19,9 @@
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import Candidate, SourceResult, sanitize_url
 
 PLUGIN_MANIFEST = {
@@ -46,18 +46,9 @@ TDM_NOTE = "wiley_tdm_pdf"
 ENDPOINT = "https://api.wiley.com/onlinelibrary/tdm/v1/articles/%s"
 
 
-def _first_env(names, environ=None) -> str:
-    env = os.environ if environ is None else environ
-    for name in names:
-        value = str(env.get(name) or "").strip()
-        if value:
-            return value
-    return ""
-
-
 def tdm_token(environ=None) -> str:
     """按优先级取第一个非空的 Token（别名顺序即官方兼容顺序）。"""
-    return _first_env(WILEY_TDM_TOKEN_ENVS, environ)
+    return first_env(WILEY_TDM_TOKEN_ENVS, environ)
 
 
 def missing_required_env(environ=None) -> list:

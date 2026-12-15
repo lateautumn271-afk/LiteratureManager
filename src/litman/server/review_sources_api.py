@@ -49,6 +49,13 @@ from ..portable import (
 )
 from ..reporting import export_doi_lists, export_job_report, export_unresolved_manifest
 from . import db_access
+from .http_utils import (
+    db_failure as _db_failure,
+    db_status as _db_status,
+    json_response as _json,
+    read_json as _read_json,
+    truthy as _truthy,
+)
 from .library_api import default_opener
 
 ROOT = web.AppKey("review_root", Path)
@@ -63,36 +70,6 @@ ATTENTION_STAGES = ("NEED_REVIEW", "NEED_APPROVAL")
 REVIEW_STATES = ("all", "attention", "NEED_REVIEW", "FAILED", "NEED_APPROVAL",
                  "SINGLE_PAGE_PREVIEW", "SUCCESS")
 RUNTIME_KEYS = ("workflow_mode", "proxy_url", "prefetch_concurrency")
-
-
-def _json(payload: dict, status: int = 200) -> web.Response:
-    return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
-
-
-async def _read_json(request: web.Request) -> dict:
-    if not request.can_read_body:
-        return {}
-    try:
-        payload = await request.json()
-    except (json.JSONDecodeError, ValueError):
-        raise web.HTTPBadRequest(text=json.dumps(
-            {"ok": False, "error": "E_BAD_JSON"}, ensure_ascii=False),
-            content_type="application/json") from None
-    if not isinstance(payload, dict):
-        raise web.HTTPBadRequest(text=json.dumps(
-            {"ok": False, "error": "E_BAD_JSON"}, ensure_ascii=False),
-            content_type="application/json")
-    return payload
-
-
-def _db_status(error: DatabaseError) -> int:
-    return 409 if error.code == "E_DB_LOCKED" else 503
-
-
-def _db_failure(error: DatabaseError) -> web.Response:
-    return _json({"ok": False, "error": error.code, "detail": error.detail,
-                  "busy": error.code == "E_DB_LOCKED"},
-                 _db_status(error))
 
 
 def _sanitize_proxy(url: str | None) -> tuple:
@@ -509,10 +486,6 @@ def _paths_and_config(root: Path):
     paths = init_portable_root(root)
     config = load_config(paths)
     return paths, config
-
-
-def _truthy(raw) -> bool:
-    return str(raw or "").strip().casefold() in ("1", "true", "yes", "on")
 
 
 def _declared_env_names(entries) -> list:

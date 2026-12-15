@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
+from ...env_lookup import first_env
 from ..sources import (
     Candidate,
     SourceResult,
@@ -44,7 +44,7 @@ class SemanticScholarOAAdapter(_JsonSourceAdapter):
     def __init__(self, transport, *, base_url: str | None = None,
                  api_key: str | None = None, enabled: bool = True) -> None:
         self.api_key = str(api_key if api_key is not None
-                           else (os.environ.get(S2_KEY_ENV) or "")).strip()
+                           else first_env((S2_KEY_ENV,))).strip()
         super().__init__(transport, base_url=base_url, enabled=enabled)
 
     def fetch(self, *, doi: str, target: str = "A", batch_id: str | None = None,

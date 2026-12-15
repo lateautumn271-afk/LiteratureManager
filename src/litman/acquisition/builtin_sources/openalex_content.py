@@ -163,7 +163,8 @@ def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
                             base_url: str = "https://api.openalex.org",
                             batch_size: int = BATCH_SIZE,
                             include_content: bool = True,
-                            include_locations: bool = True) -> dict:
+                            include_locations: bool = True,
+                            should_stop=None, on_chunk=None) -> dict:
     """一次问一批 DOI，返回 ``{doi_lower: {"fast_candidates": [...], "fallback_candidates": [...]}}``。
 
     ``fast_candidates`` 只在有 Key、OpenAlex 真的托管了 PDF 时非空——它就是
@@ -188,6 +189,8 @@ def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
     step = max(1, int(batch_size or BATCH_SIZE))
     cache: dict = {}
     for start in range(0, len(unique), step):
+        if callable(should_stop) and should_stop():
+            break
         chunk = unique[start:start + step]
         values = "|".join("https://doi.org/" + urllib.parse.quote(doi, safe="/")
                           for doi in chunk)
@@ -196,8 +199,9 @@ def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
         headers = {"Authorization": "Bearer " + key} if key else None
         payload = _get_json(transport, url, headers)
         if payload is None:
-            # 优雅降级：单条回退链会重新问一遍，绝不中断整批作业。
-            return {}
+            # 优雅降级：返回已累积的部分缓存（首批失败时仍是 {}，与旧行为一致），
+            # 绝不因为某一批失败就丢掉前面已经取到的预取结果。
+            return cache
         for work in payload.get("results") or ():
             if not isinstance(work, dict):
                 continue
@@ -223,4 +227,9 @@ def batch_prefetch_openalex(dois, transport, *, api_key: str | None = None,
                                   doi=returned, note=CONTENT_NOTE))
             if include_locations:
                 entry["fallback_candidates"] = _locations_to_candidates(returned, work)
+        if callable(on_chunk):
+            try:
+                on_chunk(min(start + len(chunk), len(unique)), len(unique))
+            except Exception:  # noqa: BLE001 - 进度回调异常绝不中断预取
+                pass
     return cache

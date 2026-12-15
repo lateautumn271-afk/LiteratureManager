@@ -243,6 +243,55 @@ class TempWorkspace:
                     continue
             return removed
 
+    def reclaim_stale_active(self, *, active_job_id: int | None = None,
+                             max_age_seconds: float = 3600.0) -> dict:
+        """回收僵尸 ``active=True`` 槽位：只标回空闲并写回元数据，不删文件。
+
+        仅扫描 ``temp/`` 顶层的 ``*.part.meta.json``（绝不碰 ``review_hold/``
+        与 ``ui_plans/``）。属于其它 job 的活跃槽位，或创建时间超过
+        ``max_age_seconds`` 的活跃槽位，一律标记 ``active=False`` 并交给
+        ``enforce_budget`` / ``purge_idle`` 统一决定去留。
+        """
+        reclaimed = 0
+        reclaimed_bytes = 0
+        with self._lock:
+            for slot in self._slots():
+                if slot.meta.get("active") is not True:
+                    continue
+                other_job = (active_job_id is not None
+                             and slot.meta.get("job_id") != active_job_id)
+                expired = self._age_seconds(slot) >= float(max_age_seconds)
+                if not (other_job or expired):
+                    continue
+                size = slot.size
+                slot.meta["active"] = False
+                slot.meta["released_at"] = _now_iso()
+                slot.meta["bytes_written"] = size
+                try:
+                    slot.save_meta()
+                except OSError:
+                    continue
+                reclaimed += 1
+                reclaimed_bytes += size
+        return {"reclaimed": reclaimed, "reclaimed_bytes": reclaimed_bytes}
+
+    def purge_idle(self) -> dict:
+        """清空顶层所有空闲（``active == False``）临时槽位，供一键清理使用。
+
+        不受 ``temp_max_age_days`` / ``temp_max_bytes`` 限制；绝不碰任何
+        ``active == True`` 槽位、``review_hold/`` 待核实文件或 ``ui_plans/``。
+        """
+        with self._lock:
+            removed: list = []
+            freed = 0
+            for slot in self._slots():
+                if slot.meta.get("active"):
+                    continue
+                freed += self._remove(slot, removed)
+            return {"removed": removed, "removed_count": len(removed),
+                    "freed_bytes": freed, "usage_bytes": self.usage(),
+                    "quota_bytes": self.config.temp_max_bytes}
+
     def hold_for_review(self, path, *, job_id=None, item_id=None) -> Path | None:
         """把"下到了但身份存疑"的现场移进 ``temp/review_hold/``，返回新路径。
 

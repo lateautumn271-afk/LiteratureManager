@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import collections
+import inspect
 import os
 import shutil
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -109,6 +110,10 @@ MAX_MIRRORS = 10
 #: L2 最后备选（Sci-Hub 镜像）的独立子预算：与 L1 的 ``MAX_MIRRORS`` 互不侵占，
 #: 也刻意给得小——L2 只是最后备选，不是第二个主通道。
 L2_MAX_MIRRORS = 3
+
+#: OpenAlex 批量预取的滑窗大小：每次最多预取 100 条 DOI（最多 2 次 API 请求），
+#: 避免 1000+ 条的大批量在发出第一条进度前同步串行打完全部批次。
+OPENALEX_PREFETCH_WINDOW = 100
 
 #: ``files.tech_state`` values that mean "this copy is usable as-is".
 #: ``OK`` comes from the Stage-2 technical gate; ``VERIFIED`` from ``litman adopt``
@@ -1583,12 +1588,14 @@ def _network_needed_dois(db, records, library_id: str) -> list:
     return rows
 
 
-def _prefetch_openalex_batch(chain, dois, *, explicit: bool) -> tuple:
+def _prefetch_openalex_batch(chain, dois, *, explicit: bool, should_stop=None,
+                             on_chunk=None) -> tuple:
     """批量预取 OpenAlex（一次请求问 ≤50 条），返回 ``(cache, skip_sources)``。
 
     只在 ``openalex_content`` 真的启用（即配了 Key）时值得做；条数少于 2 且不是
     显式要求时直接跳过——单条的往返成本本来就不高。任何异常都安静退化成"没有
-    预取"，由单条回退链兜底。
+    预取"，由单条回退链兜底。``should_stop`` / ``on_chunk`` 透传给批量内核：
+    前者让大批量可被用户暂停立刻打断，后者按批回报进度。
     """
     adapter = _enabled_adapter(chain, "openalex_content")
     if adapter is None or not dois:
@@ -1599,11 +1606,21 @@ def _prefetch_openalex_batch(chain, dois, *, explicit: bool) -> tuple:
     try:
         from ..acquisition.builtin_sources.openalex_content import batch_prefetch_openalex
 
-        cache = batch_prefetch_openalex(
-            dois, getattr(adapter, "transport", None),
-            api_key=getattr(adapter, "api_key", None),
-            base_url=getattr(adapter, "base_url", None) or "https://api.openalex.org",
-            include_locations=include_locations)
+        try:
+            cache = batch_prefetch_openalex(
+                dois, getattr(adapter, "transport", None),
+                api_key=getattr(adapter, "api_key", None),
+                base_url=getattr(adapter, "base_url", None) or "https://api.openalex.org",
+                include_locations=include_locations,
+                should_stop=should_stop, on_chunk=on_chunk)
+        except TypeError as exc:
+            if "should_stop" not in str(exc) and "on_chunk" not in str(exc):
+                raise
+            cache = batch_prefetch_openalex(
+                dois, getattr(adapter, "transport", None),
+                api_key=getattr(adapter, "api_key", None),
+                base_url=getattr(adapter, "base_url", None) or "https://api.openalex.org",
+                include_locations=include_locations)
     except Exception:  # noqa: BLE001 - 预取失败绝不中断作业
         return {}, None
     if not cache:
@@ -1740,6 +1757,16 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     if active_downloader is None and allow_network:
         workspace = TempWorkspace(paths, config)
         active_downloader = StreamDownloader(workspace, db, config, sleep=lambda _s: None)
+    if allow_network:
+        temp_holder = (workspace if workspace is not None
+                       else getattr(active_downloader, "workspace", None))
+        reclaim = getattr(temp_holder, "reclaim_stale_active", None)
+        if callable(reclaim):
+            try:
+                # 回收上次进程中断遗留的僵尸 active=True 槽位（跨 job 或超龄）。
+                reclaim(active_job_id=job_id)
+            except Exception:  # noqa: BLE001 - 回收失败不得阻断新作业
+                pass
     chain = (source_chain if source_chain is not None
              else _default_source_chain(config, proxy_url, paths))
     proxy_used = proxy_url or config.proxy_url
@@ -1755,10 +1782,58 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
     prefetched: dict = {}
     skip_sources = None
     pending_dois: list = []
+    prefetch_offset = 0
+    prefetch_stop_requested = False
+    prefetch_progress_index = 0
+    pending = list(records)
+    total = len(pending)
+
+    def _emit_prefetch_progress(done, win_total) -> None:
+        _emit_progress(on_progress, index=prefetch_progress_index, total=total, doi="",
+                       stage="PREFETCH", counts=counts,
+                       detail="正在预取 OpenAlex 元数据（%d/%d）…" % (done, win_total))
+
+    def _prefetch_next_window() -> None:
+        nonlocal skip_sources, prefetch_offset, prefetch_stop_requested
+        if prefetch_offset >= len(pending_dois):
+            return
+        window = pending_dois[prefetch_offset:prefetch_offset + OPENALEX_PREFETCH_WINDOW]
+        prefetch_offset += len(window)
+        if not window:
+            return
+        stop_hit = {"value": False}
+
+        def _stop_probe():
+            if should_stop is None:
+                return False
+            hit = bool(should_stop())
+            if hit:
+                stop_hit["value"] = True
+            return hit
+
+        probe = _stop_probe if should_stop is not None else None
+        try:
+            chunk_cache, chunk_skip = _prefetch_openalex_batch(
+                chain, window, explicit=explicit_prefetch,
+                should_stop=probe, on_chunk=_emit_prefetch_progress)
+        except TypeError as exc:
+            if "should_stop" not in str(exc) and "on_chunk" not in str(exc):
+                raise
+            chunk_cache, chunk_skip = _prefetch_openalex_batch(
+                chain, window, explicit=explicit_prefetch)
+        if chunk_cache:
+            prefetched.update(chunk_cache)
+        if chunk_skip:
+            merged_skip = set(chunk_skip)
+            skip_sources = (merged_skip if skip_sources is None
+                            else set(skip_sources) | merged_skip)
+        if stop_hit["value"]:
+            prefetch_stop_requested = True
+
     if allow_parallel:
         pending_dois = _network_needed_dois(db, records, library_id)
-        prefetched, skip_sources = _prefetch_openalex_batch(
-            chain, pending_dois, explicit=explicit_prefetch)
+        if pending_dois:
+            _prefetch_next_window()
 
     concurrency = max(1, min(8, int(getattr(config, "prefetch_concurrency", 4) or 4)))
     executor = None
@@ -1809,8 +1884,6 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
             inflight[key] = executor.submit(_window_fetch, chain, nxt, _skip_for(nxt))
 
     seen = set()
-    pending = list(records)
-    total = len(pending)
     paused = False
     pause_reason = ""
 
@@ -1852,10 +1925,20 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
 
     try:
         for index, record in enumerate(pending):
-            if should_stop is not None and should_stop():
+            if prefetch_stop_requested or (should_stop is not None and should_stop()):
                 paused = True
                 counts["remaining"] = len(pending) - index
                 break
+            if (allow_parallel and not prefetch_stop_requested
+                    and prefetch_offset < len(pending_dois)
+                    and str(record.doi or "").casefold()
+                    == str(pending_dois[prefetch_offset] or "").casefold()):
+                prefetch_progress_index = index
+                _prefetch_next_window()
+                if prefetch_stop_requested:
+                    paused = True
+                    counts["remaining"] = len(pending) - index
+                    break
             _pump_window()
             _submit_stage2()
             _emit_progress(on_progress, index=index + 1, total=total, doi=record.doi or "",
@@ -1901,7 +1984,8 @@ def execute_bib_records(db, paths, config: PortableConfig, library_id: str, reco
                 if stage2_future is not None:
                     outcome = _finish_isolated_item(db=db, library_id=library_id,
                                                     record=record, item_id=item_id,
-                                                    future=stage2_future)
+                                                    future=stage2_future,
+                                                    downloader=active_downloader)
                 else:
                     outcome = _execute_one(db=db, root=root, library_id=library_id, record=record,
                                            item_id=item_id, chain=chain,
@@ -2101,6 +2185,9 @@ def _execute_one(*, db, root: Path, library_id: str, record, item_id: int, chain
         return _mark_review(db, item_id, base, exc.code, exc.detail or str(exc))
     except Exception as exc:  # noqa: BLE001
         return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+    # 归档成功即清掉 temp/ 顶层的原始 .part 与 .meta.json（archive_verified 是复制
+    # 入库，临时文件已无用），避免每篇都残留一份把配额顶满。
+    _settle_downloaded(downloader, fetched["path"], keep=False)
     return {**base, "status": "archived_new", "stage": "SUCCESS", "verified": True,
             "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
 
@@ -2277,13 +2364,26 @@ def _l2_available(chain) -> bool:
     return bool(getattr(chain, "has_enabled_last_resort", False))
 
 
-def _collect_last_resort(chain, doi: str, item_id) -> tuple:
-    """取 L2 候选；返回 ``(candidates, trail)``。缺方法/异常一律安静降级。"""
+def _collect_last_resort(chain, doi: str, item_id, only_sources=None) -> tuple:
+    """取 L2 候选；返回 ``(candidates, trail)``。缺方法/异常一律安静降级。
+
+    ``only_sources`` 用于按源逐个尝试（命中即短路后续 L2 源）；对不接受该关键字
+    的旧替身自动退回一次性全量调用。
+    """
     collector = getattr(chain, "collect_last_resort_candidates", None)
     if not callable(collector):
         return [], []
+    kwargs = {"item_id": str(item_id), "l1_exhausted": True}
+    if only_sources:
+        kwargs["only_sources"] = only_sources
     try:
-        rows, trail = collector(doi, item_id=str(item_id), l1_exhausted=True)
+        try:
+            rows, trail = collector(doi, **kwargs)
+        except TypeError as exc:
+            if "only_sources" not in str(exc):
+                raise
+            kwargs.pop("only_sources", None)
+            rows, trail = collector(doi, **kwargs)
         return list(rows or ()), list(trail or ())
     except Exception as exc:  # noqa: BLE001 - L2 出问题不能毁掉已经跑完的 L1
         # Wave 39A：L2 不再只有 scihub，所以失败留痕也不该写死一个名字——记第一个
@@ -2561,6 +2661,17 @@ def _settle_downloaded(downloader, path, *, keep: bool) -> str:
     return original
 
 
+def _l2_supports_only_sources(collector) -> bool:
+    if not callable(collector):
+        return False
+    try:
+        params = inspect.signature(collector).parameters
+    except (TypeError, ValueError):
+        return False
+    return "only_sources" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _attempt_last_resort(*, chain, record, item_id, state, l1_trail, target,
                          record_attempt, run_queue):
     """阶段 C：L1 全部失败后，才允许尝试 L2 最后备选（ADR-0005）。
@@ -2571,28 +2682,55 @@ def _attempt_last_resort(*, chain, record, item_id, state, l1_trail, target,
 
     顺序不可颠倒：**先**补齐 L1 的失败留痕，**再**取 L2 候选。这样即便 L2 一个
     字节都没拿到，``source_attempts`` 也完整自证"L1 每条都跑过、为什么失败"。
+
+    按源逐个尝试：链提供 ``last_resort_adapters`` 且收集器支持 ``only_sources`` 时，
+    按顺序一次只问一个 L2 适配器——**命中并校验通过即短路返回**，后续 L2 源零请求。
+    自定义测试替身不支持时自动退回一次性全量调用。
     """
     if not _l2_available(chain):
         return None
     _backfill_l1_trail(l1_trail, record_attempt)
+
+    def _note_trail(trail) -> None:
+        for row in trail:
+            source = str(row.get("source") or LAST_RESORT_SOURCES[0])
+            code = str(row.get("code") or "")
+            if not code or code in _TRAIL_NON_FAILURE:
+                continue
+            record_attempt(source, "", row.get("http_status"), code)
+            state["worst"] = _pick_failure(
+                state["worst"], {"code": code,
+                                 "detail": str(row.get("detail") or code)})
+
+    def _try_rows(rows):
+        saved_budget = state.get("budget", 0)
+        state["budget"] = L2_MAX_MIRRORS
+        try:
+            return run_queue(rows)
+        finally:
+            state["budget"] = saved_budget
+
+    adapters = list(getattr(chain, "last_resort_adapters", None) or ())
+    collector = getattr(chain, "collect_last_resort_candidates", None)
+    if adapters and _l2_supports_only_sources(collector):
+        for adapter in adapters:
+            name = str(getattr(adapter, "name", "") or "")
+            if not name:
+                continue
+            rows, trail = _collect_last_resort(chain, record.doi, item_id,
+                                               only_sources={name})
+            _note_trail(trail)
+            if not rows:
+                continue
+            hit = _try_rows(rows)
+            if hit is not None:
+                return hit
+        return None
     rows, trail = _collect_last_resort(chain, record.doi, item_id)
-    for row in trail:
-        source = str(row.get("source") or LAST_RESORT_SOURCES[0])
-        code = str(row.get("code") or "")
-        if not code or code in _TRAIL_NON_FAILURE:
-            continue
-        record_attempt(source, "", row.get("http_status"), code)
-        state["worst"] = _pick_failure(
-            state["worst"], {"code": code,
-                             "detail": str(row.get("detail") or code)})
+    _note_trail(trail)
     if not rows:
         return None
-    saved_budget = state.get("budget", 0)
-    state["budget"] = L2_MAX_MIRRORS
-    try:
-        return run_queue(rows)
-    finally:
-        state["budget"] = saved_budget
+    return _try_rows(rows)
 
 
 def _fetch_and_validate(*, record, item_id, chain, downloader, db, validator_backend,
@@ -2797,7 +2935,8 @@ def _fetch_and_validate_isolated(*, record, job_id: int, slot_id: int, chain,
             **last, "attempts": attempts}
 
 
-def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) -> dict:
+def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future,
+                          downloader=None) -> dict:
     """主线程收尾：重放遥测 → 归档 / 标记失败。所有 DB 写入都发生在这里。"""
     base = {"doi": record.doi, "title": record.title, "rel_path": None, "detail": ""}
     try:
@@ -2829,6 +2968,9 @@ def _finish_isolated_item(*, db, library_id: str, record, item_id: int, future) 
         return _mark_review(db, item_id, base, exc.code, exc.detail or str(exc))
     except Exception as exc:  # noqa: BLE001
         return _mark_failed(db, item_id, base, type(exc).__name__, str(exc))
+    # 归档成功即清掉 temp/ 顶层的原始 .part 与 .meta.json（archive_verified 是复制
+    # 入库，临时文件已无用），避免每篇都残留一份把配额顶满。
+    _settle_downloaded(downloader, fetched["path"], keep=False)
     return {**base, "status": "archived_new", "stage": "SUCCESS", "verified": True,
             "rel_path": archived["rel_path"], "detail": "下载 → 双重校验 → 安全新增归档"}
 

@@ -33,6 +33,7 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 from litman.discovery.bib_record import BibRecord
+from litman.acquisition.temp_workspace import TempWorkspace
 from litman.acquisition.cnki_cdp import (
     CnkiEnrichManager,
     CnkiError,
@@ -1749,6 +1750,51 @@ async def _pipeline_status(request: web.Request) -> web.Response:
     return _json(manager.snapshot())
 
 
+async def _pipeline_temp_status(request: web.Request) -> web.Response:
+    """``GET /api/pipeline/temp/status`` —— 展示 ``temp/`` 用量/配额/待核实统计。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    status = await asyncio.to_thread(
+        lambda: TempWorkspace(init_portable_root(manager.root), manager.config).status())
+    files = status.get("files") or []
+    active_count = sum(1 for row in files if row.get("active"))
+    return _json({
+        "ok": True,
+        "usage_bytes": status.get("usage_bytes", 0),
+        "quota_bytes": status.get("quota_bytes", 0),
+        "file_count": len(files),
+        "active_count": active_count,
+        "review_hold_bytes": status.get("review_hold_bytes", 0),
+        "review_hold_count": status.get("review_hold_count", 0),
+        "root": status.get("root", ""),
+    })
+
+
+async def _pipeline_temp_clean(request: web.Request) -> web.Response:
+    """``POST /api/pipeline/temp/clean`` —— 一键清理空闲临时缓存（运行中拒绝）。"""
+    manager: PipelineManager = request.app[PIPELINE]
+    if manager.is_running():
+        return _json({"ok": False, "error": "E_PIPELINE_BUSY",
+                      "detail": "Stage-2 正在运行，请先暂停再清理临时缓存"}, 409)
+
+    def _clean() -> tuple:
+        workspace = TempWorkspace(init_portable_root(manager.root), manager.config)
+        workspace.reclaim_stale_active(max_age_seconds=0)
+        report = workspace.purge_idle()
+        status = workspace.status()
+        return report, status
+
+    report, status = await asyncio.to_thread(_clean)
+    return _json({
+        "ok": True,
+        "freed_bytes": report.get("freed_bytes", 0),
+        "removed_count": report.get("removed_count", 0),
+        "usage_bytes": report.get("usage_bytes", status.get("usage_bytes", 0)),
+        "quota_bytes": report.get("quota_bytes", status.get("quota_bytes", 0)),
+        "review_hold_bytes": status.get("review_hold_bytes", 0),
+        "review_hold_count": status.get("review_hold_count", 0),
+    })
+
+
 async def _pipeline_checkpoint_get(request: web.Request) -> web.Response:
     """``GET /api/pipeline/checkpoint`` —— 服务重启后也能读到"上次跑到哪儿"。
 
@@ -2139,6 +2185,8 @@ def add_routes(app: web.Application, manager: PipelineManager,
     router.add_post("/api/pipeline/start", _pipeline_start)
     router.add_post("/api/pipeline/stop", _pipeline_stop)
     router.add_get("/api/pipeline/status", _pipeline_status)
+    router.add_get("/api/pipeline/temp/status", _pipeline_temp_status)
+    router.add_post("/api/pipeline/temp/clean", _pipeline_temp_clean)
     # V4.3-W38A：跨重启断点。三个动词各司其职——读、续跑、放弃。
     router.add_get("/api/pipeline/checkpoint", _pipeline_checkpoint_get)
     router.add_post("/api/pipeline/resume", _pipeline_resume)

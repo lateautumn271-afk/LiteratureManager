@@ -1307,7 +1307,8 @@ class SourceChain:
 
     def collect_last_resort_candidates(self, doi: str, *, target: str = "A",
                                        batch_id: str | None = None, item_id: str = "0",
-                                       l1_exhausted: bool = False) -> tuple:
+                                       l1_exhausted: bool = False,
+                                       only_sources=None) -> tuple:
         """L2 兜底候选：返回 ``(candidates, trail)``。
 
         两道短路都在发请求之前完成，因此"没穷尽 L1"和"开关关着"两种情况下
@@ -1321,21 +1322,27 @@ class SourceChain:
         ``rank_candidates``（那套规则会给出版商降权、按主机归类），L2 只需要
         "可信度最高的直链在前面"。
         """
+        allowed = None
+        if only_sources:
+            allowed = {str(name).casefold() for name in only_sources
+                       if str(name or "").strip()}
+        adapters = [adapter for adapter in self.last_resort_adapters
+                    if allowed is None or adapter.name.casefold() in allowed]
         trail: list = []
         if not l1_exhausted:
-            for adapter in self.last_resort_adapters:
+            for adapter in adapters:
                 trail.append({"source": adapter.name, "code": "SKIPPED_L1_NOT_EXHAUSTED"})
             return [], trail
 
         kwargs = {"doi": doi, "target": target,
                   "batch_id": batch_id or "0" * 64, "item_id": item_id}
         rows: list = []
-        for adapter in self.last_resort_adapters:
+        for adapter in adapters:
             if not getattr(adapter, "enabled", True):
                 trail.append({"source": adapter.name, "code": "SKIPPED_DISABLED"})
                 continue
-            allowed, cooling = self.health.admit(adapter.name)
-            if not allowed:
+            allowed_health, cooling = self.health.admit(adapter.name)
+            if not allowed_health:
                 trail.append({"source": adapter.name, "code": "COOLDOWN_SKIPPED",
                               "cooldown_remaining": cooling,
                               "detail": _cooldown_detail(cooling)})
@@ -1343,9 +1350,12 @@ class SourceChain:
             self._throttle()
             result, exc = self._safe_fetch(adapter, kwargs, l1_exhausted=True)
             if exc is not None or result is None:
+                self.health.record(adapter.name, code="TRANSPORT_ERROR")
                 trail.append({"source": adapter.name, "code": "SOURCE_ERROR",
                               "detail": type(exc).__name__ if exc is not None else "None"})
                 continue
+            self.health.record(adapter.name, code=result.code,
+                               http_status=result.http_status)
             trail.append({"source": adapter.name, "code": result.code,
                           "skipped": result.skipped, "http_status": result.http_status,
                           "detail": (result.detail or "")[:160]})

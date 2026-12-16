@@ -69,8 +69,10 @@ _BIB_FIELDS = ("doi", "title", "first_author_family", "authors", "year", "kind",
                "language", "work_key", "issue")
 
 #: 人工改行时允许写回的额外字段（不属于 ``BibRecord``，但属于一条"行"）。
+#: ``search_info`` 是 Wave 53 的检索元数据（立场 / 质量分 / 软过滤原因等），
+#: 只随 ``record_json`` 透传，不新增表列，老库天然兼容。
 _ROW_EXTRA_FIELDS = ("row_id", "sources", "source_count", "candidates", "script_note",
-                     "adjudication_verdict", "adjudication_reason")
+                     "adjudication_verdict", "adjudication_reason", "search_info")
 
 _SCHEMA_STATEMENTS = (
     """
@@ -325,6 +327,7 @@ class DiscoverySessionStore:
     def record_file_result(self, session_id: str, file_index: int, *,
                            display_name: str, records,
                            candidates_list=None, script_notes=None,
+                           search_infos=None,
                            grobid_used: bool = False, warnings=None) -> dict:
         """把一个文件的发现结果**立刻**并进会话（单事务）。
 
@@ -340,6 +343,7 @@ class DiscoverySessionStore:
         rows_in = list(records or [])
         candidates_list = list(candidates_list or [])
         script_notes = list(script_notes or [])
+        search_infos = list(search_infos or [])
         stamp = _now()
 
         with self._connect() as conn:
@@ -361,6 +365,7 @@ class DiscoverySessionStore:
                         continue
                     fresh = candidates_list[index] if index < len(candidates_list) else []
                     note = script_notes[index] if index < len(script_notes) else ""
+                    info = search_infos[index] if index < len(search_infos) else None
                     key = self._merge_key_of(payload, file_index, index, name, conn,
                                              session_id)
                     stored = conn.execute(
@@ -374,7 +379,8 @@ class DiscoverySessionStore:
                                  "script_note": "", "row_seq": next_seq,
                                  "row_id": ROW_ID_FORMAT % next_seq,
                                  "merge_key": key, "adjudication_verdict": "",
-                                 "adjudication_reason": ""}
+                                 "adjudication_reason": "",
+                                 "search_info": dict(info) if isinstance(info, dict) else {}}
                         next_seq += 1
                         if name:
                             entry["sources"].append(name)
@@ -392,6 +398,10 @@ class DiscoverySessionStore:
                                 entry["record"], fresh, helpers)
                         if not entry["script_note"] and _text(note):
                             entry["script_note"] = _text(note)[:3000]
+                        if isinstance(info, dict) and info:
+                            merged_info = dict(entry.get("search_info") or {})
+                            merged_info.update(info)
+                            entry["search_info"] = merged_info
                         self._update_row(conn, session_id, entry, helpers)
                     if name:
                         _unique_append(sources, [name])
@@ -413,6 +423,22 @@ class DiscoverySessionStore:
                 self._store_counts(conn, session_id, counts, tier_counts, sources,
                                    new_warnings, stamp)
                 return self._summary(session_id, conn)
+
+    def append_file_records(self, session_id: str, records, *, search_infos=None,
+                            display_name: str = "", file_index: int = 1,
+                            candidates_list=None, script_notes=None,
+                            warnings=None) -> dict:
+        """检索类会话的落盘入口（Wave 53）：追加一批记录并返回即时摘要。
+
+        与 :meth:`record_file_result` 共用同一套合并规则，只是把
+        ``display_name`` / ``file_index`` 收成可选参数；``search_infos`` 与
+        ``records`` 逐条对齐，非空字典原样透传进 ``search_info``（非检索行
+        不写这个键，老库读出来也没有这个键）。
+        """
+        return self.record_file_result(
+            session_id, int(file_index), display_name=display_name, records=records,
+            candidates_list=candidates_list, script_notes=script_notes,
+            search_infos=search_infos, warnings=warnings)
 
     def record_file_error(self, session_id: str, file_index: int, *,
                           display_name: str, error_detail: str,
@@ -553,6 +579,7 @@ class DiscoverySessionStore:
     def query_rows(self, session_id: str, *, status: str = "", tier: str = "",
                    source: str = "", q: str = "", adjudication: str = "",
                    only_with_doi: bool = False, only_queueable: bool = False,
+                   stance: str = "", quality_filter: str = "",
                    offset: int = 0, limit: int = DEFAULT_QUERY_LIMIT) -> dict:
         """服务端筛选 + 搜索 + 分页。
 
@@ -565,10 +592,18 @@ class DiscoverySessionStore:
         ``is_queueable`` 是 ``BibRecord`` 上的判定，SQL 表达不了，所以这里先用
         SQL 粗筛掉明显不合格的行（未确认），再在 Python 侧精确过滤，分页按过滤
         后的总数算。
+
+        Wave 53 新增（均按 ``search_info`` 过滤，老行没有该字段时视为不命中）：
+        ``stance`` 非空时按 ``search_info.stance`` 精确筛选；``quality_filter``
+        支持 ``""`` / ``"all"``（不筛）、``"passed"``（仅软过滤通过）、
+        ``"filtered"``（仅被软过滤标记的低质条目）。
         """
         start = max(0, int(offset or 0))
         capped = max(1, min(MAX_QUERY_LIMIT, int(limit or DEFAULT_QUERY_LIMIT)))
         empty = {"total": 0, "offset": start, "limit": capped, "rows": []}
+        quality_mode = _text(quality_filter).casefold() or "all"
+        if quality_mode not in ("all", "passed", "filtered"):
+            raise ValueError("未知的 quality_filter：%s" % quality_filter)
         if not self.exists:
             return empty
         where = ["session_id = ?"]
@@ -586,6 +621,15 @@ class DiscoverySessionStore:
             where.append("doi <> ''")
         if only_queueable:
             where.append("confirmation_status = 'confirmed'")
+        if _text(stance) and _text(stance).casefold() != "all":
+            where.append("COALESCE(json_extract(record_json, '$.search_info.stance'), '') = ?")
+            params.append(_text(stance))
+        if quality_mode == "passed":
+            where.append("COALESCE(json_extract(record_json,"
+                         " '$.search_info.quality_filtered'), 0) = 0")
+        elif quality_mode == "filtered":
+            where.append("COALESCE(json_extract(record_json,"
+                         " '$.search_info.quality_filtered'), 0) <> 0")
         if _text(source):
             # json_each 比 LIKE '"name"' 可靠：源名里带 % 或 _ 不会变成通配符。
             where.append("EXISTS (SELECT 1 FROM json_each(discovery_rows.sources_json)"
@@ -689,6 +733,10 @@ class DiscoverySessionStore:
                     entry["adjudication_verdict"] = patch["adjudication_verdict"].strip()
                 if isinstance(patch.get("adjudication_reason"), str):
                     entry["adjudication_reason"] = patch["adjudication_reason"].strip()
+                if isinstance(patch.get("search_info"), dict):
+                    merged_info = dict(entry.get("search_info") or {})
+                    merged_info.update(patch["search_info"])
+                    entry["search_info"] = merged_info
                 entry["record"] = record
                 doi = _text(record.get("doi"))
                 if doi:
@@ -971,6 +1019,7 @@ class DiscoverySessionStore:
             record = helpers["coerce"](payload).to_dict()
         except (TypeError, ValueError):  # pragma: no cover - 库里只会是合法行
             record = payload
+        info = payload.get("search_info")
         return {
             "record": record,
             "sources": _json_load(stored["sources_json"], []),
@@ -981,6 +1030,7 @@ class DiscoverySessionStore:
             "merge_key": _text(stored["merge_key"]),
             "adjudication_verdict": _text(stored["adjudication_verdict"]),
             "adjudication_reason": _text(stored["adjudication_reason"]),
+            "search_info": dict(info) if isinstance(info, dict) else {},
         }
 
     def _materialize(self, entry: dict) -> dict:
@@ -994,6 +1044,9 @@ class DiscoverySessionStore:
         payload["script_note"] = entry["script_note"]
         payload["adjudication_verdict"] = entry["adjudication_verdict"]
         payload["adjudication_reason"] = entry["adjudication_reason"]
+        info = entry.get("search_info")
+        if isinstance(info, dict) and info:
+            payload["search_info"] = dict(info)
         return payload
 
     def _insert_row(self, conn, session_id: str, entry: dict, helpers) -> None:
@@ -1119,13 +1172,16 @@ class DiscoverySessionStore:
             " FROM discovery_files WHERE session_id = ? ORDER BY file_index",
             (session_id,)).fetchall()
         pending = sum(1 for item in files if item["status"] == "pending")
+        options = _json_load(row["options_json"], {})
+        search_meta = options.get("search_meta") if isinstance(options, dict) else None
         payload = {
             "session_id": row["session_id"],
             "status": row["status"],
             "source_name": row["source_name"],
             "input_kind": row["input_kind"],
             "resumable": bool(row["resumable"]),
-            "options": _json_load(row["options_json"], {}),
+            "options": options,
+            "search_meta": search_meta if isinstance(search_meta, dict) else None,
             "total_files": int(row["total_files"] or 0),
             "completed_files": int(row["completed_files"] or 0),
             "failed_files_count": int(row["failed_files_count"] or 0),

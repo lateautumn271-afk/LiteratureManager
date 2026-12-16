@@ -89,6 +89,54 @@ export interface BibRecordDict {
   work_key?: string;
   /** 中文期刊期号。 */
   issue?: string;
+  /** V4.5 Wave 55：一框式检索 / AI 全景的逐行评估元数据（仅检索会话有）。 */
+  search_info?: SearchInfo;
+}
+/**
+ * V4.5 Wave 55：检索会话里每一行的评估元数据（`record.search_info`）。
+ *
+ * 与后端 `search_engine._search_info` 同形：立场 / 质量分 / 软过滤原因 / 指标 /
+ * 验真来源 / 摘要片段。老会话的行没有这个字段，界面按"无检索信息"降级。
+ */
+export interface SearchInfo {
+  stance?: string;
+  quality_score?: number;
+  quality_filtered?: boolean;
+  quality_filter_reason?: string;
+  quality_tier?: string;
+  is_retracted?: boolean;
+  venue_if?: number | null;
+  h_index?: number | null;
+  fwci?: number | null;
+  cited_by_count?: number;
+  influential_citations?: number;
+  abstract_snippet?: string;
+  ai_reason?: string;
+  verified_by?: string;
+  search_sources?: string[];
+}
+/** 单个检索源的状态（`search_meta.sources[name]`）。 */
+export interface SearchSourceStatus {
+  source?: string;
+  status?: string;
+  count?: number;
+  http_status?: number | null;
+  detail?: string;
+  elapsed_ms?: number | null;
+}
+/** 检索会话摘要（`session.search_meta` / `result.search_meta`）。 */
+export interface SearchMeta {
+  mode?: string;
+  query?: string;
+  summary?: string;
+  cnki_query?: string;
+  quality_tier?: string;
+  stance_counts?: Record<string, number>;
+  quality_counts?: { total?: number; passed?: number; filtered?: number; retracted?: number };
+  verified_counts?: { verified?: number; unverified?: number };
+  stats?: Record<string, number>;
+  sources?: Record<string, SearchSourceStatus>;
+  generated_at?: string;
 }
 export interface DiscoverPayload {
   ok: boolean;
@@ -123,6 +171,8 @@ export interface DiscoverPayload {
   session_status?: string;
   pending_files?: number;
   resumable?: boolean;
+  /** V4.5 Wave 55：检索结果自带的全景摘要与计数（非检索会话为空）。 */
+  search_meta?: SearchMeta | null;
 }
 /** 单条 DOI 的注册接口查询结果（`POST /api/discover/lookup-doi`）。 */
 export interface LookupMetadata {
@@ -326,6 +376,8 @@ export interface DiscoverySessionSummary {
   grobid_used: boolean;
   created_at: string;
   updated_at: string;
+  /** V4.5 Wave 55：检索会话的全景摘要（`options.search_meta`）；老会话为 null。 */
+  search_meta?: SearchMeta | null;
   failed_files?: {
     file_index: number;
     path: string;
@@ -380,6 +432,10 @@ export interface DiscoverSessionRowsQuery {
   only_with_doi?: boolean;
   /** V4.4-W35B：只回「能进队列」的行——无 DOI 但已确认的中文文献也算出数。 */
   only_queueable?: boolean;
+  /** V4.5 Wave 55：按 `search_info.stance` 精确筛选（空值不传）。 */
+  stance?: string;
+  /** V4.5 Wave 55：`""|"all"|"passed"|"filtered"`（`"all"`/空值不传）。 */
+  quality_filter?: string;
   offset?: number;
   limit?: number;
 }
@@ -520,4 +576,174 @@ export interface CnkiStage3Status {
   can_pause?: boolean;
   can_resume?: boolean;
   can_stop?: boolean;
+}
+/* ---------------------------------------------------------------------------
+ * V4.5 Wave 55：一框式文献全景检索（Wave 54 后端 `/api/discover/search/*`）
+ * ------------------------------------------------------------------------- */
+
+/** 检索参数（`/quick`、`/prompt`、`/import-ai`、`/web-ai/*` 共用）。 */
+export interface SearchParamsDict {
+  query?: string;
+  mode?: string;
+  year_from?: number | null;
+  year_to?: number | null;
+  work_types?: string;
+  language?: string;
+  quality_tier?: string;
+  target_count?: number;
+  author?: string;
+  journal?: string;
+  sources?: string[];
+}
+/** 网页 AI 预设 / 自定义站点（`/web-ai/presets`）。 */
+export interface WebAiPreset {
+  id: string;
+  name: string;
+  url: string;
+  match_hosts?: string[];
+  input_selectors?: string[];
+  send_selectors?: string[];
+  builtin?: boolean;
+}
+export interface WebAiPresetsPayload {
+  ok: boolean;
+  presets: WebAiPreset[];
+  default_id: string;
+  custom: WebAiPreset[];
+  builtin_ids: string[];
+}
+/** 网页 AI 后台抓取状态机的快照（`GET /api/discover/search/web-ai/status`）。 */
+export interface WebAiWatchSnapshot {
+  ok: boolean;
+  status: string;
+  session_id: string;
+  url: string;
+  site_id: string;
+  error: string;
+  detail: string;
+  content_hash: string;
+  has_end_marker: boolean;
+  parse_mode: string;
+  result: Record<string, unknown> | null;
+  brief_id: string;
+  running: boolean;
+}
+/** 一条检索历史（`GET /api/discover/search/history`）。 */
+export interface SearchHistoryEntry {
+  session_id: string;
+  mode: string;
+  source: string;
+  query: string;
+  summary: string;
+  cnki_query: string;
+  quality_tier: string;
+  target_count: number;
+  stats: Record<string, unknown>;
+  session_status: string;
+  recorded_at: string;
+  parse_mode?: string;
+  brief_id?: string;
+  item_count?: number;
+  site_id?: string;
+}
+export interface SearchHistoryPayload {
+  ok: boolean;
+  history: SearchHistoryEntry[];
+  count: number;
+}
+/** 后台快检任务快照（`POST /quick` asynchronously → `GET /quick/{task_id}`）。 */
+export interface SearchQuickTask {
+  task_id: string;
+  state: string;
+  phase?: string;
+  message?: string;
+  done?: number;
+  total?: number;
+  result?: Record<string, unknown> | null;
+  error?: string;
+}
+/**
+ * 快检 / 验真导入的共同结果形状：服务端落盘的会话 + 全景元数据 + 统计 + 历史。
+ */
+export interface SearchResultPayload {
+  ok: boolean;
+  session_id?: string;
+  session?: DiscoverySessionSummary;
+  search_meta?: SearchMeta;
+  summary?: string;
+  cnki_query?: string;
+  stats?: Record<string, number>;
+  sources?: Record<string, SearchSourceStatus>;
+  history?: SearchHistoryEntry;
+  parse_mode?: string;
+  warnings?: string[];
+  brief_id?: string;
+  /* 异步任务（`POST /quick` 202 / `GET /quick/{task_id}`）附加字段 */
+  async?: boolean;
+  task_id?: string;
+  state?: string;
+  task?: SearchQuickTask;
+  error?: string;
+  detail?: string;
+}
+/** 检索简报（`staging_discovery/search_brief.json`）。 */
+export interface SearchBrief {
+  brief_id: string;
+  created_at?: string;
+  query?: string;
+  params?: SearchParamsDict;
+  cnki_query?: string;
+  prompt?: string;
+  start_marker?: string;
+  end_marker?: string;
+  submitted_session_id?: string;
+  submitted_at?: string;
+}
+export interface SearchPromptPayload {
+  ok: boolean;
+  brief_id: string;
+  prompt: string;
+  cnki_query: string;
+  start_marker: string;
+  end_marker: string;
+  brief: SearchBrief;
+}
+export interface SearchBriefStatusPayload {
+  ok: boolean;
+  brief_id: string;
+  submitted: boolean;
+  submitted_session_id: string;
+  brief: SearchBrief | null;
+}
+export interface WebAiSendPayload {
+  ok: boolean;
+  send?: Record<string, unknown>;
+  watch?: WebAiWatchSnapshot;
+  brief_id?: string;
+  brief?: SearchBrief | null;
+  error?: string;
+  detail?: string;
+}
+export interface WebAiCapturePayload {
+  ok: boolean;
+  capture?: Record<string, unknown>;
+  imported: boolean;
+  session_id: string;
+  result?: SearchResultPayload | null;
+  brief_id?: string;
+  parse_mode?: string;
+  warnings?: string[];
+  history?: SearchHistoryEntry;
+  error?: string;
+  detail?: string;
+}
+export interface OpenCnkiPayload {
+  ok: boolean;
+  status?: string;
+  url?: string;
+  cnki_query?: string;
+  target_id?: string;
+  reused_tab?: boolean;
+  error?: string;
+  detail?: string;
 }

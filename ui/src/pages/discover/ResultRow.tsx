@@ -30,6 +30,7 @@ import {
   type ResultRowProps,
   type Status,
 } from "./constants";
+import { STANCE_SHORT } from "./searchModel";
 
 const ResultRow = memo(function ResultRow({
   record,
@@ -51,6 +52,27 @@ const ResultRow = memo(function ResultRow({
   const degreeLabel = recordDegreeLabel(record, t);
   const draftDoi = review?.draftDoi ?? "";
   const lookup = review?.lookup ?? null;
+  /* V4.5 Wave 55：检索会话的逐行评估微标与展开详情（老会话没有 search_info）。 */
+  const info = record.search_info;
+  const stanceKey = String(info?.stance || "");
+  const stanceLabel = STANCE_SHORT[stanceKey] ?? "";
+  const venueIf = typeof info?.venue_if === "number" && Number.isFinite(info.venue_if)
+    ? info.venue_if : null;
+  const citedBy = Number(info?.cited_by_count ?? 0) || 0;
+  const verifiedLabel = info?.verified_by && info.verified_by !== "unverified"
+    ? t("已验真") : t("待验真");
+  const infoCaps: string[] = [];
+  if (info) {
+    if (record.journal) infoCaps.push(record.journal);
+    if (venueIf !== null && venueIf > 0) infoCaps.push(t("类IF {v}", { v: venueIf.toFixed(1) }));
+    if (info.fwci) infoCaps.push(`FWCI ${Number(info.fwci).toFixed(2)}`);
+    if (citedBy > 0) infoCaps.push(t("被引 {n}", { n: citedBy }));
+    if (info.influential_citations) {
+      infoCaps.push(t("高影响引用 {n}", { n: info.influential_citations }));
+    }
+    if (info.search_sources?.length) infoCaps.push(info.search_sources.join(" + "));
+    infoCaps.push(verifiedLabel);
+  }
   return (
     <Fragment>
       <tr
@@ -107,13 +129,48 @@ const ResultRow = memo(function ResultRow({
             </span>
           ) : null}
         </td>
-        <td className="ellip c-title" title={record.title ?? ""}>
-          {record.title || record.raw_citation || "—"}
-          {isAdjudicatedRejected(record) ? (
-            <span className="badge reject-tag" title={record.adjudication_reason}>
-              {record.adjudication_verdict === "blocked" ? t("已拦截") : t("已拒")}
+        <td className="ellip c-title">
+          <div className="title-cell">
+            <span className="title-main" title={record.title ?? ""}>
+              {record.title || record.raw_citation || "—"}
             </span>
-          ) : null}
+            {info || isAdjudicatedRejected(record) ? (
+              <span className="search-micro">
+                {stanceLabel ? (
+                  <span
+                    className={`badge stance-badge stance-${stanceKey}`}
+                    title={t("立场：{s}", { s: t(stanceLabel) })}
+                  >
+                    {t(stanceLabel)}
+                  </span>
+                ) : null}
+                {venueIf !== null && venueIf > 0 ? (
+                  <span className="quality-tag">{t("类IF {v}", { v: venueIf.toFixed(1) })}</span>
+                ) : null}
+                {citedBy > 0 ? (
+                  <span className="quality-tag">{t("被引 {n}", { n: citedBy })}</span>
+                ) : null}
+                {info?.is_retracted ? (
+                  <span className="badge retracted-tag" title={t("该文献已被撤稿")}>
+                    {t("已撤稿")}
+                  </span>
+                ) : null}
+                {info?.quality_filtered ? (
+                  <span
+                    className="badge filtered-tag"
+                    title={info.quality_filter_reason || t("已被质量软过滤")}
+                  >
+                    {t("已筛除")}
+                  </span>
+                ) : null}
+                {isAdjudicatedRejected(record) ? (
+                  <span className="badge reject-tag" title={record.adjudication_reason}>
+                    {record.adjudication_verdict === "blocked" ? t("已拦截") : t("已拒")}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+          </div>
         </td>
         {showSourceColumn ? (
           <td className="c-source">
@@ -190,6 +247,31 @@ const ResultRow = memo(function ResultRow({
         <tr className="review-row">
           <td colSpan={showSourceColumn ? 9 : 8}>
             <div className="review-panel">
+              {info ? (
+                <div className="search-info-block">
+                  <span className="review-label">{t("检索评估与摘要")}</span>
+                  <div className="search-info-caps">
+                    {infoCaps.map((cap, position) => (
+                      <span className="search-cap" key={position}>{cap}</span>
+                    ))}
+                  </div>
+                  {info.ai_reason ? (
+                    <p className="review-meta">
+                      <strong>{t("AI 评估理由：")}</strong>{info.ai_reason}
+                    </p>
+                  ) : null}
+                  {info.quality_filtered ? (
+                    <p className="search-info-warn">
+                      {t("软过滤原因：{reason}（可勾选复选框捞回入队）", {
+                        reason: info.quality_filter_reason || t("未通过质量门槛"),
+                      })}
+                    </p>
+                  ) : null}
+                  {info.abstract_snippet ? (
+                    <p className="review-meta">{info.abstract_snippet}</p>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="review-block">
                 <span className="review-label">{t("原始引文")}</span>
                 <p className="review-raw">

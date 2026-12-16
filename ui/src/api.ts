@@ -27,15 +27,24 @@ import type {
   MigratePlan,
   MigratePlanBody,
   MigrateResult,
+  OpenCnkiPayload,
   PipelineCheckpointAction,
   PipelineCheckpointPayload,
   PipelineTempCleanPayload,
   PipelineTempStatusPayload,
+  SearchBriefStatusPayload,
+  SearchHistoryPayload,
+  SearchPromptPayload,
+  SearchResultPayload,
   SessionExportDoisPayload,
   SessionSelection,
   Stage3DismissPayload,
   TaskControlPayload,
   UiSettings,
+  WebAiCapturePayload,
+  WebAiPresetsPayload,
+  WebAiSendPayload,
+  WebAiWatchSnapshot,
   ZoteroCollectionsPayload,
   ZoteroExportPayload,
   ZoteroImportMissingPayload,
@@ -371,6 +380,8 @@ export const api = {
     const params = new URLSearchParams();
     for (const key of [
       "status", "tier", "source", "q", "adjudication",
+      /* V4.5 Wave 55：检索会话的立场与质量软过滤（空值前端已过滤，不传）。 */
+      "stance", "quality_filter",
     ] as const) {
       const value = query[key];
       if (value) params.set(key, String(value));
@@ -429,6 +440,44 @@ export const api = {
       "/api/discover/adjudicate/apply",
       batchId ? { session_id: sessionId, batch_id: batchId } : { session_id: sessionId },
     ),
+  /* -------------------------------------------------------- V4.5-W55 ----
+   * 一框式文献全景检索（Wave 54 后端 `/api/discover/search/*` 全套封装）。
+   * 全部只连本机回环；不绕过验证码、不写 Zotero、不碰影子库。 */
+  discoverSearchQuick: (body: Record<string, unknown>) =>
+    request<SearchResultPayload>("POST", "/api/discover/search/quick", body),
+  discoverSearchQuickTask: (taskId: string) =>
+    request<SearchResultPayload>(
+      "GET",
+      `/api/discover/search/quick/${encodeURIComponent(taskId)}`,
+    ),
+  discoverSearchPrompt: (body: Record<string, unknown>) =>
+    request<SearchPromptPayload>("POST", "/api/discover/search/prompt", body),
+  discoverSearchBriefStatus: (briefId: string) =>
+    request<SearchBriefStatusPayload>(
+      "GET",
+      `/api/discover/search/brief/status?brief_id=${encodeURIComponent(briefId)}`,
+    ),
+  discoverSearchImportAi: (body: Record<string, unknown>) =>
+    request<SearchResultPayload>("POST", "/api/discover/search/import-ai", body),
+  discoverSearchWebAiSend: (body: Record<string, unknown>) =>
+    request<WebAiSendPayload>("POST", "/api/discover/search/web-ai/send", body),
+  discoverSearchWebAiCapture: (body: Record<string, unknown>) =>
+    request<WebAiCapturePayload>("POST", "/api/discover/search/web-ai/capture", body),
+  discoverSearchWebAiStatus: () =>
+    request<WebAiWatchSnapshot>("GET", "/api/discover/search/web-ai/status"),
+  discoverSearchWebAiCancel: () =>
+    request<WebAiWatchSnapshot>("POST", "/api/discover/search/web-ai/cancel", {}),
+  discoverSearchPresets: () =>
+    request<WebAiPresetsPayload>("GET", "/api/discover/search/web-ai/presets"),
+  discoverSearchSavePresets: (body: { sites: unknown[]; default_id?: string }) =>
+    request<WebAiPresetsPayload>("PUT", "/api/discover/search/web-ai/presets", body),
+  discoverSearchHistory: (limit = 20) =>
+    request<SearchHistoryPayload>(
+      "GET",
+      `/api/discover/search/history?limit=${encodeURIComponent(String(limit))}`,
+    ),
+  discoverSearchOpenCnki: (body: Record<string, unknown>) =>
+    request<OpenCnkiPayload>("POST", "/api/discover/search/open-cnki", body),
   /* -------------------------------------------------------- V3.6-W25 ---- */
   /**
    * 把 Stage-3 未完成条目标记为“放弃”（`SKIPPED`）。

@@ -231,7 +231,10 @@ EXPECTED_CASCADE = ["shell", "controls", "themes", "help", "terminal", "pipeline
                     # V4.3 Wave 40B：下载加速 / 外部下载器 / 断点续跑 / L2 门控区。
                     # 排在 fluent 之前——fluent 必须留在最后（见 test_v4_ui_governance）。
                     "downloaders",
-                    # V4.0 Wave 26：Fluent 2 材质/动效/弹层，必须排在最后（增强层）。
+                    # V4.5 Wave 55：发现页一框式文献全景检索（search.css）。
+                    # 同样排在 fluent 之前：新类名与增强层零交集。
+                    "search",
+                    # V4.0 Wave 26：Fluent 2 材质/动效/弹层，必须留在最后（增强层）。
                     "fluent"]
 
 

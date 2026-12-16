@@ -232,9 +232,11 @@ class HelpPageTests(unittest.TestCase):
         self.assertEqual(titles[:7], ["quick-start", "sources-guide", "grobid-setup",
                                       "zotero-setup", "codebuddy-setup", "agent-setup",
                                       "faq"])
-        self.assertEqual(titles[7:], ["cn-guide", "download-accel"])
+        # V4.5 Wave 55 同样把「文献全景检索」追加在末尾，不顶歪既有下标。
+        self.assertEqual(titles[7:], ["cn-guide", "download-accel", "search-guide"])
         self.assertIn("groups[7].label", self.help)
         self.assertIn("groups[8].label", self.help)
+        self.assertIn("groups[9].label", self.help)
 
     def test_both_sections_exist_with_anchors(self):
         self.assertIn('id="cn-guide"', self.help)
@@ -263,7 +265,9 @@ class StyleAndI18nTests(unittest.TestCase):
         # .card / .btn 这些既有表面的增强层。新表只引入新类名，所以排在它前面。
         imports = re.findall(r'@import\s+"([^"]+)";', self.app_css)
         self.assertEqual(imports[-1], "./fluent.css")
-        self.assertEqual(imports[-2], "./downloaders.css")
+        # V4.5 Wave 55：search.css 插在 downloaders 与 fluent 之间，仍把最后一条留给 fluent。
+        self.assertEqual(imports[-2], "./search.css")
+        self.assertEqual(imports[-3], "./downloaders.css")
 
     def test_the_cascade_registry_knows_the_new_table(self):
         wave13 = _read(REPO / "tests" / "test_v3_wave13.py")

@@ -267,7 +267,8 @@ class CssCeilingTests(unittest.TestCase):
     def test_every_stylesheet_is_strictly_under_the_ceiling(self) -> None:
         sheets = sorted(STYLES.glob("*.css"))
         # Wave 50A 拆出 5 张新表（stage3 / modals / dist / panels / appearance-extra）。
-        self.assertEqual(len(sheets), 21)
+        # V4.5 Wave 55 新增 search.css（发现页一框式文献全景检索），共 22 张。
+        self.assertEqual(len(sheets), 22)
         for path in sheets:
             lines = len(path.read_text(encoding="utf-8").splitlines())
             with self.subTest(sheet=path.name):

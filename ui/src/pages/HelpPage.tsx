@@ -175,6 +175,8 @@ const GROUPS = [
      插在中间会把既有下标全部顶歪。 */
   { id: "cn-guide", title: "中文文献检索与知网 CDP 下载指南", icon: FileSearch },
   { id: "download-accel", title: "下载加速与外部下载器配置指南", icon: Download },
+  /* V4.5 Wave 55：一框式文献全景检索指南——同样追加在末尾，不顶歪既有下标。 */
+  { id: "search-guide", title: "文献全景检索", icon: Sparkles },
 ];
 
 const GROBID_DOCKER =
@@ -782,6 +784,46 @@ export default function HelpPage({ targetAnchor = "", health, onOpenHelp }: Prop
             <li>{t("Stage-2（下载与补齐）：程序自己发请求、自己在本机落盘，所以完全不依赖浏览器，也不需要任何拓展。")}</li>
             <li>{t("Stage-3（校园网 / 知网）：由带调试端口 :9333 的 Chrome 负责下载，必须让浏览器把文件落到 staging_browser/，程序才能自动校验归档。")}</li>
             <li>{t("装了「接管浏览器下载」的拓展，文件会被外部下载器截走，Stage-3 就再也等不到落盘——请在校园网那个 Chrome 里关掉或卸载它。")}</li>
+          </ul>
+        </div>
+      </section>
+
+      {/* ------------------------------- 10 文献全景检索（Wave 55） ---- */}
+      <section id="search-guide" className={anchorClass("search-guide")}>
+        <h3 className="help-h">{groups[9].label}</h3>
+        <div className="card">
+          <p className="help-p">
+            {t("发现页顶部的「文献检索」页签把多源开放检索、侧栏 Agent 检索与 Chrome :9333 网页 AI 聊进了同一个一框式入口；「引文与文件解析」页签全程原样保留。")}
+          </p>
+          <h4 className="help-h4">{t("快速多源检索")}</h4>
+          <ul className="help-ul">
+            <li>{t("输入研究问题或中英文关键词后回车，并发检索 OpenAlex、Semantic Scholar、Crossref、Europe PMC 与 PubScholar 五个合法公开源。")}</li>
+            <li>{t("年份、语言、质量门槛、文献类型、目标篇数、作者与期刊都收在「条件」弹层里；只有非默认条件时才显示摘要行。")}</li>
+            <li>{t("质量三档：宽松、标准精选（默认）、严选高影响；被软过滤的条目仍会列出，但默认不勾选，展开可看到软过滤原因。")}</li>
+            <li>{t("结果表上方会显示多源检索概览与开放源命中情况；点击立场或质量芯片可按当前口径刷新结果表。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("侧栏 Agent 检索（MCP）")}</h4>
+          <ol className="help-ol">
+            <li>{t("切到「AI 全景」后点「侧栏 Agent 检索」，程序生成检索简报并唤起侧栏 Agent。")}</li>
+            <li>{t("侧栏 Agent 通过 MCP 使用 litman_get_search_brief 读取简报，再用 litman_search_academic 检索，最后用 litman_submit_search_result 提交。")}</li>
+            <li>{t("提交落库后页面自动拉取结果会话并播放完成提示，不需要手动刷新。")}</li>
+          </ol>
+          <h4 className="help-h4">{t("Chrome :9333 网页 AI 自动发送与抓回")}</h4>
+          <ul className="help-ul">
+            <li>{t("在「网页 AI 站点」选内置七家或自定义站点（名称 + http/https 地址，可设为默认），勾选「自动发送」后点「发送到网页 AI」。")}</li>
+            <li>{t("程序把带起止标记的提示词送进你已登录的网页 AI；AI 输出完毕后点「读取当前 AI 页」抓回，由服务端强制验真并导入结果表。")}</li>
+            <li>{t("登录与人机验证始终由你在 Chrome 里完成：遇到 captcha_required 或 need_human，程序只停下来提示，绝不绕过验证码。")}</li>
+            <li>{t("兜底：可复制提示词手动粘贴到任意网页 AI，再把回答粘回「粘贴回答导入」做服务端验真；也可以用「在 Chrome 打开知网」补中文检索。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("质量三档与软过滤捞回")}</h4>
+          <ul className="help-ul">
+            <li>{t("检索概览条会统计已通过与已筛除低质；「仅看已筛除低质」可单独查看被软过滤的条目。")}</li>
+            <li>{t("软过滤条目默认不勾选、不随队列导出；展开任一行查看「检索评估与摘要」，勾选复选框即可一键捞回入队。")}</li>
+          </ul>
+          <h4 className="help-h4">{t("安全边界")}</h4>
+          <ul className="help-ul">
+            <li>{t("只调用合法公开检索接口与读取你自己已登录的 Chrome 页面；不存账号密码、不碰影子库、不绕过人机验证。")}</li>
+            <li>{t("自定义站点只接受 http/https 地址，保存在本机网页 AI 预设中。")}</li>
           </ul>
         </div>
       </section>

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   CheckCheck,
@@ -49,6 +49,9 @@ import {
   DiscoverInputSummary,
   type DiscoverInputPanelProps,
 } from "./discover/DiscoverInputPanel";
+import { DiscoverSearchPanel } from "./discover/DiscoverSearchPanel";
+import SearchPanoramaBar from "./discover/SearchPanoramaBar";
+import { useDiscoverSearch } from "./discover/useDiscoverSearch";
 import { useDiscoverGrobid } from "./discover/useDiscoverGrobid";
 import { useDiscoverInput } from "./discover/useDiscoverInput";
 import { useDiscoverSession } from "./discover/useDiscoverSession";
@@ -155,6 +158,8 @@ export default function DiscoverPage({
    * 用户点「展开输入」可以随时改文件重跑，`clearAll` 会复位。
    */
   const [inputCollapsed, setInputCollapsed] = useState(false);
+  /** V4.5 Wave 55：主输入卡双模（文献检索 | 引文与文件解析），默认解析零回归。 */
+  const [inputMode, setInputMode] = useState<"search" | "parse">("parse");
   /** 当前布局预设（网格条被藏起来后，由命令条里的图标负责切换）。 */
   const [gridPreset, setGridPreset] = useState("balanced");
   const gridRef = useRef<GridHandle>(null);
@@ -203,6 +208,17 @@ export default function DiscoverPage({
     setNote, setResult, setFailures, setInputCollapsed, setRunTone, setRunNotice,
     setTask, setTaskId, handoff, result, taskId,
   });
+
+  /* V4.5 Wave 55：一框式文献全景检索控制器（结果会话落库后接管到本页结果表）。 */
+  const searchApi = useDiscoverSearch({
+    t, onAdoptSession: sessionApi.adoptSearchSession, onSendToTerminal,
+  });
+  /** 加载到检索会话（search / search_ai）时自动切到「文献检索」页签。 */
+  const searchKind = sessionApi.session?.input_kind ?? result?.input_kind ?? "";
+  const isSearchSession = searchKind === "search" || searchKind === "search_ai";
+  useEffect(() => {
+    if (isSearchSession) setInputMode("search");
+  }, [isSearchSession]);
 
   const cnkiApi = useDiscoverCnki({
     t, sessionId: sessionApi.sessionId, records, payloadOfSession: sessionApi.payloadOfSession,
@@ -711,6 +727,23 @@ export default function DiscoverPage({
         />
       </div>
 
+      {/* V4.5 Wave 55：检索全景概览条（仅检索会话有 search_meta 时渲染）。 */}
+      {result.search_meta ? (
+        <SearchPanoramaBar
+          t={t}
+          meta={result.search_meta}
+          stance={sessionApi.stance}
+          setStance={sessionApi.setStance}
+          qualityFilter={sessionApi.qualityFilter}
+          setQualityFilter={sessionApi.setQualityFilter}
+          onOpenCnki={() => void searchApi.openCnkiSearch(result.search_meta?.cnki_query)}
+          onCopyCnki={() => {
+            void navigator.clipboard.writeText(result.search_meta?.cnki_query ?? "");
+            playSound("tap");
+          }}
+        />
+      ) : null}
+
       {/* V3.5-W24：Agent 交回结论后的摘要条。拦截数必须显示——
           它才是"模型给了 DOI 但没过门"的可见证据。 */}
       {adjudication?.summary ? (
@@ -1010,7 +1043,9 @@ export default function DiscoverPage({
             node: (
               <div
                 className={`card discover-input${dropping ? " is-hot" : ""}${
-                  inputCollapsed && result ? " is-collapsed" : ""
+                  inputMode === "parse" && inputCollapsed && result && !isSearchSession
+                    ? " is-collapsed"
+                    : ""
                 }`}
                 onDragOver={(event) => {
                   event.preventDefault();
@@ -1024,9 +1059,46 @@ export default function DiscoverPage({
                   if (dropped.length) stageFiles(dropped);
                 }}
               >
-                {inputCollapsed && result
-                  ? <DiscoverInputSummary {...inputPanelProps} />
-                  : <DiscoverInputExpanded {...inputPanelProps} />}
+                <div className="cmd-bar search-mode-bar" role="tablist" aria-label={t("检索或解析")}>
+                  <div className="seg-control">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inputMode === "search"}
+                      className={inputMode === "search" ? "is-active" : ""}
+                      onClick={() => {
+                        if (inputMode !== "search") playSound("tap");
+                        setInputMode("search");
+                      }}
+                    >
+                      {t("文献检索")}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={inputMode === "parse"}
+                      className={inputMode === "parse" ? "is-active" : ""}
+                      onClick={() => {
+                        if (inputMode !== "parse") playSound("tap");
+                        setInputMode("parse");
+                      }}
+                    >
+                      {t("引文与文件解析")}
+                    </button>
+                  </div>
+                </div>
+                {inputMode === "search" ? (
+                  <DiscoverSearchPanel
+                    t={t}
+                    controller={searchApi}
+                    collapsed={inputCollapsed && Boolean(result) && isSearchSession}
+                    onExpand={() => setInputCollapsed(false)}
+                  />
+                ) : inputCollapsed && result && !isSearchSession ? (
+                  <DiscoverInputSummary {...inputPanelProps} />
+                ) : (
+                  <DiscoverInputExpanded {...inputPanelProps} />
+                )}
               </div>
             ),
           },

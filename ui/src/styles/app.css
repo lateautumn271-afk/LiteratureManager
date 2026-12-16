@@ -42,6 +42,10 @@
  * 必须留在最后（tests/test_v4_ui_governance.py 钉死这一条）；这一张表只新增
  * .dl-* / .stage2-banner / .checkpoint-card / .l2-* 这些新类名，与 fluent 无交集。 */
 @import "./downloaders.css";
+/* V4.5 Wave 55：发现页一框式文献全景检索（.search-* / 检索微标 / 全景概览条）。
+ * 新类名与 downloaders / fluent 零交集；仍排在 fluent 之前，把最后一条 import
+ * 留给 Fluent 增强层（tests/test_v4_ui_governance.py 钉死这一条）。 */
+@import "./search.css";
 /* V4.0.0 Wave 26: Fluent 2 材质、镜面细线、Reveal 微光、弹层/折叠条与动效令牌。
  * 放在最后一条 import 是有意的：这一层是对已有规则的**增强**（`.card` 的表面、
  * `.nav-item` 的指示条），必须排在旧规则之后才能生效。 */

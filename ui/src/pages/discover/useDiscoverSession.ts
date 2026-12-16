@@ -17,6 +17,7 @@ import type {
   DiscoverTaskSnapshot,
   DiscoverySessionSummary,
 } from "../../types";
+import { isQueueableRecord } from "../../lib/workKey";
 import { SESSION_PAGE_SIZE, SESSION_REJECTED_PAGE, type T } from "./constants";
 
 export interface DiscoverSessionOptions {
@@ -95,6 +96,11 @@ export function useDiscoverSession({
   const restoreTriedRef = useRef(false);
   /** 搜索框的防抖值：每敲一个字母就查一次服务端是纯粹的浪费。 */
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  /* V4.5 Wave 55：检索全景概览条的立场 / 质量分组筛选（空串 = 不过滤）。 */
+  const [stance, setStance] = useState("");
+  const [qualityFilter, setQualityFilter] = useState("");
+  /** 已经自动排除过的软过滤 row_id：用户捞回后重载不再重复排除。 */
+  const softExcludedRef = useRef<Set<string>>(new Set());
 
   /** 会话摘要 → 一个够 `resultBody` 渲染的 `DiscoverPayload` 形状。 */
   const payloadOfSession = useCallback((summary: DiscoverySessionSummary): DiscoverPayload => ({
@@ -121,6 +127,8 @@ export function useDiscoverSession({
     session_status: summary.status,
     pending_files: summary.pending_files,
     resumable: summary.resumable,
+    // V4.5 Wave 55：检索会话自带全景摘要；老会话为 null，概览条不渲染。
+    search_meta: summary.search_meta ?? null,
   }), []);
 
   /** 搜索框 → 防抖值：300ms 之后才拿去查服务端。 */
@@ -151,6 +159,9 @@ export function useDiscoverSession({
         offset,
         limit: SESSION_PAGE_SIZE,
       };
+      // V4.5 Wave 55：立场 / 质量分组只在非空时传给服务端（旧会话零影响）。
+      if (stance) base.stance = stance;
+      if (qualityFilter) base.quality_filter = qualityFilter;
       let pageRows: BibRecordDict[];
       let total: number;
       let counts: DiscoverPayload["counts"];
@@ -189,6 +200,28 @@ export function useDiscoverSession({
       setPristine((current) => (append ? [...current, ...pageRows] : pageRows));
       sessionOffsetRef.current = offset + pageRows.length;
       setSessionLoaded(sessionOffsetRef.current);
+      // V4.5 Wave 55：检索会话里被软过滤的低质行默认不勾选——放进 excludedRowIds，
+      // 用户勾选复选框即可一键捞回入队；同一 row_id 只自动排除一次。
+      const softRows = pageRows.filter((row) => (
+        Boolean(row.row_id) && isQueueableRecord(row)
+        && row.search_info?.quality_filtered === true
+        && !softExcludedRef.current.has(String(row.row_id))
+      ));
+      if (softRows.length) {
+        const freshIds = softRows.map((row) => String(row.row_id));
+        freshIds.forEach((id) => softExcludedRef.current.add(id));
+        setExcludedRowIds((current) => {
+          const next = new Set(current);
+          freshIds.forEach((id) => next.add(id));
+          return next;
+        });
+        setIncludedRowIds((current) => {
+          if (!current.size) return current;
+          const next = new Set(current);
+          freshIds.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
       // 只有「换筛选」才需要重新数一遍导出条数；加载更多不改变它。
       if (!append && !showRejected) {
         const exportable = await api.discoverSessionRows(activeId, {
@@ -205,7 +238,7 @@ export function useDiscoverSession({
     } finally {
       if (seq === loadSeqRef.current) setSessionBusy(false);
     }
-  }, [sessionId, status, tier, sourceFilter, debouncedQuery, showRejected, t]);
+  }, [sessionId, status, tier, sourceFilter, debouncedQuery, showRejected, stance, qualityFilter, t]);
 
   /** 拉一次会话详情：`pending_files` / `failed_files` 只在这里有。 */
   const refreshSession = useCallback(async (id: string) => {
@@ -226,6 +259,13 @@ export function useDiscoverSession({
     }
   }, [payloadOfSession]);
 
+  /** 换会话时清空检索立场 / 质量筛选与软过滤排除记录（解析会话不受影响）。 */
+  useEffect(() => {
+    softExcludedRef.current = new Set();
+    setStance("");
+    setQualityFilter("");
+  }, [sessionId]);
+
   /** 筛选条件一变就回服务端重新查——会话态不做"在已加载的 500 行里过滤"，
    *  那样筛出来的结果永远是残缺的。 */
   useEffect(() => {
@@ -233,6 +273,51 @@ export function useDiscoverSession({
     sessionOffsetRef.current = 0;
     void loadSessionPage(false);
   }, [sessionId, loadSessionPage]);
+
+  /**
+   * V4.5 Wave 55：检索结果会话落库后接管到结果表。
+   *
+   * 与解析会话不同，检索结果要按「已确认可入队」口径默认全选（`all_confirmed`），
+   * 软过滤行由 `loadSessionPage` 自动排除；同时重置筛选、折叠输入卡并刷新统计。
+   * 没带摘要时先拉一次会话详情补 `search_meta` / `pending_files`。
+   */
+  const adoptSearchSession = useCallback(async (
+    nextSessionId: string, summary: DiscoverySessionSummary | null,
+  ) => {
+    if (!nextSessionId) return;
+    let effective = summary;
+    if (!effective) {
+      try {
+        const payload = await api.discoverSession(nextSessionId);
+        effective = payload.session;
+      } catch {
+        effective = null;
+      }
+    }
+    softExcludedRef.current = new Set();
+    setStance("");
+    setQualityFilter("");
+    sessionOffsetRef.current = 0;
+    setSessionId(nextSessionId);
+    setAllConfirmedSelected(true);
+    setExcludedRowIds(new Set());
+    setIncludedRowIds(new Set());
+    setInputCollapsed(true);
+    setRunTone("ok");
+    if (effective) {
+      setSession(effective);
+      setResult(payloadOfSession(effective));
+      setServerCounts(effective.counts);
+      setServerTierCounts(effective.tier_counts);
+      setFailures((effective.failed_files ?? []).map((item) => ({
+        name: item.display_name || item.path,
+        error: item.error ?? "",
+      })));
+      setRunNotice(t("已加载检索结果：{n} 条", { n: effective.counts.total }));
+    } else {
+      void refreshSession(nextSessionId);
+    }
+  }, [payloadOfSession, refreshSession, t]);
 
   /** 续跑：只跑剩下的 `pending` 文件，完成后由 `applyTerminal` 统一刷新。 */
   const resumeSession = useCallback(async () => {
@@ -342,8 +427,13 @@ export function useDiscoverSession({
     setIncludedRowIds,
     sessionOffsetRef,
     payloadOfSession,
+    stance,
+    setStance,
+    qualityFilter,
+    setQualityFilter,
     loadSessionPage,
     refreshSession,
+    adoptSearchSession,
     resumeSession,
     persistRow,
   };

@@ -350,7 +350,8 @@ class CssCeilingTests(Wave45BBase):
         sheets = sorted(STYLES.glob("*.css"))
         # Wave 50A 按功能域拆出 5 张新表（stage3 / modals / dist / panels /
         # appearance-extra），把紧绷的表压回安全区；16 → 21。
-        self.assertEqual(len(sheets), 21)
+        # V4.5 Wave 55 新增 search.css（发现页一框式文献全景检索），共 22 张。
+        self.assertEqual(len(sheets), 22)
         for path in sheets:
             lines = len(path.read_text(encoding="utf-8").splitlines())
             self.assertLess(lines, CSS_CEILING, "%s.css %d 行" % (path.name, lines))
@@ -367,9 +368,10 @@ class CssCeilingTests(Wave45BBase):
     def test_no_new_stylesheet_was_added_to_the_cascade(self) -> None:
         entry = _read(STYLES / "app.css")
         imports = re.findall(r'@import\s+"\./([^"]+)\.css";', entry)
-        # 21 张表 = app.css（入口）+ base.css（main.tsx 先加载）+ 19 条 @import。
-        # Wave 50A 新增的 5 张表都紧跟各自的宿主表，层叠顺序与拆分前等价。
-        self.assertEqual(len(imports), 19)
+        # 22 张表 = app.css（入口）+ base.css（main.tsx 先加载）+ 20 条 @import。
+        # Wave 50A 新增的 5 张表都紧跟各自的宿主表，层叠顺序与拆分前等价；
+        # V4.5 Wave 55 的 search.css 排在 downloaders 之后、fluent 之前。
+        self.assertEqual(len(imports), 20)
         self.assertEqual(imports[-1], "fluent")
         # 迁移不许变成"再加一张表"——新样式一律扩现有表。
         for name in TOUCHED_SHEETS:

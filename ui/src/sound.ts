@@ -18,7 +18,7 @@
  * 与 `document.documentElement.dataset.motion` 是同一个装饰层。
  */
 
-export type SoundKind = "tap" | "toggle" | "expand" | "success" | "warn";
+export type SoundKind = "tap" | "toggle" | "expand" | "success" | "warn" | "done";
 
 export interface SoundConfig {
   enabled: boolean;
@@ -112,6 +112,11 @@ const RECIPES: Record<SoundKind, Note[]> = {
   expand: [{ from: 420, to: 780, at: 0, dur: 0.045, gain: 0.26, type: "sine" }],
   // 温暖的两音五度：120ms，解析完成、裁决应用、归档成功。
   success: [
+    { from: 587.33, at: 0, dur: 0.075, gain: 0.3, type: "sine" },
+    { from: 880, at: 0.06, dur: 0.08, gain: 0.26, type: "sine" },
+  ],
+  // Wave 55：检索 / 导入完成音——与 `success` 同一配方，供检索链路按语义调用。
+  done: [
     { from: 587.33, at: 0, dur: 0.075, gain: 0.3, type: "sine" },
     { from: 880, at: 0.06, dur: 0.08, gain: 0.26, type: "sine" },
   ],

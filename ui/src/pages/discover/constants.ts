@@ -189,7 +189,7 @@ export function fileKey(file: File): string {
  */
 export function toQueueRecord(record: BibRecordDict): BibRecordDict {
   const { row_id: _rowId, sources: _sources, source_count: _count,
-    candidates: _candidates, script_note: _note,
+    candidates: _candidates, script_note: _note, search_info: _searchInfo,
     adjudication_verdict: _verdict, adjudication_reason: _reason, ...rest } = record;
   return rest;
 }

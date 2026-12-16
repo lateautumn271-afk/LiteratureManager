@@ -608,6 +608,8 @@ export interface WebAiPreset {
   temp_url?: string;
   temp_mode?: string;
   no_login_hint?: boolean;
+  temp_selectors?: string[];
+  sidebar_toggle_selectors?: string[];
 }
 export interface WebAiPresetsPayload {
   ok: boolean;

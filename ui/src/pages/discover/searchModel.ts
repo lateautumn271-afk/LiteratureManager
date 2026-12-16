@@ -53,6 +53,7 @@ export const STANCE_ORDER: readonly string[] = [
 const FALLBACK_SITE_META: Record<string, Partial<WebAiPreset>> = {
   chatgpt: { temp_url: "https://chatgpt.com/?temporary-chat=true", temp_mode: "url_temp" },
   claude: { temp_url: "https://claude.ai/new?incognito", temp_mode: "url_temp" },
+  gemini: { temp_mode: "click_temp" },
   perplexity: { temp_mode: "reuse_tab", no_login_hint: true },
   metaso: { temp_mode: "reuse_tab", no_login_hint: true },
 };

@@ -39,12 +39,14 @@ function aiStatusLabel(t: T, status: SearchAiStatus): string {
   return status === "idle" ? "" : t(BUSY_LABEL[status] ?? status);
 }
 
-/** Wave 56A：站点下拉里标注临时对话 / 免登可用 / 复用同对话特性。 */
+/** Wave 56A/56B：站点下拉里标注临时对话 / 免登可用 / 复用同对话特性。 */
 function siteFeatureSuffix(
   t: T,
   site: { temp_url?: string; temp_mode?: string; no_login_hint?: boolean },
 ): string {
-  if (site.temp_url && site.temp_mode === "url_temp") return t("（临时对话）");
+  if (site.temp_mode === "url_temp" || site.temp_mode === "click_temp") {
+    return t("（临时对话）");
+  }
   if (site.no_login_hint) return t("（免登可用）");
   if (site.temp_mode === "reuse_tab") return t("（复用同对话）");
   return "";
@@ -180,7 +182,7 @@ export function AiCollabBox({ t, controller }: SearchAiCollabBoxProps) {
         </label>
         <label
           className="search-check"
-          title={t("勾选后 ChatGPT/Claude 自动进入临时无痕对话，其余站点复用同一对话避免历史越攒越多")}
+          title={t("勾选后 ChatGPT/Claude/Gemini 自动进入临时对话（Gemini 自动点击临时对话按钮），其余站点复用同一对话避免历史越攒越多")}
         >
           <input
             type="checkbox"

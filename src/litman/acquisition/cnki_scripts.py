@@ -256,6 +256,50 @@ JS_SEARCH_ROWS = """/*LM_CNKI_ROWS*/(function(){
 #: 对外文档里用的名字（Wave 38A）：与 :data:`JS_SEARCH_ROWS` 是同一个脚本。
 JS_EXTRACT_SEARCH_RESULTS = JS_SEARCH_ROWS
 
+#: 空白检索页兜底（Wave 56B）：把目标关键词写进顶部检索框并点蓝色检索按钮。
+#: 目标关键词取自当前 URL 的 ``kw`` 参数；只点知网自己的检索提交按钮，
+#: 绝不碰验证码 / 登录框。
+JS_SUBMIT_CNKI_SEARCH = """/*LM_CNKI_SUBMIT*/(function(){
+  var target = '';
+  try { target = (new URL(location.href).searchParams.get('kw') || '').trim(); } catch (e) {}
+  var boxSels = ['#txt_search', 'input.search-input', 'input[name="txt_search"]',
+                 '.search-box input[type="text"]'];
+  function visible(el) {
+    var box = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    return !!(box && box.width > 0 && box.height > 0);
+  }
+  var input = null;
+  for (var i = 0; i < boxSels.length && !input; i++) {
+    var boxes = document.querySelectorAll(boxSels[i]);
+    for (var j = 0; j < boxes.length; j++) {
+      if (boxes[j] && String(boxes[j].tagName || '').toUpperCase() === 'INPUT') {
+        input = boxes[j]; break;
+      }
+    }
+  }
+  if (input && target && String(input.value || '').indexOf(target) === -1) {
+    try {
+      var setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value');
+      if (setter && setter.set) { setter.set.call(input, target); }
+      else { input.value = target; }
+    } catch (e) { try { input.value = target; } catch (e2) {} }
+    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch (e) {}
+    try { input.dispatchEvent(new Event('change', {bubbles: true})); } catch (e) {}
+  }
+  var btnSels = ['input.search-btn', 'button.search-btn', '.search-btn',
+                 '.icon-search', '#btnSearch'];
+  for (var k = 0; k < btnSels.length; k++) {
+    var btns = document.querySelectorAll(btnSels[k]);
+    for (var m = 0; m < btns.length; m++) {
+      var btn = btns[m];
+      if (!visible(btn)) { continue; }
+      try { btn.click(); return { submitted: true, method: 'button' }; } catch (e) {}
+    }
+  }
+  return { submitted: false, method: 'none' };
+})()"""
+
 #: 单篇详情页 → 一个对象。学位论文的 ``degree`` / ``institution`` 就在这里。
 JS_DETAIL = """/*LM_CNKI_DETAIL*/(function(){
   function text(sels) {

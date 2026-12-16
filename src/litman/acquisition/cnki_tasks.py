@@ -85,6 +85,7 @@ from .cnki_scripts import (
     JS_PAGE_DIAGNOSTIC,
     JS_PAGE_NO,
     JS_SEARCH_ROWS,
+    JS_SUBMIT_CNKI_SEARCH,
     _click_js,
     _eval_click,
 )
@@ -195,6 +196,84 @@ class _CnkiTaskBase:
         if self.state == STATE_IDLE:
             return STEP_IDLE
         return self._step or STEP_IDLE
+
+    async def _wait_for_render(self, session, kind: str, *,
+                               timeout: float | None = None,
+                               submit_query: str = "") -> tuple:
+        """轮询 ``JS_PAGE_DIAGNOSTIC`` 直到 DOM 真的渲染出来（最长 15 秒）。
+
+        返回 ``(payload, why)``：``why == ""`` 表示可以继续；``"pause"`` / ``"stop"``
+        是用户操作；``"need_human"`` 是页面弹了可见的验证码/登录框；``"timeout"``
+        是 15 秒还没内容。用**轮数**而不是墙钟判超时——注入假 sleep 的测试因此也能
+        正常收敛，而不会被真实的 ``monotonic()`` 拖住。
+
+        ``submit_query`` 非空时（知网检索页）：前几轮结果行仍为 0、无遮罩、也无
+        "没有找到"时，自动点一次知网检索按钮（按钮没点成再发一次 Enter 兜底），
+        解决"导航后只填了检索框没触发检索"的空白页卡死；只尝试一次。
+        """
+        limit = max(1, int(round((timeout or RENDER_TIMEOUT) / RENDER_POLL)))
+        payload: dict = {}
+        submit_tried = False
+        for tick in range(limit + 1):
+            state = self._should_abort()
+            if state:
+                return payload, state
+            diag = await session.eval_js(JS_PAGE_DIAGNOSTIC, await_promise=False)
+            diag = diag if isinstance(diag, dict) else {}
+            if diag.get("has_visible_overlay"):
+                return diag, "need_human"
+            if kind == "search":
+                if diag.get("has_result_rows") or int(diag.get("result_row_count") or 0) > 0:
+                    return diag, ""
+                text = _text(diag.get("visible_text"))
+                # 明确"零结果"也要立刻收敛：白等 15 秒不会让结果变出来。
+                if "没有找到" in text or "无检索结果" in text or "0 条" in text:
+                    return diag, ""
+                # 诊断块一问三不知（老页面、选择器被改）时退回直接数行：多问一次
+                # JS 很便宜，因为一个判据失灵就白等满 15 秒才是真的贵。
+                rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
+                if isinstance(rows, list) and rows:
+                    return diag, ""
+                if submit_query and not submit_tried and tick >= 2:
+                    submit_tried = True
+                    await self._submit_search_once(session)
+            else:
+                buttons = await session.eval_js(JS_DOWNLOAD_BUTTONS, await_promise=False)
+                if isinstance(buttons, dict) and (buttons.get("pdf") or buttons.get("caj")):
+                    return buttons, ""
+            state = await self._interruptible_sleep(RENDER_POLL)
+            if state:
+                return payload, state
+        return payload, "timeout"
+
+    async def _submit_search_once(self, session) -> None:
+        """空白检索页兜底：点一次知网检索按钮，未点成再发一次 Enter。"""
+        submitted = False
+        try:
+            hit = await session.eval_js(JS_SUBMIT_CNKI_SEARCH, await_promise=False,
+                                        user_gesture=True)
+        except TypeError:
+            try:
+                hit = await session.eval_js(JS_SUBMIT_CNKI_SEARCH, await_promise=False)
+            except (AttributeError, CdpError):
+                return
+        except (AttributeError, CdpError):
+            return
+        if isinstance(hit, dict):
+            submitted = bool(hit.get("submitted"))
+        if submitted:
+            return
+        base = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13}
+        send = getattr(session, "send", None)
+        if not callable(send):
+            return
+        try:
+            await send("Input.dispatchKeyEvent", dict(base, type="keyDown", text="\r"),
+                       timeout=15.0)
+            await send("Input.dispatchKeyEvent", dict(base, type="keyUp"), timeout=15.0)
+        except (AttributeError, TypeError, CdpError):
+            return
 
     async def pause(self) -> dict:
         """用户主动暂停：立刻落 ``PAUSED``，后台协程在下一个检查点退出。"""
@@ -466,6 +545,12 @@ class CnkiEnrichManager(_CnkiTaskBase):
         block = await _block_or_none(session)
         if block:
             self._pause(block, "第 %d 条（%s）" % (self._index + 1, title))
+            return "paused"
+        payload, why = await self._wait_for_render(session, "search", submit_query=title)
+        if why in ("pause", "stop"):
+            return "paused" if why == "pause" else "stopped"
+        if why == "need_human":
+            self._pause(_overlay_block(payload), "第 %d 条（%s）" % (self._index + 1, title))
             return "paused"
         rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
         match = pick_cnki_match(title, record.get("first_author_family")
@@ -824,46 +909,6 @@ class CnkiStage3Manager(_CnkiTaskBase):
         self.failed += 1
         return self._land(entry, "FAILED", _text(outcome.get("error_code")) or "E_ARCHIVE")
 
-    async def _wait_for_render(self, session, kind: str, *,
-                               timeout: float | None = None) -> tuple:
-        """轮询 ``JS_PAGE_DIAGNOSTIC`` 直到 DOM 真的渲染出来（最长 15 秒）。
-
-        返回 ``(payload, why)``：``why == ""`` 表示可以继续；``"pause"`` / ``"stop"``
-        是用户操作；``"need_human"`` 是页面弹了可见的验证码/登录框；``"timeout"``
-        是 15 秒还没内容。用**轮数**而不是墙钟判超时——注入假 sleep 的测试因此也能
-        正常收敛，而不会被真实的 ``monotonic()`` 拖住。
-        """
-        limit = max(1, int(round((timeout or RENDER_TIMEOUT) / RENDER_POLL)))
-        payload: dict = {}
-        for _tick in range(limit + 1):
-            state = self._should_abort()
-            if state:
-                return payload, state
-            diag = await session.eval_js(JS_PAGE_DIAGNOSTIC, await_promise=False)
-            diag = diag if isinstance(diag, dict) else {}
-            if diag.get("has_visible_overlay"):
-                return diag, "need_human"
-            if kind == "search":
-                if diag.get("has_result_rows") or int(diag.get("result_row_count") or 0) > 0:
-                    return diag, ""
-                text = _text(diag.get("visible_text"))
-                # 明确"零结果"也要立刻收敛：白等 15 秒不会让结果变出来。
-                if "没有找到" in text or "无检索结果" in text or "0 条" in text:
-                    return diag, ""
-                # 诊断块一问三不知（老页面、选择器被改）时退回直接数行：多问一次
-                # JS 很便宜，因为一个判据失灵就白等满 15 秒才是真的贵。
-                rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
-                if isinstance(rows, list) and rows:
-                    return diag, ""
-            else:
-                buttons = await session.eval_js(JS_DOWNLOAD_BUTTONS, await_promise=False)
-                if isinstance(buttons, dict) and (buttons.get("pdf") or buttons.get("caj")):
-                    return buttons, ""
-            state = await self._interruptible_sleep(RENDER_POLL)
-            if state:
-                return payload, state
-        return payload, "timeout"
-
     async def _wait_for_pdf(self, session, directory: Path, before, title: str = "",
                             *, client=None, before_tab_ids=None) -> tuple:
         """分片等 PDF 落盘：每 0.25 秒看一次文件、一次页面有没有弹验证码。
@@ -958,8 +1003,10 @@ class CnkiStage3Manager(_CnkiTaskBase):
             attempts.append(("doi", doi))
         for mode, query in attempts:
             self._set_step(STEP_LOCATING)
-            await session.navigate(cnki_search_url(query), timeout=30.0)
-            payload, why = await self._wait_for_render(session, "search")
+            search_url = cnki_search_url(query, korder="DOI" if mode == "doi" else "")
+            await session.navigate(search_url, timeout=30.0)
+            payload, why = await self._wait_for_render(session, "search",
+                                                       submit_query=query)
             if why in ("pause", "stop"):
                 return "paused" if why == "pause" else "stopped"
             if why == "need_human":

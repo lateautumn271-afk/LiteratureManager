@@ -34,7 +34,8 @@ _GENERIC_SEND_SELECTORS = ("button[type='submit']",)
 
 def _preset(site_id: str, name: str, url: str, hosts: tuple, inputs: tuple,
             sends: tuple, *, temp_url: str = "", temp_mode: str = "reuse_tab",
-            no_login_hint: bool = False) -> dict:
+            no_login_hint: bool = False, temp_selectors: tuple = (),
+            sidebar_toggle_selectors: tuple = ()) -> dict:
     selectors: list = list(inputs)
     if WEB_AI_GENERIC_INPUT_SELECTOR not in selectors:
         selectors.append(WEB_AI_GENERIC_INPUT_SELECTOR)
@@ -42,10 +43,15 @@ def _preset(site_id: str, name: str, url: str, hosts: tuple, inputs: tuple,
     for fallback in _GENERIC_SEND_SELECTORS:
         if fallback not in send_list:
             send_list.append(fallback)
-    return {"id": site_id, "name": name, "url": url, "match_hosts": list(hosts),
-            "input_selectors": selectors, "send_selectors": send_list, "builtin": True,
-            "temp_url": temp_url, "temp_mode": temp_mode,
-            "no_login_hint": bool(no_login_hint)}
+    entry = {"id": site_id, "name": name, "url": url, "match_hosts": list(hosts),
+             "input_selectors": selectors, "send_selectors": send_list, "builtin": True,
+             "temp_url": temp_url, "temp_mode": temp_mode,
+             "no_login_hint": bool(no_login_hint)}
+    if temp_selectors:
+        entry["temp_selectors"] = list(temp_selectors)
+    if sidebar_toggle_selectors:
+        entry["sidebar_toggle_selectors"] = list(sidebar_toggle_selectors)
+    return entry
 
 
 BUILTIN_WEB_AI_PRESETS: tuple = (
@@ -68,7 +74,16 @@ BUILTIN_WEB_AI_PRESETS: tuple = (
             temp_url="https://claude.ai/new?incognito", temp_mode="url_temp"),
     _preset("gemini", "Gemini", "https://gemini.google.com/", ("gemini.google.com",),
             ("div.ql-editor[contenteditable='true']", "rich-textarea [contenteditable='true']"),
-            ("button[aria-label*='Send']", "button.send-button")),
+            ("button[aria-label*='Send']", "button.send-button"),
+            temp_mode="click_temp",
+            temp_selectors=('[aria-label*="Temporary chat" i]',
+                            'button[aria-label*="临时对话"]',
+                            '[aria-label*="临时对话"]',
+                            'button[aria-label*="临时聊天"]',
+                            '[data-test-id*="temporary-chat" i]'),
+            sidebar_toggle_selectors=('button[aria-label*="Main menu" i]',
+                                      'button[aria-label*="主菜单"]',
+                                      'button[aria-label*="菜单"]')),
     _preset("perplexity", "Perplexity", "https://www.perplexity.ai/",
             ("www.perplexity.ai", "perplexity.ai"),
             ("textarea[placeholder]", "#ask-input", "div[contenteditable='true']"),

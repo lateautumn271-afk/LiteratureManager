@@ -483,8 +483,12 @@ def is_cnki_candidate_item(item: dict) -> bool:
     return False
 
 
-def cnki_search_url(query: str) -> str:
-    return CNKI_SEARCH_URL % quote(_text(query))
+def cnki_search_url(query: str, *, korder: str = "") -> str:
+    """知网检索页 URL；``korder="DOI"`` 时带上 ``korder=DOI`` 精确检索 DOI。"""
+    kw = quote(_text(query))
+    if _text(korder).upper() == "DOI":
+        return CNKI_SEARCH_URL.replace("?kw=", "?korder=DOI&kw=") % kw
+    return CNKI_SEARCH_URL % kw
 
 
 def _author_matches(target_author, candidate_authors) -> bool:

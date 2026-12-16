@@ -11,19 +11,20 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from urllib.parse import quote, urlsplit
 
 from ..acquisition.cdp_client import (CdpClient, CdpError, DEFAULT_CDP_PORT,
                                       check_endpoint)
 from ..portable import WEB_AI_GENERIC_INPUT_SELECTOR
 from .search_ai import extract_marker_blocks, parse_ai_search_response, resolve_web_ai_site
+from .search_web_scripts import (JS_WEB_AI_TEMP_STATE, WEB_AI_SCAN_TEXT_LIMIT,
+                                 _JS_PAGE_INFO, _JS_SCAN_ANSWER, _js_click_first,
+                                 _js_click_send, _js_focus_input)
 from .search_web_watch import (WEB_AI_MAX_WAIT_SECONDS, WEB_AI_POLL_SECONDS,
                                WEB_AI_STABLE_GAP_SECONDS, WEB_AI_STATUSES,
                                WebAiWatchManager, capture_payload as _capture_payload,
                                content_hash as _content_hash)
 
-WEB_AI_SCAN_TEXT_LIMIT = 400000
 CNKI_SEARCH_URL = "https://kns.cnki.net/kns8s/defaultresult/index?kw="
 
 _CAPTCHA_PATTERNS = ("just a moment", "verify you are human", "checking your browser",
@@ -87,87 +88,13 @@ def detect_web_ai_block_signal(url: str = "", title: str = "", text: str = "") -
 
 
 # --------------------------------------------------------------------------- #
-# 页面 JS（只读扫描 / 聚焦清空 / 点发送）
+# 页面 JS 构造入口（纯 JS 片段见 search_web_scripts）
 # --------------------------------------------------------------------------- #
-_JS_PAGE_INFO = (
-    "(() => ({ url: String(location.href || ''), title: String(document.title || ''), "
-    "text: document.body ? String(document.body.innerText || '').slice(0, 8000) : '' }))()")
-
-_JS_SCAN_ANSWER = """(() => {
-  const texts = [], seen = new Set();
-  for (const el of document.querySelectorAll('pre, code')) {
-    const t = String(el.innerText || el.textContent || '');
-    if (!t || t.length > 400000 || seen.has(t)) continue;
-    seen.add(t); texts.push(t);
-    if (texts.length >= 60) break;
-  }
-  const body = document.body ? String(document.body.innerText || '') : '';
-  return { url: String(location.href || ''), title: String(document.title || ''),
-           text: body.slice(0, %d), pre_texts: texts };
-})()""" % WEB_AI_SCAN_TEXT_LIMIT
-
-_FINDER_JS = """
-  const isVisible = (el) => {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect(), style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-  };
-  const pickLast = (selectors, ok) => {
-    for (const selector of selectors) {
-      let nodes = [];
-      try { nodes = Array.from(document.querySelectorAll(selector)); } catch (err) { continue; }
-      const hits = nodes.filter((el) => isVisible(el) && ok(el));
-      if (hits.length) return { el: hits[hits.length - 1], selector: selector };
-    }
-    return null;
-  };
-"""
-
 def _input_selectors_of(site: dict) -> list:
     selectors = [str(item) for item in (site.get("input_selectors") or []) if str(item).strip()]
     if WEB_AI_GENERIC_INPUT_SELECTOR not in selectors:
         selectors.append(WEB_AI_GENERIC_INPUT_SELECTOR)
     return selectors
-
-def _js_focus_input(selectors: list) -> str:
-    return "(() => {\n" + _FINDER_JS + """
-  const selectors = __SELECTORS__;
-  const editable = (el) => {
-    const tag = (el.tagName || '').toLowerCase();
-    if (tag === 'textarea' || tag === 'input') return !el.disabled && !el.readOnly;
-    return el.isContentEditable === true || el.getAttribute('contenteditable') === 'true';
-  };
-  const hit = pickLast(selectors, editable);
-  if (!hit) return { found: false, selector: '', tag: '' };
-  const el = hit.el, tag = (el.tagName || '').toLowerCase();
-  try { el.scrollIntoView({ block: 'center' }); } catch (err) {}
-  el.focus();
-  if (tag === 'textarea' || tag === 'input') {
-    el.value = '';
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  } else {
-    try {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection();
-      sel.removeAllRanges(); sel.addRange(range);
-      document.execCommand('delete', false, null);
-    } catch (err) { el.textContent = ''; }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-  return { found: true, selector: hit.selector, tag: el.tagName || '' };
-})()""".replace("__SELECTORS__", json.dumps(list(selectors)))
-
-def _js_click_send(selectors: list) -> str:
-    return "(() => {\n" + _FINDER_JS + """
-  const selectors = __SELECTORS__;
-  const usable = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-  const hit = pickLast(selectors, usable);
-  if (!hit) return { clicked: false, selector: '' };
-  try { hit.el.click(); } catch (err) { return { clicked: false, selector: hit.selector }; }
-  return { clicked: true, selector: hit.selector };
-})()""".replace("__SELECTORS__", json.dumps(list(selectors)))
 
 def _send_selectors_of(site: dict) -> list:
     return [str(item) for item in (site.get("send_selectors") or []) if str(item).strip()]
@@ -207,6 +134,49 @@ async def _dispatch_enter(session, *, timeout: float = 15.0) -> None:
 async def _create_tab_or_none(client, url: str):
     create = getattr(client, "create_tab", None)
     return await create(url) if callable(create) else None
+
+
+async def _click_visible_first(session, selectors, *, timeout: float = 15.0) -> bool:
+    selectors = [str(item) for item in (selectors or ()) if str(item).strip()]
+    if not selectors:
+        return False
+    expression = _js_click_first(selectors, "LM_WEB_AI_TEMP_CLICK")
+    try:
+        hit = await session.eval_js(expression, await_promise=False,
+                                    timeout=timeout, user_gesture=True)
+    except TypeError:
+        hit = await session.eval_js(expression, await_promise=False, timeout=timeout)
+    return bool(isinstance(hit, dict) and hit.get("clicked"))
+
+
+async def _enter_click_temp(session, preset, sleep, *, timeout: float = 15.0) -> bool:
+    """Gemini 原生临时对话：检测 → 点临时对话按钮（侧栏折叠先展开）→ 重新聚焦输入框。
+
+    找不到临时对话按钮时返回 False 平滑回退（继续复用当前页），绝不报错。
+    """
+    try:
+        state = await session.eval_js(JS_WEB_AI_TEMP_STATE, await_promise=False,
+                                      timeout=timeout) or {}
+    except CdpError:
+        return False
+    if isinstance(state, dict) and state.get("active"):
+        return False
+    temp_sels = preset.get("temp_selectors") or ()
+    side_sels = preset.get("sidebar_toggle_selectors") or ()
+    clicked = await _click_visible_first(session, temp_sels, timeout=timeout)
+    if not clicked and side_sels:
+        if await _click_visible_first(session, side_sels, timeout=timeout):
+            await sleep(0.3)
+            clicked = await _click_visible_first(session, temp_sels, timeout=timeout)
+    if not clicked:
+        return False
+    await sleep(0.4)
+    try:
+        await session.eval_js(_js_focus_input(_input_selectors_of(preset)),
+                              await_promise=False, timeout=timeout)
+    except CdpError:
+        pass
+    return True
 
 
 async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
@@ -300,6 +270,9 @@ async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
                 return {"ok": False, "status": "error", "error": "E_WEB_AI_INPUT_NOT_FOUND",
                         "site_id": site_id, "target_id": getattr(target, "id", ""), "url": page_url,
                         "detail": "未找到可用的输入框：请确认 %s 页面已加载完成并已登录" % base_url}
+            temp_clicked = False
+            if ephemeral and preset.get("temp_mode") == "click_temp":
+                temp_clicked = await _enter_click_temp(session, preset, sleep, timeout=timeout)
             baseline_hash = ""
             try:
                 scan = await session.eval_js(_JS_SCAN_ANSWER, await_promise=False)
@@ -314,6 +287,7 @@ async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
                       "site_id": site_id,
                       "input_selector": str(focused.get("selector") or ""),
                       "baseline_hash": baseline_hash, "ephemeral": bool(ephemeral),
+                      "temp_clicked": temp_clicked,
                       "created_tab": created, "reused_tab": action == "existing" and not created}
             if not auto_send:
                 result.update({"status": "filled", "send_method": ""})

@@ -262,9 +262,10 @@ class WebAiSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_id["chatgpt"]["temp_mode"], "url_temp")
         self.assertEqual(by_id["claude"]["temp_url"], "https://claude.ai/new?incognito")
         self.assertEqual(by_id["claude"]["temp_mode"], "url_temp")
-        for site_id in ("deepseek", "kimi", "gemini", "perplexity", "metaso"):
+        for site_id in ("deepseek", "kimi", "perplexity", "metaso"):
             self.assertEqual(by_id[site_id]["temp_url"], "", site_id)
             self.assertEqual(by_id[site_id]["temp_mode"], "reuse_tab", site_id)
+        self.assertEqual(by_id["gemini"]["temp_mode"], "click_temp")
         self.assertTrue(by_id["metaso"]["no_login_hint"])
         self.assertTrue(by_id["perplexity"]["no_login_hint"])
         self.assertFalse(by_id["deepseek"]["no_login_hint"])
@@ -463,7 +464,8 @@ class Stage3CnkiLocateTests(unittest.IsolatedAsyncioTestCase):
                 "first_author_family": "Zhang"})
             self.assertIsNotNone(match)
             self.assertEqual(match["url"], DETAIL_URL)
-            self.assertEqual(session.navigated[0], cnki_search_url(DOI_CNKI))
+            self.assertEqual(session.navigated[0],
+                             cnki_search_url(DOI_CNKI, korder="DOI"))
 
     async def test_chinese_title_still_locates_by_title(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

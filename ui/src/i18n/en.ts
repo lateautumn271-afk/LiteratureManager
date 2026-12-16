@@ -1708,5 +1708,6 @@ export const EN: Record<string, string> = {
   "（复用同对话）": " (reuse chat)",
   "临时/复用对话": "Ephemeral / reuse chat",
   "勾选后 ChatGPT/Claude 自动进入临时无痕对话，其余站点复用同一对话避免历史越攒越多": "ChatGPT/Claude open an ephemeral chat; other sites reuse the same conversation so history stays short",
+  "勾选后 ChatGPT/Claude/Gemini 自动进入临时对话（Gemini 自动点击临时对话按钮），其余站点复用同一对话避免历史越攒越多": "ChatGPT/Claude/Gemini open a temporary chat (Gemini clicks its Temporary chat button); other sites reuse the same conversation so history stays short",
   "已完成登录/验证，重试发送": "Logged in / verified — retry send",
 };

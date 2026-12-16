@@ -274,7 +274,7 @@ export const api = {
   }) => request<ImportCandidatesPayload>("POST", "/api/discovery/import-candidates", body),
   /* -------------------------------------------------------- V3.4-W21 ---- */
   /**
-   * 只读的 MCP 配置快照：`.mcp.json` 现状 + 可直接粘贴的完整 JSON + 14 个工具摘要。
+   * 只读的 MCP 配置快照：`.mcp.json` 现状 + 可直接粘贴的完整 JSON + 17 个工具摘要。
    * 服务端不写文件——写入口只有终端启动时的非破坏性合并。
    */
   mcpConfig: () => request<McpConfigPayload>("GET", "/api/mcp/config"),

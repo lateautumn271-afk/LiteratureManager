@@ -537,11 +537,14 @@ class McpTools(unittest.TestCase):
     def tearDown(self):
         self.box.cleanup()
 
-    def test_fourteen_tools_and_the_two_new_ones(self):
+    def test_seventeen_tools_and_the_adjudication_ones(self):
         names = [tool.name for tool in mcp_tools.TOOLS]
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 17)
         self.assertIn("litman_get_adjudication_batch", names)
         self.assertIn("litman_submit_adjudication", names)
+        self.assertIn("litman_get_search_brief", names)
+        self.assertIn("litman_search_academic", names)
+        self.assertIn("litman_submit_search_result", names)
         self.assertTrue(mcp_tools.TOOL_MAP["litman_get_adjudication_batch"].readonly)
         self.assertFalse(mcp_tools.TOOL_MAP["litman_submit_adjudication"].readonly)
         for hint in mcp_tools.FORBIDDEN_TOOL_HINTS:
@@ -626,6 +629,7 @@ class SkillContract(unittest.TestCase):
         names = {entry["name"] for entry in list_bundled_skills(REPO)}
         self.assertEqual(names, {"campus-literature-download",
                                  "literature-discovery",
+                                 "literature-search",
                                  "reference-adjudication"})
 
 
@@ -693,8 +697,8 @@ class FrontendContract(unittest.TestCase):
         help_text = UI_HELP.read_text(encoding="utf-8")
         self.assertIn("侧栏 Agent 裁决（替代旧的进程内 LLM）", help_text)
         self.assertIn("reference-adjudication", help_text)
-        self.assertIn("14", UI_CARD.read_text(encoding="utf-8"))
-        self.assertIn("14 个工具", self.api)
+        self.assertIn("17", UI_CARD.read_text(encoding="utf-8"))
+        self.assertIn("17 个工具", self.api)
 
 
 class Version(unittest.TestCase):

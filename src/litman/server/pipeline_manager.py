@@ -1268,6 +1268,9 @@ async def _session_rows(request: web.Request) -> web.Response:
         # Wave 35A：``only_queueable=1`` 只返回"能进 Stage-2 队列的行"，中文无 DOI
         # 条目不会被"必须有 DOI"这个旧漏斗漏掉。
         only_queueable=_truthy(query.get("only_queueable")),
+        # V4.5 Wave 54：检索会话的立场（stance）与质量过滤（quality_filter）透传。
+        stance=str(query.get("stance") or ""),
+        quality_filter=str(query.get("quality_filter") or ""),
         offset=_clamp_int(query.get("offset"), 0, low=0, high=10 ** 7),
         limit=_clamp_int(query.get("limit"), DEFAULT_QUERY_LIMIT,
                          low=1, high=MAX_QUERY_LIMIT))

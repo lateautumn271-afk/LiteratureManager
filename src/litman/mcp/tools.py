@@ -1,4 +1,4 @@
-"""The fourteen tools a stdio MCP server exposes for LiteratureManager.
+"""The seventeen tools a stdio MCP server exposes for LiteratureManager.
 
 Two rules shape this file more than any feature:
 
@@ -20,6 +20,14 @@ The last two tools (``litman_get_adjudication_batch`` /
 ``DOFE_LLM_CMD`` subprocess: the script writes a batch, the sidebar agent reads
 it here, and every verdict it returns still has to pass the ADR-0002 gates
 server-side — an agent cannot write a DOI into the library by fiat.
+
+Wave 54 adds three search-loop tools: ``litman_get_search_brief`` (read the
+``search_brief.json`` written by the panoramic prompt endpoint),
+``litman_search_academic`` (L1-only multi-source quick search, hard cap 50) and
+``litman_submit_search_result`` (submit AI candidates for mandatory server-side
+verification into a discovery session and write the session id back onto the
+brief). None of them reads or writes Zotero, and the shadow-library fallback is
+never part of the source list.
 
 A tool is a plain function ``(ctx, params) -> dict``; every failure is a
 :class:`ToolError` carrying a stable code, which the server turns into an MCP
@@ -193,6 +201,9 @@ class ToolContext:
     config: PortableConfig | None = None
     zotero_service: Any | None = None
     oa_runner: Callable[[Any, dict], dict] | None = None
+    #: Wave 54：检索/验真的 HTTP 注入点，让整条 MCP 检索链路可离线测试。
+    http_get: Any | None = None
+    http_get_json: Any | None = None
 
     def __post_init__(self) -> None:
         self.portable_root = Path(self.portable_root).expanduser().resolve()
@@ -1059,6 +1070,156 @@ def submit_adjudication(ctx: ToolContext, params: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# 15/16/17. AI search loop — brief, L1 quick search, verified submission
+# --------------------------------------------------------------------------- #
+
+_SEARCH_ACADEMIC_KEYS = ("mode", "year_from", "year_to", "work_types", "language",
+                         "quality_tier", "author", "journal", "sources")
+
+
+def _offline_http_get(_url, _headers=None, _timeout=10.0):
+    return None, "", "offline"
+
+
+def _offline_http_get_json(_url, _headers=None, _timeout=10.0):
+    return None, None, "offline"
+
+
+def _compact_search_hit(hit: dict) -> dict:
+    return {
+        "title": _text(hit.get("title")),
+        "doi": _text(hit.get("doi")),
+        "authors": [str(a) for a in (hit.get("authors") or [])][:20],
+        "year": hit.get("year"),
+        "journal": _text(hit.get("journal")),
+        "kind": _text(hit.get("kind") or hit.get("doc_type")),
+        "cited_by_count": hit.get("cited_by_count") or 0,
+        "quality_filtered": bool(hit.get("quality_filtered")),
+        "quality_filter_reason": _text(hit.get("quality_filter_reason")),
+        "quality_score": int(hit.get("quality_score") or 0),
+        "sources": [str(s) for s in (hit.get("search_sources") or []) if s],
+    }
+
+
+def get_search_brief(ctx: ToolContext, params: dict) -> dict:
+    from ..discovery.search_ai import read_search_brief
+
+    brief_id = _text(params.get("brief_id"))
+    brief = read_search_brief(ctx.portable_root, brief_id)
+    if brief is None:
+        raise ToolError("E_BRIEF_MISSING",
+                        brief_id or "no search_brief.json on disk")
+    session_id = _text(brief.get("submitted_session_id"))
+    return {"ok": True, "found": True, "brief_id": _text(brief.get("brief_id")),
+            "submitted": bool(session_id), "submitted_session_id": session_id,
+            "brief": brief}
+
+
+def search_academic(ctx: ToolContext, params: dict) -> dict:
+    """L1-only multi-source quick search; read-only, never writes a session."""
+    from ..discovery.search_engine import (SearchParams, build_cnki_query,
+                                           ensure_params)
+    from ..discovery.search_quality import merge_hits, rank_hits
+    from ..discovery.search_sources import search_all_sources
+
+    query = _text(params.get("query"))
+    if not query:
+        raise ToolError("E_QUERY_REQUIRED", "query is required")
+    data: dict = {"query": query,
+                  "target_count": _int_param(params, "target_count", DEFAULT_SEARCH_LIMIT,
+                                             low=1, high=MAX_SEARCH_LIMIT)}
+    for key in _SEARCH_ACADEMIC_KEYS:
+        if key in params and params[key] is not None and params[key] != "":
+            data[key] = params[key]
+    try:
+        search_params = ensure_params(SearchParams(**data))
+    except (TypeError, ValueError) as exc:
+        raise ToolError("E_PARAM", str(exc)[:300]) from None
+    offline = bool(params.get("offline", False))
+    http_get = _offline_http_get if offline else ctx.http_get
+    http_get_json = _offline_http_get_json if offline else ctx.http_get_json
+    raw_hits, statuses = search_all_sources(
+        search_params, http_get=http_get, http_get_json=http_get_json)
+    merged = merge_hits(raw_hits)
+    ranked = rank_hits(merged, search_params.query, tier=search_params.quality_tier)
+    passed = [hit for hit in ranked if not hit.get("quality_filtered")]
+    filtered = [hit for hit in ranked if hit.get("quality_filtered")]
+    limit = min(int(search_params.target_count), MAX_SEARCH_LIMIT)
+    selected = passed[:limit]
+    if len(selected) < limit:
+        selected = selected + filtered[:limit - len(selected)]
+    items = [_compact_search_hit(hit) for hit in selected[:MAX_SEARCH_LIMIT]]
+    return {"ok": True, "query": search_params.query, "count": len(items),
+            "items": items, "offline": offline,
+            "sources": {name: status.as_dict() for name, status in statuses.items()},
+            "stats": {"raw": len(raw_hits), "merged": len(merged),
+                      "returned": len(items), "passed": len(passed),
+                      "filtered": len(filtered)},
+            "cnki_query": build_cnki_query(search_params.query, search_params.author,
+                                           search_params.journal, search_params.year_from,
+                                           search_params.year_to)}
+
+
+def submit_search_result(ctx: ToolContext, params: dict) -> dict:
+    from ..discovery.search_ai import read_search_brief, update_search_brief_submission
+    from ..discovery.search_engine import SearchParams, verify_ai_search_result
+    from ..discovery.search_quality import QUALITY_TIERS
+    from ..pipeline.discovery_store import DiscoverySessionStore
+
+    brief_id = _text(params.get("brief_id"))
+    brief = read_search_brief(ctx.portable_root, brief_id)
+    if brief_id and brief is None:
+        raise ToolError("E_BRIEF_MISSING", brief_id)
+    items = params.get("items")
+    if not isinstance(items, list) or not items:
+        raise ToolError("E_ITEMS_REQUIRED", "items[] is required and must be a non-empty list")
+    tier = _text(params.get("quality_tier")).casefold()
+    if tier and tier not in QUALITY_TIERS:
+        raise ToolError("E_PARAM", "quality_tier must be one of: %s" % ", ".join(QUALITY_TIERS))
+    if brief and isinstance(brief.get("params"), dict):
+        data = dict(brief["params"])
+    else:
+        query = _text(params.get("query"))
+        if not query:
+            raise ToolError("E_BRIEF_MISSING",
+                            "no search brief on disk; request one from the discovery page")
+        data = {"query": query}
+    if tier:
+        data["quality_tier"] = tier
+    try:
+        search_params = SearchParams(**data)
+    except (TypeError, ValueError) as exc:
+        raise ToolError("E_PARAM", str(exc)[:300]) from None
+    summary = _text(params.get("summary"))[:1200]
+    cnki_query = _text(params.get("cnki_query"))[:500]
+    parsed = {"summary": summary, "cnki_query": cnki_query, "items": list(items),
+              "parse_mode": "mcp", "warnings": []}
+    offline = bool(params.get("offline", False))
+    http_get = _offline_http_get if offline else ctx.http_get
+    http_get_json = _offline_http_get_json if offline else ctx.http_get_json
+    try:
+        store = DiscoverySessionStore(ctx.portable_root)
+        result = verify_ai_search_result(parsed, search_params, store=store,
+                                         http_get=http_get, http_get_json=http_get_json)
+    except Exception as exc:  # noqa: BLE001 - surface as a stable tool error
+        raise ToolError("E_SEARCH_FAILED", str(exc)[:300]) from None
+    session_id = _text(result.get("session_id"))
+    saved_brief_id = _text((brief or {}).get("brief_id"))
+    if saved_brief_id and session_id:
+        try:
+            update_search_brief_submission(ctx.portable_root, saved_brief_id, session_id)
+        except OSError:
+            pass
+    return {"ok": True, "session_id": session_id, "brief_id": saved_brief_id,
+            "submitted": bool(session_id),
+            "summary": result.get("summary") or summary,
+            "cnki_query": result.get("cnki_query") or cnki_query,
+            "stats": result.get("stats") or {},
+            "session": result.get("session") or {},
+            "offline": offline, "wrote_library": False}
+
+
+# --------------------------------------------------------------------------- #
 # registry
 # --------------------------------------------------------------------------- #
 
@@ -1301,6 +1462,88 @@ _TOOLS: tuple[Tool, ...] = (
                         "description": "true = 不联网核验（Class B 会被全部拦下）"},
         }, ["batch_id", "decisions"]),
         handler=submit_adjudication,
+        readonly=False,
+    ),
+    Tool(
+        name="litman_get_search_brief",
+        title="Read the current search brief",
+        description=("只读读取 AI 检索简报（staging_discovery/search_brief.json）：brief_id、"
+                     "query、params、cnki_query、起止标记与完整提示词 / Read the search brief "
+                     "written by the panoramic prompt endpoint (query, params, markers, prompt). "
+                     "Read-only; fails with E_BRIEF_MISSING when no brief matches."),
+        input_schema=_schema({
+            "brief_id": {"type": "string",
+                         "description": "简报 id；给了就必须匹配，缺省读最新简报"},
+        }),
+        handler=get_search_brief,
+        readonly=True,
+    ),
+    Tool(
+        name="litman_search_academic",
+        title="Run L1 multi-source quick search",
+        description=("对研究主题做 L1 合法公开源并发快检（OpenAlex / Semantic Scholar / Crossref / "
+                     "Europe PMC / PubScholar），合并去重并按三档质量过滤排序；只读、不写会话、"
+                     "永不包含影子库，最多返回 50 篇 / L1-only multi-source quick search over five "
+                     "lawful public APIs, merged/deduped/quality-ranked. Read-only, never touches "
+                     "shadow libraries, capped at 50 items."),
+        input_schema=_schema({
+            "query": {"type": "string"},
+            "mode": {"type": "string", "enum": ["quick", "ai"], "default": "quick"},
+            "year_from": {"type": "integer"},
+            "year_to": {"type": "integer"},
+            "work_types": {"type": "string"},
+            "language": {"type": "string", "enum": ["bilingual", "zh", "en"],
+                         "default": "bilingual"},
+            "quality_tier": {"type": "string", "enum": ["loose", "standard", "strict"],
+                             "default": "standard"},
+            "target_count": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT,
+                             "default": DEFAULT_SEARCH_LIMIT},
+            "author": {"type": "string"},
+            "journal": {"type": "string"},
+            "sources": {"type": "array", "items": {"type": "string"}},
+            "offline": {"type": "boolean", "default": False,
+                        "description": "true = 不发任何网络请求"},
+        }, ["query"]),
+        handler=search_academic,
+        readonly=True,
+    ),
+    Tool(
+        name="litman_submit_search_result",
+        title="Submit AI search candidates for verification",
+        description=("提交 AI 检索结果（brief_id / summary / cnki_query / items / quality_tier / "
+                     "offline）：服务端对每条候选强制验真（DOI / 题名匹配注册机构）后写入发现会话，"
+                     "并把 session_id 写回 search_brief.json；不写文献库、不写 Zotero / Submit "
+                     "AI-suggested candidates for mandatory server-side verification into a "
+                     "discovery session; the session id is written back to the brief. Never "
+                     "writes the library or Zotero."),
+        input_schema=_schema({
+            "brief_id": {"type": "string"},
+            "query": {"type": "string",
+                      "description": "没有简报时的最小检索词（可选，优先级低于简报）"},
+            "summary": {"type": "string"},
+            "cnki_query": {"type": "string"},
+            "items": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "doi": {"type": "string",
+                            "description": "不确定就留空字符串，严禁编造"},
+                    "authors": {"type": ["array", "string"],
+                                "items": {"type": "string"}},
+                    "year": {"type": ["integer", "string", "null"]},
+                    "journal": {"type": "string"},
+                    "stance": {"type": "string",
+                               "enum": ["seminal", "review", "support", "oppose", "recent"]},
+                    "ai_reason": {"type": "string"},
+                    "ai_quality_flag": {"type": "string", "enum": ["ok", "low"]},
+                    "ai_filter_reason": {"type": "string"},
+                },
+            }},
+            "quality_tier": {"type": "string", "enum": ["loose", "standard", "strict"]},
+            "offline": {"type": "boolean", "default": False,
+                        "description": "true = 不联网验真（候选全部留在未验真状态）"},
+        }, ["items"]),
+        handler=submit_search_result,
         readonly=False,
     ),
 )

@@ -1223,6 +1223,123 @@ def effective_downloaders(config: "PortableConfig", environ=None, isfile=None) -
     return out
 
 
+# --------------------------------------------------------------------------- #
+# V4.5 Wave 54：网页 AI 检索站点（自定义站点 + 默认站点）
+# --------------------------------------------------------------------------- #
+#: 与 ``discovery.search_ai.BUILTIN_WEB_AI_PRESETS`` 同一份 id（那边的测试钉住一致性）。
+WEB_AI_BUILTIN_IDS = ("deepseek", "kimi", "chatgpt", "claude", "gemini",
+                      "perplexity", "metaso")
+#: 所有站点输入框选择器的末尾回退项：通用可编辑区。
+WEB_AI_GENERIC_INPUT_SELECTOR = "div[contenteditable='true'], textarea"
+WEB_AI_GENERIC_SEND_SELECTOR = "button[type='submit']"
+WEB_AI_MAX_SITES = 20
+_WEB_AI_SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_WEB_AI_HOST_RE = re.compile(r"^(?:\*\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+_WEB_AI_BAD_SCHEMES = ("javascript:", "data:", "file:", "chrome:", "edge:", "about:", "blob:")
+
+
+def _normalize_web_ai_hosts(value, host: str) -> list:
+    raw = list(value) if isinstance(value, (list, tuple)) else ([value] if value else [])
+    defaults = [host] + ([host[4:]] if host.startswith("www.") else ["www." + host])
+    hosts: list = []
+    for item in raw or defaults:
+        text = str(item or "").strip().casefold()
+        if not text or len(text) > 255 or not _WEB_AI_HOST_RE.match(text):
+            raise PortableError("E_CONFIG_WEB_AI_SITE", "invalid match_hosts entry: %r" % (item,))
+        if text not in hosts:
+            hosts.append(text)
+    return hosts[:10]
+
+
+def _normalize_web_ai_selectors(value, fallback: str) -> list:
+    raw = list(value) if isinstance(value, (list, tuple)) else ([value] if value else [])
+    out: list = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text or len(text) > 200:
+            continue
+        if text not in out:
+            out.append(text)
+        if len(out) >= 20:
+            break
+    if fallback and fallback not in out:
+        out.append(fallback)
+    return out or [fallback]
+
+
+def normalize_web_ai_site_entry(raw) -> dict:
+    """校验一个自定义网页 AI 站点：仅接受 http/https，拒绝脚本/本地协议与凭据。"""
+    if not isinstance(raw, dict):
+        raise PortableError("E_CONFIG_WEB_AI_SITE", "web_ai_sites entries must be objects")
+    url = str(raw.get("url") or "").strip()
+    lowered = url.casefold()
+    if not url or len(url) > 2048 or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise PortableError("E_CONFIG_WEB_AI_SITE", "site url must be a clean http(s) URL")
+    if lowered.startswith(_WEB_AI_BAD_SCHEMES) or "://" not in url:
+        raise PortableError("E_CONFIG_WEB_AI_SITE",
+                            "仅允许 http:// 或 https:// 地址，已拒绝：%s" % url[:80])
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise PortableError("E_CONFIG_WEB_AI_SITE",
+                            "仅允许 http:// 或 https:// 地址，已拒绝：%s" % url[:80])
+    host = (parts.hostname or "").strip().casefold()
+    if not host or parts.username or parts.password:
+        raise PortableError("E_CONFIG_WEB_AI_SITE",
+                            "site url must have a host and no credentials")
+    name = str(raw.get("name") or "").strip()
+    site_id = str(raw.get("id") or "").strip().casefold()
+    if not site_id:
+        site_id = re.sub(r"[^a-z0-9_-]+", "-", (name or host).casefold()).strip("-_")[:32]
+    if not _WEB_AI_SITE_ID_RE.match(site_id):
+        raise PortableError("E_CONFIG_WEB_AI_SITE", "invalid web ai site id: %r" % site_id)
+    if site_id in WEB_AI_BUILTIN_IDS:
+        raise PortableError("E_CONFIG_WEB_AI_SITE",
+                            "自定义站点 id 不能与内置预设重名：%s" % site_id)
+    return {
+        "id": site_id, "name": (name or site_id)[:60], "url": url,
+        "match_hosts": _normalize_web_ai_hosts(raw.get("match_hosts"), host),
+        "input_selectors": _normalize_web_ai_selectors(
+            raw.get("input_selectors"), WEB_AI_GENERIC_INPUT_SELECTOR),
+        "send_selectors": _normalize_web_ai_selectors(
+            raw.get("send_selectors"), WEB_AI_GENERIC_SEND_SELECTOR),
+        "builtin": False,
+    }
+
+
+def normalize_web_ai_sites(entries) -> list:
+    """自定义站点列表：逐条校验、按 id 去重（后写覆盖）、保留首次出现顺序。"""
+    if not entries:
+        return []
+    if not isinstance(entries, (list, tuple)):
+        raise PortableError("E_CONFIG_WEB_AI_SITE", "web_ai_sites must be a list")
+    if len(entries) > WEB_AI_MAX_SITES:
+        raise PortableError("E_CONFIG_WEB_AI_SITE",
+                            "web_ai_sites has more than %d entries" % WEB_AI_MAX_SITES)
+    order: list = []
+    seen: dict = {}
+    for raw in entries:
+        entry = normalize_web_ai_site_entry(raw)
+        if entry["id"] not in seen:
+            order.append(entry["id"])
+        seen[entry["id"]] = entry
+    return [seen[key] for key in order]
+
+
+def _safe_web_ai_sites(value) -> list:
+    """读配置专用：坏条目逐条丢弃，手改坏的自定义站点不该让整份配置失效。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    kept: list = []
+    for raw in list(value)[:WEB_AI_MAX_SITES]:
+        try:
+            kept.append(normalize_web_ai_site_entry(raw))
+        except PortableError:
+            continue
+    return kept
+
+
 @dataclass
 class PortableConfig:
     """Defaults are explicit; ``None`` means "no per-file cap" on purpose."""
@@ -1297,6 +1414,10 @@ class PortableConfig:
     default_downloader_id: str = "motrix"
     external_downloader_min_mb: int = EXTERNAL_DOWNLOADER_MIN_MB_DEFAULT
     downloaders: list = field(default_factory=list)
+    # V4.5 Wave 54：网页 AI 检索自定义站点与默认站点。旧 settings.json 缺这两个键
+    # → 空列表 / 空串（只用内置七家预设），行为与升级前完全一致。
+    web_ai_sites: list = field(default_factory=list)
+    web_ai_default_id: str = ""
 
     def __post_init__(self) -> None:
         # 就地规范化：任何构造路径（含 from_dict）都得到合法值。
@@ -1308,6 +1429,14 @@ class PortableConfig:
         self.disabled_sources = normalize_source_names(self.disabled_sources)
         self.enable_shadow_library_fallback = bool(self.enable_shadow_library_fallback)
         self._normalize_ui()
+        self._normalize_web_ai()
+
+    def _normalize_web_ai(self) -> None:
+        """自定义网页 AI 站点 + 默认站点；未知默认 id 退回空串（"未指定"）。"""
+        self.web_ai_sites = normalize_web_ai_sites(self.web_ai_sites)
+        wanted = str(self.web_ai_default_id or "").strip().casefold()
+        known = set(WEB_AI_BUILTIN_IDS) | {entry["id"] for entry in self.web_ai_sites}
+        self.web_ai_default_id = wanted if wanted in known else ""
 
     def _migrate_shadow_fallback(self) -> None:
         """旧配置把 `scihub` 记在 enabled_custom_sources 里；迁移成显式开关，别再留两份真相。"""
@@ -1413,6 +1542,7 @@ class PortableConfig:
         self.agents = normalize_agents(self.agents)
         self.default_agent_id = self._normalize_default_agent()
         self._normalize_downloads()
+        self._normalize_web_ai()
         return self
 
     def to_dict(self) -> dict:
@@ -1466,6 +1596,8 @@ class PortableConfig:
             "default_downloader_id": self.default_downloader_id,
             "external_downloader_min_mb": self.external_downloader_min_mb,
             "downloaders": [dict(entry) for entry in self.downloaders],
+            "web_ai_sites": [dict(entry) for entry in self.web_ai_sites],
+            "web_ai_default_id": self.web_ai_default_id,
         }
 
     @classmethod
@@ -1551,6 +1683,8 @@ class PortableConfig:
                 data.get("external_downloader_min_mb"), EXTERNAL_DOWNLOADER_MIN_MB_DEFAULT,
                 EXTERNAL_DOWNLOADER_MIN_MB_MIN, EXTERNAL_DOWNLOADER_MIN_MB_MAX),
             downloaders=_safe_downloaders(data.get("downloaders")),
+            web_ai_sites=_safe_web_ai_sites(data.get("web_ai_sites")),
+            web_ai_default_id=str(data.get("web_ai_default_id") or "").strip().casefold(),
         )
 
 

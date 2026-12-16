@@ -330,6 +330,7 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     from .pipeline_manager import (PIPELINE, PipelineManager,
                                    add_routes as add_pipeline_routes)
     from .review_sources_api import add_routes as add_review_source_routes
+    from .search_api import add_routes as add_search_routes
     from .stage3_bridge import STAGE3, Stage3Bridge, add_routes as add_stage3_routes
     from .task_runner import TaskRunner, add_routes as add_task_routes
     from .zotero_api import ZOTERO, add_routes as add_zotero_routes
@@ -463,6 +464,9 @@ def create_app(portable_root: Path | str, web_dir: Path | str | None = None, *,
     add_library_routes(app, root, opener=opener)
     add_review_source_routes(app, root, opener=opener, on_config=_sync_config,
                              env_refresher=env_refresher)
+    # V4.5 Wave 54: AI 检索闭环（快检 / 全景提示词 / 网页 AI CDP 桥 / 导入验真）。
+    add_search_routes(app, root, config_getter=lambda: app[CONFIG],
+                      on_config=_sync_config, cdp_factory=cnki_cdp_factory)
     r.add_get("/{tail:.*}", _static_or_index)
 
     async def _cleanup(_app: web.Application) -> None:

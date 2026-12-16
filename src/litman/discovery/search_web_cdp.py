@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from urllib.parse import quote, urlsplit
 
@@ -73,34 +74,31 @@ def detect_web_ai_block_signal(url: str = "", title: str = "", text: str = "") -
     if any(token in haystack for token in _CAPTCHA_PATTERNS):
         return {"status": "captcha_required", "reason": "captcha",
                 "action": "CAPTCHA_REQUIRED", "error": "E_WEB_AI_CAPTCHA",
-                "detail": "页面出现人机验证 / Cloudflare 校验：请在 Chrome 里手动完成验证后重试。"
+                "detail": "页面出现人机验证 / Cloudflare 校验：已在 Chrome :9333 打开对应页面，"
+                          "请手动完成验证后直接点「继续发送」重试（验证结果会持久保存）。"
                           "程序不会绕过验证码。"}
     if (any(token in path for token in _LOGIN_PATH_TOKENS)
             or any(token in haystack for token in _LOGIN_TEXT_PATTERNS)):
         return {"status": "need_human", "reason": "login",
                 "action": "NEED_HUMAN", "error": "E_WEB_AI_NEED_HUMAN",
-                "detail": "页面要求登录：请在 Chrome 里手动登录该站点并打开对话页后重试。"}
+                "detail": "页面要求登录：已在 Chrome :9333 打开对应页面，登录一次后会持久保存，"
+                          "登录完成后直接点「继续发送」重试即可。"}
     return None
 
 
 # --------------------------------------------------------------------------- #
 # 页面 JS（只读扫描 / 聚焦清空 / 点发送）
 # --------------------------------------------------------------------------- #
-_JS_PAGE_INFO = """(() => ({
-  url: String(location.href || ''),
-  title: String(document.title || ''),
-  text: document.body ? String(document.body.innerText || '').slice(0, 8000) : ''
-}))()"""
+_JS_PAGE_INFO = (
+    "(() => ({ url: String(location.href || ''), title: String(document.title || ''), "
+    "text: document.body ? String(document.body.innerText || '').slice(0, 8000) : '' }))()")
 
 _JS_SCAN_ANSWER = """(() => {
-  const texts = [];
-  const seen = new Set();
-  const nodes = document.querySelectorAll('pre, code');
-  for (const el of nodes) {
+  const texts = [], seen = new Set();
+  for (const el of document.querySelectorAll('pre, code')) {
     const t = String(el.innerText || el.textContent || '');
     if (!t || t.length > 400000 || seen.has(t)) continue;
-    seen.add(t);
-    texts.push(t);
+    seen.add(t); texts.push(t);
     if (texts.length >= 60) break;
   }
   const body = document.body ? String(document.body.innerText || '') : '';
@@ -111,10 +109,8 @@ _JS_SCAN_ANSWER = """(() => {
 _FINDER_JS = """
   const isVisible = (el) => {
     if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0
-      && style.visibility !== 'hidden' && style.display !== 'none';
+    const rect = el.getBoundingClientRect(), style = window.getComputedStyle(el);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
   };
   const pickLast = (selectors, ok) => {
     for (const selector of selectors) {
@@ -127,13 +123,11 @@ _FINDER_JS = """
   };
 """
 
-
 def _input_selectors_of(site: dict) -> list:
     selectors = [str(item) for item in (site.get("input_selectors") or []) if str(item).strip()]
     if WEB_AI_GENERIC_INPUT_SELECTOR not in selectors:
         selectors.append(WEB_AI_GENERIC_INPUT_SELECTOR)
     return selectors
-
 
 def _js_focus_input(selectors: list) -> str:
     return "(() => {\n" + _FINDER_JS + """
@@ -141,15 +135,13 @@ def _js_focus_input(selectors: list) -> str:
   const editable = (el) => {
     const tag = (el.tagName || '').toLowerCase();
     if (tag === 'textarea' || tag === 'input') return !el.disabled && !el.readOnly;
-    return el.isContentEditable === true
-      || el.getAttribute('contenteditable') === 'true';
+    return el.isContentEditable === true || el.getAttribute('contenteditable') === 'true';
   };
   const hit = pickLast(selectors, editable);
   if (!hit) return { found: false, selector: '', tag: '' };
-  const el = hit.el;
+  const el = hit.el, tag = (el.tagName || '').toLowerCase();
   try { el.scrollIntoView({ block: 'center' }); } catch (err) {}
   el.focus();
-  const tag = (el.tagName || '').toLowerCase();
   if (tag === 'textarea' || tag === 'input') {
     el.value = '';
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -159,8 +151,7 @@ def _js_focus_input(selectors: list) -> str:
       const range = document.createRange();
       range.selectNodeContents(el);
       const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
+      sel.removeAllRanges(); sel.addRange(range);
       document.execCommand('delete', false, null);
     } catch (err) { el.textContent = ''; }
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -168,78 +159,71 @@ def _js_focus_input(selectors: list) -> str:
   return { found: true, selector: hit.selector, tag: el.tagName || '' };
 })()""".replace("__SELECTORS__", json.dumps(list(selectors)))
 
-
 def _js_click_send(selectors: list) -> str:
     return "(() => {\n" + _FINDER_JS + """
   const selectors = __SELECTORS__;
-  const usable = (el) => !el.disabled
-    && el.getAttribute('aria-disabled') !== 'true';
+  const usable = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
   const hit = pickLast(selectors, usable);
   if (!hit) return { clicked: false, selector: '' };
   try { hit.el.click(); } catch (err) { return { clicked: false, selector: hit.selector }; }
   return { clicked: true, selector: hit.selector };
 })()""".replace("__SELECTORS__", json.dumps(list(selectors)))
 
-
 def _send_selectors_of(site: dict) -> list:
     return [str(item) for item in (site.get("send_selectors") or []) if str(item).strip()]
 
-
 def _ok_result(port: int):
-    host, number = check_endpoint("127.0.0.1", port)
-    return host, number
+    return check_endpoint("127.0.0.1", port)
 
+def _pages(targets) -> list:
+    return [t for t in targets if (getattr(t, "target_type", "") or "page") == "page"
+            and getattr(t, "ws_url", "")]
 
 def _pick_page_target(targets, site: dict):
     """匹配 ``match_hosts`` 的已开标签页；否则挑一个空白/新标签页去导航。"""
-    pages = [t for t in targets
-             if (getattr(t, "target_type", "") or "page") == "page"
-             and getattr(t, "ws_url", "")]
+    pages = _pages(targets)
     for target in pages:
         if _host_matches(getattr(target, "url", ""), site.get("match_hosts")):
             return target, "existing"
-    for target in pages:
-        if _is_blank_url(getattr(target, "url", "")):
-            return target, "navigate"
-    return None, ""
-
+    return next(((t, "navigate") for t in pages if _is_blank_url(getattr(t, "url", ""))),
+                (None, ""))
 
 def _find_capture_target(targets, target_id: str, preset):
-    pages = [t for t in targets
-             if (getattr(t, "target_type", "") or "page") == "page"
-             and getattr(t, "ws_url", "")]
+    pages = _pages(targets)
     if target_id:
-        for target in pages:
-            if getattr(target, "id", "") == target_id:
-                return target
-        return None
+        return next((t for t in pages if getattr(t, "id", "") == target_id), None)
     if preset is not None:
         for target in pages:
             if _host_matches(getattr(target, "url", ""), preset.get("match_hosts")):
                 return target
     return pages[0] if pages else None
 
-
 async def _dispatch_enter(session, *, timeout: float = 15.0) -> None:
     base = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
             "nativeVirtualKeyCode": 13}
-    await session.send("Input.dispatchKeyEvent", dict(base, type="keyDown", text="\r"),
-                       timeout=timeout)
+    await session.send("Input.dispatchKeyEvent", dict(base, type="keyDown", text="\r"), timeout=timeout)
     await session.send("Input.dispatchKeyEvent", dict(base, type="keyUp"), timeout=timeout)
+
+async def _create_tab_or_none(client, url: str):
+    create = getattr(client, "create_tab", None)
+    return await create(url) if callable(create) else None
 
 
 async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
                                 auto_send: bool = True, cdp_factory=None,
-                                timeout: float = 15.0) -> dict:
+                                timeout: float = 15.0, ephemeral: bool = True,
+                                sleep_fn=None) -> dict:
     """把提示词注入网页 AI 的输入框；``auto_send`` 时点发送按钮或发 Enter。
 
-    只连回环 CDP（拒绝 9222）。找不到可用输入框时才判定登录/验证码红线；命中即
-    返回 ``need_human`` / ``captcha_required``，绝不绕过。
+    只连回环 CDP（拒绝 9222）。找不到可用标签页时自动 ``create_tab`` 新建；
+    ``ephemeral=True`` 时带 ``temp_url`` 的（ChatGPT / Claude）进临时对话，其余
+    复用同一标签页对话避免历史越攒越多；``ephemeral=False`` 每次都回站点首页开
+    新对话。输入框未就绪时轮询等待最多约 6 秒（可注入 ``sleep_fn``），只有真正
+    检测到登录 / 验证码红线才回 ``need_human`` / ``captcha_required``，绝不绕过。
     """
     text = str(prompt or "")
     if not text.strip():
-        return {"ok": False, "status": "error", "error": "E_PROMPT_EMPTY",
-                "detail": "提示词不能为空"}
+        return {"ok": False, "status": "error", "error": "E_PROMPT_EMPTY", "detail": "提示词不能为空"}
     try:
         _host, number = _ok_result(port)
     except CdpError as exc:
@@ -250,43 +234,87 @@ async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
                 "detail": "未知的网页 AI 站点：%r" % (site if isinstance(site, str) else "")}
     site_id = preset["id"]
     factory = cdp_factory or (lambda p: CdpClient(p))
+    sleep = sleep_fn or asyncio.sleep
+    base_url = str(preset["url"])
+    temp_url = str(preset.get("temp_url") or "").strip()
+    use_temp = bool(ephemeral) and bool(temp_url)
     try:
         async with factory(number) as client:
             targets = await client.list_targets()
             target, action = _pick_page_target(targets, preset)
-            if target is None:
+            created = False
+            nav_url = ""
+            if use_temp:
+                if target is None:
+                    target = await _create_tab_or_none(client, temp_url)
+                    created = target is not None
+                    action = "created" if created else ""
+                else:
+                    action = "navigate"
+                    nav_url = temp_url
+            elif action == "existing":
+                if not ephemeral:
+                    action = "navigate"
+                    nav_url = base_url
+            else:
+                if action == "navigate" or not ephemeral:
+                    nav_url = base_url
+                if target is None:
+                    target = await _create_tab_or_none(client, base_url)
+                    created = target is not None
+                    action = "created" if created else ""
+                    nav_url = ""
+            if target is None or not getattr(target, "ws_url", ""):
                 return {"ok": False, "status": "error", "error": "E_CDP_TAB_NOT_FOUND",
-                        "site_id": site_id,
-                        "detail": "Chrome :%d 上没有可用标签页：请先打开 %s 并登录"
-                                  % (number, preset["url"])}
+                        "site_id": site_id, "detail": "Chrome :%d 上没有可用标签页：请先打开 %s 并登录"
+                        % (number, base_url)}
             session = await client.connect_tab(target)
-            if action == "navigate":
-                await session.navigate(preset["url"])
-            info = await session.eval_js(_JS_PAGE_INFO, await_promise=False) or {}
-            info = info if isinstance(info, dict) else {}
-            page_url = str(info.get("url") or getattr(target, "url", "") or "")
-            page_title = str(info.get("title") or getattr(target, "title", "") or "")
-            page_text = str(info.get("text") or "")
-            focused = await session.eval_js(_js_focus_input(_input_selectors_of(preset)),
-                                            await_promise=False) or {}
-            focused = focused if isinstance(focused, dict) else {}
-            if not focused.get("found"):
+            if action == "navigate" and nav_url:
+                await session.navigate(nav_url)
+            attempts = 15 if action in ("created", "navigate") else 1
+            interval = 0.4
+            page_url = str(getattr(target, "url", "") or "")
+            page_title = str(getattr(target, "title", "") or "")
+            page_text = ""
+            focused: dict = {}
+            for attempt in range(attempts):
+                info = await session.eval_js(_JS_PAGE_INFO, await_promise=False) or {}
+                info = info if isinstance(info, dict) else {}
+                page_url = str(info.get("url") or page_url or "")
+                page_title = str(info.get("title") or page_title or "")
+                page_text = str(info.get("text") or "")
+                focused = await session.eval_js(_js_focus_input(_input_selectors_of(preset)),
+                                                await_promise=False) or {}
+                focused = focused if isinstance(focused, dict) else {}
+                if focused.get("found"):
+                    break
                 block = detect_web_ai_block_signal(page_url, page_title, page_text)
                 if block:
                     return {"ok": False, "status": block["status"], "reason": block["reason"],
-                            "action": block.get("action", ""),
-                            "error": block.get("error", "E_WEB_AI_SEND"),
+                            "action": block.get("action", ""), "error": block.get("error", "E_WEB_AI_SEND"),
                             "detail": block["detail"], "site_id": site_id,
                             "target_id": getattr(target, "id", ""), "url": page_url}
+                if attempt + 1 < attempts:
+                    await sleep(interval)
+            if not focused.get("found"):
                 return {"ok": False, "status": "error", "error": "E_WEB_AI_INPUT_NOT_FOUND",
-                        "site_id": site_id, "target_id": getattr(target, "id", ""),
-                        "url": page_url,
-                        "detail": "未找到可用的输入框：请确认 %s 页面已加载完成并已登录"
-                                  % preset["url"]}
+                        "site_id": site_id, "target_id": getattr(target, "id", ""), "url": page_url,
+                        "detail": "未找到可用的输入框：请确认 %s 页面已加载完成并已登录" % base_url}
+            baseline_hash = ""
+            try:
+                scan = await session.eval_js(_JS_SCAN_ANSWER, await_promise=False)
+            except CdpError:
+                scan = None
+            if isinstance(scan, dict):
+                analysis = analyze_capture_scan(scan)
+                if analysis.get("status") == "captured":
+                    baseline_hash = str(analysis.get("content_hash") or "")
             await session.send("Input.insertText", {"text": text}, timeout=timeout)
             result = {"ok": True, "target_id": getattr(target, "id", ""), "url": page_url,
                       "site_id": site_id,
-                      "input_selector": str(focused.get("selector") or "")}
+                      "input_selector": str(focused.get("selector") or ""),
+                      "baseline_hash": baseline_hash, "ephemeral": bool(ephemeral),
+                      "created_tab": created, "reused_tab": action == "existing" and not created}
             if not auto_send:
                 result.update({"status": "filled", "send_method": ""})
                 return result
@@ -306,7 +334,6 @@ async def send_prompt_to_web_ai(site, prompt, *, port: int = DEFAULT_CDP_PORT,
 
 # --------------------------------------------------------------------------- #
 # 抓取答案
-# --------------------------------------------------------------------------- #
 def analyze_capture_scan(scan: dict) -> dict:
     """把页面扫描结果判成抓取状态：captured / generating / waiting / 红线。"""
     page = scan if isinstance(scan, dict) else {}
@@ -371,7 +398,11 @@ async def capture_response_from_web_ai(*, target_id: str = "", site=None,
 
 async def open_cnki_search_tab(cnki_query, *, port: int = DEFAULT_CDP_PORT,
                                cdp_factory=None, timeout: float = 20.0) -> dict:
-    """在 Chrome 里打开知网检索结果页：``...?kw=<URL 编码的检索式>``。"""
+    """在 Chrome 里打开知网检索结果页：``...?kw=<URL 编码的检索式>``。
+
+    没有知网标签页、也没有空白页时自动 ``create_tab`` 新建一个，而不是卡在
+    ``E_CDP_TAB_NOT_FOUND``。
+    """
     query = str(cnki_query or "").strip()
     if not query:
         return {"ok": False, "status": "error", "error": "E_QUERY_REQUIRED",
@@ -392,15 +423,21 @@ async def open_cnki_search_tab(cnki_query, *, port: int = DEFAULT_CDP_PORT,
             reused = target is not None
             if target is None:
                 target = next((t for t in pages if _is_blank_url(getattr(t, "url", ""))), None)
-            if target is None and pages:
-                target = pages[0]
+            if target is None:
+                target = await _create_tab_or_none(client, url)
+                if target is not None and getattr(target, "ws_url", ""):
+                    return {"ok": True, "status": "opened", "url": url, "cnki_query": query,
+                            "target_id": getattr(target, "id", ""), "reused_tab": False,
+                            "created_tab": True}
+                target = pages[0] if pages else None
             if target is None:
                 return {"ok": False, "status": "error", "error": "E_CDP_TAB_NOT_FOUND",
                         "detail": "Chrome :%d 上没有可用标签页：请先新建一个标签页" % number}
             session = await client.connect_tab(target)
             await session.navigate(url, timeout=timeout)
             return {"ok": True, "status": "opened", "url": url, "cnki_query": query,
-                    "target_id": getattr(target, "id", ""), "reused_tab": reused}
+                    "target_id": getattr(target, "id", ""), "reused_tab": reused,
+                    "created_tab": False}
     except CdpError as exc:
         return {"ok": False, "status": "error", "error": exc.code, "detail": exc.detail}
 

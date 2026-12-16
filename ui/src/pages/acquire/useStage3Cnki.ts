@@ -30,22 +30,28 @@ export function useStage3Cnki({
    * 单标签页串行 + 随机间隔的确定性通道，外文出版商与异常兜底仍然交给侧栏 Agent。 */
   const [cnki, setCnki] = useState<CnkiStage3Status | null>(null);
   const [cnkiBusy, setCnkiBusy] = useState(false);
+  /** Wave 56A：知网启动/控制失败的面板内局部报错（不再只藏在页面最顶端）。 */
+  const [cnkiError, setCnkiError] = useState("");
   /** 逐条结果/诊断明细的展开态：有失败时自动展开——用户此刻最想知道的就是"为什么没下下来"。 */
   const [cnkiDiagOpen, setCnkiDiagOpen] = useState(false);
 
-  const startStage3Cnki = useCallback(async () => {
+  const startStage3Cnki = useCallback(async (jobItemIds?: number[]) => {
     if (cnkiBusy) return;
     setCnkiBusy(true);
+    setCnkiError("");
     setError("");
     try {
       setCnki(await api.startStage3Cnki({
         job_id: stage3JobId ?? undefined,
         library_id: stage3LibraryId ?? undefined,
+        job_item_ids: jobItemIds && jobItemIds.length ? jobItemIds : undefined,
       }));
       playSound("tap");
     } catch (caught) {
+      const message = caught instanceof Error ? caught.message : t("启动知网批量下载失败");
+      setCnkiError(message);
       playSound("warn");
-      setError(caught instanceof Error ? caught.message : t("启动知网批量下载失败"));
+      setError(message);
     } finally {
       setCnkiBusy(false);
     }
@@ -55,12 +61,15 @@ export function useStage3Cnki({
   const pauseStage3Cnki = useCallback(async () => {
     if (cnkiBusy) return;
     setCnkiBusy(true);
+    setCnkiError("");
     try {
       setCnki(await api.pauseStage3Cnki());
       playSound("tap");
     } catch (caught) {
+      const message = caught instanceof Error ? caught.message : t("暂停知网批量下载失败");
+      setCnkiError(message);
       playSound("warn");
-      setError(caught instanceof Error ? caught.message : t("暂停知网批量下载失败"));
+      setError(message);
     } finally {
       setCnkiBusy(false);
     }
@@ -69,12 +78,15 @@ export function useStage3Cnki({
   const resumeStage3Cnki = useCallback(async () => {
     if (cnkiBusy) return;
     setCnkiBusy(true);
+    setCnkiError("");
     try {
       setCnki(await api.resumeStage3Cnki());
       playSound("tap");
     } catch (caught) {
+      const message = caught instanceof Error ? caught.message : t("继续知网批量下载失败");
+      setCnkiError(message);
       playSound("warn");
-      setError(caught instanceof Error ? caught.message : t("继续知网批量下载失败"));
+      setError(message);
     } finally {
       setCnkiBusy(false);
     }
@@ -83,12 +95,15 @@ export function useStage3Cnki({
   const stopStage3Cnki = useCallback(async () => {
     if (cnkiBusy) return;
     setCnkiBusy(true);
+    setCnkiError("");
     try {
       setCnki(await api.stopStage3Cnki());
       playSound("tap");
     } catch (caught) {
+      const message = caught instanceof Error ? caught.message : t("停止知网批量下载失败");
+      setCnkiError(message);
       playSound("warn");
-      setError(caught instanceof Error ? caught.message : t("停止知网批量下载失败"));
+      setError(message);
     } finally {
       setCnkiBusy(false);
     }
@@ -153,6 +168,7 @@ export function useStage3Cnki({
   return {
     cnki,
     cnkiBusy,
+    cnkiError,
     cnkiDiagOpen,
     setCnkiDiagOpen,
     cnkiState,

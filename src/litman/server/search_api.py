@@ -30,11 +30,11 @@ from ..portable import (WEB_AI_BUILTIN_IDS, PortableConfig, PortableError,
                         init_portable_root, normalize_web_ai_sites, save_config)
 from .http_utils import json_response as _json, read_json, truthy
 from .search_api_helpers import (bad as _bad, build_params as _build_params,
+                                 ensure_chrome_running as _ensure_chrome_running,
                                  history_entry as _history_entry,
-                                 load_config_fallback,
-                                 params_error as _params_error,
+                                 load_config_fallback, params_error as _params_error,
                                  params_from as _params_from, port_of as _port_of,
-                                 presets_payload as _presets_payload,
+                                 port_probe as _port_probe, presets_payload as _presets_payload,
                                  resolve_site, site_key_of,
                                  verify_and_record as _verify_and_record)
 from .task_runner import TASKS, TaskRunner
@@ -45,7 +45,8 @@ SEARCH_WATCH = web.AppKey("search_watch", WebAiWatchManager)
 
 def add_routes(app: web.Application, portable_root: Path | str, *, config_getter=None,
                on_config=None, cdp_factory=None, capture_fn=None, verify_fn=None,
-               http_get=None, http_get_json=None) -> None:
+               http_get=None, http_get_json=None, chrome_launcher=None,
+               port_probe=None, sleep_fn=None) -> None:
     """Mount the Wave-54 search endpoints (called last in ``create_app``)."""
     root = Path(portable_root).expanduser().resolve()
     app[SEARCH_API_ROOT] = root
@@ -214,30 +215,45 @@ def add_routes(app: web.Application, portable_root: Path | str, *, config_getter
                     params = None
         auto_send = truthy(body.get("auto_send", True))
         watch_it = truthy(body.get("watch", True))
+        ephemeral = truthy(body.get("ephemeral", True))
         if watch_it and params is None:
             return _bad("E_QUERY_REQUIRED", "后台抓取需要 params.query 或已有检索简报")
         port = _port_of(body, config)
         watch.set_status("sending", detail="正在把提示词送入网页 AI")
-        sent = await send_prompt_to_web_ai(preset, prompt_text, port=port,
-                                           auto_send=auto_send, cdp_factory=cdp_factory)
+        sent = await send_prompt_to_web_ai(
+            preset, prompt_text, port=port, auto_send=auto_send, cdp_factory=cdp_factory,
+            ephemeral=ephemeral, sleep_fn=sleep_fn)
+        chrome_launched = False
+        if not sent.get("ok") and str(sent.get("error") or "") == "E_CDP_UNREACHABLE":
+            chrome_launched = await _ensure_chrome_running(
+                root, port, launcher=chrome_launcher, probe=port_probe, sleep_fn=sleep_fn)
+            if chrome_launched:
+                sent = await send_prompt_to_web_ai(
+                    preset, prompt_text, port=port, auto_send=auto_send,
+                    cdp_factory=cdp_factory, ephemeral=ephemeral, sleep_fn=sleep_fn)
         if not sent.get("ok"):
             status = str(sent.get("status") or "error")
             code = str(sent.get("error") or "E_WEB_AI_SEND")
             detail = str(sent.get("detail") or "")
+            if code == "E_CDP_UNREACHABLE" and not chrome_launched:
+                detail = (detail + "；已尝试自动拉起 Chrome :%d 失败，请手动启动校园网 Chrome" % port).strip("；")
             if status in ("need_human", "captcha_required"):
                 watch.set_status(status, error=code, detail=detail)
-                return _json({"ok": False, "send": sent, "watch": watch.snapshot()}, 409)
+                return _json({"ok": False, "send": sent, "watch": watch.snapshot(),
+                              "chrome_launched": chrome_launched}, 409)
             watch.set_status("error", error=code, detail=detail)
             return _json({"ok": False, "error": code, "detail": detail, "send": sent,
-                          "watch": watch.snapshot()}, 400 if code.startswith("E_PROMPT") else 502)
+                          "watch": watch.snapshot(), "chrome_launched": chrome_launched},
+                         400 if code.startswith("E_PROMPT") else 502)
         if auto_send and watch_it:
-            snapshot = watch.start(port=port, site=preset, params=params,
-                                   target_id=str(sent.get("target_id") or ""),
-                                   cdp_factory=cdp_factory, brief_id=brief_id)
+            snapshot = watch.start(
+                port=port, site=preset, params=params, cdp_factory=cdp_factory,
+                target_id=str(sent.get("target_id") or ""), brief_id=brief_id,
+                baseline_hash=str(sent.get("baseline_hash") or ""))
         else:
             snapshot = watch.set_status("idle", detail="已处理提示词（未启动后台抓取）")
         return _json({"ok": True, "send": sent, "watch": snapshot, "brief_id": brief_id,
-                      "brief": brief})
+                      "brief": brief, "chrome_launched": chrome_launched})
 
     async def _web_ai_capture(request: web.Request) -> web.Response:
         body = await read_json(request)
@@ -344,10 +360,18 @@ def add_routes(app: web.Application, portable_root: Path | str, *, config_getter
                                      params.year_from, params.year_to)
         result = await open_cnki_search_tab(query, port=_port_of(body, config),
                                             cdp_factory=cdp_factory)
+        chrome_launched = False
+        if not result.get("ok") and str(result.get("error") or "") == "E_CDP_UNREACHABLE":
+            port = _port_of(body, config)
+            chrome_launched = await _ensure_chrome_running(
+                root, port, launcher=chrome_launcher, probe=port_probe, sleep_fn=sleep_fn)
+            if chrome_launched:
+                result = await open_cnki_search_tab(query, port=port, cdp_factory=cdp_factory)
         if not result.get("ok"):
             code = str(result.get("error") or "E_OPEN_CNKI")
-            return _json(result, 400 if code == "E_QUERY_REQUIRED" else 502)
-        return _json(result)
+            return _json(dict(result, chrome_launched=chrome_launched),
+                         400 if code == "E_QUERY_REQUIRED" else 502)
+        return _json(dict(result, chrome_launched=chrome_launched))
 
     router = app.router
     router.add_post("/api/discover/search/quick", _quick)

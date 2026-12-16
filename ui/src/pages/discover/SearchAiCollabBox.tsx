@@ -39,6 +39,17 @@ function aiStatusLabel(t: T, status: SearchAiStatus): string {
   return status === "idle" ? "" : t(BUSY_LABEL[status] ?? status);
 }
 
+/** Wave 56A：站点下拉里标注临时对话 / 免登可用 / 复用同对话特性。 */
+function siteFeatureSuffix(
+  t: T,
+  site: { temp_url?: string; temp_mode?: string; no_login_hint?: boolean },
+): string {
+  if (site.temp_url && site.temp_mode === "url_temp") return t("（临时对话）");
+  if (site.no_login_hint) return t("（免登可用）");
+  if (site.temp_mode === "reuse_tab") return t("（复用同对话）");
+  return "";
+}
+
 function CustomSitesPanel({
   t, controller,
 }: SearchAiCollabBoxProps) {
@@ -144,7 +155,7 @@ export function AiCollabBox({ t, controller }: SearchAiCollabBoxProps) {
         >
           {c.presets.map((site) => (
             <option key={site.id} value={site.id}>
-              {site.name}{site.id === c.defaultSiteId ? t("（默认）") : ""}
+              {site.name}{siteFeatureSuffix(t, site)}{site.id === c.defaultSiteId ? t("（默认）") : ""}
             </option>
           ))}
         </select>
@@ -166,6 +177,20 @@ export function AiCollabBox({ t, controller }: SearchAiCollabBoxProps) {
             }}
           />
           {t("自动发送")}
+        </label>
+        <label
+          className="search-check"
+          title={t("勾选后 ChatGPT/Claude 自动进入临时无痕对话，其余站点复用同一对话避免历史越攒越多")}
+        >
+          <input
+            type="checkbox"
+            checked={c.ephemeral}
+            onChange={(event) => {
+              playSound("tap");
+              c.setEphemeral(event.target.checked);
+            }}
+          />
+          {t("临时/复用对话")}
         </label>
         <button
           type="button"
@@ -272,6 +297,14 @@ export function AiCollabBox({ t, controller }: SearchAiCollabBoxProps) {
                   {c.aiDetail ? `（${c.aiDetail}）` : ""}
                 </span>
                 <span className="spacer" />
+                <button
+                  type="button"
+                  className="btn tiny"
+                  disabled={c.aiBusy}
+                  onClick={() => void c.sendToWebAi()}
+                >
+                  {t("已完成登录/验证，重试发送")}
+                </button>
                 <button
                   type="button"
                   className="btn tiny"

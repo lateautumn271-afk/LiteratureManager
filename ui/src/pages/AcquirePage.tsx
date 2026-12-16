@@ -657,6 +657,7 @@ export default function AcquirePage(props: Props) {
   const {
     cnki,
     cnkiBusy,
+    cnkiError,
     cnkiDiagOpen,
     setCnkiDiagOpen,
     cnkiState,
@@ -1031,6 +1032,7 @@ export default function AcquirePage(props: Props) {
                 cnkiPercent={cnkiPercent}
                 cnkiStepText={cnkiStepText}
                 cnkiBusy={cnkiBusy}
+                cnkiError={cnkiError}
                 cnkiCanPause={cnkiCanPause}
                 cnkiCanResume={cnkiCanResume}
                 cnkiCanStop={cnkiCanStop}

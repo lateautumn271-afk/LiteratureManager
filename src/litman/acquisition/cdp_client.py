@@ -32,7 +32,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 from aiohttp import WSMsgType
@@ -376,6 +376,21 @@ class CdpTabSession:
             await asyncio.sleep(interval)
 
 
+def _target_from_payload(payload) -> CdpTarget | None:
+    if not isinstance(payload, dict):
+        return None
+    target_id = str(payload.get("id") or "").strip()
+    if not target_id:
+        return None
+    return CdpTarget(
+        id=target_id,
+        target_type=str(payload.get("type") or "page"),
+        title=str(payload.get("title") or ""),
+        url=str(payload.get("url") or ""),
+        ws_url=str(payload.get("webSocketDebuggerUrl") or ""),
+    )
+
+
 def _settled_pdf(directory: Path, seen: set, stable: dict) -> Path | None:
     """One pass of "is there a finished new PDF here yet?"."""
     try:
@@ -480,6 +495,68 @@ class CdpClient:
                 ws_url=str(item.get("webSocketDebuggerUrl") or ""),
             ))
         return targets
+
+    async def create_tab(self, url: str = "about:blank") -> CdpTarget:
+        """新建一个标签页并返回 :class:`CdpTarget`（Wave 56A）。
+
+        Chrome 115+ 的 ``/json/new`` 只接受 ``PUT``；老版本只认 ``GET``（回 405
+        时回退）。两者都不可用（例如某些发行版直接关掉 HTTP 建页）时，退到
+        已连接页面上的 ``Target.createTarget``，再 ``list_targets()`` 定位新标签页。
+        """
+        target_url = str(url or "about:blank")
+        encoded = quote(target_url, safe=":/?&=#%")
+        http = await self._ensure()
+        last_error = ""
+        for method in ("PUT", "GET"):
+            endpoint = self.base_url + "/json/new?" + encoded
+            try:
+                async with http.request(method, endpoint) as response:
+                    if response.status == 405:
+                        last_error = "HTTP 405"
+                        continue
+                    if response.status != 200:
+                        last_error = "HTTP %d" % response.status
+                        break
+                    payload = await response.json(content_type=None)
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                raise CdpError("E_CDP_UNREACHABLE",
+                               "%s: %s" % (self.base_url, exc)) from None
+            except ValueError as exc:
+                last_error = "invalid JSON: %s" % exc
+                break
+            target = _target_from_payload(payload)
+            if target is not None:
+                if not target.ws_url:
+                    try:
+                        targets = await self.list_targets()
+                        found = next((item for item in targets if item.id == target.id), None)
+                        if found is not None:
+                            target = found
+                    except CdpError:
+                        pass
+                return target
+            last_error = "response carried no target id"
+            break
+
+        targets = await self.list_targets()
+        page = next((item for item in targets
+                     if (item.target_type or "page") == "page" and item.ws_url), None)
+        if page is None:
+            raise CdpError("E_CDP_UNREACHABLE",
+                           "no page target available to create a tab (%s)"
+                           % (last_error or "HTTP /json/new unavailable"))
+        session = await self.connect_tab(page)
+        created = await session.send("Target.createTarget", {"url": target_url})
+        target_id = str((created or {}).get("targetId") or "")
+        if not target_id:
+            raise CdpError("E_CDP_UNREACHABLE",
+                           "Target.createTarget returned no targetId")
+        after = await self.list_targets()
+        found = next((item for item in after if item.id == target_id), None)
+        if found is None:
+            raise CdpError("E_CDP_UNREACHABLE",
+                           "new target %s did not appear in GET /json" % target_id)
+        return found
 
     async def connect_tab(self, target_or_ws_url) -> CdpTabSession:
         """Open a session for a :class:`CdpTarget` or a raw ``ws://`` URL."""

@@ -604,6 +604,10 @@ export interface WebAiPreset {
   input_selectors?: string[];
   send_selectors?: string[];
   builtin?: boolean;
+  /** Wave 56A：临时/复用对话能力（ChatGPT/Claude 走临时 URL；其余复用同对话）。 */
+  temp_url?: string;
+  temp_mode?: string;
+  no_login_hint?: boolean;
 }
 export interface WebAiPresetsPayload {
   ok: boolean;

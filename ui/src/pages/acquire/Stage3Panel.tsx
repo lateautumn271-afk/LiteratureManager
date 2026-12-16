@@ -59,6 +59,7 @@ export interface Stage3PanelProps {
   cnkiPercent: number;
   cnkiStepText: string;
   cnkiBusy: boolean;
+  cnkiError?: string;
   cnkiCanPause: boolean;
   cnkiCanResume: boolean;
   cnkiCanStop: boolean;
@@ -104,7 +105,7 @@ export interface Stage3PanelProps {
   exportManifest: () => Promise<unknown>;
   oneClick: () => Promise<unknown>;
   runImport: (override?: string) => Promise<unknown>;
-  startStage3Cnki: () => Promise<unknown>;
+  startStage3Cnki: (jobItemIds?: number[]) => Promise<unknown>;
   pauseStage3Cnki: () => Promise<unknown>;
   resumeStage3Cnki: () => Promise<unknown>;
   stopStage3Cnki: () => Promise<unknown>;
@@ -126,6 +127,7 @@ export default function Stage3Panel({
   cnkiPercent,
   cnkiStepText,
   cnkiBusy,
+  cnkiError,
   cnkiCanPause,
   cnkiCanResume,
   cnkiCanStop,
@@ -260,6 +262,7 @@ export default function Stage3Panel({
           cnkiPercent={cnkiPercent}
           cnkiStepText={cnkiStepText}
           cnkiBusy={cnkiBusy}
+          cnkiError={cnkiError}
           cnkiCanPause={cnkiCanPause}
           cnkiCanResume={cnkiCanResume}
           cnkiCanStop={cnkiCanStop}
@@ -302,7 +305,12 @@ export default function Stage3Panel({
               ? t("单标签页串行、随机间隔地逐条下载并归档；遇到登录/验证码会停下来等你")
               : t("待补齐清单里没有知网候选；等知网条目进了待补齐清单，这个按钮就会亮起来")
           }
-          onClick={() => void startStage3Cnki()}
+          onClick={() => {
+            const picked = cnkiCandidates
+              .map((item) => item.job_item_id)
+              .filter((id): id is number => typeof id === "number" && dismissSelected.has(id));
+            void startStage3Cnki(picked.length ? picked : undefined);
+          }}
         >
           <Download size={13} /> {t("知网批量下 PDF（CDP）")}
           {cnkiCount > 0 ? <span className="chip-n">{cnkiCount}</span> : null}

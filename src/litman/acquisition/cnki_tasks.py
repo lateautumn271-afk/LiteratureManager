@@ -672,6 +672,14 @@ class CnkiStage3Manager(_CnkiTaskBase):
                     raise CnkiError("E_CNKI_TAB_NOT_FOUND", exc.detail or exc.code) from None
                 target = _pick_tab(targets, require_cnki=False)
                 if target is None or not target.ws_url:
+                    create = getattr(client, "create_tab", None)
+                    if callable(create):
+                        try:
+                            target = await create(cnki_search_url(""))
+                        except CdpError as exc:
+                            raise CnkiError("E_CNKI_TAB_NOT_FOUND",
+                                            exc.detail or exc.code) from None
+                if target is None or not target.ws_url:
                     raise CnkiError("E_CNKI_TAB_NOT_FOUND",
                                     "请先在校园网 Chrome 打开知网任意页面")
                 session = await client.connect_tab(target)
@@ -926,26 +934,57 @@ class CnkiStage3Manager(_CnkiTaskBase):
                 return block
         return None
 
+    @staticmethod
+    def _row_matches_doi(row, doi: str) -> bool:
+        needle = _text(doi).casefold()
+        if not needle:
+            return False
+        text = " ".join(_text(row.get(key)).casefold()
+                        for key in ("doi", "url", "filename", "title"))
+        return needle in text
+
     async def _locate(self, session, item: dict):
-        """没有知网详情页时，按题名+作者在知网检索定位；返回匹配行或 ``None``。"""
+        """按题名（英文标题有 DOI 时优先按 DOI）在知网检索定位；返回匹配行或 ``None``。"""
         title = _text(item.get("title"))
-        if not title:
+        doi = _text(item.get("doi"))
+        if not title and not doi:
             return None
-        self._set_step(STEP_LOCATING)
-        await session.navigate(cnki_search_url(title), timeout=30.0)
-        payload, why = await self._wait_for_render(session, "search")
-        if why in ("pause", "stop"):
-            return "paused" if why == "pause" else "stopped"
-        if why == "need_human":
-            self._pause(_overlay_block(payload),
-                        "第 %d 条（%s）" % (self._index + 1, title))
-            return "paused"
-        if why == "timeout":
-            raise CnkiError("E_CNKI_RENDER_TIMEOUT",
-                            "知网检索页 %.0f 秒内没有渲染出结果列表" % RENDER_TIMEOUT)
-        rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
-        match = pick_cnki_match(title, item.get("first_author_family"), rows)
-        return match or None
+        attempts: list = []
+        if doi and not has_cjk(title):
+            attempts.append(("doi", doi))
+        if title:
+            attempts.append(("title", title))
+        if not attempts:
+            attempts.append(("doi", doi))
+        for mode, query in attempts:
+            self._set_step(STEP_LOCATING)
+            await session.navigate(cnki_search_url(query), timeout=30.0)
+            payload, why = await self._wait_for_render(session, "search")
+            if why in ("pause", "stop"):
+                return "paused" if why == "pause" else "stopped"
+            if why == "need_human":
+                self._pause(_overlay_block(payload),
+                            "第 %d 条（%s）" % (self._index + 1, title or doi))
+                return "paused"
+            if why == "timeout":
+                raise CnkiError("E_CNKI_RENDER_TIMEOUT",
+                                "知网检索页 %.0f 秒内没有渲染出结果列表" % RENDER_TIMEOUT)
+            rows = await session.eval_js(JS_SEARCH_ROWS, await_promise=False)
+            rows = rows if isinstance(rows, list) else []
+            match = None
+            if mode == "doi":
+                match = next((row for row in rows
+                              if isinstance(row, dict)
+                              and self._row_matches_doi(row, query)), None)
+                if match is None and len(rows) == 1 and isinstance(rows[0], dict):
+                    match = rows[0]
+                if match is None and title:
+                    match = pick_cnki_match(title, item.get("first_author_family"), rows)
+            else:
+                match = pick_cnki_match(title, item.get("first_author_family"), rows)
+            if match:
+                return match
+        return None
 
     def _land(self, entry: dict, status: str, error_code: str,
               archived_rel_path: str = "") -> str:

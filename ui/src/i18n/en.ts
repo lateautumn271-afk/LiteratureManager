@@ -1702,4 +1702,11 @@ export const EN: Record<string, string> = {
   "等待 AI 生成": "Waiting for AI",
   "正在自动抓回": "Capturing",
   "服务端验真中": "Verifying",
+  "知网批量下载失败": "CNKI batch download failed",
+  "（临时对话）": " (temporary chat)",
+  "（免登可用）": " (no login needed)",
+  "（复用同对话）": " (reuse chat)",
+  "临时/复用对话": "Ephemeral / reuse chat",
+  "勾选后 ChatGPT/Claude 自动进入临时无痕对话，其余站点复用同一对话避免历史越攒越多": "ChatGPT/Claude open an ephemeral chat; other sites reuse the same conversation so history stays short",
+  "已完成登录/验证，重试发送": "Logged in / verified — retry send",
 };

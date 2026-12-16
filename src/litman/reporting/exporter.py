@@ -12,8 +12,10 @@ import json
 import re
 from pathlib import Path
 
+from ..acquisition.cnki_parser import is_cn_journal_doi
 from ..acquisition.sources import sanitize_url
 from ..db import database as db_keys
+from ..validation.identity import has_cjk
 
 FIELDS = ("doi", "library_id", "stage", "state", "source", "error_code", "archived_rel_path")
 
@@ -100,10 +102,12 @@ MAX_STAGING_FILENAME = 140
 
 
 def classify_publisher_hint(doi: str | None) -> str:
-    """按 DOI 前缀给一个出版商提示；未知前缀一律 ``"unknown"``。"""
+    """按 DOI 前缀给一个出版商提示；中国期刊 / 知网 DOI 归 ``"cnki"``。"""
     key = (doi or "").strip().lower()
     if not key:
         return "unknown"
+    if is_cn_journal_doi(key):
+        return "cnki"
     for prefixes, name in PUBLISHER_PREFIXES:
         if key.startswith(prefixes):
             return name
@@ -180,11 +184,13 @@ def work_key_filename(key: str) -> str:
 
 
 def publisher_hint_for(*, doi: str | None, external_ids: dict | None,
-                       landing_url: str | None = None) -> str:
+                       landing_url: str | None = None, title: str | None = None,
+                       language: str | None = None) -> str:
     """Best publisher hint for an unresolved item, DOI first then Chinese ids.
 
     The hint only decides execution *order* and grouping in the Stage-3 prompt;
-    it never decides whether a download is legal or allowed.
+    it never decides whether a download is legal or allowed. 中文条目（有中文题名
+    或语言标 zh）且没有明确外文出版商线索时归 ``"cnki"``（Wave 56A）。
     """
     hint = classify_publisher_hint(doi)
     if hint != "unknown":
@@ -193,7 +199,11 @@ def publisher_hint_for(*, doi: str | None, external_ids: dict | None,
         if str((external_ids or {}).get(key) or "").strip():
             return name
     from_url = _platform_from_url(landing_url)
-    return from_url or "unknown"
+    if from_url:
+        return from_url
+    if str(language or "").strip().casefold().startswith("zh") or has_cjk(title):
+        return "cnki"
+    return "unknown"
 
 
 def _bib_of(row) -> dict:
@@ -313,6 +323,7 @@ def collect_unresolved(db, job_id: int) -> dict:
                            or bib.get("cnki_url") or "").strip() or None)
         if landing_url is None and doi:
             landing_url = "https://doi.org/%s" % doi
+        row_language = row.get("language") or bib.get("language") or None
         items.append({
             "job_item_id": row.get("job_item_id"),
             "doi": doi,
@@ -321,8 +332,10 @@ def collect_unresolved(db, job_id: int) -> dict:
             "work_key": key or None,
             "external_ids": external_ids,
             "landing_url": landing_url,
-            "publisher_hint": publisher_hint_for(doi=doi, external_ids=external_ids,
-                                                 landing_url=landing_url),
+            "publisher_hint": publisher_hint_for(
+                doi=doi, external_ids=external_ids, landing_url=landing_url,
+                title=row.get("title") or bib.get("title"),
+                language=row_language),
             "state": row.get("state"),
             "stage": row.get("stage"),
             "error_code": row.get("error_code"),

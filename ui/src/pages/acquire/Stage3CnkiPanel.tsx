@@ -20,6 +20,7 @@ export interface Stage3CnkiPanelProps {
   cnkiPercent: number;
   cnkiStepText: string;
   cnkiBusy: boolean;
+  cnkiError?: string;
   cnkiCanPause: boolean;
   cnkiCanResume: boolean;
   cnkiCanStop: boolean;
@@ -42,6 +43,7 @@ export default function Stage3CnkiPanel({
   cnkiPercent,
   cnkiStepText,
   cnkiBusy,
+  cnkiError,
   cnkiCanPause,
   cnkiCanResume,
   cnkiCanStop,
@@ -70,6 +72,12 @@ export default function Stage3CnkiPanel({
             <span className="spacer" />
             <span className="muted mono">{cnkiDone}/{cnkiTotal} · {cnkiPercent}%</span>
           </div>
+          {cnkiError ? (
+            <div className="search-ai-status is-error" role="alert">
+              <span className="badge warn">{t("知网批量下载失败")}</span>
+              <span className="ellip">{cnkiError}</span>
+            </div>
+          ) : null}
           <div
             className="cnki-progress"
             role="progressbar"

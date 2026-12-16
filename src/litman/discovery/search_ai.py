@@ -33,7 +33,8 @@ _GENERIC_SEND_SELECTORS = ("button[type='submit']",)
 
 
 def _preset(site_id: str, name: str, url: str, hosts: tuple, inputs: tuple,
-            sends: tuple) -> dict:
+            sends: tuple, *, temp_url: str = "", temp_mode: str = "reuse_tab",
+            no_login_hint: bool = False) -> dict:
     selectors: list = list(inputs)
     if WEB_AI_GENERIC_INPUT_SELECTOR not in selectors:
         selectors.append(WEB_AI_GENERIC_INPUT_SELECTOR)
@@ -42,7 +43,9 @@ def _preset(site_id: str, name: str, url: str, hosts: tuple, inputs: tuple,
         if fallback not in send_list:
             send_list.append(fallback)
     return {"id": site_id, "name": name, "url": url, "match_hosts": list(hosts),
-            "input_selectors": selectors, "send_selectors": send_list, "builtin": True}
+            "input_selectors": selectors, "send_selectors": send_list, "builtin": True,
+            "temp_url": temp_url, "temp_mode": temp_mode,
+            "no_login_hint": bool(no_login_hint)}
 
 
 BUILTIN_WEB_AI_PRESETS: tuple = (
@@ -56,21 +59,25 @@ BUILTIN_WEB_AI_PRESETS: tuple = (
     _preset("chatgpt", "ChatGPT", "https://chatgpt.com/",
             ("chatgpt.com", "www.chatgpt.com", "chat.openai.com"),
             ("#prompt-textarea", "div.ProseMirror[contenteditable='true']"),
-            ("button[data-testid='send-button']", "button[aria-label*='Send']")),
+            ("button[data-testid='send-button']", "button[aria-label*='Send']"),
+            temp_url="https://chatgpt.com/?temporary-chat=true", temp_mode="url_temp"),
     _preset("claude", "Claude", "https://claude.ai/", ("claude.ai", "www.claude.ai"),
             ("div.ProseMirror[contenteditable='true']",
              "[contenteditable='true'][data-placeholder]"),
-            ("button[aria-label='Send message']", "button[aria-label*='Send']")),
+            ("button[aria-label='Send message']", "button[aria-label*='Send']"),
+            temp_url="https://claude.ai/new?incognito", temp_mode="url_temp"),
     _preset("gemini", "Gemini", "https://gemini.google.com/", ("gemini.google.com",),
             ("div.ql-editor[contenteditable='true']", "rich-textarea [contenteditable='true']"),
             ("button[aria-label*='Send']", "button.send-button")),
     _preset("perplexity", "Perplexity", "https://www.perplexity.ai/",
             ("www.perplexity.ai", "perplexity.ai"),
             ("textarea[placeholder]", "#ask-input", "div[contenteditable='true']"),
-            ("button[aria-label*='Submit']", "button[data-testid='submit-button']")),
+            ("button[aria-label*='Submit']", "button[data-testid='submit-button']"),
+            no_login_hint=True),
     _preset("metaso", "秘塔搜索", "https://metaso.cn/", ("metaso.cn", "www.metaso.cn"),
             ("textarea[placeholder]", "div[contenteditable='true']"),
-            ("div[class*='send']", "button[aria-label*='发送']")),
+            ("div[class*='send']", "button[aria-label*='发送']"),
+            no_login_hint=True),
 )
 
 #: 与 ``portable.WEB_AI_BUILTIN_IDS`` 保持同一份 id 集合（测试会钉住）。

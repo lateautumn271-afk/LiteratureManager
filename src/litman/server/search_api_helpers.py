@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from pathlib import Path
 
 from aiohttp import web
@@ -145,8 +146,61 @@ async def verify_and_record(portable_root: Path, params: SearchParams, parsed: d
     return result, session_id, entry
 
 
+def port_probe(port: int) -> bool:
+    """``127.0.0.1:port`` 是否有监听（只探本机回环，不连任何外部主机）。"""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def default_chrome_launcher(root: Path, port: int) -> dict:
+    """用 Stage-3 同一套逻辑拉起专用校园网 Chrome（拒绝 9222）。"""
+    from .stage3_bridge import Stage3Bridge
+    bridge = Stage3Bridge(root)
+    status = bridge._status()
+    if status.get("chrome_running"):
+        return {"ok": True, "already_running": True, "port": port}
+    plan = bridge._plan(status)
+    plan.download_dir.mkdir(parents=True, exist_ok=True)
+    plan.profile_dir.mkdir(parents=True, exist_ok=True)
+    bridge.launch(plan)
+    return {"ok": True, "already_running": False, "port": port}
+
+
+async def ensure_chrome_running(root: Path, port: int, *, launcher=None, probe=None,
+                                sleep_fn=None, timeout: float = 5.0) -> bool:
+    """端口未就绪时拉起专用 Chrome，轮询最多 ``timeout`` 秒直到端口打开。"""
+    check = probe or port_probe
+    try:
+        if check(port):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    launch = launcher if launcher is not None else (
+        lambda number: default_chrome_launcher(root, number))
+    try:
+        await asyncio.to_thread(launch, port)
+    except Exception:  # noqa: BLE001
+        return False
+    sleep = sleep_fn or asyncio.sleep
+    for _ in range(max(1, int(round(float(timeout) / 0.3)))):
+        try:
+            if check(port):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        await sleep(0.3)
+    try:
+        return bool(check(port))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 __all__ = [
-    "PARAM_KEYS", "bad", "build_params", "history_entry", "load_config_fallback",
-    "params_error", "params_from", "port_of", "presets_payload", "resolve_site",
-    "site_key_of", "verify_and_record",
+    "PARAM_KEYS", "bad", "build_params", "default_chrome_launcher",
+    "ensure_chrome_running", "history_entry", "load_config_fallback",
+    "params_error", "params_from", "port_of", "port_probe", "presets_payload",
+    "resolve_site", "site_key_of", "verify_and_record",
 ]

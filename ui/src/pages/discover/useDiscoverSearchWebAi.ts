@@ -45,6 +45,8 @@ export function useDiscoverSearchWebAi(deps: SearchWebAiDeps) {
   const [siteId, setSiteId] = useState("deepseek");
   const [defaultSiteId, setDefaultSiteId] = useState("");
   const [autoSend, setAutoSend] = useState(true);
+  /** Wave 56A：默认开启「临时/复用对话」——ChatGPT/Claude 进临时无痕，其余复用同对话。 */
+  const [ephemeral, setEphemeral] = useState(true);
 
   const aliveRef = useRef(true);
   const briefTimerRef = useRef<number | null>(null);
@@ -195,7 +197,7 @@ export function useDiscoverSearchWebAi(deps: SearchWebAiDeps) {
     setAiDetail(t("正在把提示词送入网页 AI…"));
     try {
       const payload = await api.discoverSearchWebAiSend({
-        site_id: siteId, params, auto_send: autoSend, watch: true,
+        site_id: siteId, params, auto_send: autoSend, watch: true, ephemeral,
       });
       if (!aliveRef.current) return;
       if (payload.brief_id) briefIdRef.current = payload.brief_id;
@@ -460,6 +462,8 @@ export function useDiscoverSearchWebAi(deps: SearchWebAiDeps) {
     defaultSiteId,
     autoSend,
     setAutoSend,
+    ephemeral,
+    setEphemeral,
     addCustomSite,
     removeCustomSite,
     setDefaultSite,

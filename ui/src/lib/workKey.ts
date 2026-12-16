@@ -137,11 +137,31 @@ export function hasCjk(text: string | null | undefined): boolean {
 }
 
 /**
- * Stage-3 待补齐条目是不是知网 CDP 候选。
+ * 中国期刊 / 知网 DOI 判定（Wave 56A）：与后端 `cnki_parser.is_cn_journal_doi`
+ * 同一份口径。带这类 DOI 的中文论文即使没有 `external_ids.cnki`，也是知网候选。
+ */
+const CN_JOURNAL_DOI_MARKERS = ["/j.cnki.", "j.cnki.", "/j.issn.", "j.issn."];
+const CN_DOI_PREFIXES = [
+  "10.3969/", "10.13907/", "10.3785/", "10.1631/", "10.3724/", "10.1360/",
+  "10.7498/", "10.6023/", "10.7503/", "10.7641/", "10.19720/", "10.19582/",
+];
+
+export function isCnJournalDoi(doi: string | null | undefined): boolean {
+  let text = String(doi ?? "").trim().toLowerCase();
+  if (text.startsWith("doi:")) text = text.slice(4).trim();
+  if (!text) return false;
+  if (CN_JOURNAL_DOI_MARKERS.some((marker) => text.includes(marker))) return true;
+  return CN_DOI_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+
+/**
+ * Stage-3 待补齐条目是不是知网 CDP 候选（Wave 56A：与后端
+ * `is_cnki_candidate_item` 对齐）。
  *
- * 四条路任一成立即可：出版商提示是 `cnki` / 身份键是 `cnki:…` / 错误码是
- * `CAJ_ONLY`（后端只在知网条目上写它）/ 题名是中文。中文题名这条是兜底：
- * 出版商提示缺失时，宁可多问一句，也不要把中文条目漏在确定性通道之外。
+ * 命中任一条即可：出版商提示是 `cnki` / 身份键是 `cnki:…` / 错误码是
+ * `CAJ_ONLY`（后端只在知网条目上写它）/ `external_ids` 含 `cnki` / 落地页是
+ * 知网域名 / 中国期刊 DOI；中文标题或 `language` 为 `zh` 时，无 DOI 或出版商
+ * 提示为空 / `unknown` / `cnki` 也判为知网候选（明确外文出版商的不算）。
  */
 export function isCnkiCandidateItem(item: {
   publisher_hint?: string | null;
@@ -149,15 +169,28 @@ export function isCnkiCandidateItem(item: {
   error_code?: string | null;
   title?: string | null;
   external_ids?: Record<string, string> | null;
+  doi?: string | null;
+  language?: string | null;
+  landing_url?: string | null;
+  source_url?: string | null;
 } | null | undefined): boolean {
   if (!item) return false;
-  if (String(item.publisher_hint ?? "").trim().toLowerCase() === "cnki") return true;
+  const hint = String(item.publisher_hint ?? "").trim().toLowerCase();
+  if (hint === "cnki") return true;
   if (String(item.work_key ?? "").trim().toLowerCase().startsWith("cnki:")) return true;
   if (String(item.error_code ?? "").trim().toUpperCase() === "CAJ_ONLY") return true;
   if (item.external_ids && Object.keys(item.external_ids).some((key) => key.toLowerCase() === "cnki")) {
     return true;
   }
-  return hasCjk(item.title);
+  const urls = `${item.landing_url ?? ""} ${item.source_url ?? ""}`.toLowerCase();
+  if (urls.includes("cnki.net") || urls.includes("cnki.com.cn")) return true;
+  const doi = String(item.doi ?? "").trim();
+  if (doi && isCnJournalDoi(doi)) return true;
+  const chinese = String(item.language ?? "").trim().toLowerCase().startsWith("zh")
+    || hasCjk(item.title);
+  if (!chinese) return false;
+  if (!doi) return true;
+  return hint === "" || hint === "unknown" || hint === "cnki";
 }
 
 /** `pause_reason` → 人话。界面上不许把 "rate_limit" 直接甩给用户。 */

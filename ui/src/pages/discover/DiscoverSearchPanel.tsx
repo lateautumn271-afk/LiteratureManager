@@ -183,7 +183,8 @@ function DiscoverSearchExpanded({
           <span className="ellip">{c.quickPhase || t("正在多源检索…")}</span>
         </div>
       ) : null}
-      {c.error ? (
+      {c.error && !(c.engineMode === "ai" && c.aiStatus === "error"
+        && c.error === (c.aiDetail || t("网页 AI 抓取失败"))) ? (
         <div className="search-ai-status is-error" role="alert">{c.error}</div>
       ) : null}
       {c.notice ? (

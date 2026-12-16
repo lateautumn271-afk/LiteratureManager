@@ -51,6 +51,32 @@ from .cnki_scripts import (
 #: 门户与机构登录，``cnki.com.cn`` 是部分老的期刊页。
 CNKI_HOSTS = ("kns.cnki.net", "cnki.net", "cnki.com.cn")
 
+#: 中国期刊 / 知网 DOI 的识别标记（统一小写比较）：知网独家 DOI（``/j.cnki.``）
+#: 与国内期刊 DOI（``/j.issn.``）。
+_CN_JOURNAL_DOI_MARKERS = ("/j.cnki.", "j.cnki.", "/j.issn.", "j.issn.")
+#: 中国大陆常见 DOI 注册前缀（10.3969 = 万方/知网；其余为国内期刊/数据库）。
+_CN_DOI_PREFIXES = (
+    "10.3969/", "10.13907/", "10.3785/", "10.1631/", "10.3724/", "10.1360/",
+    "10.7498/", "10.6023/", "10.7503/", "10.7641/", "10.19720/", "10.19582/",
+)
+
+
+def is_cn_journal_doi(doi) -> bool:
+    """是不是中国期刊 / 知网 DOI（大小写无关；外文前缀如 ``10.1186/`` 不算）。"""
+    text = str(doi or "").strip().casefold()
+    for prefix in ("https://doi.org/", "http://doi.org/", "http://dx.doi.org/",
+                   "https://dx.doi.org/"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    if text.startswith("doi:"):
+        text = text[4:].strip()
+    if not text:
+        return False
+    if any(marker in text for marker in _CN_JOURNAL_DOI_MARKERS):
+        return True
+    return text.startswith(_CN_DOI_PREFIXES)
+
 #: 检索入口。``kw`` 是知网自己的查询参数名，直接拼标题比模拟"分类导航"稳。
 CNKI_SEARCH_URL = "https://kns.cnki.net/kns8s/defaultresult/index?kw=%s"
 
@@ -427,18 +453,16 @@ def cnki_item_to_bib_record(raw: dict) -> BibRecord:
 
 
 def is_cnki_candidate_item(item: dict) -> bool:
-    """Stage-3 未完成条目能不能交给知网引擎。
+    """Stage-3 未完成条目能不能交给知网引擎（Wave 56A 口径）。
 
-    四条正面证据（任一即可）：出版商提示是 ``cnki``、平台标识里有知网号、
-    落地页是知网域名、或"中文题名且没有明确的外文出版商 DOI"。
-
-    最后一条是有意放宽的：Stage-2 拿不到 PDF 的中文条目，往往是"没有 DOI 所以
-    哪个源都查不到"，它的元数据里除了中文题名什么都没有。**但它们必须没有外文
-    DOI**——有 DOI 的条目该走出版商链路，塞进知网只会白跑一趟。
+    五条正面证据（任一即可）：出版商提示是 ``cnki``、平台标识里有知网号、
+    落地页是知网域名、DOI 本身是中国期刊 / 知网 DOI（如 ``10.13907/j.cnki.*``
+    或 ``10.3785/j.issn.*``），或"中文题名/语言且没有明确的外文出版商 DOI"。
     """
     if not isinstance(item, dict):
         return False
-    if _text(item.get("publisher_hint")).casefold() == "cnki":
+    hint = _text(item.get("publisher_hint")).casefold()
+    if hint == "cnki":
         return True
     ids = dict(normalize_external_ids(item.get("external_ids")))
     if ids.get("cnki"):
@@ -447,13 +471,15 @@ def is_cnki_candidate_item(item: dict) -> bool:
                     for key in ("landing_url", "source_url"))
     if any(host in urls for host in CNKI_HOSTS):
         return True
-    doi = _text(item.get("doi")).casefold()
+    doi = _text(item.get("doi"))
     language = _text(item.get("language")).casefold()
     title = _text(item.get("title"))
-    if doi and not language.startswith("zh"):
-        return False
+    if doi and is_cn_journal_doi(doi):
+        return True
     if language.startswith("zh") or has_cjk(title):
-        return not doi or bool(ids)
+        if not doi:
+            return True
+        return hint in ("", "unknown", "cnki")
     return False
 
 

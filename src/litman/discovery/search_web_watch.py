@@ -85,6 +85,7 @@ class WebAiWatchManager:
         self.detail = ""
         self.result = None
         self.brief_id = ""
+        self.baseline_hash = ""
         self._last_hash = ""
         self._last_hash_at = None
 
@@ -110,8 +111,13 @@ class WebAiWatchManager:
 
     # -- 生命周期 -----------------------------------------------------------
     def start(self, *, port: int | None = None, site=None, params=None,
-              target_id: str = "", cdp_factory=None, brief_id: str = "") -> dict:
-        """启动（或覆盖）后台轮询；旧任务立刻作废，新任务从 ``waiting`` 开始。"""
+              target_id: str = "", cdp_factory=None, brief_id: str = "",
+              baseline_hash: str = "") -> dict:
+        """启动（或覆盖）后台轮询；旧任务立刻作废，新任务从 ``waiting`` 开始。
+
+        ``baseline_hash`` 是发送前页面里已有答案块的哈希：复用同一对话时旧回答
+        仍留在页面上，命中它的抓取结果一律跳过，不会把上一轮答案当成新回答导入。
+        """
         self._cancel_task()
         if port is not None:
             self.port = int(port)
@@ -124,6 +130,7 @@ class WebAiWatchManager:
         self._target_id = str(target_id or "")
         self._reset("waiting")
         self.brief_id = str(brief_id or "")
+        self.baseline_hash = str(baseline_hash or "")
         self._generation += 1
         try:
             loop = asyncio.get_running_loop()
@@ -213,6 +220,15 @@ class WebAiWatchManager:
             if status == "captured":
                 digest = str(captured.get("content_hash")
                              or content_hash(str(captured.get("raw_text") or "")))
+                if self.baseline_hash and digest == self.baseline_hash:
+                    # 复用同一对话时页面里还留着上一轮的闭合块：它不是新回答。
+                    self.content_hash = digest
+                    self.has_end_marker = False
+                    self._last_hash = ""
+                    self._last_hash_at = None
+                    self.set_status("waiting")
+                    await sleep(self.poll_seconds)
+                    continue
                 self.content_hash = digest
                 self.has_end_marker = True
                 now = clock()

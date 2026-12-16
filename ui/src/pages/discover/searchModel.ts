@@ -49,6 +49,14 @@ export const STANCE_ORDER: readonly string[] = [
   "seminal", "review", "support", "oppose", "recent",
 ];
 
+/** 预设接口读不到时的兜底元信息（与后端 `BUILTIN_WEB_AI_PRESETS` 同口径）。 */
+const FALLBACK_SITE_META: Record<string, Partial<WebAiPreset>> = {
+  chatgpt: { temp_url: "https://chatgpt.com/?temporary-chat=true", temp_mode: "url_temp" },
+  claude: { temp_url: "https://claude.ai/new?incognito", temp_mode: "url_temp" },
+  perplexity: { temp_mode: "reuse_tab", no_login_hint: true },
+  metaso: { temp_mode: "reuse_tab", no_login_hint: true },
+};
+
 /** 七家内置网页 AI 站点：预设接口读不到时兜底，表单下拉永远有选项。 */
 export const FALLBACK_SITES: WebAiPreset[] = [
   ["deepseek", "DeepSeek", "https://chat.deepseek.com/"],
@@ -58,7 +66,9 @@ export const FALLBACK_SITES: WebAiPreset[] = [
   ["gemini", "Gemini", "https://gemini.google.com/"],
   ["perplexity", "Perplexity", "https://www.perplexity.ai/"],
   ["metaso", "秘塔搜索", "https://metaso.cn/"],
-].map(([id, name, url]) => ({ id, name, url, builtin: true }));
+].map(([id, name, url]) => ({
+  id, name, url, builtin: true, temp_mode: "reuse_tab", ...(FALLBACK_SITE_META[id] ?? {}),
+}));
 
 export function defaultTargetCount(mode: EngineMode): number {
   return mode === "ai" ? 30 : 40;

@@ -38,7 +38,7 @@ PAGES = UI / "pages"
 
 from tests.style_source import read_stylesheet  # noqa: E402
 
-VERSION = "4.4.0"
+VERSION = "4.5.0"
 
 
 def _read(path: Path) -> str:
@@ -396,7 +396,7 @@ class DesignDocTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# 7. 版本一致性（4.4.0）
+# 7. 版本一致性（4.5.0）
 # --------------------------------------------------------------------------- #
 
 
